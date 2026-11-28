@@ -81,6 +81,36 @@ export interface AcceptanceCriterion {
 }
 
 /**
+ * Input for creating an acceptance criterion
+ * (WL-0MWXJGXSM009QA25).
+ *
+ * `position` is optional: when omitted the criterion is appended after the
+ * owning item's existing criteria; an explicit value inserts it at that stated
+ * order and shifts the following criteria down by one.
+ */
+export interface CreateAcceptanceCriterionInput {
+  workItemId: string;
+  text: string;
+  status?: AcceptanceCriterionStatus;
+  position?: number;
+  originalText?: string | null;
+  modificationJustification?: string | null;
+}
+
+/**
+ * Input for updating an existing acceptance criterion
+ * (WL-0MWXJGXSM009QA25). Every field is optional; omitted fields keep their
+ * stored value.
+ */
+export interface UpdateAcceptanceCriterionInput {
+  text?: string;
+  status?: AcceptanceCriterionStatus;
+  position?: number;
+  originalText?: string | null;
+  modificationJustification?: string | null;
+}
+
+/**
  * JSONL dependency edge representation
  */
 export interface WorkItemDependency {

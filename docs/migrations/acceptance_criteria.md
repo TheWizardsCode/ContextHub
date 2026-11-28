@@ -49,6 +49,35 @@ recorded version.
   `status = 'deleted'`), so it keeps the item's criteria: `wl undelete`
   restores them rather than losing them.
 
+## CRUD, JSONL and sync (WL-0MWXJGXSM009QA25)
+
+`packages/shared/src/database/acceptance-criteria.ts` owns the row-level
+operations; `WorklogDatabase` exposes them through merged façade members
+(`addAcceptanceCriterion`, `getAcceptanceCriteria`,
+`updateAcceptanceCriterion`, `deleteAcceptanceCriterion`,
+`searchAcceptanceCriteria`, plus the bulk `upsertAcceptanceCriteria` /
+`importAcceptanceCriteria`). `getAcceptanceCriteria(workItemId)` returns rows in
+`position` order; insert/reorder/delete rewrites the owning item's whole set so
+the unique `(work_item_id, position)` index is never transiently violated.
+
+- **Ids**: `generateAcceptanceCriterionId` produces `<prefix>-A<unique>` from the
+  shared `generateUniqueId`, so criteria never collide with items
+  (`<prefix>-<unique>`) or comments (`<prefix>-C<unique>`).
+- **JSONL**: `exportToJsonl` / `exportToJsonlAsync` emit
+  `{type: 'acceptance_criterion'}` records after comments, sorted by owning item
+  then `position`; `importFromJsonl(Content)` parses them into
+  `acceptanceCriteria`. A file with no such records (legacy or AC-unaware
+  parser) imports with an empty set.
+- **Sync**: `mergeAcceptanceCriteria` in `src/sync/merge-collateral.ts` merges
+  per owning item. Criteria carry no per-row timestamp, so recency comes from the
+  owning item's `updatedAt`: the newer side's complete set wins (carrying a
+deletion), ties keep local, and a snapshot with no criterion records at all is
+treated as AC-unaware so it never wipes local rows.
+- **Read cache**: a single-row AC write calls the injected
+  `services.invalidateReadCache` (wired to `invalidateCacheForWrite()`), so a
+  cached `wl show --json` cannot survive an AC edit. Bulk sync/migration
+  persists leave invalidation to the enclosing command.
+
 ## Related follow-ups
 
 - Back-filling rows from existing descriptions: WL-0MWXJH4CC001V5G9.

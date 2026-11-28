@@ -7,6 +7,7 @@ import { createAPI } from './api.js';
 import { loadConfig } from './config.js';
 import { DEFAULT_GIT_REMOTE, DEFAULT_GIT_BRANCH } from './sync-defaults.js';
 import { getRemoteDataFileContent, gitPushDataFileToBranch, mergeWorkItems, mergeComments, mergeDependencyEdges, mergeAuditResults, GitTarget } from './sync.js';
+import { mergeAcceptanceCriteria } from './sync/merge-collateral.js';
 import { importFromJsonlContent, exportToJsonlAsync, getDefaultDataPath } from './jsonl.js';
 import { initializeRuntime, shutdownRuntime } from './lib/runtime.js';
 
@@ -44,16 +45,23 @@ async function performServerSync(): Promise<void> {
 
   try {
     const remoteContent = await getRemoteDataFileContent(dataPath, gitTarget);
-    const remoteData = remoteContent ? importFromJsonlContent(remoteContent) : { items: [], comments: [], dependencyEdges: [], auditResults: [] };
+    const remoteData = remoteContent ? importFromJsonlContent(remoteContent) : { items: [], comments: [], dependencyEdges: [], auditResults: [], acceptanceCriteria: [] };
     const localItems = db.getAll();
     const localComments = db.getAllComments();
     const localEdges = db.getAllDependencyEdges();
     const localAudits = db.getAllAuditResults();
+    const localCriteria = db.getAllAcceptanceCriteria();
 
     const itemMergeResult = mergeWorkItems(localItems, remoteData.items);
     const commentMergeResult = mergeComments(localComments, remoteData.comments);
     const edgeMergeResult = mergeDependencyEdges(localEdges, remoteData.dependencyEdges || []);
     const auditMergeResult = mergeAuditResults(localAudits, remoteData.auditResults || []);
+    const criteriaMergeResult = mergeAcceptanceCriteria(
+      localCriteria,
+      remoteData.acceptanceCriteria || [],
+      localItems,
+      remoteData.items,
+    );
 
     const originalAutoSync = autoSync;
     if (originalAutoSync) {
@@ -64,13 +72,14 @@ async function performServerSync(): Promise<void> {
     // set of local + remote items — no data is lost.
     db.import(itemMergeResult.merged, edgeMergeResult.merged, auditMergeResult.merged);
     db.importComments(commentMergeResult.merged);
+    db.importAcceptanceCriteria(criteriaMergeResult.merged);
     if (originalAutoSync) {
       db.setAutoSync(true, () => {
         scheduleServerSync();
         return Promise.resolve();
       });
     }
-    await exportToJsonlAsync(itemMergeResult.merged, commentMergeResult.merged, dataPath, edgeMergeResult.merged, auditMergeResult.merged);
+    await exportToJsonlAsync(itemMergeResult.merged, commentMergeResult.merged, dataPath, edgeMergeResult.merged, auditMergeResult.merged, { acceptanceCriteria: criteriaMergeResult.merged });
 
     await gitPushDataFileToBranch(dataPath, 'Sync work items and comments', gitTarget);
   } catch (error) {

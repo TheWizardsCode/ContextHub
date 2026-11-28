@@ -38,7 +38,7 @@
  */
 
 import { randomBytes } from 'crypto';
-import { WorkItem, DependencyEdge, Comment, AuditResult, ForeignDependencyState } from '../types.js';
+import { WorkItem, DependencyEdge, Comment, AuditResult, AcceptanceCriterion, ForeignDependencyState } from '../types.js';
 import {
   SqlitePersistentStore,
   PersistentStoreServices,
@@ -60,6 +60,8 @@ export interface JsonlImportResult {
   comments: Comment[];
   dependencyEdges: DependencyEdge[];
   auditResults: AuditResult[];
+  /** Acceptance-criteria rows carried by the JSONL (WL-0MWXJGXSM009QA25). */
+  acceptanceCriteria: AcceptanceCriterion[];
   /** Sync header kind when the file starts with a sync header (incremental sync). */
   kind?: 'full' | 'delta';
 }
@@ -88,6 +90,17 @@ export interface WorklogDatabaseServices {
     mergeWorkItems: (local: WorkItem[], remote: WorkItem[]) => any;
     mergeComments: (local: Comment[], remote: Comment[]) => any;
     mergeAuditResults: (local: AuditResult[], remote: AuditResult[]) => any;
+    /**
+     * Merge acceptance criteria by owning item (WL-0MWXJGXSM009QA25).
+     * Optional so existing partial service mocks keep compiling; when omitted
+     * the shared import path falls back to a by-id union.
+     */
+    mergeAcceptanceCriteria?: (
+      local: AcceptanceCriterion[],
+      remote: AcceptanceCriterion[],
+      localItems?: WorkItem[],
+      remoteItems?: WorkItem[],
+    ) => { merged: AcceptanceCriterion[] };
     getRemoteDataFileContent: (jsonlPath: string, target: GitTarget) => Promise<string | null>;
   };
 
@@ -131,6 +144,17 @@ export interface WorklogDatabaseServices {
 
   /** Optional cache configuration for SqlitePersistentStore (Phase 5) */
   cacheOptions?: PersistentStoreCacheOptions;
+
+  /**
+   * Bump the CLI read-cache state counter after a single-record write
+   * (WL-0MWXJGXSM009QA25). Injected by the CLI so a database-layer write
+   * (`addAcceptanceCriterion`, `updateAcceptanceCriterion`,
+   * `deleteAcceptanceCriterion`) invalidates `wl show --json`'s cached
+   * payload immediately; omitted in contexts (TUI, tests) with no read cache.
+   * Bulk sync/migration persists deliberately do NOT call it — the enclosing
+   * command owns the one invalidation for the whole batch.
+   */
+  invalidateReadCache?: () => void;
 }
 
 // ── Shared sync types (moved out of the façade) ──────────────────────
@@ -543,6 +567,26 @@ export function generateCommentId(ctx: WorklogDatabaseContext): string {
     }
   }
   throw new Error('Unable to generate a unique comment ID');
+}
+
+/**
+ * Generate a unique acceptance-criterion ID (with prefix + collision check).
+ *
+ * The `-A` namespace keeps criteria distinct from work items (`<prefix>-<unique>`)
+ * and comments (`<prefix>-C<unique>`), so an AC id can never be mistaken for
+ * either (WL-0MWXJGXSM009QA25).
+ *
+ * @param ctx — the shared context.
+ * @returns a unique ID like `'WI-AXXXXX'`.
+ */
+export function generateAcceptanceCriterionId(ctx: WorklogDatabaseContext): string {
+  for (let attempt = 0; attempt < MAX_ID_GENERATION_ATTEMPTS; attempt += 1) {
+    const id = `${ctx.prefix}-A${generateUniqueId(ctx)}`;
+    if (!ctx.store.getAcceptanceCriterion(id)) {
+      return id;
+    }
+  }
+  throw new Error('Unable to generate a unique acceptance criterion ID');
 }
 
 // ── Prefix accessors (for helpers that need prefix manipulation) ──────

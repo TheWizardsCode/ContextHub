@@ -11,6 +11,7 @@ import {
   DependencyEdge,
   AuditResult,
   AuditWaiver,
+  AcceptanceCriterion,
   ACCEPTANCE_CRITERION_STATUSES,
 } from './types.js';
 import { normalizeStatusValue } from './status-stage-rules.js';
@@ -1533,6 +1534,147 @@ export class SqlitePersistentStore {
     this.invalidateCommentCaches();
   }
 
+  // ── Acceptance criteria (WL-0MWXJGXSM009QA25) ────────────────────────
+
+  /**
+   * Save one acceptance criterion.
+   *
+   * `INSERT OR REPLACE` by id, so an existing row converges to the new value.
+   * The unique `(work_item_id, position)` index means callers that insert or
+   * reorder criteria must rewrite the owning item's rows together (see
+   * `replaceAcceptanceCriteriaForWorkItem`), never mutate one position in
+   * isolation.
+   */
+  saveAcceptanceCriterion(criterion: AcceptanceCriterion): void {
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO acceptance_criteria
+        (id, work_item_id, position, text, status, original_text, modification_justification)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      criterion.id,
+      criterion.workItemId,
+      criterion.position,
+      criterion.text,
+      criterion.status,
+      criterion.originalText ?? null,
+      criterion.modificationJustification ?? null,
+    );
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
+  /** Write many acceptance criteria in one transaction. */
+  saveAcceptanceCriteria(criteria: AcceptanceCriterion[]): void {
+    const tx = this.db.transaction((rows: AcceptanceCriterion[]) => {
+      for (const criterion of rows) {
+        this.saveAcceptanceCriterion(criterion);
+      }
+    });
+    tx(criteria);
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
+  /** Get an acceptance criterion by ID. */
+  getAcceptanceCriterion(id: string): AcceptanceCriterion | null {
+    const row = this.db
+      .prepare('SELECT * FROM acceptance_criteria WHERE id = ?')
+      .get(id) as any;
+    return row ? this.rowToAcceptanceCriterion(row) : null;
+  }
+
+  /**
+   * Get every acceptance criterion owned by a work item, in stated `position`
+   * order (ties broken by id for determinism).
+   */
+  getAcceptanceCriteriaForWorkItem(workItemId: string): AcceptanceCriterion[] {
+    const cacheKey = `acceptanceCriteriaForItem_${workItemId}`;
+    const cached = this.cacheGet<AcceptanceCriterion[]>(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const rows = this.db
+      .prepare('SELECT * FROM acceptance_criteria WHERE work_item_id = ? ORDER BY position ASC, id ASC')
+      .all(workItemId) as any[];
+    const result = rows.map(row => this.rowToAcceptanceCriterion(row));
+    this.cacheSet(cacheKey, result);
+    return result;
+  }
+
+  /** Get every acceptance criterion, ordered by owning item then position. */
+  getAllAcceptanceCriteria(): AcceptanceCriterion[] {
+    const cached = this.cacheGet<AcceptanceCriterion[]>('allAcceptanceCriteria');
+    if (cached !== undefined) return cached;
+
+    const rows = this.db
+      .prepare('SELECT * FROM acceptance_criteria ORDER BY work_item_id ASC, position ASC, id ASC')
+      .all() as any[];
+    const result = rows.map(row => this.rowToAcceptanceCriterion(row));
+    this.cacheSet('allAcceptanceCriteria', result);
+    return result;
+  }
+
+  /** Search acceptance criteria text (substring, case-insensitive). */
+  searchAcceptanceCriteria(query: string): AcceptanceCriterion[] {
+    const needle = query.trim();
+    if (needle === '') return [];
+    const like = `%${needle.replace(/[%_]/g, (c) => `\\${c}`)}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM acceptance_criteria
+         WHERE text LIKE ? ESCAPE '\\' OR COALESCE(original_text, '') LIKE ? ESCAPE '\\'
+         ORDER BY work_item_id ASC, position ASC, id ASC`,
+      )
+      .all(like, like) as any[];
+    return rows.map(row => this.rowToAcceptanceCriterion(row));
+  }
+
+  /** Delete one acceptance criterion by ID. */
+  deleteAcceptanceCriterion(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM acceptance_criteria WHERE id = ?').run(id);
+    if (result.changes > 0) {
+      this.invalidateAcceptanceCriterionCaches();
+    }
+    return result.changes > 0;
+  }
+
+  /** Delete every acceptance criterion owned by a work item. */
+  deleteAcceptanceCriteriaForWorkItem(workItemId: string): number {
+    const result = this.db
+      .prepare('DELETE FROM acceptance_criteria WHERE work_item_id = ?')
+      .run(workItemId);
+    if (result.changes > 0) {
+      this.invalidateAcceptanceCriterionCaches();
+    }
+    return result.changes;
+  }
+
+  /**
+   * Rewrite an owning item's complete acceptance-criterion set in one
+   * transaction.
+   *
+   * Deleting first and re-inserting avoids the unique
+   * `(work_item_id, position)` constraint rejecting an insert/reorder that
+   * temporarily reuses a position.
+   */
+  replaceAcceptanceCriteriaForWorkItem(
+    workItemId: string,
+    criteria: AcceptanceCriterion[],
+  ): void {
+    const tx = this.db.transaction((rows: AcceptanceCriterion[]) => {
+      this.db.prepare('DELETE FROM acceptance_criteria WHERE work_item_id = ?').run(workItemId);
+      for (const criterion of rows) {
+        this.saveAcceptanceCriterion(criterion);
+      }
+    });
+    tx(criteria);
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
+  /** Clear all acceptance criteria. */
+  clearAcceptanceCriteria(): void {
+    this.db.prepare('DELETE FROM acceptance_criteria').run();
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
   /**
    * Clear all dependency edges
    */
@@ -2449,6 +2591,10 @@ export class SqlitePersistentStore {
     this.cacheInvalidate('allChildren');
     this.cacheInvalidate('allComments');
     this.cacheInvalidate('allDependencyEdges');
+    // Deleting a work item cascades its acceptance criteria (FK), so drop the
+    // AC caches too (WL-0MWXJGXSM009QA25).
+    this.cacheInvalidatePrefix('acceptanceCriteriaForItem_');
+    this.cacheInvalidate('allAcceptanceCriteria');
   }
 
   /**
@@ -2457,6 +2603,14 @@ export class SqlitePersistentStore {
   private invalidateCommentCaches(): void {
     this.cacheInvalidatePrefix('commentsForItem_');
     this.cacheInvalidate('allComments');
+  }
+
+  /**
+   * Invalidate all caches that are affected by acceptance-criterion mutations.
+   */
+  private invalidateAcceptanceCriterionCaches(): void {
+    this.cacheInvalidatePrefix('acceptanceCriteriaForItem_');
+    this.cacheInvalidate('allAcceptanceCriteria');
   }
 
   /**
@@ -2578,6 +2732,21 @@ export class SqlitePersistentStore {
         references: [],
       };
     }
+  }
+
+  /**
+   * Convert database row to AcceptanceCriterion
+   */
+  private rowToAcceptanceCriterion(row: any): AcceptanceCriterion {
+    return {
+      id: row.id,
+      workItemId: row.work_item_id,
+      position: row.position,
+      text: row.text,
+      status: row.status,
+      originalText: row.original_text ?? null,
+      modificationJustification: row.modification_justification ?? null,
+    };
   }
 
   /**
