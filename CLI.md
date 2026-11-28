@@ -774,7 +774,8 @@ All five support `--json` and exit non-zero for an unknown id or an invalid
 argument. The JSON read shape is
 `{ success, criteria: [{ id, workItemId, position, text, status, originalText, modificationJustification }] }`;
 `search` adds `workItemTitle` to each hit. Acceptance-criterion status is
-advisory: the CLI never warns or gates on it.
+advisory: the CLI never warns or gates on it — see the
+[acceptance-criteria contract](docs/dev/acceptance-criteria.md#interim-compatibility-rule).
 
 Examples:
 

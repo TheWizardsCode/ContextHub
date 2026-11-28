@@ -67,7 +67,11 @@ Until landing 3 runs the strip migration:
 - **AC status is advisory.** By producer decision Q3 = A no gate — not
   `wl next`, `worklist`, `audit`, `doctor` or any skill — may block, warn or
   branch on a criterion's status. Statuses are stored, rendered and queryable
-  only.
+  only. `tests/cli/ac-advisory-status.test.ts` is the regression guard: it
+  requires byte-identical gate output for an item with every criterion `met`
+  and the same item with every criterion `unmet`, and it greps `src/` for any
+  status comparison, filter or selection outside `wl ac`, `wl show` and the AC
+  data layer.
 
 ## Cross-repo blocker contract
 
