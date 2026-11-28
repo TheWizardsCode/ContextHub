@@ -4,7 +4,7 @@
 
 import { theme } from '../theme.js';
 import { redactAuditText, parseReadinessLine } from '../audit.js';
-import type { WorkItem, Comment } from '../types.js';
+import type { WorkItem, Comment, AcceptanceCriterion } from '../types.js';
 import type { SyncResult } from '../sync.js';
 import type { WorklogDatabase } from '../database.js';
 import { loadConfig } from '../config.js';
@@ -156,13 +156,79 @@ export function displayItemTree(items: WorkItem[]): void {
   });
 }
 
+/**
+ * Per-item options for {@link humanFormatWorkItem}.
+ *
+ * `acceptanceCriteria` is the item's position-ordered rows from the
+ * `acceptance_criteria` table (WL-0MWXJH2DA007IGC2). When present and non-empty
+ * the formatter renders a dedicated `## Acceptance Criteria` section and drops
+ * the item's own description AC block so the criteria are not shown twice.
+ */
+export interface WorkItemFormatOptions {
+  acceptanceCriteria?: AcceptanceCriterion[];
+}
+
+/** Options shared by the tree renderers. */
+export interface DisplayTreeOptions {
+  /** Acceptance-criteria rows keyed by the displayed item's id. */
+  acceptanceCriteriaByItemId?: Map<string, AcceptanceCriterion[]>;
+}
+
+/**
+ * Remove the `## Acceptance Criteria` section(s) from a description.
+ *
+ * Mirrors the section boundaries of `extractAcceptanceCriteria`: the section
+ * starts at any heading matching `#+ Acceptance Criteria` and ends at the next
+ * level-2 heading (or the end of the description). Only the heading and its
+ * body are removed; all other lines are preserved and the boundary is
+ * collapsed to a single blank line. Used by `wl show` so the rendered
+ * description does not repeat criteria the table already owns while the strip
+ * migration (WL-0MWXJHABR009PRVP) has not yet removed the prose.
+ */
+export function stripAcceptanceCriteriaSection(description: string): string {
+  const acHeaderRe = /^#+\s+Acceptance\s+Criteria/i;
+  const nextSectionRe = /^##\s+/;
+  const lines = description.split('\n');
+  const kept: string[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    if (!acHeaderRe.test(lines[index].trim())) {
+      kept.push(lines[index]);
+      index += 1;
+      continue;
+    }
+    // Skip the heading and its body up to (but not including) the next H2.
+    index += 1;
+    while (index < lines.length && !nextSectionRe.test(lines[index].trim())) {
+      index += 1;
+    }
+    // Collapse the blank lines the removed section left at the boundary.
+    while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
+    if (kept.length > 0 && index < lines.length) kept.push('');
+  }
+  return kept.join('\n');
+}
+
+/** Render a position-ordered criteria list as a human-readable section. */
+function formatAcceptanceCriteriaSection(criteria: AcceptanceCriterion[]): string {
+  const lines: string[] = ['## Acceptance Criteria', ''];
+  criteria.forEach((criterion, index) => {
+    lines.push(`${index + 1}. [${criterion.status}] ${criterion.text}`);
+    if (criterion.originalText) lines.push(`   original: ${criterion.originalText}`);
+    if (criterion.modificationJustification) {
+      lines.push(`   justification: ${criterion.modificationJustification}`);
+    }
+  });
+  return lines.join('\n');
+}
+
 // Display work items using the human formatter but preserve tree hierarchy.
 //
 // `preserveOrder` (WL-0MUWDW0N6003KF6G): when true, the caller has already
 // applied a deliberate display order (e.g. the in_review 6-bucket predicate in
 // `list.ts`) and the default position-based re-sort must NOT discard it. The
 // passed array order is preserved for both root items and children.
-export function displayItemTreeWithFormat(items: WorkItem[], db: WorklogDatabase | null, format: string, preserveOrder: boolean = false): void {
+export function displayItemTreeWithFormat(items: WorkItem[], db: WorklogDatabase | null, format: string, preserveOrder: boolean = false, options?: DisplayTreeOptions): void {
   const itemIds = new Set(items.map(i => i.id));
   const orderedItems = db
     ? db.getAllOrderedByHierarchySortIndex().filter(item => itemIds.has(item.id))
@@ -203,7 +269,9 @@ export function displayItemTreeWithFormat(items: WorkItem[], db: WorklogDatabase
       if (displayItem.stage === '') {
         // keep as empty string to signal 'Undefined' label
       }
-      const formatted = humanFormatWorkItem(displayItem, db, format);
+      const formatted = humanFormatWorkItem(displayItem, db, format, {
+        acceptanceCriteria: options?.acceptanceCriteriaByItemId?.get(displayItem.id),
+      });
       const lines = formatted.split('\n');
       // First line gets the tree marker prefix
       console.log(prefix + lines[0]);
@@ -220,7 +288,7 @@ export function displayItemTreeWithFormat(items: WorkItem[], db: WorklogDatabase
  * a single string instead of printing directly. This is useful when callers
  * wish to pipe the output through a pager or otherwise capture it.
  */
-export function displayItemTreeWithFormatToString(items: WorkItem[], db: WorklogDatabase | null, format: string, preserveOrder: boolean = false): string {
+export function displayItemTreeWithFormatToString(items: WorkItem[], db: WorklogDatabase | null, format: string, preserveOrder: boolean = false, options?: DisplayTreeOptions): string {
   const outLines: string[] = [];
   const itemIds = new Set(items.map(i => i.id));
   const orderedItems = db
@@ -260,7 +328,9 @@ export function displayItemTreeWithFormatToString(items: WorkItem[], db: Worklog
       if (displayItem.stage === '') {
         // keep as empty string to signal 'Undefined' label
       }
-      const formatted = humanFormatWorkItem(displayItem, db, format);
+      const formatted = humanFormatWorkItem(displayItem, db, format, {
+        acceptanceCriteria: options?.acceptanceCriteriaByItemId?.get(displayItem.id),
+      });
       const lines = formatted.split('\n');
       outLines.push(prefix + lines[0]);
       for (let i = 1; i < lines.length; i++) {
@@ -278,13 +348,13 @@ type TreeRenderContext = {
   inheritedStage?: string;
 };
 
-type TreeRenderOptions = {
+type WalkTreeOptions = {
   sortRootItems: (items: WorkItem[]) => WorkItem[];
   sortChildItems: (items: WorkItem[]) => WorkItem[];
   render: (item: WorkItem, context: TreeRenderContext) => void;
 };
 
-function walkItemTree(items: WorkItem[], options: TreeRenderOptions): void {
+function walkItemTree(items: WorkItem[], options: WalkTreeOptions): void {
   const itemIds = new Set(items.map(item => item.id));
   const childrenByParent = new Map<string | null, WorkItem[]>();
 
@@ -356,9 +426,18 @@ function formatMetadataTable(rows: Array<[string, string]>): string {
 }
 
 // Standard human formatter: supports 'summary' | 'concise' | 'normal' | 'full' | 'raw' | 'markdown' | 'auto'
-export function humanFormatWorkItem(item: WorkItem, db: WorklogDatabase | null, format: string | undefined): string {
+export function humanFormatWorkItem(item: WorkItem, db: WorklogDatabase | null, format: string | undefined, options?: WorkItemFormatOptions): string {
   // Load config once and reuse for both humanDisplay and cliFormatMarkdown
   const config = loadConfig();
+
+  // Table-backed acceptance criteria (WL-0MWXJH2DA007IGC2). When the item has
+  // rows, the description's own AC block is dropped so the criteria are not
+  // rendered twice while the strip migration has not yet removed the prose.
+  const acceptanceCriteria = options?.acceptanceCriteria ?? [];
+  const hasAcceptanceCriteria = acceptanceCriteria.length > 0;
+  const description = hasAcceptanceCriteria && item.description
+    ? stripAcceptanceCriteriaSection(item.description)
+    : item.description;
 
   // Read audit result from the dedicated table (sole source of truth)
   const auditResult = db ? db.getAuditResult(item.id) : null;
@@ -506,7 +585,11 @@ export function humanFormatWorkItem(item: WorkItem, db: WorklogDatabase | null, 
     if (item.tags && item.tags.length > 0) metaRows.push(['Tags', item.tags.join(', ')]);
     lines.push(formatMetadataTable(metaRows));
     // Description remains as a separate section below the table
-    if (item.description) lines.push(`Description: ${item.description}`);
+    if (description) lines.push(`Description: ${description}`);
+    if (hasAcceptanceCriteria) {
+      lines.push('');
+      lines.push(formatAcceptanceCriteriaSection(acceptanceCriteria));
+    }
     return lines.join('\n');
   }
 
@@ -514,11 +597,16 @@ export function humanFormatWorkItem(item: WorkItem, db: WorklogDatabase | null, 
   if (fmt === 'detail-pane') {
     lines.push(renderTitle(item, '# ') + notStartedSuffix(item));
 
-    if (item.description) {
+    if (description) {
       lines.push('');
       lines.push('## Description');
       lines.push('');
-      lines.push(item.description);
+      lines.push(description);
+    }
+
+    if (hasAcceptanceCriteria) {
+      lines.push('');
+      lines.push(formatAcceptanceCriteriaSection(acceptanceCriteria));
     }
 
     if (db) {
@@ -567,11 +655,16 @@ export function humanFormatWorkItem(item: WorkItem, db: WorklogDatabase | null, 
   if (item.tags && item.tags.length > 0) frontmatter.push(['Tags', item.tags.join(', ')]);
   lines.push(formatMetadataTable(frontmatter));
 
-  if (item.description) {
+  if (description) {
     lines.push('');
     lines.push('## Description');
     lines.push('');
-    lines.push(item.description);
+    lines.push(description);
+  }
+
+  if (hasAcceptanceCriteria) {
+    lines.push('');
+    lines.push(formatAcceptanceCriteriaSection(acceptanceCriteria));
   }
 
   if (db) {

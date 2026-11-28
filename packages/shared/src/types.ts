@@ -616,6 +616,11 @@ export interface ShowJsonOutput {
   comments?: Comment[];
   children?: WorkItem[];
   ancestors?: WorkItem[];
+  /**
+   * The item's acceptance criteria as position-ordered rows from the
+   * `acceptance_criteria` table (WL-0MWXJH2DA007IGC2).
+   */
+  acceptanceCriteria?: AcceptanceCriterion[];
   // Optional error message used when success is false
   error?: string;
 }

@@ -101,6 +101,26 @@ the table and the prose cannot disagree while both representations exist.
   criteria through the runner logger; `wl doctor upgrade --dry-run` prints the
   same counts without writing.
 
+## `wl show` rendering (WL-0MWXJH2DA007IGC2)
+
+`wl show <id>` reads the item's rows from the table and renders a dedicated
+`## Acceptance Criteria` section, so a consumer needs no second query. Rows are
+shown in `position` order with their status (`met`, `unmet`, `partial`,
+`modified`); a `modified` row also prints its preserved `original` wording and
+the `justification` for the change. Status is advisory and never gates output.
+
+`wl show <id> --json` exposes the same rows as a top-level
+`acceptanceCriteria` array (empty when the item has none).
+
+**Description fallback while the prose still exists.** Until the strip
+migration (`WL-0MWXJHABR009PRVP`) removes the description's own
+`## Acceptance Criteria` section, `wl show` renders the table rows when the
+item has any and falls back to the description block when it has none. When
+rows exist the description's AC section is dropped from the rendered
+human output, so the criteria are never shown twice; every other description
+section is preserved. The fallback disappears naturally once the strip
+migration has run everywhere.
+
 ## Related follow-ups
 
 - Back-filling rows from existing descriptions: WL-0MWXJH4CC001V5G9.
