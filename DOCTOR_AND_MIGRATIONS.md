@@ -419,6 +419,44 @@ wl export --file backup-before-change.jsonl
 5. Run `wl doctor upgrade --confirm` to apply and verify.
 6. Update this document if the migration changes operational guidance.
 
+### Sequencing a multi-landing migration
+
+A migration that changes the **source of truth** read by another repository (or
+by consumers not shipped in the same release) must not be one atomic step.
+Split it into separately-runnable, idempotent migrations and order them so that
+no consumer ever sees the new representation disappear before it can read it.
+
+The `acceptance_criteria` table is the worked example
+(see [acceptance criteria](./docs/dev/acceptance-criteria.md)):
+
+1. **Landing 1 — write the new representation, leave the old one in place.**
+   The table-creation (`20261128-add-acceptance-criteria`) and back-fill
+   (`20261128-backfill-acceptance-criteria`) migrations insert one row per
+   criterion while the `## Acceptance Criteria` prose section is left
+   untouched. Every existing consumer keeps working unchanged.
+2. **Landing 2 — switch the consumers.** The external skills read the table,
+   keeping the description parse as a documented fallback for stores that have
+   not run the back-fill.
+3. **Landing 3 — remove the old representation.** A second, separately-runnable
+   strip migration removes the prose section, and the audit content-fingerprint
+   schema bumps in lockstep with its external counterpart. Only after both
+   have shipped may the depending work item reach `in_review`.
+
+Rules for this pattern:
+
+- Each stage is its own migration entry (own `id`, own `requiredColumn`/
+  `requiredMeta` guard) and is idempotent on its own; a partially applied
+  delivery can be resumed stage by stage.
+- The destructive stage is **last** and gated on the external consumer having
+  shipped.
+- When a digest or version is shared with another repository, bump it in
+  lockstep and accept a declared **set** of versions (the union of old and new)
+  for the transition window rather than a single exact value; otherwise a
+  one-sided bump turns the parity check red or makes stored data read stale.
+- Rehearse the whole sequence on a copy of the store; measure the run time on a
+  live-sized store and confirm `--dry-run` reports the same counts as the real
+  run.
+
 ## CI and Automation
 
 ### Running doctor in CI
