@@ -78,9 +78,34 @@ treated as AC-unaware so it never wipes local rows.
   cached `wl show --json` cannot survive an AC edit. Bulk sync/migration
   persists leave invalidation to the enclosing command.
 
+## Back-filling rows from existing descriptions (WL-0MWXJH4CC001V5G9)
+
+`20261128-backfill-acceptance-criteria` fills the table from the
+`## Acceptance Criteria` sections already present in `workitems.description`.
+It reuses `extractAcceptanceCriteria` (the extractor the skills also use), so
+the table and the prose cannot disagree while both representations exist.
+
+- **No description changes.** Every description keeps its
+  `## Acceptance Criteria` section in this landing; stripping is a separate
+  migration (`WL-0MWXJHABR009PRVP`), so the description-based parse in the
+  skills keeps working in the interim.
+- **Shape.** One row per criterion in document order, `position` from `0`,
+  status `unmet` (a ticked checkbox is not a status signal). Ids use the
+  `<prefix>-A<unique>` namespace; the prefix is derived from the owning item id.
+- **Scope and idempotence.** Only non-deleted items are scanned (soft-deleted
+  items stay at zero rows). The migration is keyed on the
+  `acceptanceCriteriaBackfilled` sentinel and never clobbers an item that
+  already has criteria rows, so re-running inserts nothing.
+- **Summary and dry run.** The run reports items scanned, criteria inserted,
+  descriptions stripped (`0`) and the ids of sections that parsed to zero
+  criteria through the runner logger; `wl doctor upgrade --dry-run` prints the
+  same counts without writing.
+
 ## Related follow-ups
 
 - Back-filling rows from existing descriptions: WL-0MWXJH4CC001V5G9.
+- Stripping the AC section from descriptions once the table is authoritative:
+  WL-0MWXJHABR009PRVP.
 - AC CRUD, JSONL and sync: WL-0MWXJGXSM009QA25.
 - `wl ac` CLI and `wl show` rendering: WL-0MWXJGZZB005JANC,
   WL-0MWXJH2DA007IGC2.

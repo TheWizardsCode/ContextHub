@@ -6,7 +6,9 @@
 import Database from 'better-sqlite3';
 import * as fs from 'fs';
 import * as path from 'path';
+import { randomBytes } from 'crypto';
 import { getDefaultDataPath } from '../jsonl.js';
+import { extractAcceptanceCriteria } from '@worklog/shared/acceptance-criteria';
 import {
   ACCEPTANCE_CRITERIA_DDL,
   ACCEPTANCE_CRITERIA_INDEXES_DDL,
@@ -44,7 +46,7 @@ interface MigrationEntry {
   safe: boolean;
   neutralised?: boolean;
   requiredColumn: string;
-  apply: (db: Database.Database) => void;
+  apply: (db: Database.Database, logger?: RunOptions['logger']) => void;
 }
 
 interface RunOptions {
@@ -425,8 +427,265 @@ export const MIGRATION_CATALOG: MigrationEntry[] = [
       db.exec(ACCEPTANCE_CRITERIA_DDL);
       db.exec(ACCEPTANCE_CRITERIA_INDEXES_DDL);
     }
+  },
+  {
+    id: '20261128-backfill-acceptance-criteria',
+    description:
+      'Back-fill acceptance_criteria rows from existing ## Acceptance Criteria sections, without changing any description (WL-0MWXJH4CC001V5G9)',
+    safe: true,
+    // Keyed on the back-fill sentinel, never on the table: the sibling
+    // `20261128-add-acceptance-criteria` entry owns the table, so keying on it
+    // would let the table's presence silently retire the back-fill.
+    requiredColumn: '__meta:acceptanceCriteriaBackfilled',
+    apply: (db: Database.Database, logger?: RunOptions['logger']) => {
+      const summary = backfillAcceptanceCriteria(db);
+      // Report through the runner's logger. The ids of items whose section
+      // parsed to zero criteria are listed, not only counted, so a gap is
+      // visible rather than silently dropped.
+      logger?.info?.(formatAcceptanceCriteriaBackfillSummary(summary));
+      db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+        'acceptanceCriteriaBackfilled',
+        '1',
+      );
+    }
   }
 ];
+
+// ── Acceptance-criteria back-fill (WL-0MWXJH4CC001V5G9) ──────────────────
+
+/**
+ * Summary of one acceptance-criteria back-fill run (or dry run).
+ *
+ * Shared by the back-fill and the later strip migration so the operator sees
+ * the same four counts from either landing: items scanned, criteria inserted,
+ * descriptions stripped, and items skipped/unparseable.
+ */
+export interface AcceptanceCriteriaBackfillSummary {
+  /** Non-deleted work items examined. */
+  itemsScanned: number;
+  /** Items carrying an `## Acceptance Criteria` section. */
+  itemsWithSection: number;
+  /** Criterion rows inserted, or that a dry run would insert. */
+  criteriaInserted: number;
+  /**
+   * Descriptions whose AC section was removed. Always `0` for the back-fill:
+   * stripping is a separately-runnable landing, so the description-based parse
+   * in the skills keeps working in the interim (compatibility contract).
+   */
+  descriptionsStripped: number;
+  /**
+   * Ids of items whose AC section parsed to zero criteria, so the run inserted
+   * no rows for them. Listed rather than only counted so the gap is visible.
+   */
+  skippedUnparseable: string[];
+}
+
+/** Mutable state for the back-fill's unique-id generator. */
+interface BackfillIdState {
+  lastTime: number;
+  sequence: number;
+}
+
+/**
+ * True when the description carries a `## Acceptance Criteria` section.
+ *
+ * Mirrors the extractor's own header rule (a line whose trimmed form is
+ * `#+ Acceptance Criteria`, case-insensitive) so an item whose section exists
+ * but parses to zero criteria is still classified as parseable-but-empty
+ * rather than as "no section".
+ */
+function hasAcceptanceCriteriaSection(description: string): boolean {
+  return description
+    .split('\n')
+    .some((line) => /^#+\s+Acceptance\s+Criteria/i.test(line.trim()));
+}
+
+/**
+ * The prefix for a criterion id derived from its owning work item.
+ *
+ * `generateAcceptanceCriterionId` uses the store's `<prefix>`; the migration
+ * only holds a raw database handle, so it derives the same prefix from the
+ * item id (`WL-<unique>` → `WL`), which also keeps criteria for imported
+ * foreign items in their own namespace.
+ */
+function criterionPrefixFor(workItemId: string): string {
+  const dash = workItemId.indexOf('-');
+  return dash > 0 ? workItemId.slice(0, dash) : workItemId || 'WI';
+}
+
+/**
+ * Generate a unique `<prefix>-A<unique>` criterion id.
+ *
+ * Mirrors the shape of the shared `generateUniqueId` (9-char base36 time +
+ * 2-char base36 sequence + 5-char base36 random) and checks the caller's
+ * `used` set, so an id can never collide with one already in the table or
+ * generated earlier in the same run.
+ */
+function generateBackfillCriterionId(
+  prefix: string,
+  used: Set<string>,
+  state: BackfillIdState,
+): string {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const now = Date.now();
+    if (now !== state.lastTime) {
+      state.lastTime = now;
+      state.sequence = 0;
+    } else {
+      state.sequence += 1;
+    }
+    const timePart = now.toString(36).toUpperCase().padStart(9, '0');
+    const sequencePart = state.sequence.toString(36).toUpperCase().padStart(2, '0');
+    const randomPart = randomBytes(3)
+      .readUIntBE(0, 3)
+      .toString(36)
+      .toUpperCase()
+      .padStart(5, '0');
+    const id = `${prefix}-A${timePart}${sequencePart}${randomPart}`;
+    if (!used.has(id)) {
+      used.add(id);
+      return id;
+    }
+  }
+  throw new Error(`Unable to generate a unique acceptance-criterion id for prefix ${prefix}`);
+}
+
+/**
+ * Back-fill `acceptance_criteria` rows from every non-deleted work item that
+ * carries an `## Acceptance Criteria` section.
+ *
+ * Rows are written with the same statement as the CRUD layer's
+ * `SqlitePersistentStore.saveAcceptanceCriterion` (the migration only holds a
+ * raw `Database.Database` handle inside the runner's single transaction, so it
+ * cannot open a second store connection). Criteria keep document order in
+ * `position`, default to `unmet`, and every description is left untouched.
+ *
+ * When `write` is false the same counts are computed without mutating the
+ * database, which is what `wl doctor upgrade --dry-run` reports.
+ */
+export function backfillAcceptanceCriteria(
+  db: Database.Database,
+  options: { dryRun?: boolean } = {},
+): AcceptanceCriteriaBackfillSummary {
+  const write = options.dryRun !== true;
+  const summary: AcceptanceCriteriaBackfillSummary = {
+    itemsScanned: 0,
+    itemsWithSection: 0,
+    criteriaInserted: 0,
+    descriptionsStripped: 0,
+    skippedUnparseable: [],
+  };
+
+  // The sibling migration owns the table; recreating it here (identical DDL)
+  // is idempotent and keeps the back-fill runnable on its own.
+  if (write) {
+    db.exec(ACCEPTANCE_CRITERIA_DDL);
+    db.exec(ACCEPTANCE_CRITERIA_INDEXES_DDL);
+  }
+
+  const itemsWithExistingRows = new Set<string>();
+  const usedIds = new Set<string>();
+  if (tablePresent(db, 'acceptance_criteria')) {
+    const existing = db.prepare('SELECT id, work_item_id FROM acceptance_criteria').all() as any[];
+    for (const row of existing) {
+      usedIds.add(String(row.id));
+      itemsWithExistingRows.add(String(row.work_item_id));
+    }
+  }
+
+  const insert = write
+    ? db.prepare(
+        `INSERT OR IGNORE INTO acceptance_criteria
+           (id, work_item_id, position, text, status, original_text, modification_justification)
+         VALUES (?, ?, ?, ?, 'unmet', NULL, NULL)`,
+      )
+    : null;
+
+  // A partial/legacy `workitems` table may not carry `description` (nothing to
+  // back-fill from) and may lack the delete columns; tolerate both rather than
+  // failing an upgrade on a store that cannot hold criteria prose.
+  const workitemsColumns = new Set(
+    (db.prepare(`PRAGMA table_info('workitems')`).all() as any[]).map((c) => String(c.name)),
+  );
+  if (!workitemsColumns.has('description')) {
+    return summary;
+  }
+  const filters: string[] = [];
+  if (workitemsColumns.has('status')) filters.push("status <> 'deleted'");
+  if (workitemsColumns.has('deletedBy')) filters.push("trim(COALESCE(deletedBy, '')) = ''");
+  const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+  const rows = db
+    .prepare(`SELECT id, description FROM workitems ${where} ORDER BY id`)
+    .all() as any[];
+
+  const idState: BackfillIdState = { lastTime: 0, sequence: 0 };
+
+  for (const row of rows) {
+    summary.itemsScanned += 1;
+    const workItemId = String(row.id);
+    const description = String(row.description ?? '');
+    if (!hasAcceptanceCriteriaSection(description)) continue;
+    summary.itemsWithSection += 1;
+
+    const criteria = extractAcceptanceCriteria(description);
+    if (criteria.length === 0) {
+      summary.skippedUnparseable.push(workItemId);
+      continue;
+    }
+    // Never clobber criteria that already exist for this item: idempotence at
+    // the row level, in addition to the migration sentinel.
+    if (itemsWithExistingRows.has(workItemId)) continue;
+
+    for (let position = 0; position < criteria.length; position += 1) {
+      const id = generateBackfillCriterionId(criterionPrefixFor(workItemId), usedIds, idState);
+      if (insert) {
+        insert.run(id, workItemId, position, criteria[position]);
+      }
+      summary.criteriaInserted += 1;
+    }
+  }
+
+  return summary;
+}
+
+/**
+ * Read-only back-fill summary for `wl doctor upgrade` (human and `--json`).
+ * Returns `null` when the database does not exist or has no `workitems` table.
+ */
+export function acceptanceCriteriaBackfillSummary(
+  dbPath?: string,
+): AcceptanceCriteriaBackfillSummary | null {
+  const file = resolveDbPath(dbPath);
+  if (!fs.existsSync(file)) return null;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(file, { readonly: true });
+    if (!tablePresent(db, 'workitems')) return null;
+    return backfillAcceptanceCriteria(db, { dryRun: true });
+  } catch (_e) {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+/** One human-readable line summarising a back-fill run. */
+export function formatAcceptanceCriteriaBackfillSummary(
+  summary: AcceptanceCriteriaBackfillSummary,
+): string {
+  const skipped =
+    summary.skippedUnparseable.length === 0
+      ? 'none'
+      : `${summary.skippedUnparseable.length} (${summary.skippedUnparseable.join(', ')})`;
+  return (
+    'Acceptance-criteria back-fill: ' +
+    `scanned ${summary.itemsScanned} item(s), ` +
+    `${summary.itemsWithSection} with an AC section, ` +
+    `inserted ${summary.criteriaInserted} criterion/criteria, ` +
+    `stripped ${summary.descriptionsStripped} description(s), ` +
+    `skipped/unparseable ${skipped}`
+  );
+}
 
 function resolveDbPath(dbPath?: string): string {
   if (dbPath) return dbPath;
@@ -767,7 +1026,7 @@ export function runMigrations(opts: RunOptions = {}, dbPath?: string, filter?: {
           alreadyApplied = existingCols.has(m.requiredColumn);
         }
         if (!alreadyApplied) {
-          m.apply(db);
+          m.apply(db, logger);
           applied.push(toMigrationInfo(m));
           // Refresh metadata set after each migration in case a migration adds a metadata key
           try {

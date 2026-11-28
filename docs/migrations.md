@@ -53,6 +53,30 @@ it on the zero-pending path (so a stale recorded version cannot produce a perman
 "expects schemaVersion=9" warning) and refuses to advance it while migrations remain
 pending, for example when a caller filters to safe migrations only.
 
+Acceptance-criteria back-fill (`20261128-backfill-acceptance-criteria`)
+-----------------------------------------------------------------------
+`WL-0MWXJH4CC001V5G9`. Populates the `acceptance_criteria` table from the `## Acceptance
+Criteria` sections already present in `workitems.description`, using the same extractor the
+skills use (`extractAcceptanceCriteria`, WL-0MWXJGRML004YI6O) so the table and the prose
+agree while both exist.
+
+- **No description is changed.** The back-fill keeps every `## Acceptance Criteria` section
+  in place, so the description-based parse in the skills keeps working until the separate
+  strip migration (`WL-0MWXJHABR009PRVP`) lands. The two are deliberately separate
+  migrations.
+- **Shape.** One row per criterion, in document order, `position` from `0`, status `unmet`
+  (checkbox state is not a status signal). Rows are written in the runner's single
+  transaction and ids live in the `<prefix>-A<unique>` namespace.
+- **Scope.** Only non-deleted work items are scanned; deleted items insert zero rows. The
+  query tolerates a partial/legacy `workitems` table (no `description` → nothing to
+  back-fill).
+- **Idempotent.** Keyed on the `acceptanceCriteriaBackfilled` sentinel, and an item that
+  already has criteria rows is never clobbered.
+- **Summary.** The run reports items scanned, criteria inserted, descriptions stripped
+  (`0` for the back-fill) and the ids of sections that parsed to zero criteria, through the
+  runner logger. `wl doctor upgrade --dry-run` prints the same counts read-only (human and
+  `--json`), so the operator can approve on evidence.
+
 Running `wl doctor upgrade`
 ---------------------------
 Examples:

@@ -19,8 +19,10 @@ import {
   listPendingMigrations,
   runMigrations,
   auditPreservationSummary,
+  acceptanceCriteriaBackfillSummary,
   MigrationUnsafeError,
   type AuditPreservationSummary,
+  type AcceptanceCriteriaBackfillSummary,
 } from '../../migrations/index.js';
 import { dryRunHooks, upgradeHooks, detectHooksTargetDir } from '../../doctor/hook-upgrade.js';
 import { withStoreMutationLock } from '../../mutation-lock.js';
@@ -62,6 +64,16 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
   const preservation = auditPreservationSummary(dbFile);
 
   /**
+   * The acceptance-criteria back-fill (WL-0MWXJH4CC001V5G9): what the pending
+   * back-fill would insert, computed read-only so `--dry-run` prints the same
+   * counts the applying run logs without writing anything.
+   */
+  const acBackfill = acceptanceCriteriaBackfillSummary(dbFile);
+  const BACKFILL_MIGRATION_ID = '20261128-backfill-acceptance-criteria';
+  const isBackfillPending = (migrations: { id: string }[]): boolean =>
+    migrations.some((m) => m.id === BACKFILL_MIGRATION_ID);
+
+  /**
    * The legacy audit-text blast radius as human lines (WL-0MW1W61CG005K893).
    * One formatter shared by the dry-run and the applying run, so the operator
    * sees the same four counts (candidates, parsed, preserved, orphaned) plus
@@ -84,6 +96,20 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
   /** True when there is legacy audit text worth reporting. */
   const hasPreservation = (p: AuditPreservationSummary | null): p is AuditPreservationSummary =>
     p !== null && p.candidates > 0;
+
+  /**
+   * Acceptance-criteria back-fill counts (WL-0MWXJH4CC001V5G9), rendered the
+   * same way in the dry-run and the applying run so the operator can approve on
+   * evidence. Empty when the back-fill is already applied or nothing parses.
+   */
+  const acBackfillLines = (s: AcceptanceCriteriaBackfillSummary): string[] => [
+    ` - items scanned: ${s.itemsScanned}`,
+    ` - items with an AC section: ${s.itemsWithSection}`,
+    ` - criteria to insert: ${s.criteriaInserted}`,
+    ` - descriptions to strip: ${s.descriptionsStripped}`,
+    ` - skipped/unparseable: ${s.skippedUnparseable.length}`,
+    ...(s.skippedUnparseable.length > 0 ? [`   ${s.skippedUnparseable.join(', ')}`] : []),
+  ];
 
   const reportUnsafeMigration = (err: MigrationUnsafeError): void => {
     if (utils.isJsonMode()) {
@@ -150,6 +176,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
               hooks: hooksResult,
             };
             if (preservation !== null) out.preservation = preservation;
+            if (acBackfill !== null && isBackfillPending(pending)) {
+              out.acceptanceCriteriaBackfill = acBackfill;
+            }
             output.json(out);
             return;
           }
@@ -163,6 +192,12 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
             console.log('');
             console.log('Legacy audit text (workitems.audit):');
             preservationLines(preservation).forEach(line => console.log(line));
+          }
+          // Acceptance-criteria back-fill counts, same as the applying run.
+          if (acBackfill !== null && isBackfillPending(pending)) {
+            console.log('');
+            console.log('Acceptance-criteria back-fill:');
+            acBackfillLines(acBackfill).forEach(line => console.log(line));
           }
           // List outdated hooks
           if (hasOutdatedHooks) {
@@ -198,6 +233,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
             // The blast radius is reported before applying in JSON mode too
             // (AC4, WL-0MW1W61CG005K893).
             if (preservation !== null) out.preservation = preservation;
+            if (acBackfill !== null && isBackfillPending(pending)) {
+              out.acceptanceCriteriaBackfill = acBackfill;
+            }
             output.json(out);
             return;
           }
@@ -242,6 +280,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
               // Pre-apply blast radius: what the run had to preserve
               // (AC4, WL-0MW1W61CG005K893).
               ...(preservation !== null ? { preservation } : {}),
+              ...(acBackfill !== null && isBackfillPending(pending)
+                ? { acceptanceCriteriaBackfill: acBackfill }
+                : {}),
               hooks: hooksResult,
               hooksApplied,
               hooksSkipped,
@@ -267,6 +308,11 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
           console.log('');
           console.log('Legacy audit text (workitems.audit):');
           preservationLines(preservation).forEach(line => console.log(line));
+        }
+        if (acBackfill !== null && isBackfillPending(pending)) {
+          console.log('');
+          console.log('Acceptance-criteria back-fill:');
+          acBackfillLines(acBackfill).forEach(line => console.log(line));
         }
         console.log('');
 
@@ -330,6 +376,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
               backups: migrationResult.backups,
               // Pre-apply blast radius (AC4, WL-0MW1W61CG005K893).
               ...(preservation !== null ? { preservation } : {}),
+              ...(acBackfill !== null && isBackfillPending(pending)
+                ? { acceptanceCriteriaBackfill: acBackfill }
+                : {}),
             });
             return;
           }
