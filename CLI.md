@@ -744,6 +744,50 @@ wl comment update CMT-0001 -c "Updated content" -a alice
 wl comment delete CMT-0001
 ```
 
+### `ac` (subcommands)
+
+Manage first-class acceptance criteria stored in the `acceptance_criteria`
+table. `wl ac show` returns ordered rows instead of prose, and `wl ac search`
+returns matching criteria with their owning work item. Use
+`wl ac <subcommand>`.
+
+Subcommands:
+
+- `add <workItemId> [text]` — Add a criterion, appended at the next free
+  `position` by default. Options: `-t, --text <text>` (alternative to the
+  positional argument), `-s, --status <status>` (`met|unmet|partial|modified`,
+  default `unmet`), `-p, --position <position>` (insert at a 0-based position,
+  shifting the following criteria).
+- `update <criterionId>` — Update a criterion. Options: `-t, --text`,
+  `-s, --status`, `-p, --position`, `--original-text <text>` and
+  `--justification <text>`. `--status modified` requires both the original
+  criterion text and the justification; the invocation exits non-zero when
+  either is missing.
+- `delete <criterionId>` — Delete a criterion; the remaining positions stay
+  compact.
+- `show <workItemId>` — List the item's criteria in document order with their
+  status.
+- `search <text>` — Return matching criteria (current or original wording)
+  with their owning work-item id and title.
+
+All five support `--json` and exit non-zero for an unknown id or an invalid
+argument. The JSON read shape is
+`{ success, criteria: [{ id, workItemId, position, text, status, originalText, modificationJustification }] }`;
+`search` adds `workItemTitle` to each hit. Acceptance-criterion status is
+advisory: the CLI never warns or gates on it.
+
+Examples:
+
+```sh
+wl ac add WL-ABC123 "Full suite is green" --status met
+wl ac add WL-ABC123 "Docs updated" --position 0
+wl ac show WL-ABC123 --json
+wl ac update WL-A0001 --text "Full suite is green on dev"
+wl ac update WL-A0002 --status modified --original-text "Docs updated" --justification "Scope narrowed to CLI.md"
+wl ac search "full suite" --json
+wl ac delete WL-A0003
+```
+
 ### `close` [options] <ids...>
 
 Close one or more work items and optionally record a close reason as a comment.

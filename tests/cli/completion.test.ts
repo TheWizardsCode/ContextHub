@@ -13,7 +13,7 @@ import { runCliProcess } from './cli-bundle.js';
 const KNOWN_COMMANDS = [
   'init', 'status', 'create', 'list', 'show', 'update', 'delete', 'undelete',
   'export', 'import', 'next', 'worklist', 'in-progress', 'sync', 'github',
-  'comment', 'close', 'recent', 'plugins', 'migrate', 'dep',
+  'comment', 'ac', 'close', 'recent', 'plugins', 'migrate', 'dep',
   're-sort', 'doctor', 'search', 'unlock', 'audit',
   'completion',
 ];
