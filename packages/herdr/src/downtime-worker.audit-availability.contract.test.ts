@@ -351,6 +351,13 @@ describe('barrel wiring and contract pinning (AC1, AC5)', () => {
     // `types -> audit-availability -> constants -> poller -> types` cycle the
     // split guard rejects. Nothing here reads the wire contract at runtime.
     'downtime-worker.types.ts',
+    // The leaked-audit-slot detector (WL-0MX1V0KT00086GWB) compares the
+    // contract's parsed `AuditAvailability` verdict (a TYPE-ONLY view: live
+    // count, availability and the served lease ids/expiries) with the local
+    // ledger. It reads no wire field at runtime and holds no client; the
+    // barrel would create admission <- detector <- barrel, and duplicating the
+    // verdict shape locally would let the two drift.
+    'host-dispatch-budget.audit-leak.ts',
   ]);
 
   function productionSources(): string[] {

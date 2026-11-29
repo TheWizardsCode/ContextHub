@@ -172,6 +172,41 @@ export interface AuditBudgetLocalEvidence {
 }
 
 /**
+ * Leaked-audit-slot evidence (WL-0MX1V0KT00086GWB AC1, parent
+ * WL-0MX1QOWNX003CO98) — ADDITIVE to {@link AuditBudgetDivergence}.
+ *
+ * A divergence alone cannot tell a genuinely busy proxy from a leaked lease:
+ * both show `proxy.live > 0` with an empty local ledger. This evidence is
+ * present only once the disagreement has PERSISTED for the documented grace
+ * window (`DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS`), and it names what the
+ * proxy believed was live so a human (or the bounded self-heal) can act:
+ *
+ *  - `proxyLive` — the proxy's live audit count at the confirming observation;
+ *  - `localObservedAt` — when the local ledger was observed with zero live
+ *    audits (epoch ms). The local ledger exposes no sweep timestamp today, so
+ *    this is the admission observation time (documented deviation);
+ *  - `leaseIds` — the lease ids the proxy served as live (open vocabulary;
+ *    the detector never branches on the value);
+ *  - `itemIds` — the work-item ids derived from the `herdr-audit-<itemId>`
+ *    session discipline, so an operator can match a stuck lease to a work
+ *    item. An id that does not follow the discipline yields no item id;
+ *  - `persistedMs` — how long the disagreement had persisted;
+ *  - `graceWindowMs` — the window that had to elapse first, so the evidence
+ *    is self-describing even when the env override tuned it.
+ *
+ * Every field is additive evidence: nothing here changes the admission answer
+ * (the proxy remains authoritative — AC4).
+ */
+export interface AuditBudgetLeakEvidence {
+  proxyLive: number;
+  localObservedAt: number;
+  leaseIds: string[];
+  itemIds: string[];
+  persistedMs: number;
+  graceWindowMs: number;
+}
+
+/**
  * Both sides' evidence for one proxy/local audit-budget divergence.
  *
  * Recorded on a `kind: 'decision'` entry whose `reason` is
@@ -181,4 +216,11 @@ export interface AuditBudgetLocalEvidence {
 export interface AuditBudgetDivergence {
   proxy: AuditBudgetProxyEvidence;
   local: AuditBudgetLocalEvidence;
+  /**
+   * Present ONLY when the divergence outlived the grace window
+   * (WL-0MX1V0KT00086GWB AC1). Optional and additive: an entry written before
+   * the detector existed keeps its exact shape, and a reader that does not
+   * know the field still sees the divergence it already understood.
+   */
+  leak?: AuditBudgetLeakEvidence;
 }

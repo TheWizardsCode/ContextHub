@@ -93,6 +93,15 @@ import {
   type AuditLeaseAcquireOutcome,
 } from './downtime-worker.audit-lease.js';
 import { AUDIT_BUDGET_DIVERGENCE_REASON } from './downtime-log-budget.js';
+// Leaked-audit-slot detector (WL-0MX1V0KT00086GWB, parent WL-0MX1QOWNX003CO98):
+// the persisted grace-window evidence the pre-check adds to its divergence
+// entry. Evidence only — it never admits an audit or releases a lease.
+import {
+  observeAuditLeak,
+  shouldEmitAuditLeakEntry,
+  withAuditLeakEvidence,
+} from './host-dispatch-budget.audit-leak.js';
+import { resolveAuditLeakGraceWindowMs } from './downtime-worker.constants.js';
 // User-fired (interactive) host-budget gate (WL-0MVXY0Z93002HKCZ F4): the
 // counterpart of the dispatcher's admission. At/over cap it asks first — with
 // the bottom-anchored dialog the worklist renders — and only a deliberate
@@ -840,6 +849,23 @@ export function createDowntimeDeps(
           // second proxy GET that could race this one.
           proxyAvailability = outcome;
           const decision = decideAuditAvailability(outcome);
+          // Leaked-slot detector (WL-0MX1V0KT00086GWB AC1): observed on EVERY
+          // gate evaluation, so a recovery (the proxy stops reporting a live
+          // audit, or serves a genuinely live lease) clears the persisted
+          // episode clock even when the tier then waits for a candidate. The
+          // local ledger is read only when the proxy refuses — the only case
+          // in which the leak shape can exist — so an admitting pre-check pays
+          // no ledger read for evidence it cannot use.
+          const availability =
+            outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined;
+          const localEvidence = decision.active ? readAuditLocalEvidence() : null;
+          const leak = observeAuditLeak(
+            getMachineCoordinationDir(),
+            availability,
+            localEvidence,
+            Date.now(),
+            resolveAuditLeakGraceWindowMs(),
+          );
           if (decision.active) {
             // AC2 inverse divergence: the proxy REFUSES while the local ledger
             // is below its cap. Admission will not run (the tier is skipped
@@ -847,16 +873,16 @@ export function createDowntimeDeps(
             // The forward case (proxy admits / local at cap) is logged by
             // admission when the candidate is actually dispatched, so the
             // two cannot double-log.
-            const divergence = detectAuditDivergence(
-              outcome,
-              readAuditLocalEvidence(),
-              decision,
-            );
-            if (divergence !== null) {
+            const divergence = detectAuditDivergence(outcome, localEvidence, decision);
+            // A proxy/live-local-empty disagreement only counts as a leak
+            // after the documented grace window, and the enriched entry is
+            // written ONCE per episode (no per-admission flooding). A
+            // genuinely live lease (expiry in the future) keeps it silent.
+            if (divergence !== null && shouldEmitAuditLeakEntry(leak)) {
               appendAuditBudgetLogEntry(cwd, {
                 event: 'divergence',
                 reason: AUDIT_BUDGET_DIVERGENCE_REASON,
-                divergence,
+                divergence: withAuditLeakEvidence(divergence, leak),
               });
             }
             // The pre-check refusal names its cooldown (WL-0MWJE9N7L001V6XI):
@@ -865,9 +891,7 @@ export function createDowntimeDeps(
             // still never acquires a lease, so nothing is churned; a payload
             // without a usable lease leaves the field absent rather than
             // inventing a deferral.
-            const retryAfterS = deriveAuditRetryAfterS(
-              outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined,
-            );
+            const retryAfterS = deriveAuditRetryAfterS(availability);
             return {
               ok: true,
               active: true,

@@ -25,7 +25,8 @@ below; each one carries a doc comment stating its single responsibility.
 
 | Module | Single responsibility | Key exports (consumer-facing) |
 |---|---|---|
-| `downtime-worker.constants.ts` | Tuning constants, floors/maxima, tier ordering and decision helpers | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, `DOWNTIME_AUDIT_STALE_WINDOW_MS`, `decisionHeaderToken`, `withTransientRetry` |
+| `downtime-worker.constants.ts` | Tuning constants, floors/maxima, tier ordering and decision helpers | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, `DOWNTIME_AUDIT_STALE_WINDOW_MS`, `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` (+ `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` override), `withTransientRetry`; re-exports `decisionHeaderToken` |
+| `downtime-worker.decision-token.ts` | The short, stable header token for a no-dispatch reason (extracted from `downtime-worker.constants.ts` to stay under the split family's 1,000-line ceiling) | `decisionHeaderToken` |
 | `downtime-worker.types.ts` | Pure-data type surface (status/slot/poller, candidates, claim/result, config/worker) | `LlamaStatus`, `DowntimeCandidate`, `DowntimeStage`, `RunningPanesResult`, `HerdrPaneRecord` |
 | `downtime-worker.clamps.ts` | The ten `clampDowntime*` settings normalisers (floors/ceilings) | `clampDowntimePollInterval`, `clampDowntimeAuditBatchMax`, … |
 | `downtime-worker.idle.ts` | Idle evaluation, idle-duration tracker, per-slot tracker, prefill pacing | `evaluateIdle`, `isIdleStatus`, `createIdleTracker`, `createPerSlotIdleTracker`, `evaluatePrefillPacing` |
@@ -64,6 +65,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.orchestrator.ts` | The worker factory and returned handle | `createDowntimeWorker` |
 | `host-dispatch-budget.ts` | Machine-scoped dispatch-budget ledger + machine configuration (`budget.json`, env overrides, clamps) and its pure decision helpers (F1) | `readBudget`, `reserve`, `release`, `reap`, `sweepClosedPanes`, `liveCount`, `freshCount`, `readBudgetConfig`, `computeOverQuota`, `reduceAuditDisplayCounts` |
 | `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed + self-heal repair) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
+| `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
 | `host-dispatch-budget.interactive.ts` | User-fired over-quota gate half: kind detection (all five kinds) and prompt-then-claim (F4) | `budgetKindForAgentCommand`, `prepareInteractiveAgentDispatch` |
 | `host-budget-dialog.ts` | Pure bottom-anchored over-quota dialog + the renderer↔awaiter prompt host (F4) | `formatHostBudgetDialog`, `overlayHostBudgetDialog`, `createHostBudgetPromptHost` |
 | `host-budget-status.ts` | Read-only host-budget status for the worklist `n/max` counter (one segment per configured kind) and the stderr skip line (F5) | `readHostBudgetStatus`, `hostBudgetStatusText`, `hostBudgetSkipLine` |
@@ -2530,6 +2532,26 @@ answer — the proxy always wins. The pre-check logs the "proxy refuses / local
 not at cap" half (admission never runs, because the tier is skipped before
 selection), and admission logs the "proxy admits / local at cap" half.
 
+**Leaked-slot evidence (WL-0MX1V0KT00086GWB, parent AC1).** A proxy that keeps
+reporting `live > 0` while the local ledger holds `0` fresh audits may be
+serving a LEAKED lease rather than being genuinely busy. The detector
+(`host-dispatch-budget.audit-leak.ts`) compares the two on every audit
+admission and, once that disagreement has PERSISTED for the documented grace
+window — `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS`, 10 minutes, longer than
+any dispatch/release race and shorter than the 2 h local stale window,
+overridable with `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` — adds an additive `leak`
+field to the divergence entry: `{ proxyLive, localObservedAt, leaseIds,
+itemIds, persistedMs, graceWindowMs }`. `localObservedAt` is the admission
+observation time (the local ledger exposes no sweep timestamp); `itemIds` are
+derived from the `herdr-audit-<itemId>` lease-session discipline. The
+first-seen timestamp (and the "already announced" bit) persist in
+`~/.herdr/downtime/audit-leak.json`, so a pane/plugin restart cannot re-arm the
+window forever; the marker is cleared on recovery and a missing/corrupt marker
+is simply a fresh observation. The enriched entry is written **once per
+episode**, and the evidence is never a gate: the proxy stays authoritative, so
+a genuinely live lease (served `expiresAt` in the future) is never leaked and
+no audit dispatch is admitted or released on the strength of the window (AC4).
+
 **Local ledger is observability-only for the audit tier.** Audit entries are
 still reserved (and confirmed/released on the existing paths — pane close,
 dispatch/spawn failure, claim rollback, the 2 h stale window) so the worklist
@@ -2559,6 +2581,8 @@ editing a file, matching the `HERDR_HOST_MAX_*` precedent.
 `host-dispatch-budget.machine.test.ts` and
 `host-dispatch-budget.acceptance.test.ts` pin the admission mapping, the
 divergence entry, the legacy flag and the observability-only reservation;
+`host-dispatch-budget.audit-leak.test.ts` pins the leak detector, the grace
+window boundary, the persisted marker and the once-per-episode enriched entry;
 `audit-availability.cross-host.test.ts` proves two hosts against one stub
 proxy admit exactly one audit.
 

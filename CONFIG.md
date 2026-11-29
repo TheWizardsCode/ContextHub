@@ -189,6 +189,7 @@ proxy-owned budget* below.
 | `budget.json` → `maxAudit` (legacy alias) | `1` | clamp `0`–`32`; **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local observability/divergence figure. `0` disables the legacy audit kind host-wide |
 | `HERDR_HOST_MAX_<KIND>` (`HERDR_HOST_MAX_IMPLEMENT`, `HERDR_HOST_MAX_AUDIT`, `HERDR_HOST_MAX_PLAN`, `HERDR_HOST_MAX_INTAKE`, `HERDR_HOST_MAX_RISK_EFFORT`) | unset | Overrides that kind's `budget.json` cap; clamped `0`–`32`; empty/invalid values keep the file/default figure (with a warning). `HERDR_HOST_MAX_AUDIT` is implement-tier-only for audit admission — the proxy owns the default audit cap |
 | `HERDR_AUDIT_LOCAL_BUDGET` | unset | **One-release** flag (`=1`) restoring the pre-proxy audit decision (`maxAudit` + local ledger, never consulting the proxy); removed in the release after the proxy side (`LP-0MW95FYMH006XYNK`) ships |
+| `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` | `600000` (10 min) | How long a "proxy reports a live audit / local ledger has 0" disagreement must persist before it is recorded as leaked-slot EVIDENCE on the `audit-budget-divergence` entry. A positive millisecond value wins; absent/blank/invalid keeps the default. A recovery budget only — the proxy stays authoritative, so it never admits a dispatch or releases a genuinely live lease |
 | `HERDR_COORDINATION_DIR` | `~/.herdr/downtime` | Machine coordination directory holding the ledger and `budget.json` |
 
 `budget.json` shape (a map over kinds; every key optional, an absent kind is

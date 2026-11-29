@@ -161,6 +161,12 @@ import {
   type AuditBudgetDivergence,
   type AuditBudgetLocalEvidence,
 } from './downtime-log-budget.js';
+import {
+  observeAuditLeak,
+  shouldEmitAuditLeakEntry,
+  withAuditLeakEvidence,
+} from './host-dispatch-budget.audit-leak.js';
+import { resolveAuditLeakGraceWindowMs } from './downtime-worker.constants.js';
 
 export type { HostBudgetLivePane, HostBudgetLivePanesResult } from './host-dispatch-budget.js';
 
@@ -898,16 +904,26 @@ function admitAuditDispatch(
   // AC2: log a divergence ONLY when both sides are observable and disagree.
   // A failed-closed proxy read has no proxy evidence to compare, and an
   // unreadable local ledger has no local evidence — neither is a divergence.
-  const divergence = detectAuditDivergence(
-    opts.auditAvailability,
-    readAuditLocalEvidence(ledgerOptions),
-    decision,
+  const localEvidence = readAuditLocalEvidence(ledgerOptions);
+  const divergence = detectAuditDivergence(opts.auditAvailability, localEvidence, decision);
+  // Leaked-slot detector (WL-0MX1V0KT00086GWB AC1): the divergence shape only
+  // becomes a LEAK claim once it has persisted for the documented grace
+  // window. Evidence only — the proxy verdict above already decided, so this
+  // can never admit a dispatch or release a lease (AC4).
+  const leak = observeAuditLeak(
+    ledgerOptions.dir,
+    opts.auditAvailability !== undefined && opts.auditAvailability.status === 'ok'
+      ? opts.auditAvailability.availability
+      : undefined,
+    localEvidence,
+    ledgerOptions.now ?? Date.now(),
+    resolveAuditLeakGraceWindowMs(ledgerOptions.env ?? process.env),
   );
-  if (divergence !== null) {
+  if (divergence !== null && shouldEmitAuditLeakEntry(leak)) {
     emitAuditBudgetEvent(opts, {
       event: 'divergence',
       reason: AUDIT_BUDGET_DIVERGENCE_REASON,
-      divergence,
+      divergence: withAuditLeakEvidence(divergence, leak),
     });
   }
 
