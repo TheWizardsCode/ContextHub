@@ -153,6 +153,45 @@ export const AUDIT_BUDGET_DIVERGENCE_REASON = 'audit-budget-divergence';
  */
 export const AUDIT_BUDGET_LEGACY_REASON = 'audit-budget-legacy';
 
+/**
+ * Decision token marking a leaked audit lease that could NOT be healed and was
+ * therefore ESCALATED (WL-0MX1V0QWV001ZOMY, parent WL-0MX1QOWNX003CO98 AC3).
+ *
+ * Distinct from {@link AUDIT_BUDGET_DIVERGENCE_REASON} (the evidence entry that
+ * reports the disagreement) and from the shared `audit-budget-saturated`
+ * refusal token (which a genuinely busy proxy also produces): an operator can
+ * tell "the audit tier is stuck on a leaked proxy slot herdr could not clear"
+ * from "the proxy is genuinely busy". Emitted at most ONCE per leak episode,
+ * after the bounded self-heal failed or the wire contract could not identify a
+ * releasable lease. The proxy stays authoritative — escalation never admits a
+ * dispatch.
+ */
+export const AUDIT_BUDGET_LEAK_ESCALATED_REASON = 'audit-budget-leak-escalated';
+
+/**
+ * Decision token marking a leaked audit lease the bounded self-heal RECOVERED
+ * (WL-0MX1V0QWV001ZOMY, parent WL-0MX1QOWNX003CO98 AC2) — the recovery
+ * counterpart of {@link AUDIT_BUDGET_LEAK_ESCALATED_REASON}. Emitted at most
+ * ONCE per episode, after the stale lease was released (or confirmed already
+ * gone) via the shared `DELETE /llama/local/audit/lease/{session_id}` verb.
+ */
+export const AUDIT_BUDGET_LEAK_HEALED_REASON = 'audit-budget-leak-healed';
+
+/**
+ * Additive evidence carried on a leak self-heal/escalation entry
+ * (WL-0MX1V0QWV001ZOMY AC2/AC3): the work-item ids derived from the stuck
+ * lease's `herdr-audit-<itemId>` session discipline, and — on an escalation —
+ * the machine-readable reason the heal could not proceed. The proxy's own
+ * `audit-budget-divergence` entry is untouched; this rides on the distinct
+ * `audit-budget-leak-healed` / `audit-budget-leak-escalated` operation.
+ */
+export interface AuditLeakHealEvidence {
+  /** The work-item ids the released/blocked lease(s) belong to (may be empty). */
+  itemIds: string[];
+  /** Why the heal escalated; absent on a successful heal. */
+  detail?: string;
+}
+
 /** The proxy's side of a divergence: its verdict and the evidence behind it. */
 export interface AuditBudgetProxyEvidence {
   /** Live audit leases the proxy reported. */

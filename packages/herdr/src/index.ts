@@ -92,15 +92,25 @@ import {
   createAuditLeaseClient,
   type AuditLeaseAcquireOutcome,
 } from './downtime-worker.audit-lease.js';
-import { AUDIT_BUDGET_DIVERGENCE_REASON } from './downtime-log-budget.js';
+import {
+  AUDIT_BUDGET_DIVERGENCE_REASON,
+  AUDIT_BUDGET_LEAK_ESCALATED_REASON,
+  AUDIT_BUDGET_LEAK_HEALED_REASON,
+} from './downtime-log-budget.js';
 // Leaked-audit-slot detector (WL-0MX1V0KT00086GWB, parent WL-0MX1QOWNX003CO98):
 // the persisted grace-window evidence the pre-check adds to its divergence
 // entry. Evidence only — it never admits an audit or releases a lease.
 import {
+  markAuditLeakHealAttempt,
   observeAuditLeak,
   shouldEmitAuditLeakEntry,
   withAuditLeakEvidence,
 } from './host-dispatch-budget.audit-leak.js';
+// Bounded self-heal for a leaked audit lease (WL-0MX1V0QWV001ZOMY): once the
+// persisted episode clock is past the grace window, release the SAME still-
+// served stale lease via the shared DELETE verb, or escalate with a distinct
+// token. Fail closed — it never admits a dispatch.
+import { performAuditLeakHeal } from './host-dispatch-budget.audit-leak-heal.js';
 import { resolveAuditLeakGraceWindowMs } from './downtime-worker.constants.js';
 // User-fired (interactive) host-budget gate (WL-0MVXY0Z93002HKCZ F4): the
 // counterpart of the dispatcher's admission. At/over cap it asks first — with
@@ -187,6 +197,7 @@ import {
   dispatchedItemStages,
   readDowntimeLogEntries,
   recentAuditDispatchedItemIds,
+  type CoordinationLogEntry,
 } from './downtime-log.js';
 import { logDispatcherStart } from './dispatcher-start-log.js';
 import {
@@ -463,22 +474,50 @@ async function hostBudgetLivePanes(
  */
 function appendAuditBudgetLogEntry(cwd: string, event: AuditBudgetLogEvent): void {
   const at = new Date().toISOString();
-  const entry =
-    event.event === 'divergence'
-      ? {
-          kind: 'decision',
-          operation: 'audit-budget-divergence',
-          reason: event.reason,
-          auditBudget: event.divergence,
-          at,
-        }
-      : {
-          kind: 'decision',
-          operation: 'audit-budget-legacy',
-          reason: event.reason,
-          error: event.message,
-          at,
-        };
+  let entry: CoordinationLogEntry;
+  switch (event.event) {
+    case 'divergence':
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-divergence',
+        reason: event.reason,
+        auditBudget: event.divergence,
+        at,
+      };
+      break;
+    case 'legacy':
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-legacy',
+        reason: event.reason,
+        error: event.message,
+        at,
+      };
+      break;
+    case 'leak-healed':
+      // Recovery evidence (WL-0MX1V0QWV001ZOMY AC2): the distinct healed token,
+      // once per episode, naming the released lease's work-item ids.
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-leak-healed',
+        reason: event.reason,
+        auditLeakHeal: { itemIds: [...event.itemIds] },
+        at,
+      };
+      break;
+    case 'leak-escalated':
+      // Fail-closed escalation (AC3): a DISTINCT token so an operator can tell
+      // a leaked slot herdr could not clear from a genuinely busy proxy.
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-leak-escalated',
+        reason: event.reason,
+        detail: event.detail,
+        auditLeakHeal: { itemIds: [...event.itemIds], detail: event.detail },
+        at,
+      };
+      break;
+  }
   void appendCoordinationLogEntry(cwd, entry);
 }
 
@@ -859,8 +898,9 @@ export function createDowntimeDeps(
           const availability =
             outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined;
           const localEvidence = decision.active ? readAuditLocalEvidence() : null;
+          const coordinationDir = getMachineCoordinationDir();
           const leak = observeAuditLeak(
-            getMachineCoordinationDir(),
+            coordinationDir,
             availability,
             localEvidence,
             Date.now(),
@@ -884,6 +924,45 @@ export function createDowntimeDeps(
                 reason: AUDIT_BUDGET_DIVERGENCE_REASON,
                 divergence: withAuditLeakEvidence(divergence, leak),
               });
+            }
+            // Bounded, idempotent self-heal (WL-0MX1V0QWV001ZOMY AC2/AC3):
+            // once the persisted episode clock is past the grace window and no
+            // heal/escalation has been attempted yet, release the SAME still-
+            // served stale lease via the shared DELETE verb. It NEVER admits a
+            // dispatch — the refusal below is unchanged — and a genuinely live
+            // lease (future expiry) is skipped (AC4). The tick's own pre-check
+            // read IS the fresh proxy audit-count observation that confirms the
+            // stale lease is still served, so no second GET is paid (the
+            // single-read contract for one audit attempt).
+            if (leak !== null && leak.leaking && !leak.healAttempted) {
+              const heal = await performAuditLeakHeal(leak, {
+                reQuery: async () => outcome,
+                ...(this.auditLeaseClient !== undefined
+                  ? {
+                      release: (sessionId: string) =>
+                        this.auditLeaseClient!.release(sessionId),
+                    }
+                  : {}),
+              });
+              if (heal.outcome === 'healed' || heal.outcome === 'escalated') {
+                // Persist the attempt BEFORE emitting, so a crash between the
+                // release and the marker write cannot release twice.
+                markAuditLeakHealAttempt(coordinationDir, leak);
+                if (heal.outcome === 'healed') {
+                  appendAuditBudgetLogEntry(cwd, {
+                    event: 'leak-healed',
+                    reason: AUDIT_BUDGET_LEAK_HEALED_REASON,
+                    itemIds: heal.itemIds,
+                  });
+                } else {
+                  appendAuditBudgetLogEntry(cwd, {
+                    event: 'leak-escalated',
+                    reason: AUDIT_BUDGET_LEAK_ESCALATED_REASON,
+                    detail: heal.reason,
+                    itemIds: heal.itemIds,
+                  });
+                }
+              }
             }
             // The pre-check refusal names its cooldown (WL-0MWJE9N7L001V6XI):
             // derived from the held lease's `expiresAt` in the SAME availability

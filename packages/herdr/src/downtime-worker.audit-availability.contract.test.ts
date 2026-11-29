@@ -358,6 +358,12 @@ describe('barrel wiring and contract pinning (AC1, AC5)', () => {
     // barrel would create admission <- detector <- barrel, and duplicating the
     // verdict shape locally would let the two drift.
     'host-dispatch-budget.audit-leak.ts',
+    // The bounded audit-lease self-heal (WL-0MX1V0QWV001ZOMY) reads the
+    // contract's parsed availability OUTCOME and the served lease identity
+    // (TYPE-ONLY) to confirm the stale lease is still served before releasing
+    // it. It holds no client and reads no wire field at runtime; the barrel
+    // would create admission <- heal <- barrel.
+    'host-dispatch-budget.audit-leak-heal.ts',
   ]);
 
   function productionSources(): string[] {

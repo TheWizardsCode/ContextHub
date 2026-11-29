@@ -90,6 +90,16 @@ export interface AuditLeakPersisted {
   firstSeenAt: number;
   /** True once the one enriched entry for this episode has been written. */
   announced: boolean;
+  /**
+   * True once the bounded self-heal (release) OR its escalation has been
+   * attempted for this episode (WL-0MX1V0QWV001ZOMY). Optional and written
+   * only when true, so a marker from before the self-heal existed reads as
+   * "no attempt yet" and keeps its historical byte shape. This bit is what
+   * makes the heal IDEMPOTENT: a repeated tick must neither release again nor
+   * re-escalate. It is cleared only with the whole marker, once the proxy
+   * stops reporting a live audit (recovery ends the episode).
+   */
+  healAttempted?: boolean;
 }
 
 /**
@@ -114,6 +124,12 @@ export interface AuditLeakObservation {
   itemIds: string[];
   /** The grace window this observation was measured against. */
   graceWindowMs: number;
+  /**
+   * True when a bounded self-heal/escalation was already attempted for this
+   * episode (WL-0MX1V0QWV001ZOMY). A repeated tick must not release again or
+   * re-escalate, so the caller skips the heal when this is set.
+   */
+  healAttempted: boolean;
   /** The marker state this observation implies (the caller persists it). */
   persisted: AuditLeakPersisted;
 }
@@ -217,6 +233,9 @@ export function detectAuditLeak(
     persisted.firstSeenAt <= now;
   const firstSeenAt = usableFirstSeen ? persisted.firstSeenAt : now;
   const previouslyAnnounced = usableFirstSeen && persisted.announced === true;
+  // Only a usable episode clock can carry a prior heal attempt; a reset clock
+  // (future/corrupt first-seen) starts a fresh episode with no attempt.
+  const healAttempted = usableFirstSeen && persisted.healAttempted === true;
   const persistedMs = Math.max(0, now - firstSeenAt);
   const leaking = persistedMs >= graceWindowMs;
   const leaseIds = servedLeaseIds(proxy);
@@ -230,7 +249,12 @@ export function detectAuditLeak(
     leaseIds,
     itemIds: auditLeakItemIds(leaseIds),
     graceWindowMs,
-    persisted: { firstSeenAt, announced: previouslyAnnounced || leaking },
+    healAttempted,
+    persisted: {
+      firstSeenAt,
+      announced: previouslyAnnounced || leaking,
+      ...(healAttempted ? { healAttempted: true } : {}),
+    },
   };
 }
 
@@ -248,7 +272,12 @@ export function readAuditLeakMarker(dir: string | null): AuditLeakPersisted | nu
     if (!existsSync(path)) return null;
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-    const candidate = parsed as { version?: unknown; firstSeenAt?: unknown; announced?: unknown };
+    const candidate = parsed as {
+      version?: unknown;
+      firstSeenAt?: unknown;
+      announced?: unknown;
+      healAttempted?: unknown;
+    };
     if (candidate.version !== undefined && candidate.version !== AUDIT_LEAK_MARKER_VERSION) {
       return null;
     }
@@ -256,7 +285,13 @@ export function readAuditLeakMarker(dir: string | null): AuditLeakPersisted | nu
     if (typeof firstSeenAt !== 'number' || !Number.isFinite(firstSeenAt) || firstSeenAt <= 0) {
       return null;
     }
-    return { firstSeenAt, announced: candidate.announced === true };
+    return {
+      firstSeenAt,
+      announced: candidate.announced === true,
+      // Written only when true, so the historical marker shape is unchanged
+      // for an episode that has not healed/escalated yet.
+      ...(candidate.healAttempted === true ? { healAttempted: true } : {}),
+    };
   } catch {
     return null;
   }
@@ -334,11 +369,30 @@ export function observeAuditLeak(
   if (
     persisted === null ||
     persisted.firstSeenAt !== observation.persisted.firstSeenAt ||
-    persisted.announced !== observation.persisted.announced
+    persisted.announced !== observation.persisted.announced ||
+    (persisted.healAttempted === true) !== (observation.persisted.healAttempted === true)
   ) {
     writeAuditLeakMarker(resolvedDir, observation.persisted);
   }
   return observation;
+}
+
+/**
+ * Record that the bounded self-heal (release) OR its escalation was attempted
+ * for this episode (WL-0MX1V0QWV001ZOMY). Idempotent and best-effort: the
+ * `healAttempted` bit persists so a repeated tick neither releases the same
+ * stale lease again nor re-escalates. The whole marker — and therefore this
+ * bit — is cleared only when the proxy stops reporting a live audit.
+ */
+export function markAuditLeakHealAttempt(
+  dir: string | null,
+  observation: AuditLeakObservation,
+): boolean {
+  return writeAuditLeakMarker(dir, {
+    firstSeenAt: observation.persisted.firstSeenAt,
+    announced: observation.persisted.announced,
+    healAttempted: true,
+  });
 }
 
 // ── Divergence evidence ───────────────────────────────────────────────

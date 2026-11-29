@@ -20,7 +20,11 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { AuditBudgetDivergence, HostBudgetEvidence } from './downtime-log-budget.js';
+import type {
+  AuditBudgetDivergence,
+  AuditLeakHealEvidence,
+  HostBudgetEvidence,
+} from './downtime-log-budget.js';
 import { dispatchSourceFields } from './source-identity.js';
 import {
   COORDINATION_LOG_FILE,
@@ -194,6 +198,15 @@ export interface CoordinationLogEntry {
    * shape is unchanged.
    */
   auditBudget?: AuditBudgetDivergence;
+  /**
+   * Leaked-audit-lease self-heal evidence (WL-0MX1V0QWV001ZOMY AC2/AC3):
+   * recorded on a `kind: 'decision'` entry whose `reason` is
+   * `audit-budget-leak-healed` or `audit-budget-leak-escalated`, naming the
+   * work-item ids of the released/blocked lease(s) and, on an escalation, why
+   * the bounded heal could not proceed. Additive and optional — every earlier
+   * entry shape is unchanged.
+   */
+  auditLeakHeal?: AuditLeakHealEvidence;
   /** The wl/CLI error that caused an entry-kept check-in (`reason: 'wl-error'`). */
   error?: string;
   /**

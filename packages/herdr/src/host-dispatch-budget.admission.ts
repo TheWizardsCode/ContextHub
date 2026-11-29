@@ -156,6 +156,8 @@ import type { AuditAvailability } from './downtime-worker.audit-availability.con
 import type { AuditLeaseAcquireOutcome } from './downtime-worker.audit-lease.js';
 import {
   AUDIT_BUDGET_DIVERGENCE_REASON,
+  AUDIT_BUDGET_LEAK_ESCALATED_REASON,
+  AUDIT_BUDGET_LEAK_HEALED_REASON,
   AUDIT_BUDGET_LEGACY_REASON,
   HOST_BUDGET_KIND_REASONS,
   type AuditBudgetDivergence,
@@ -308,6 +310,10 @@ export interface HostBudgetAdmissionOptions extends HostBudgetOptions {
  *    disagree; carries both sides' evidence. The proxy always wins.
  *  - `legacy` — the one-release `HERDR_AUDIT_LOCAL_BUDGET=1` path decided the
  *    audit tier locally and the proxy was NOT consulted.
+ *  - `leak-healed` — the bounded self-heal released a leaked stale lease
+ *    (WL-0MX1V0QWV001ZOMY AC2); emitted at most once per episode.
+ *  - `leak-escalated` — the bounded self-heal could not release the stale
+ *    lease and the tier escalates with a distinct token (fail closed).
  */
 export type AuditBudgetLogEvent =
   | {
@@ -319,6 +325,20 @@ export type AuditBudgetLogEvent =
       event: 'legacy';
       reason: typeof AUDIT_BUDGET_LEGACY_REASON;
       message: string;
+    }
+  | {
+      event: 'leak-healed';
+      reason: typeof AUDIT_BUDGET_LEAK_HEALED_REASON;
+      /** The work-item ids whose stale lease(s) were released. */
+      itemIds: string[];
+    }
+  | {
+      event: 'leak-escalated';
+      reason: typeof AUDIT_BUDGET_LEAK_ESCALATED_REASON;
+      /** Machine-readable reason the heal could not proceed. */
+      detail: string;
+      /** The work-item ids the blocked lease(s) belong to (may be empty). */
+      itemIds: string[];
     };
 
 /** The admission verdict. `live`/`max` are the evidence the caller reports. */
