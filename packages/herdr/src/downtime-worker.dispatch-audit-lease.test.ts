@@ -31,6 +31,10 @@ import {
   type AuditBudgetLogEvent,
 } from './host-dispatch-budget.admission.js';
 import {
+  readAuditLeakMarker,
+  writeAuditLeakMarker,
+} from './host-dispatch-budget.audit-leak.js';
+import {
   AUDIT_BUDGET_SATURATED_REASON,
   AUDIT_BUDGET_UNKNOWN_REASON,
   AUDIT_BUDGET_UNAVAILABLE_REASON,
@@ -40,6 +44,8 @@ import {
   auditLeaseSessionId,
   type AuditLeaseAcquireOutcome,
 } from './downtime-worker.audit-lease.js';
+import { DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS } from './downtime-worker.constants.js';
+import { AUDIT_BUDGET_DIVERGENCE_REASON } from './downtime-log-budget.js';
 import { dispatchDowntimeWork, type DowntimeCandidate, type DowntimeWorkerDeps } from './downtime-worker.js';
 import { makeDeps } from './downtime-worker.fixtures.js';
 import { withMachineDir } from './host-dispatch-budget.fixtures.js';
@@ -217,6 +223,158 @@ describe('audit-lease gate in the dispatch pipeline (WL-0MWFJH3NW006F5GN)', () =
       delete (deps as Partial<DowntimeWorkerDeps>).releaseAuditLease;
       const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: '/repo' });
       expect(outcome).toMatchObject({ dispatched: true, kind: 'audit' });
+    });
+  });
+});
+
+// ── Leaked audit-slot regression at the dispatch pipeline ──────────────
+//    (WL-0MX1V0E1Q00369GE, parent WL-0MX1QOWNX003CO98) ─────────────────
+//
+// The incident: the proxy kept serving ONE live audit while the local ledger
+// held ZERO, so audits were refused for hours. The pipeline must not stay
+// SILENT: once the persisted episode clock shows the disagreement outlived the
+// grace window, one tick escalates with the enriched
+// `audit-budget-divergence` entry naming the stuck lease — while the dispatch
+// is still REFUSED (the proxy stays authoritative). A genuinely live lease is
+// never treated as a leak, never released and never admitted (AC4).
+
+/** The documented grace window the persisted episode clock is measured against. */
+const LEAK_WINDOW = DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS;
+
+/** The proxy's leaked-slot verdict: a stale lease the proxy still believes live. */
+function leakedAvailability(now: number): AuditAvailabilityOutcome {
+  return {
+    status: 'ok',
+    availability: {
+      cap: 1,
+      live: 1,
+      available: false,
+      leases: [{ id: auditLeaseSessionId(AUDIT_CANDIDATE.id), expiresAt: now - 1 }],
+    },
+  };
+}
+
+/** The proxy's genuinely-live verdict: the lease expiry is still in the FUTURE. */
+function liveAvailability(now: number): AuditAvailabilityOutcome {
+  return {
+    status: 'ok',
+    availability: {
+      cap: 1,
+      live: 1,
+      available: false,
+      leases: [{ id: auditLeaseSessionId(AUDIT_CANDIDATE.id), expiresAt: now + LEAK_WINDOW }],
+    },
+  };
+}
+
+/** Dispatch deps that capture the decision entries and every released lease. */
+function leakDeps(
+  dir: string,
+  availability: AuditAvailabilityOutcome,
+  now: number,
+): {
+  deps: DowntimeWorkerDeps;
+  events: AuditBudgetLogEvent[];
+  released: Array<{ itemId: string; reason?: string }>;
+} {
+  const events: AuditBudgetLogEvent[] = [];
+  const released: Array<{ itemId: string; reason?: string }> = [];
+  const deps = makeDeps({
+    getNextAuditCandidate: vi.fn().mockResolvedValue({ ok: true, candidate: AUDIT_CANDIDATE }),
+    admitHostDispatch: vi.fn(async (input: { itemId: string; kind: string; cwd: string }) =>
+      admitHostDispatch(
+        {
+          kind: input.kind === 'audit' ? 'audit' : 'implement',
+          itemId: input.itemId,
+          instanceId: 'instance-test',
+          root: input.cwd,
+        },
+        {
+          dir,
+          now,
+          livePanes: [],
+          env: {},
+          auditAvailability: availability,
+          onAuditBudgetEvent: (event: AuditBudgetLogEvent) => events.push(event),
+        },
+      ),
+    ),
+    releaseAuditLease: vi.fn(async (itemId: string, _cwd: string, release) => {
+      released.push({ itemId, ...(release?.reason !== undefined ? { reason: release.reason } : {}) });
+    }),
+  });
+  return { deps, events, released };
+}
+
+describe('leaked audit-slot regression in the dispatch pipeline (WL-0MX1V0E1Q00369GE)', () => {
+  it('AC3: a lease past the grace window escalates ONCE and the dispatch stays refused (fail-closed)', async () => {
+    await withMachineDir(async (dir) => {
+      const now = 1_800_000_000_000;
+      // A prior tick (or a restarted pane) already armed the persisted clock
+      // past the window, so THIS tick must escalate rather than stay silent.
+      writeAuditLeakMarker(dir, { firstSeenAt: now - LEAK_WINDOW - 1_000, announced: false });
+      const { deps, events } = leakDeps(dir, leakedAvailability(now), now);
+
+      const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: '/repo' });
+
+      // The proxy is still authoritative: a leaked slot is never admitted.
+      expect(outcome).toMatchObject({ dispatched: false, reason: AUDIT_BUDGET_SATURATED_REASON });
+      expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+      // Escalated — not silent — with the preserved divergence shape plus the
+      // additive leak evidence naming the stuck lease and its work item.
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        event: 'divergence',
+        reason: AUDIT_BUDGET_DIVERGENCE_REASON,
+        divergence: {
+          proxy: { live: 1, cap: 1, available: false },
+          local: { live: 0, maxAudit: 1 },
+          leak: { proxyLive: 1, itemIds: [AUDIT_CANDIDATE.id] },
+        },
+      });
+    });
+  });
+
+  it('AC3: the escalation is one-per-episode — a second tick neither re-announces nor churns', async () => {
+    await withMachineDir(async (dir) => {
+      const now = 1_800_000_000_000;
+      writeAuditLeakMarker(dir, { firstSeenAt: now - LEAK_WINDOW - 1_000, announced: false });
+      const { deps, events } = leakDeps(dir, leakedAvailability(now), now);
+
+      expect(await dispatchDowntimeWork(deps, { model: 'plan', cwd: '/repo' })).toMatchObject({
+        dispatched: false,
+        reason: AUDIT_BUDGET_SATURATED_REASON,
+      });
+      expect(events).toHaveLength(1);
+
+      // The persisted `announced` bit suppresses the repeat entry.
+      events.length = 0;
+      expect(await dispatchDowntimeWork(deps, { model: 'plan', cwd: '/repo' })).toMatchObject({
+        dispatched: false,
+        reason: AUDIT_BUDGET_SATURATED_REASON,
+      });
+      expect(events).toEqual([]);
+    });
+  });
+
+  it('AC4: a genuinely live lease is never a leak, never released and never admitted', async () => {
+    await withMachineDir(async (dir) => {
+      const now = 1_800_000_000_000;
+      // A stale episode clock is armed, but the proxy's lease is genuinely live
+      // — a fresh expiry inside the window must clear the episode, not heal it.
+      writeAuditLeakMarker(dir, { firstSeenAt: now - LEAK_WINDOW - 1_000, announced: false });
+      const { deps, events, released } = leakDeps(dir, liveAvailability(now), now);
+
+      const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: '/repo' });
+
+      expect(outcome).toMatchObject({ dispatched: false, reason: AUDIT_BUDGET_SATURATED_REASON });
+      expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+      for (const event of events) {
+        expect(event).not.toHaveProperty('divergence.leak');
+      }
+      // A genuinely held lease is never released, and the armed episode clears.
+      expect(released).toEqual([]);
+      expect(readAuditLeakMarker(dir)).toBeNull();
     });
   });
 });
