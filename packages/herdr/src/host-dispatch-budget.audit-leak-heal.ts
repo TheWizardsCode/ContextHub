@@ -34,6 +34,15 @@
  * tick neither releases again nor re-escalates; this module itself is pure of
  * persistence (it only reads the observation's `healAttempted` bit).
  *
+ * ## Vocabulary
+ *
+ * The grace window that must elapse before this module runs is
+ * `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` (default 10 minutes, overridable
+ * with `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS`). A successful release records the
+ * `audit-budget-leak-healed` token; every fail-closed path records the distinct
+ * `audit-budget-leak-escalated` token instead. Both are emitted at most once per
+ * episode and never replace the shared `audit-budget-saturated` refusal.
+ *
  * Layering: imports the shared lease discipline (`auditLeaseSessionId`), the
  * detector's observation type and the availability/release wire types. It
  * imports neither the admission module nor the barrel, so no cycle can form.

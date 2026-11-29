@@ -299,6 +299,7 @@ The plugin respects the following environment variables:
 - `HERDR_COORDINATION_DIR` — Machine coordination directory override (default `~/.herdr/downtime`); the host dispatch-budget ledger and its `budget.json` live here.
 - `HERDR_HOST_MAX_<KIND>` — Per-kind machine-wide dispatch caps, overriding `~/.herdr/downtime/budget.json`. One key per dispatch kind: `HERDR_HOST_MAX_IMPLEMENT`, `HERDR_HOST_MAX_AUDIT`, `HERDR_HOST_MAX_PLAN`, `HERDR_HOST_MAX_INTAKE`, `HERDR_HOST_MAX_RISK_EFFORT`. Values clamp to `0`–`32`; `0` disables that kind host-wide (a per-kind kill switch). Unset/empty/invalid values keep the file/default figure (defaults: implement `2`, audit `1`; every other kind is uncapped unless configured). `HERDR_HOST_MAX_IMPLEMENT` governs the implement tier; **`audit` / `HERDR_HOST_MAX_AUDIT` are implement-tier-only for audit admission** — the audit budget is owned by the proxy (below), and `audit` is only the one-release legacy cap and the local observability figure. See *Host-wide dispatch budget* under the downtime worker.
 - `HERDR_AUDIT_LOCAL_BUDGET` — **one-release** escape hatch (`=1`) restoring the pre-proxy audit decision (`budget.json` `maxAudit` + the local ledger, never consulting the proxy). It is removed in the release after the proxy side (`LP-0MW95FYMH006XYNK`) ships. Unset → the proxy-owned audit budget is authoritative. The proxy URL is `downtimeProxyUrl` in `~/.config/herdr/worklog-plugin.json` (default `http://192.168.0.199:8000`), the same URL the status poller and reserve client use.
+- `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` — Grace window for leaked-slot detection (default `600000` = 10 minutes). How long a "proxy reports a live audit while the local ledger has 0" disagreement must persist before it is recorded as leaked-slot evidence on the `audit-budget-divergence` entry and one bounded self-heal may release the SAME still-served stale lease. A positive millisecond value wins; absent/blank/invalid keeps the default. A recovery budget only — the proxy stays authoritative, so it never admits a dispatch or releases a genuinely live lease.
 - **Budget relief while a pane waits for a model** (WL-0MWTAD9NV000IVK5) — while a capped kind has a pane parked in a machine-wide model cooldown (`~/.herdr/downtime/model-cooldowns.json`), admission raises that kind's cap to **exactly 2x** the configured cap; the blocked panes stay counted (total live cap), relief is per kind, and it ends the moment the last matching cooldown expires or is cleared. The multiplier is a fixed constant. `downtimeBudgetReliefEnabled` (default `true`) in `~/.config/herdr/worklog-plugin.json` is the relay kill switch, and an unreadable/corrupt cooldown file grants no relief (fail closed). Audit relief is scoped to `HERDR_AUDIT_LOCAL_BUDGET=1`; the proxy lease remains authoritative. The worklist counter shows `n/effectiveCap` while relief is active. See [docs/dev/downtime-dispatcher.md → Budget relief](../../docs/dev/downtime-dispatcher.md#host-budget-relief-while-a-pane-waits-for-a-model-wl-0mwtad9nv000ivk5).
 
 #### Plugin Settings (config file)
@@ -641,8 +642,15 @@ dispatches; the other herdr instances coordinate instead of polling:
     mapping the verdict to a refusal with the proxy's own tokens
     (`audit-budget-saturated`; or `audit-budget-unknown` when the read fails
     closed). A proxy/local disagreement is logged with both sides' evidence
-    (`audit-budget-divergence`). The local ledger's audit entries are
-    **observability only** (header/dialog/sweep) and can never refuse an
+    (`audit-budget-divergence`); when that disagreement persists past the
+    `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` grace window (default 10
+    minutes, `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` override) with the proxy serving
+    a live audit the local ledger has already finished, the entry gains additive
+    leaked-slot evidence and one bounded, idempotent self-heal releases the SAME
+    stale lease via the shared `DELETE` verb, recording
+    `audit-budget-leak-healed` (or the distinct `audit-budget-leak-escalated`
+    token when the lease cannot be released — fail closed). The local ledger's
+    audit entries are **observability only** (header/dialog/sweep) and can never refuse an
     audit; `budget.json` `maxAudit` / `HERDR_HOST_MAX_AUDIT` are
     implement-tier-only for admission. The one-release
     `HERDR_AUDIT_LOCAL_BUDGET=1` flag restores the pre-proxy local audit
@@ -1293,8 +1301,11 @@ makes the item dispatchable again on the next idle poll.
 > audit-lease registry, and herdr reads its verdict from
 > `GET {proxyUrl}/llama/local/audit/availability`, refusing with
 > `audit-budget-saturated` (or `audit-budget-unknown` when the read fails
-> closed). The local ledger's audit entries are **observability only** — they
-> can never refuse an audit; `budget.json` `maxAudit` is only the one-release
+> closed). A leaked proxy lease that keeps a slot busy while the local ledger
+> is empty is detected past a bounded grace window and self-healed (or
+> escalated as `audit-budget-leak-escalated`), so the tier cannot starve
+> indefinitely on a stuck lease. The local ledger's audit entries are
+> **observability only** — they can never refuse an audit; `budget.json` `maxAudit` is only the one-release
 > legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`). Beneath the proxy gate, before the
 > audit tier selects a candidate, the worker runs the host-wide audit-budget
 > check (`getActiveAudit`, which reads the proxy availability first and the

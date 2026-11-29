@@ -66,6 +66,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `host-dispatch-budget.ts` | Machine-scoped dispatch-budget ledger + machine configuration (`budget.json`, env overrides, clamps) and its pure decision helpers (F1) | `readBudget`, `reserve`, `release`, `reap`, `sweepClosedPanes`, `liveCount`, `freshCount`, `readBudgetConfig`, `computeOverQuota`, `reduceAuditDisplayCounts` |
 | `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed + self-heal repair) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
 | `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
+| `host-dispatch-budget.audit-leak-heal.ts` | The bounded, idempotent self-heal for a confirmed leak: release the SAME still-served stale lease, or escalate (fail closed) — never admits a dispatch | `decideAuditLeakHeal`, `performAuditLeakHeal` |
 | `host-dispatch-budget.interactive.ts` | User-fired over-quota gate half: kind detection (all five kinds) and prompt-then-claim (F4) | `budgetKindForAgentCommand`, `prepareInteractiveAgentDispatch` |
 | `host-budget-dialog.ts` | Pure bottom-anchored over-quota dialog + the renderer↔awaiter prompt host (F4) | `formatHostBudgetDialog`, `overlayHostBudgetDialog`, `createHostBudgetPromptHost` |
 | `host-budget-status.ts` | Read-only host-budget status for the worklist `n/max` counter (one segment per configured kind) and the stderr skip line (F5) | `readHostBudgetStatus`, `hostBudgetStatusText`, `hostBudgetSkipLine` |
@@ -2552,6 +2553,39 @@ episode**, and the evidence is never a gate: the proxy stays authoritative, so
 a genuinely live lease (served `expiresAt` in the future) is never leaked and
 no audit dispatch is admitted or released on the strength of the window (AC4).
 
+**Bounded idempotent self-heal and escalation (WL-0MX1V0QWV001ZOMY, parent
+AC2/AC3).** Once a leak has been confirmed past the grace window and no
+heal/escalation has been attempted for the episode, the dispatcher runs ONE
+bounded, idempotent self-heal (`host-dispatch-budget.audit-leak-heal.ts`,
+`performAuditLeakHeal`). It re-queries the proxy audit count (reusing the
+tick's own pre-check availability read, so no second `GET` is paid) and, only
+when the SAME stale lease identity the episode observed is still served with
+no expiry in the future, issues the shared
+`DELETE /llama/local/audit/lease/{session_id}` for it — the session id comes
+from the item via `auditLeaseSessionId` (`herdr-audit-<itemId>`). It releases
+at most that stale lease: a served lease whose `expiresAt` is in the future is
+skipped, never released, so a genuinely live audit is untouched (AC4). The
+shared release verb is idempotent, so `200` (released) and `404` (already
+gone) both count as healed.
+
+The heal **fails closed** and never admits a dispatch — the proxy refusal stays
+in force throughout. A failed/unavailable re-query
+(`detail: 're-query-unavailable'`), no releasable identity because the proxy
+serves a foreign id, no id or a different lease
+(`detail: 'identity-unsupported'`), or a failed release
+(`detail: 'release-failed'`) writes the distinct
+`audit-budget-leak-escalated` token instead, so an operator can tell "herdr
+could not clear a leaked slot" from the shared `audit-budget-saturated`
+refusal a genuinely busy proxy also produces. A successful heal writes the
+recovery token `audit-budget-leak-healed`. Both entries carry the derived
+`itemIds` (and, on an escalation, the `detail` reason) as additive evidence
+and are emitted **at most once per episode**: the marker's `healAttempted` bit
+is persisted *before* the entry is written, so a repeated tick neither
+releases again nor re-escalates, and it is cleared only with the whole marker
+once the proxy stops reporting a live audit. The shared refusal vocabulary is
+unchanged — these tokens are additive evidence, not a replacement for
+`audit-budget-divergence` or `audit-budget-saturated`.
+
 **Local ledger is observability-only for the audit tier.** Audit entries are
 still reserved (and confirmed/released on the existing paths — pane close,
 dispatch/spawn failure, claim rollback, the 2 h stale window) so the worklist
@@ -2583,8 +2617,11 @@ editing a file, matching the `HERDR_HOST_MAX_*` precedent.
 divergence entry, the legacy flag and the observability-only reservation;
 `host-dispatch-budget.audit-leak.test.ts` pins the leak detector, the grace
 window boundary, the persisted marker and the once-per-episode enriched entry;
-`audit-availability.cross-host.test.ts` proves two hosts against one stub
-proxy admit exactly one audit.
+`host-dispatch-budget.audit-leak-heal.test.ts` and `index.audit-leak-heal.test.ts`
+pin the bounded self-heal decision (genuinely live lease skipped, stale lease
+released once, escalation on failed re-query / unsupported identity / failed
+release) and the `healAttempted` idempotence guard; `audit-availability.cross-host.test.ts`
+proves two hosts against one stub proxy admit exactly one audit.
 
 **Tests.** `downtime-worker.audit-availability.contract.test.ts` is table-driven
 and pins grant / saturated / alias spellings / absent and empty lease arrays /
@@ -4444,6 +4481,7 @@ entered and the next idle tick re-checks (as with `audit-budget-saturated`).
 | audit (one-release legacy path, `HERDR_AUDIT_LOCAL_BUDGET=1`) | fresh entries (no live-pane requirement) **<** `maxAudit` / `audit` cap | admit + reserve (pre-proxy behaviour) | `audit-budget-legacy` (warning entry, once per tick) | — |
 | audit (legacy path) | at cap at ANY `audit` cap (including the `1` default and `0`) | skip that candidate and keep scanning | `host-budget-audit` | `budget-audit` |
 | audit (either path) | the proxy verdict and the local (observability-only) ledger disagree about capacity | decision unchanged — the proxy wins; ONE evidence entry with both sides' figures | `audit-budget-divergence` | — |
+| audit (proxy path, confirmed leak past the grace window) | the proxy keeps serving a lease the local ledger shows finished after the `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` window | decision unchanged — refuse; ONE bounded self-heal releases the SAME still-served stale lease via the shared `DELETE` verb (or escalates, fail closed) | `audit-budget-leak-healed` / `audit-budget-leak-escalated` (once per episode) | — |
 | any capped kind | ledger exists but cannot be trusted (corrupt/unreadable bytes, or the reservation lock/I/O failed) | **fail closed** — skip that candidate and keep scanning, then rewrite the ledger from the live pane list **when the pane read succeeded**; an unknown pane read (failed `hostBudgetLivePanes`) skips the rewrite so the corrupt ledger is never replaced by an empty one (WL-0MW9VQX5T001GCUP) | `host-budget-unknown` | `budget-unknown` |
 | audit (proxy path) | local ledger unreadable | **no effect on admission** — the proxy is authoritative, the local entry is observability only; the local ledger is never read to refuse an audit | — | — |
 | any kind | coordination dir unresolvable | admit — no ledger, no new failure mode; the audit tier still consults the proxy (degrades exactly as before the budget existed) | — | — |

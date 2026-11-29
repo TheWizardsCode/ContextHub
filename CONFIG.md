@@ -263,6 +263,15 @@ contending for the one local `llama-server` GPU.
   **`audit-budget-saturated`**; an unreachable / `404` / unparsable read
   **fails closed** as **`audit-budget-unknown`**. A proxy/local disagreement is
   logged with both sides' evidence as `audit-budget-divergence`.
+- A leaked proxy lease (the proxy keeps reporting a live audit while the local
+  ledger holds 0) is detected once the disagreement persists past the
+  `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` grace window (default 10 minutes) and gets
+  one bounded, idempotent self-heal: the SAME still-served stale lease is
+  released via the shared `DELETE /llama/local/audit/lease/{session_id}` verb,
+  recording `audit-budget-leak-healed`; a heal that cannot proceed fails closed
+  and records the distinct `audit-budget-leak-escalated` token. Both are
+  additive evidence emitted at most once per episode — the proxy refusal and
+  the shared `audit-budget-saturated` token are unchanged.
 - The local `dispatch-budget.json` audit entries and `budget.json` `maxAudit`
   are **observability only** for admission (header/dialog/sweep) and can never
   refuse an audit. **To raise the audit cap, change the proxy's audit-budget
