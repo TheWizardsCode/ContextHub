@@ -45,6 +45,22 @@ refused, surfaced to the operator, and never re-exported or pushed back.
   successful non-dry-run sync. An absent file makes the gate scan the whole
   remote ref history.
 
+### Auto-sync after `wl delete` / `wl undelete`
+
+`wl delete` and `wl undelete` run an implicit sync after a successful mutation.
+That auto-sync runs the **same** author-identity gate and honours the **same**
+`syncAllowedAuthors` / `allowForeignAuthor` settings as an explicit `wl sync`
+(WL-0MWRQYK3X007RQ1T), so an allow-listed identity is never falsely refused:
+
+- **Allow-listed author** → merges without a gate refusal.
+- **Foreign author outside the allow-list**, or an **empty author** → the same
+  strict refusal as `wl sync`; the auto-sync is **non-fatal**: the mutation is
+  already committed locally, a `Warning: auto-sync after delete/undelete
+  failed: …` line names the offending commit, and the change stays **unpushed**
+  until the next successful `wl sync`. Nothing is silently resurrected, but the
+  mutation only propagates once a manual `wl sync` succeeds.
+- **`--no-sync`** skips the auto-sync (and therefore the gate) entirely.
+
 ## Push-side guard (what we publish)
 
 The identity gate above protects the **pull** side (what we merge). The

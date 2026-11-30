@@ -266,6 +266,14 @@ last-known sync point is persisted in `.worklog/last-synced-ref` after each
 successful non-dry-run sync; when the file is absent, the whole remote ref
 history is scanned.
 
+`wl delete` and `wl undelete` run an implicit sync after a successful mutation,
+and that auto-sync runs the same gate with the same `syncAllowedAuthors` /
+`allowForeignAuthor` settings as an explicit `wl sync` (WL-0MWRQYK3X007RQ1T).
+An allow-listed author therefore merges without refusal; a genuine refusal (an
+empty author, or a foreign author outside the allow-list) only warns — the
+mutation is already committed locally and propagates on the next `wl sync`.
+`--no-sync` skips the auto-sync entirely.
+
 ### Troubleshooting
 
 - If `wl sync` shows no updates but you expected changes, confirm your local JSONL is up to date and the correct ref is used.
