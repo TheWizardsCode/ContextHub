@@ -404,6 +404,23 @@ design and test map.
 
 ### Downtime worker (local-LLM idle dispatch)
 
+**Cross-host slot fairness (WL-0MWNYIL3Y0093GY0):** the machine-scoped
+coordination dir, leader election and dispatch-budget ledger are deliberately
+**single-machine**, but the proxy's **local GPU slots are shared** by every
+ContextHub host that dispatches. General local-slot admission is **session-keyed
+and carries no host identity**, so a host's share grows with the number of
+panes/instances it runs — a machine running several dispatchers can take a
+disproportionate share while a machine running one starves, even with the GPU
+frequently idle. The **invariant** is that a host's share must not scale with
+its instance count (with `N` hosts holding demand each is bounded by
+`ceil(1/N)`), and it must stay **work-conserving** (a host with no work gets no
+reservation). Measurement, root cause and the recommended proxy-side fix
+(`LP-0MX3LRE4I0097UJY`, with no-proxy-change interim `WL-0MX3LR4LS004ZBMY`) are
+in
+[`docs/dev/cross-host-slot-fairness.md`](../../docs/dev/cross-host-slot-fairness.md);
+the off-log measurement helper is
+`scripts/cross-host-slot-fairness-report.ts` (never imported by the dispatcher).
+
 **Module layout:** the downtime worker is decomposed into a thin re-export
 barrel (`packages/herdr/src/downtime-worker.ts`, the public surface every
 consumer imports) over single-responsibility sibling modules

@@ -7255,8 +7255,59 @@ trace.
 - **Single filter slot.** Dispatches replaces (and is replaced by) the
   stage/priority filters; bare `/wl` clears all three axes (WL-0MSKC8T46006999S).
 
+## Cross-host slot fairness (WL-0MWNYIL3Y0093GY0)
+
+**The genuinely shared resource across machines is the proxy's local GPU slots**,
+not the coordination ledger. The local coordination dir, leader election and
+dispatch-budget ledger are **single-machine by design** (`machine-coordination.ts`;
+see *Multi-worklog support* above) — but every ContextHub host that dispatches
+amounts to a *separate* single-machine dispatcher contending for the **one**
+shared proxy. The audit tier is already cross-machine (the proxy owns its budget
+and lease — see *Proxy-derived audit admission*); the **implement / plan / intake
+and general local slots are not**: local lease arbitration is **session-keyed and
+carries no host identity**, so a host's share grows with the number of sessions
+(panes / instances) it happens to run. That is why a machine running many
+dispatchers can take a disproportionate share while a machine running one
+starves, even though the GPU is frequently idle.
+
+**Measured, not assumed.** A 2026-11-30 window against the shared proxy recorded
+two participating hosts: `192.168.0.191` generated 94.2 % of status polls and
+held 100 % of the audit slot, while the proxy host generated 5.8 %; local slots
+were idle 52.7 % of the time. The full per-host table, methodology, exact
+reproduction queries, the root-cause analysis of four mechanisms (session-keyed
+leases + same-session re-acquisition + non-preemptive idle retention; share
+scaling with instance count; a single global free-slot snapshot; and the
+absence of host-keyed accounting), the fairness definition and the options
+paper live in
+[cross-host-slot-fairness.md](./cross-host-slot-fairness.md).
+
+**Invariant (F1).** A host's share of local slot-seconds must **not** scale with
+its number of dispatcher instances; with `N` hosts holding demand each is
+bounded by `ceil(1/N)`. **Work-conserving (F2):** a host with no dispatchable
+work gets no reservation and its share is redistributed, so fairness never idles
+the GPU for a host with nothing to do. The recommended fix is
+**proxy-side host-keyed fair-share lease admission** (`LP-0MX3LRE4I0097UJY`,
+with the attribution prerequisite `LP-0MX3LRGWF008CTK0`); the no-proxy-change
+interim is `WL-0MX3LR4LS004ZBMY`. Measurement of the contended window is
+`WL-0MX3LR6IO0049JRD`. All existing gates are preserved — fairness
+changes only the lease grant, never a safety gate.
+
+**Reading the numbers.** The measurement helper is
+`scripts/cross-host-slot-fairness-report.ts` (pure reducer
+`packages/herdr/src/cross-host-slot-fairness.ts`, unit-tested). It runs off-log
+and is never imported by the dispatcher. Note that the proxy log carries
+`client_ip` only on `status_request` and `audit_lease_*` events; general local
+lease/dispatch events carry the session, not the host — so the per-host
+local-slot-seconds column needs the per-host dispatch logs (and eventually
+`WL-0MX3LR5JE002Z4PS`).
+
 ## Related
 
+- Work item: **WL-0MWNYIL3Y0093GY0** *Fairness across remote dispatching hosts*
+  — the cross-host measurement, RCA and options paper in
+  [cross-host-slot-fairness.md](./cross-host-slot-fairness.md), with follow-ups
+  `LP-0MX3LRE4I0097UJY`, `LP-0MX3LRGWF008CTK0`, `WL-0MX3LR4LS004ZBMY`,
+  `WL-0MX3LR5JE002Z4PS`, `WL-0MX3LR6IO0049JRD`
 - Work item: **WL-0MST3OJ8S0001ROL** *Refactor Downtime Dispatcher: leader
   election with shared coordination file* (+ its children H3UF5/H9UT6/HA1B/
   HA7LP/HAE2/HAKDT)
