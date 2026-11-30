@@ -155,13 +155,19 @@ covers the `wl` CLI's fail-fast diagnostic; this section covers the test run.
 No separate machinery is needed for the suite: the preflight links the same
 rebuild command.
 
-> **Rebuild, then `--force` once.** `run_tests.py` caches a verdict per git
-> state, and a rebuild does not change git state — so a run that aborted on the
-> preflight can be replayed from cache after you have rebuilt. Re-run the first
-> suite once with `run_tests.py --force` (or `--no-cache`) to record the fresh
-> verdict; subsequent runs hit the refreshed entry. The cache key and the
-> reason a rebuild is invisible to it are the runner's own behaviour
-> (WL-0MWRZZ98Y007RKZ4), not this guard's.
+> **A rebuild is enough.** `run_tests.py` caches a verdict per git state, and
+> build output is gitignored, so a rebuild does not change the cache key. The
+> cache therefore invalidates a cached **failure** whose recorded verdict
+> predates the current build output: after you have rebuilt, the next run
+> re-executes instead of replaying the stale red
+> (WL-0MWRZZ98Y007RKZ4). Cached **passes** are unaffected — a green verdict is
+> still served exactly as before, so the audit cache evidence is unchanged. The
+> rule is bounded to the known build preconditions (the resolved
+> `@worklog/shared` `dist/` and the repository root `dist/`), reuses the same
+> artefact mtime the preflight relies on, and is a no-op when no build artefact
+> resolves — an unbuilt checkout keeps the old replay behaviour rather than
+> re-running forever. `--force` / `--no-cache` remain available as explicit
+> bypasses.
 
 ## Fresh-worktree shared build at `implement.py start` (WL-0MW3EDP6D002U6V4)
 

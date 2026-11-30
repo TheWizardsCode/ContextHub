@@ -891,11 +891,13 @@ naming that directory, the two mtimes and `cd <repo root> && npm run build:share
   look newer than `dist` without a content change (one wasted
   `npm run build:shared`), and a copied `dist` can carry an older mtime with
   newer content. Content hashing is deliberately out of scope.
-- **After rebuilding, `--force` once.** `run_tests.py` caches a verdict per git
-  state and a rebuild does not change git state, so the first post-rebuild run
-  can replay the aborted verdict from cache; `--force` (or `--no-cache`) records
-  the fresh one. That is the runner's cache key (WL-0MWRZZ98Y007RKZ4), not this
-  guard.
+- **After rebuilding, re-run — no `--force` needed.** `run_tests.py` caches a
+  verdict per git state and build output is gitignored, so a rebuild does not
+  change the cache key. The cache invalidates a cached **failure** whose
+  recorded verdict predates the current build output, so the first post-rebuild
+  run re-executes automatically instead of replaying the aborted verdict
+  (WL-0MWRZZ98Y007RKZ4). Cached **passes** are unchanged. `--force` / `--no-cache`
+  remain available as explicit bypasses.
 
 Recovery detail — including a wiped `packages/shared` tree and
 `scripts/repair-shared-package.sh` — is in
