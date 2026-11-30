@@ -6359,8 +6359,11 @@ describe('createListRenderer — header truncation (WL-0MSNI6TQ5003JY1Z)', () =>
     const visible = stripAnsi(firstLine);
     expect(visible).toContain('Work Items');
     expect(visible.length).toBeLessThanOrEqual(cols);
-    // At 120 cols the minimal header definitely fits without truncation.
-    expect(visible).toEqual(' Work Items — 3 item(s)');
+    // At 120 cols the minimal header fits without truncation. 120 is also the
+    // side-by-side threshold for this short header (max(23, 60) + 60), so the
+    // header now sits in the LEFT column and the row continues with the
+    // metadata panel's first line (WL-0MX2K0XJG006TENV).
+    expect(visible.startsWith(' Work Items — 3 item(s)')).toBe(true);
   });
 
   it('wide pane 120×24 with full header — truncation is sensible', () => {
@@ -7506,5 +7509,128 @@ describe('unassigned parity across render surfaces (AC3)', () => {
     const reference = formatMetadataPanel(base, 80, 30, 0, undefined, true);
     expect(formatMetadataPanel({ ...base, assignee: '' }, 80, 30, 0, undefined, true)).toEqual(reference);
     expect(reference.join('\n').replace(/\x1b\[[0-9;]*m/g, '')).not.toContain('Assignee');
+  });
+});
+
+// ── Side-by-side two-column frame (WL-0MX2K0XJG006TENV) ───────────────
+/**
+ * Renderer composition tests for the horizontal split introduced by
+ * WL-0MX2K0XJG006TENV (parent WL-0MX0DTJXK002UGZN).
+ *
+ * The fixture header is ` Work Items — 1 item(s)` (23 visible columns), so the
+ * left-column floor applies: the side-by-side trigger is
+ * `max(23, 60) + 60 = 120` columns. 120 is the smallest side-by-side width and
+ * 119 is always one column below it.
+ */
+describe('side-by-side two-column frame (WL-0MX2K0XJG006TENV)', () => {
+  const SBS_ID = 'WL-SBS00000000000001';
+  const SBS_TITLE = 'SBS fixture';
+  const LEFT_WIDTH = 60;
+  const THRESHOLD = 120;
+
+  const strip = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, '');
+  const lineWidth = (s: string): number => strip(s).length;
+
+  function sbsItem(): WorkItem {
+    return {
+      id: SBS_ID,
+      title: SBS_TITLE,
+      status: 'open',
+      priority: 'high',
+      stage: 'idea',
+    };
+  }
+
+  function renderSbs(
+    termSize: { rows: number; cols: number },
+    options: { chordHelpHints?: string; codeFreezeActive?: boolean } = {},
+  ): string {
+    const renderer = createListRenderer();
+    const rows: DisplayRow[] = [sbsItem()];
+    return renderer(
+      rows,
+      0, // selectedIndex
+      0, // scrollOffset
+      termSize,
+      null, // activeFilter
+      'list', // mode
+      null, // detailItem
+      undefined, // totalCount
+      null, // chordState
+      undefined, // detailScrollOffset
+      undefined, // autoRefresh
+      undefined, // expandedItems
+      options.chordHelpHints, // 13: chordHelpHints
+      undefined, // navStackDepth
+      undefined, // panePaused
+      options.codeFreezeActive, // 16: codeFreezeActive
+      undefined, // metaScrollOffset
+      undefined, // metaLastCommand
+    );
+  }
+
+  it('places the header and the panel in two columns at exactly the threshold', () => {
+    const lines = renderSbs({ rows: 24, cols: THRESHOLD }).split('\n');
+
+    // The frame uses the full `rows - 1` pane budget.
+    expect(lines.length).toBe(23);
+
+    // Row 0: list header on the left, the panel's `── <id> ──` header on the right.
+    const headerRow = strip(lines[0]);
+    expect(headerRow.startsWith(' Work Items — 1 item(s)')).toBe(true);
+    expect(headerRow.indexOf(`── ${SBS_ID}`)).toBeGreaterThanOrEqual(LEFT_WIDTH);
+
+    // Row 1: the first list row on the left, the panel's `Title` metadata row
+    // on the right of the same row.
+    const firstRow = strip(lines[1]);
+    expect(firstRow.indexOf(SBS_TITLE)).toBeGreaterThanOrEqual(0);
+    expect(firstRow.indexOf(SBS_TITLE)).toBeLessThan(LEFT_WIDTH);
+    expect(firstRow.indexOf('Title')).toBeGreaterThanOrEqual(LEFT_WIDTH);
+  });
+
+  it('keeps the panel below the list one column below the threshold', () => {
+    const termSize = { rows: 24, cols: THRESHOLD - 1 };
+    const lines = renderSbs(termSize).split('\n');
+    const { listArea } = computeDynamicLayout([sbsItem()], 0, 0, termSize);
+
+    const panelStart = lines.findIndex((line) => strip(line).includes(`── ${SBS_ID}`));
+    expect(panelStart).toBe(listArea);
+  });
+
+  it('spans the footer across the full pane width, beneath both columns', () => {
+    // A footer hint longer than the left column proves the footer is not
+    // confined to it; the renderer truncates it to the pane width instead.
+    const longHints = '?: Help  '.repeat(20).trimEnd();
+    const lines = renderSbs({ rows: 24, cols: THRESHOLD }, { chordHelpHints: longHints }).split('\n');
+    const footer = lines[lines.length - 1];
+
+    expect(lineWidth(footer)).toBeGreaterThan(LEFT_WIDTH);
+    expect(lineWidth(footer)).toBeLessThanOrEqual(THRESHOLD);
+    expect(strip(footer)).toContain('?: Help');
+  });
+
+  it('renders full-width banners above both columns', () => {
+    const lines = renderSbs({ rows: 24, cols: 140 }, { codeFreezeActive: true }).split('\n');
+    const banner = lines.find((line) => strip(line).includes('CODE FREEZE'));
+
+    expect(banner).toBeDefined();
+    // The banner starts in the left column but is not clipped to it.
+    expect(lineWidth(banner!)).toBeGreaterThan(LEFT_WIDTH);
+    expect(lineWidth(banner!)).toBeLessThanOrEqual(140);
+    // The panel is still top-aligned with the header row above the banner.
+    expect(strip(lines[0])).toContain(`── ${SBS_ID}`);
+  });
+
+  it.each([
+    { rows: 24, cols: 120 },
+    { rows: 12, cols: 120 },
+    { rows: 40, cols: 200 },
+    { rows: 12, cols: 121 },
+  ])('keeps the rows - 1 invariant and never exceeds the pane width at $cols x $rows', (termSize) => {
+    const lines = renderSbs(termSize).split('\n');
+    expect(lines.length).toBeLessThanOrEqual(termSize.rows - 1);
+    for (const line of lines) {
+      expect(lineWidth(line)).toBeLessThanOrEqual(termSize.cols);
+    }
   });
 });

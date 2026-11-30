@@ -206,9 +206,17 @@ import {
   formatDetailToC,
 } from './worklist.detail.js';
 import { formatTimestamp, formatTitleWithAssignee, truncateLine, visibleLength } from './worklist.format.js';
+import { computeSideBySideLayout } from './worklist.layout.js';
 
 /**
  * Compute the dynamic list / metadata panel layout (WL-0MSQ44MDX008U69J).
+ *
+ * This is the NARROW-MODE path: it stacks the metadata panel below the list
+ * and splits the pane vertically. When the pane is wide enough for the
+ * side-by-side layout (`computeSideBySideLayout`, WL-0MX2K0XJG006TENV) the
+ * renderer bypasses this split: the list keeps the full height between the
+ * banners and the footer and the panel fills a right-hand column instead,
+ * so this function's panel height is not used for the right column.
  *
  * The selection list takes as much vertical space as its content needs, up to
  * the maximum available (pane rows minus the reserved notification row and the
@@ -417,6 +425,18 @@ export function formatItemLine(
 function reverseWrap(line: string): string {
   const reasserted = line.replace(/\x1b\[0m/g, `${ANSI.reset}${ANSI.reverse}`);
   return `${ANSI.reverse}${reasserted}${ANSI.reset}`;
+}
+
+/**
+ * Truncate a rendered line to `width` visible cells and pad it with spaces to
+ * exactly `width`, so the next column starts at a fixed offset (the
+ * side-by-side frame, WL-0MX2K0XJG006TENV). Width counting strips SGR escapes
+ * and counts CJK/emoji as two cells (`truncateLine`/`visibleLength`).
+ */
+function fitColumn(line: string, width: number): string {
+  const fitted = truncateLine(line, width);
+  const pad = width - visibleLength(fitted.replace(/\x1b\[[0-9;]*m/g, ''));
+  return pad > 0 ? fitted + ' '.repeat(pad) : fitted;
 }
 
 // ── Hover tooltip rendering (WL-0MT9XRZDK006GMUH) ───────────────────
@@ -2513,6 +2533,15 @@ export function createListRenderer(getShowIcons?: () => boolean): (
     if (syncNotice) {
       header += ` ${ANSI.fg(45)}${syncNotice}${ANSI.reset}`;
     }
+    // ── Horizontal split measurement (WL-0MX2K0XJG006TENV) ─────────
+    // The header line's UNTRUNCATED visible width (ANSI stripped, after every
+    // optional segment was appended) is the left column's minimum: the list
+    // header must render in full in side-by-side mode. `computeSideBySideLayout`
+    // owns the threshold and column arithmetic — this renderer must never
+    // re-derive the widths locally.
+    const headerVisibleWidth = visibleLength(header.replace(/\x1b\[[0-9;]*m/g, ''));
+    const splitLayout = computeSideBySideLayout(headerVisibleWidth, termSize);
+
     // ── Header truncation guard (WL-0MSNI6TQ5003JY1Z) ────────────
     // In narrow panes the concatenated header can exceed `cols`,
     // causing the terminal to wrap it onto a second physical row.
@@ -2523,7 +2552,7 @@ export function createListRenderer(getShowIcons?: () => boolean): (
     // occupies one output row, preserving the `rows - 1` invariant
     // and keeping the header visible at row 0. ANSI styling is
     // preserved; trailing segments are dropped with an ellipsis.
-    header = truncateLine(header, cols);
+    header = truncateLine(header, splitLayout.sideBySide ? splitLayout.leftWidth : cols);
     output.push(header);
 
     // Code Freeze banners — a prominent warning that implementation is
@@ -2606,13 +2635,25 @@ export function createListRenderer(getShowIcons?: () => boolean): (
     );
     const chromeLines = 2 + bannerCount; // header + banners + footer
 
+    // ── Horizontal split: bypass the below-the-list vertical split ──
+    // (WL-0MX2K0XJG006TENV) In side-by-side mode the metadata panel moves
+    // into the right-hand column, so it no longer consumes rows below the
+    // list: the list area is the full height between the banners and the
+    // footer (pane rows minus the reserved notification row). Narrow mode
+    // keeps `computeDynamicLayout`'s vertical split unchanged.
+    const sideBySide = splitLayout.sideBySide;
+    const effectiveListArea = sideBySide ? Math.max(1, rows - 1) : listArea;
+    const budgetForRows = Math.max(0, effectiveListArea - chromeLines);
+    // In side-by-side mode the list window is exactly the row budget (there
+    // is no below-the-list panel to leave room for).
+    const effectiveListHeight = sideBySide ? budgetForRows : listHeight;
+
     // Heading rows are first-class rows in the display model, so the visible
     // window's row count already includes them — no separate separator
     // accounting (WL-0MSAAON63003N6LO keeps the `rows - 1` invariant).
     // The active stage filter is indicated in the header only (filterLabel)
     // — no standalone filter bar is rendered.
-    const budgetForRows = Math.max(0, listArea - chromeLines);
-    let visible = displayRows.slice(scrollOffset, scrollOffset + listHeight);
+    let visible = displayRows.slice(scrollOffset, scrollOffset + effectiveListHeight);
     while (visible.length > 0 && visible.length > budgetForRows) {
       // Drop trailing rows until the window fits the pane height.
       visible = visible.slice(0, -1);
@@ -2634,8 +2675,9 @@ export function createListRenderer(getShowIcons?: () => boolean): (
     // indicator is then omitted. This terminates in a single pass (no loop).
     const bottomIndicatorActive = scrollOffset + visible.length < displayRows.length;
     // Top indicator — first row of the items region when scrolled down.
+    const bodyLines: string[] = [];
     if (hasTopIndicator) {
-      output.push(` ${ANSI.dim}▲ more${ANSI.reset}`);
+      bodyLines.push(` ${ANSI.dim}▲ more${ANSI.reset}`);
     }
     let numHeadings = 0;
     // One frame instant for every row, so the not-started marker is consistent
@@ -2663,34 +2705,35 @@ export function createListRenderer(getShowIcons?: () => boolean): (
         // headings render exactly as before (no background escape).
         const headingBg = row.groupLabel === 'In Review' ? ANSI.bg(238) : '';
         const line = `${indent} ${headingBg}${ANSI.fg(stageColor(undefined))}${ANSI.bold}── ${row.groupLabel} (${row.count}) ${arrow} ──${ANSI.reset}`;
-        output.push(isSelected ? reverseWrap(line) : line);
+        bodyLines.push(isSelected ? reverseWrap(line) : line);
         continue;
       }
 
-      // Item row: existing hierarchy + icon rendering.
+      // Item row: existing hierarchy + icon rendering. In side-by-side mode
+      // the row truncates to the left column width, never the pane width.
       const item = row;
       const hasChildCount = item.childCount !== undefined && item.childCount > 0;
       const isExpanded = expandedItems?.has(item.id) ?? false;
       const expandedItem = { ...item, _expanded: hasChildCount && isExpanded };
 
-      const line = formatItemLine(expandedItem, cols, isSelected, noIcons, frameNow);
+      const itemMaxCols = sideBySide ? splitLayout.leftWidth : cols;
+      const line = formatItemLine(expandedItem, itemMaxCols, isSelected, noIcons, frameNow);
       if (isSelected) {
-        output.push(reverseWrap(line));
+        bodyLines.push(reverseWrap(line));
       } else {
-        output.push(line);
+        bodyLines.push(line);
       }
     }
 
     // Bottom indicator — last row of the rows region when rows remain
     // below the fold (after the trimming edge case is resolved).
     if (bottomIndicatorActive) {
-      output.push(` ${ANSI.dim}▼ more${ANSI.reset}`);
+      bodyLines.push(` ${ANSI.dim}▼ more${ANSI.reset}`);
     }
 
-    // Fill remaining rows (header + indicators + rows)
-    const used = chromeLines + (hasTopIndicator ? 1 : 0) + (bottomIndicatorActive ? 1 : 0) + visible.length;
-    for (let i = used; i < listArea; i++) {
-      output.push('');
+    // Fill remaining rows (indicators + rows) up to the row budget.
+    while (bodyLines.length < budgetForRows) {
+      bodyLines.push('');
     }
 
     // Footer with keyboard hints (dynamic — includes chord hints if available).
@@ -2716,19 +2759,22 @@ export function createListRenderer(getShowIcons?: () => boolean): (
     const isSprintComplete = sprintComplete ?? false;
     const completedCount = sprintCompletedCount ?? 0;
     const helpEnabled = showHelpText ?? true;
+    // The footer is chrome: it always spans the full pane width, beneath both
+    // columns in side-by-side mode (WL-0MX2K0XJG006TENV AC3).
     const bannerText = reviewQueueBannerText({
       queueDeep: isSprintComplete,
       completedCount,
       browseItemCount,
       auditsOutstanding: sprintAuditsOutstanding ?? false,
     });
+    const footerLines: string[] = [];
     if (bannerText !== null && helpEnabled) {
       const bannerLine = `${ANSI.bg(40)}${ANSI.fg(255)} ${bannerText} ${ANSI.reset}`;
-      output.push(truncateLine(bannerLine, cols));
+      footerLines.push(truncateLine(bannerLine, cols));
     } else if (hoverTooltip && hoverTooltip.length > 0) {
       // Hover tooltip — replace the footer hints
       for (const line of formatTooltipOverlay(cols, hoverTooltip)) {
-        output.push(line);
+        footerLines.push(line);
       }
     } else {
       const isChordActive = chordState && chordState.pendingKeys.length > 0;
@@ -2738,7 +2784,7 @@ export function createListRenderer(getShowIcons?: () => boolean): (
           ? `  ${ANSI.dim}${chordState!.hints}${ANSI.reset}`
           : '';
         const footerLine = ` ${ANSI.reverse} chord: ${pendingStr} _ ${ANSI.reset}${hintStr}`;
-        output.push(truncateLine(footerLine, cols));
+        footerLines.push(truncateLine(footerLine, cols));
       } else {
         const navHint = (navStackDepth && navStackDepth > 0)
           ? ` ${ANSI.dim}[esc] back${navStackDepth > 1 ? ` (${navStackDepth} levels)` : ''}${ANSI.reset}`
@@ -2759,7 +2805,7 @@ export function createListRenderer(getShowIcons?: () => boolean): (
         // WL-0MSNI6TQ5003JY1Z). Truncating to exactly `cols` visible
         // characters guarantees the footer occupies one output row
         // and preserves the `rows - 1` invariant.
-        output.push(truncateLine(footerLine, cols));
+        footerLines.push(truncateLine(footerLine, cols));
       }
     }
 
@@ -2773,21 +2819,64 @@ export function createListRenderer(getShowIcons?: () => boolean): (
     const selectedRow = selectedIndex >= 0 && selectedIndex < displayRows.length
       ? displayRows[selectedIndex]
       : null;
-    // Heading selection → group info panel (WL-0MSL5MPSZ003TG94 T5 AC1);
-    // item selection → the normal metadata panel.
-    const panelLines = selectedRow !== null && isHeadingRow(selectedRow)
-      ? formatGroupInfoPanel(selectedRow, cols, panelHeight)
-      : formatMetadataPanel(
-          selectedRow,
-          cols,
-          panelHeight,
-          metaScrollOffset ?? 0,
-          metaLastCommand,
-          noIcons,
-          metaBlockedBy,
-        );
-    for (const line of panelLines) {
-      output.push(line);
+
+    if (sideBySide) {
+      // ── Two-column frame (WL-0MX2K0XJG006TENV AC2–AC4) ──────────
+      // Left column: header row + list rows (each fitted to `leftWidth`).
+      // Right column: the panel, top-aligned with the header, filling the
+      // whole list area — its height is the header row plus every body row.
+      // Banners were emitted above at the full pane width, so the panel does
+      // not render into their rows. The footer spans the full width beneath
+      // both columns.
+      const rightPanelHeight = 1 + bodyLines.length;
+      // Heading selection → group info panel (WL-0MSL5MPSZ003TG94 T5 AC1);
+      // item selection → the normal metadata panel, wrapped to `rightWidth`.
+      const rightPanelLines = selectedRow !== null && isHeadingRow(selectedRow)
+        ? formatGroupInfoPanel(selectedRow, splitLayout.rightWidth, rightPanelHeight)
+        : formatMetadataPanel(
+            selectedRow,
+            splitLayout.rightWidth,
+            rightPanelHeight,
+            metaScrollOffset ?? 0,
+            metaLastCommand,
+            noIcons,
+            metaBlockedBy,
+          );
+      // The header is already `output[0]` (banners follow it): pair it with
+      // the panel's first line, then pair every body row with the next panel
+      // line.
+      output[0] = fitColumn(header, splitLayout.leftWidth) + (rightPanelLines[0] ?? '');
+      for (let i = 0; i < bodyLines.length; i += 1) {
+        output.push(fitColumn(bodyLines[i], splitLayout.leftWidth) + (rightPanelLines[i + 1] ?? ''));
+      }
+      for (const line of footerLines) {
+        output.push(line);
+      }
+    } else {
+      // Narrow mode: the unchanged below-the-list composition (byte-for-byte
+      // pinned by the baseline suite).
+      for (const line of bodyLines) {
+        output.push(line);
+      }
+      for (const line of footerLines) {
+        output.push(line);
+      }
+      // Heading selection → group info panel (WL-0MSL5MPSZ003TG94 T5 AC1);
+      // item selection → the normal metadata panel.
+      const panelLines = selectedRow !== null && isHeadingRow(selectedRow)
+        ? formatGroupInfoPanel(selectedRow, cols, panelHeight)
+        : formatMetadataPanel(
+            selectedRow,
+            cols,
+            panelHeight,
+            metaScrollOffset ?? 0,
+            metaLastCommand,
+            noIcons,
+            metaBlockedBy,
+          );
+      for (const line of panelLines) {
+        output.push(line);
+      }
     }
 
     // Safety clamp: never exceed the renderer's `rows - 1` budget so the
