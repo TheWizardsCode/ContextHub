@@ -408,6 +408,55 @@ therefore "live item state, 10:15Z clock". That is why the re-derivation uses
 an exact replay of 10:15Z state; a true historical replay would need a
 versioned item store.
 
+### Prep-supply re-run and seeding (2026-11-30 21:58Z, WL-0MWTVPM0D009FMG3)
+
+Child 4d of WL-0MWTAD1KM0081UUD re-runs the command live to check whether any
+active root still has no offerable prep supply, and seeds prep items on any
+root that does not. The read is the same command as the 10:15Z window, with no
+`--now` (wall clock `2026-11-30T21:58:55.473Z`):
+
+```bash
+npx tsx packages/herdr/src/prep-supply-report-cli.ts \
+  --root /home/rgardler/projects/ContextHub \
+  --root /home/rgardler/projects/AI_Hell \
+  --root /home/rgardler/projects/SorraAgents \
+  --root /home/rgardler/projects/Tableau-Card-Engine \
+  --root /home/rgardler/projects/tce-the-rising \
+  --root /home/rgardler/projects/games_curator --json
+```
+
+| Root | producer-review | dispatch-marker | assignee-hold | dependency | startOn | other-gated | attempt-budget | cooldown | offerable | prep total |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ContextHub | 3 | 3 | 0 | 15 | 0 | 0 | 0 | 0 | 7 | 28 |
+| AI_Hell | 1 | 0 | 0 | 58 | 0 | 0 | 0 | 0 | 18 | 77 |
+| SorraAgents | 9 | 0 | 0 | 197 | 0 | 0 | 0 | 0 | 115 | 321 |
+| Tableau-Card-Engine | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | **0** | 0 |
+| tce-the-rising | 3 | 0 | 0 | 60 | 0 | 0 | 0 | 0 | 16 | 79 |
+| games_curator | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 |
+| **total** | 16 | 3 | 0 | 330 | 0 | 0 | 0 | 0 | 157 | 506 |
+
+`prep total` is again the sum of the nine buckets. **Five roots were non-empty**
+(ContextHub 7, AI_Hell 18, SorraAgents 115, tce-the-rising 16, games_curator 1
+offerable) and needed no seeding.
+
+**Tableau-Card-Engine had zero offerable prep supply** — its worklog was fully
+terminal (3 088 completed, 0 non-terminal, `prep total 0`). It is an active
+root (it committed code on 2026-11-30) whose backlog was freshly drained, so
+two `idea`-stage prep items were seeded with plain `wl create` (no threshold,
+gate or dispatcher-selection change), each linked to follow-ups explicitly
+deferred from the completed shared-context-menu item CG-0MX231BJF00501F6:
+
+| Seeded id | Title | Stage |
+|---|---|---|
+| CG-0MX3TELSY0074SKV | Extended accessibility (a11y) for the shared ContextMenu component | `idea` |
+| CG-0MX3TFCUA003TPAA | Touch long-press support for the shared ContextMenu component | `idea` |
+
+After seeding, a re-run of the command for Tableau-Card-Engine reports
+`offerable = 2` (those two ids). Duplicate check: `wl search` for "context menu
+accessibility a11y", "touch long-press context menu", "ContextMenu a11y
+follow-up" and "long-press menu" returned no existing non-terminal items (the
+only hit was the completed source item itself).
+
 ### Producer-review provenance (WL-0MWTBJAV7002ZZQI, child of WL-0MWTAD1KM0081UUD)
 
 `needsProducerReview === true` is the dispatcher's only persistent hold, and
