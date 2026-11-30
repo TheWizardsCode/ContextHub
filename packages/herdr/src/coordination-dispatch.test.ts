@@ -41,6 +41,8 @@ import {
 } from './downtime-worker.js';
 import { createLeaderElectionManager, LEASE_FILE } from './leader-election.js';
 import { probeCoordinationLeafAuditAdmission } from './downtime-worker.gates.js';
+import { refusalDecisionFields } from './downtime-worker.orchestrator-signals.js';
+import { collectAuditBudgetClarity } from './downtime-worker.audit-budget-clarity.js';
 import { threeSlotPoolStatus, writeDowntimeLog } from './downtime-worker.fixtures.js';
 import { readCoordinationLogEntries, type CoordinationLogEntry } from './downtime-log.js';
 import { readCurrentDispatchRun } from './downtime-run-ledger.js';
@@ -4954,6 +4956,188 @@ describe('audit-budget fall-through (WL-0MX1UYM1G003J3M2, parent AC2/AC3/AC4)', 
       ]),
     );
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+  });
+});
+
+// ── Audit-budget decision-log clarity (WL-0MX1UYPAH006C0BU) ────────────────
+//
+// Branch 2 of the parent's fix (AC1 replay finding WL-C0MX2ICYV30053IMU): the
+// audit rung outranks the host/implement rung deliberately, so a tick whose
+// non-audit nominee was refused by the SILENT host implement cap (recorded
+// only on `hostBudgetHold`, which writes no `offerRejections` token) still
+// reads `audit-budget-saturated` and hides WHY nothing else dispatched. The
+// clarity evidence makes the tick self-describing from the log alone:
+//  - `advertisedOffers` — the head read's per-root advertised BUCKETS, so
+//    "no implement/prep nominee was advertised" is distinguishable from
+//    "one was advertised";
+//  - `silentHolds` — every non-audit hold the tick recorded OUTSIDE
+//    `offerRejections` (the offer path's `hostBudgetHold` and the own-head /
+//    sweep `HeadScanHolds.hostBudget`), naming the gate and its `live`/`max`.
+// Both readings are pinned below. No gate verdict, ordering or attribution
+// changes: the audit refusal remains an `offerRejections` entry with the
+// `audit-budget` token.
+describe('audit-budget decision-log clarity (WL-0MX1UYPAH006C0BU)', () => {
+  it('reading 1: an audit-only head read states that NO non-audit nominee was advertised', async () => {
+    const deps = fallThroughDeps();
+    const entry = fallThroughEntry([auditNominee('WL-AUD')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+    });
+
+    // The audit rung still wins (AC4 preserved) ...
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('audit-budget-saturated');
+    // ... and the tick now says WHY nothing else was dispatchable: only audit
+    // offers existed on the head read, so there was no sibling to fall through
+    // to (NO hold was recorded — this is a supply gap, not a gate).
+    expect(outcome.auditBudgetClarity).toEqual({
+      advertisedOffers: [{ worklogRoot: '/roots/a', workItemId: 'WL-AUD', bucket: 'audit' }],
+      silentHolds: [],
+    });
+  });
+
+  it('reading 2: an advertised implement nominee refused by the silent host cap is surfaced with its gate and live/max', async () => {
+    const deps = makeCoordinationDeps({
+      admitHostDispatch: vi.fn(async (input: { kind: string }) =>
+        input.kind === 'audit'
+          ? { admitted: false, live: 1, max: 1, reason: 'audit-budget-saturated' }
+          : { admitted: false, live: 5, max: 5, reason: 'host-budget-implement' },
+      ),
+      fetchItem: vi.fn(async (id: string) => ({
+        ok: true as const,
+        info: itemInfo(
+          id === 'WL-AUD'
+            ? {
+                id,
+                status: 'completed',
+                stage: 'in_review',
+                updatedAt: new Date(Date.now() - 60_000).toISOString(),
+              }
+            : { id, status: 'open', stage: 'plan_complete', risk: 'Low', effort: 'S' },
+        ),
+      })),
+    });
+    const entry = fallThroughEntry([auditNominee('WL-AUD'), implementNominee('WL-IMP')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+    });
+
+    // The audit rung is unchanged and stays attributable per offer ...
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('audit-budget-saturated');
+    expect(outcome.offerRejections).toEqual([
+      { workItemId: 'WL-AUD', worklogRoot: '/roots/a', gate: 'audit-budget' },
+    ]);
+    // ... and the SILENT implement-cap refusal (which writes no
+    // `offerRejections` token) is now visible beside it: the implement nominee
+    // WAS advertised, and `host-budget-implement` at 5/5 is why it did not run.
+    expect(outcome.auditBudgetClarity).toEqual({
+      advertisedOffers: [
+        { worklogRoot: '/roots/a', workItemId: 'WL-AUD', bucket: 'audit' },
+        { worklogRoot: '/roots/a', workItemId: 'WL-IMP', bucket: 'implement' },
+      ],
+      silentHolds: [
+        {
+          source: 'offer-path',
+          bucket: 'implement',
+          reason: 'host-budget-implement',
+          budget: { live: 5, max: 5 },
+        },
+      ],
+    });
+  });
+
+  it('the clarity evidence reaches the no-dispatch DECISION ENTRY through refusalDecisionFields', async () => {
+    const deps = makeCoordinationDeps({
+      admitHostDispatch: vi.fn(async (input: { kind: string }) =>
+        input.kind === 'audit'
+          ? { admitted: false, live: 1, max: 1, reason: 'audit-budget-saturated' }
+          : { admitted: false, live: 4, max: 4, reason: 'host-budget-implement' },
+      ),
+      fetchItem: vi.fn(async (id: string) => ({
+        ok: true as const,
+        info: itemInfo(
+          id === 'WL-AUD'
+            ? {
+                id,
+                status: 'completed',
+                stage: 'in_review',
+                updatedAt: new Date(Date.now() - 60_000).toISOString(),
+              }
+            : { id, status: 'open', stage: 'plan_complete', risk: 'Low', effort: 'S' },
+        ),
+      })),
+    });
+    const entry = fallThroughEntry([auditNominee('WL-AUD'), implementNominee('WL-IMP')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+    });
+
+    const decisionEntry = refusalDecisionFields(
+      outcome,
+      { freeSlots: 2, totalSlots: 2, ownerPresent: true, runningPanes: 4, contentionDepth: 0 },
+      { selectedRoot: '/roots/a' },
+      false,
+    );
+    // The recorded entry quotes the same evidence the outcome carries, beside
+    // the audit `budget` — so an operator never has to guess that the implement
+    // tier was full.
+    expect(decisionEntry.budget).toEqual({ live: 1, max: 1 });
+    expect(decisionEntry.auditBudgetClarity).toEqual(outcome.auditBudgetClarity);
+    expect(decisionEntry.auditBudgetClarity?.silentHolds[0]).toMatchObject({
+      reason: 'host-budget-implement',
+      budget: { live: 4, max: 4 },
+    });
+  });
+
+  it('the own-head / sweep path names its hold as the source and a legacy bare head as `unclassified`', () => {
+    // The own-head fallback, the registered-root sweep and the audit-batch
+    // continuation record their budget holds on `HeadScanHolds`, never on
+    // `offerRejections`: the collector must name that source so a tick refused
+    // by the sweep is as diagnosable as one refused on the offer path.
+    const legacy = makeEntry('inst-legacy', 'WL-LEGACY', '/roots/legacy');
+    const clarity = collectAuditBudgetClarity([legacy], {
+      ownHeadHolds: {
+        budget: false,
+        cooldown: false,
+        inFlight: false,
+        review: false,
+        cpu: false,
+        hostBudget: { reason: 'host-budget-implement', budget: { live: 3, max: 3 } },
+      },
+      hostBudgetHold: undefined,
+    });
+
+    expect(clarity).toEqual({
+      advertisedOffers: [
+        { worklogRoot: '/roots/legacy', workItemId: 'WL-LEGACY', bucket: 'unclassified' },
+      ],
+      silentHolds: [
+        {
+          source: 'own-head',
+          bucket: 'implement',
+          reason: 'host-budget-implement',
+          budget: { live: 3, max: 3 },
+        },
+      ],
+    });
   });
 });
 

@@ -14,6 +14,7 @@ import type { HostCpuSource } from './host-cpu.js';
 import type { LlamaSlot, LlamaStatus } from './downtime-worker.types.js';
 import type { HostBudgetEvidence } from './downtime-log.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
+import type { AuditBudgetClarityEvidence } from './downtime-worker.audit-budget-clarity.types.js';
 
 // ── Constants ─────────────────────────────────────────────────────────
 
@@ -411,6 +412,15 @@ export interface DecisionEntryFields extends CapacityEvidence {
    * `live`/`max` figures and can never disagree.
    */
   budget?: HostBudgetEvidence;
+  /**
+   * Audit-budget clarity evidence (WL-0MX1UYPAH006C0BU): on an
+   * `audit-budget-saturated` / `audit-budget-unknown` no-dispatch entry, the
+   * head read's advertised buckets plus the non-audit holds recorded outside
+   * `offerRejections` (the silent `host-budget-implement` hold with its
+   * `live`/`max`). It states WHY no non-audit offer dispatched without
+   * changing the terminal reason or the per-offer attribution.
+   */
+  auditBudgetClarity?: AuditBudgetClarityEvidence;
 }
 export function capacityEvidence(
   status: LlamaStatus,
