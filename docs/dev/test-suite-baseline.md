@@ -897,7 +897,10 @@ naming that directory, the two mtimes and `cd <repo root> && npm run build:share
   recorded verdict predates the current build output, so the first post-rebuild
   run re-executes automatically instead of replaying the aborted verdict
   (WL-0MWRZZ98Y007RKZ4). Cached **passes** are unchanged. `--force` / `--no-cache`
-  remain available as explicit bypasses.
+  remain available as explicit bypasses. The invalidation shares the preflight's
+  mtime heuristic and its trade-off: a branch switch or restored `dist/` can
+  cost one unnecessary re-run, and a copied `dist/` can carry an older mtime
+  with newer content.
 
 Recovery detail — including a wiped `packages/shared` tree and
 `scripts/repair-shared-package.sh` — is in

@@ -168,6 +168,14 @@ rebuild command.
 > resolves — an unbuilt checkout keeps the old replay behaviour rather than
 > re-running forever. `--force` / `--no-cache` remain available as explicit
 > bypasses.
+>
+> **Same mtime trade-off as the preflight.** Because invalidation compares
+> artefact mtimes, a branch switch or a restored `dist/` can make a failed
+> verdict look older than the build and cost one unnecessary re-run, and a
+> copied `dist/` can carry an older mtime with newer content (so the stale red
+> survives). Both are accepted: the check is deliberately limited to the known
+> build artefacts rather than content-hashed, which would add a full
+> source-and-output walk to every failed lookup.
 
 ## Fresh-worktree shared build at `implement.py start` (WL-0MW3EDP6D002U6V4)
 
