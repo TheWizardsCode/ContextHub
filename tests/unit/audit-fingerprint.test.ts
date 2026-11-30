@@ -1,12 +1,13 @@
 /**
  * Canonical audit content fingerprint (TypeScript port) — unit tests
- * (WL-0MUN7QWFP0010EQC, schema 2 in WL-0MVK5SWZE00254Y7).
+ * (WL-0MUN7QWFP0010EQC, schema 2 in WL-0MVK5SWZE00254Y7, schema 3 over the
+ * ordered acceptance-criteria rows in WL-0MWXJH6GF004A7KF).
  *
  * These tests pin the pure pieces (Python-compatible canonical JSON, the
- * schema-2 digest over the item's OWN title/description, and the retained
- * path helpers) and the failure modes. Byte-for-byte equivalence with the
- * canonical Python implementation is covered separately in
- * `audit-fingerprint-parity.test.ts`.
+ * schema-3 digest over the item's OWN title/description + ordered AC rows,
+ * the legacy schema-2 payload, and the retained path helpers) and the failure
+ * modes. Byte-for-byte equivalence with the canonical Python implementation is
+ * covered separately in `audit-fingerprint-parity.test.ts`.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -201,23 +202,138 @@ describe('computeContentFingerprint', () => {
     expect(first).toBe(second);
   });
 
-  it('hashes exactly the schema-2 payload (title and description hashes only)', () => {
+  it('hashes exactly the schema-3 payload (title, description and ordered AC rows)', () => {
     const title = 'A work item';
     const description = 'Body text';
+    const acceptanceCriteria = [
+      { id: 'WIP-A000000000001', position: 0, text: 'First criterion', status: 'met' },
+      { id: 'WIP-A000000000002', position: 1, text: 'Second criterion', status: 'unmet' },
+    ];
     const expected = sha256Hex(
       canonicalJson({
         schema: AUDIT_CONTENT_FINGERPRINT_SCHEMA,
         title_hash: sha256Hex(title),
         description_hash: sha256Hex(description),
+        acceptance_criteria: [
+          { id: 'WIP-A000000000001', position: 0, text: 'First criterion', status: 'met' },
+          { id: 'WIP-A000000000002', position: 1, text: 'Second criterion', status: 'unmet' },
+        ],
       }),
     );
-    expect(computeContentFingerprint({ title, description })).toBe(expected);
+    expect(AUDIT_CONTENT_FINGERPRINT_SCHEMA).toBe(3);
+    expect(computeContentFingerprint({ title, description, acceptanceCriteria })).toBe(expected);
+  });
+
+  it('hashes an item with no AC rows as the empty list (deterministic)', () => {
+    const title = 'A work item';
+    const description = 'Body text';
+    const withEmpty = computeContentFingerprint({ title, description, acceptanceCriteria: [] });
+    const withUndefined = computeContentFingerprint({ title, description });
+    const withNull = computeContentFingerprint({ title, description, acceptanceCriteria: null });
+    expect(withEmpty).toBe(withUndefined);
+    expect(withEmpty).toBe(withNull);
+    expect(withEmpty).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('reproduces the legacy schema-2 payload byte for byte when schema 2 is requested', () => {
+    const title = 'A work item';
+    const description = 'Body text';
+    const acceptanceCriteria = [
+      { id: 'WIP-A000000000001', position: 0, text: 'Ignored under schema 2', status: 'met' },
+    ];
+    const expected = sha256Hex(
+      canonicalJson({
+        schema: 2,
+        title_hash: sha256Hex(title),
+        description_hash: sha256Hex(description),
+      }),
+    );
+    // The AC rows are deliberately absent from the schema-2 payload.
+    expect(
+      computeContentFingerprint({ title, description, acceptanceCriteria, schema: 2 }),
+    ).toBe(expected);
+  });
+
+  it('returns null for a schema outside the accepted set (fail open)', () => {
+    expect(computeContentFingerprint({ title: 't', description: 'd', schema: 1 })).toBeNull();
+    expect(computeContentFingerprint({ title: 't', description: 'd', schema: 4 })).toBeNull();
+  });
+
+  it('changes when only a criterion is re-worded, re-statused or re-ordered', () => {
+    const base = {
+      title: 'title',
+      description: 'desc',
+      acceptanceCriteria: [
+        { id: 'WIP-A1', position: 0, text: 'First criterion', status: 'met' as const },
+        { id: 'WIP-A2', position: 1, text: 'Second criterion', status: 'unmet' as const },
+      ],
+    };
+    const baseDigest = computeContentFingerprint(base);
+
+    // Re-worded text.
+    expect(
+      computeContentFingerprint({
+        ...base,
+        acceptanceCriteria: [
+          { id: 'WIP-A1', position: 0, text: 'First criterion, re-worded', status: 'met' },
+          base.acceptanceCriteria[1],
+        ],
+      }),
+    ).not.toBe(baseDigest);
+
+    // Re-statused.
+    expect(
+      computeContentFingerprint({
+        ...base,
+        acceptanceCriteria: [
+          { id: 'WIP-A1', position: 0, text: 'First criterion', status: 'partial' },
+          base.acceptanceCriteria[1],
+        ],
+      }),
+    ).not.toBe(baseDigest);
+
+    // Re-ordered (the payload preserves the caller's row order).
+    expect(
+      computeContentFingerprint({
+        ...base,
+        acceptanceCriteria: [base.acceptanceCriteria[1], base.acceptanceCriteria[0]],
+      }),
+    ).not.toBe(baseDigest);
+
+    // A criterion added or removed.
+    expect(
+      computeContentFingerprint({
+        ...base,
+        acceptanceCriteria: [base.acceptanceCriteria[0]],
+      }),
+    ).not.toBe(baseDigest);
+  });
+
+  it('does not move another item\'s digest when one item\'s criteria change', () => {
+    const other = {
+      title: 'other item',
+      description: 'other body',
+      acceptanceCriteria: [{ id: 'WIP-A9', position: 0, text: 'Other criterion', status: 'met' }],
+    };
+    const before = computeContentFingerprint(other);
+    // Edit a *different* item's criteria; the untouched item must not move.
+    computeContentFingerprint({
+      title: 'first item',
+      description: 'first body',
+      acceptanceCriteria: [{ id: 'WIP-A1', position: 0, text: 'Changed', status: 'partial' }],
+    });
+    expect(computeContentFingerprint(other)).toBe(before);
   });
 
   it('changes when the title changes and when the description changes', () => {
-    const base = computeContentFingerprint({ title: 'title', description: 'desc' });
-    expect(computeContentFingerprint({ title: 'title!', description: 'desc' })).not.toBe(base);
-    expect(computeContentFingerprint({ title: 'title', description: 'desc!' })).not.toBe(base);
+    const criteria = [{ id: 'WIP-A1', position: 0, text: 'criterion', status: 'met' as const }];
+    const base = computeContentFingerprint({ title: 'title', description: 'desc', acceptanceCriteria: criteria });
+    expect(
+      computeContentFingerprint({ title: 'title!', description: 'desc', acceptanceCriteria: criteria }),
+    ).not.toBe(base);
+    expect(
+      computeContentFingerprint({ title: 'title', description: 'desc!', acceptanceCriteria: criteria }),
+    ).not.toBe(base);
   });
 
   it('is unaffected by repository state — it takes no git runner at all', () => {

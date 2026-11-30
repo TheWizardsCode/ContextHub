@@ -390,14 +390,21 @@ export default function register(ctx: PluginContext): void {
           // (WL-0MVK01BBD005V7KK) records the item's current schema-2 content
           // fingerprint so a manual/synthetic write participates in the
           // content-fingerprint freshness gate instead of degrading to the
-          // 60 s time gate. It reads the pre-update item on purpose: when this
-          // same invocation also edits title/description, the audit is stored
-          // against the content it was performed on and is therefore
-          // immediately stale (fail-safe → re-audit), never falsely fresh.
+          // 60 s time gate. It reads the pre-update item (and its pre-update
+          // AC rows) on purpose: when this same invocation also edits
+          // title/description, the audit is stored against the content it was
+          // performed on and is therefore immediately stale (fail-safe →
+          // re-audit), never falsely fresh. Schema 3 hashes the ordered AC
+          // rows, so they must be threaded through here exactly as the read
+          // path does (WL-0MWXJH6GF004A7KF).
           const fingerprint =
             options.auditFingerprint ??
             extractAuditFingerprint(auditEntry.text) ??
-            computeContentFingerprint({ title: current.title, description: current.description });
+            computeContentFingerprint({
+              title: current.title,
+              description: current.description,
+              acceptanceCriteria: db.getAcceptanceCriteria(current.id),
+            });
           try {
             db.saveAuditResult({
               workItemId: normalizedId,

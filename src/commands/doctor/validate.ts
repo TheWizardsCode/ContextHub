@@ -28,6 +28,7 @@ import { resolveForeignItem, prefixOfWorkItemId } from '../../cross-repo/foreign
 import { validateParentReferences, groupOrphanFindings } from '../../doctor/parent-check.js';
 import { validatePodcastScripts } from '../../doctor/podcast-scripts-check.js';
 import { probeAuditFingerprintSkewFinding } from '../../doctor/audit-fingerprint-skew-check.js';
+import { probeAuditFingerprintStaleWaveFinding } from '../../doctor/audit-fingerprint-stale-wave.js';
 import {
   summariseMissingStartOn,
   validateStartOnInstants,
@@ -149,6 +150,13 @@ export function registerValidateCommand(doctor: Command, ctx: ValidateCommandCon
       // allowed to change the exit status. `null` means ok/skip or no skew.
       const auditFingerprintSkew = probeAuditFingerprintSkewFinding();
 
+      // Stale-fingerprint wave (WL-0MWXJH6GF004A7KF): the schema-3 bump makes
+      // every stored schema-2 digest stale at once, and the AC strip will
+      // change those items' descriptions too. Reporting the counts and ids
+      // here lets an operator schedule the re-audit instead of discovering it.
+      // Informational only: never a gate, never auto-fixable.
+      const auditFingerprintStaleWave = probeAuditFingerprintStaleWaveFinding(db, items);
+
       // `startOn` storage checks (WL-0MWMGEPY2004EDZ8): `missing` is a global
       // finding built from the RAW column (a loaded item always reports the
       // `createdAt` fallback, so it cannot reveal a `NULL` row), `invalid` is
@@ -178,6 +186,7 @@ export function registerValidateCommand(doctor: Command, ctx: ValidateCommandCon
         ...priorityFindings,
         ...validatePodcastScripts(items),
         ...(auditFingerprintSkew ? [auditFingerprintSkew] : []),
+        ...(auditFingerprintStaleWave ? [auditFingerprintStaleWave] : []),
         ...validateStartOnInstants(items),
         ...(startOnMissing ? [startOnMissing] : []),
       ];
@@ -461,8 +470,12 @@ export function registerValidateCommand(doctor: Command, ctx: ValidateCommandCon
         }
       }
 
-      // At the end, list findings that require manual intervention (no actionable proposedFix)
+      // At the end, list findings that require manual intervention (no
+      // actionable proposedFix). `info` findings are advisory notices — the
+      // stale-fingerprint wave and read-cache state are examples — and must
+      // never be presented as a fix the operator owes.
       const manual = findings.filter(f => {
+        if (f.severity === 'info') return false;
         const ctx = (f as any).context || {};
         const proposed = f.proposedFix as any;
         const hasActionableFix = proposed && typeof proposed === 'object' && (

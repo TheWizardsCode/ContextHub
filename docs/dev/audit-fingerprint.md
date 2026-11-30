@@ -1,8 +1,9 @@
-# Canonical audit content fingerprint (schema 2)
+# Canonical audit content fingerprint (schema 3)
 
 Work items: `WL-0MUN7QWFP0010EQC` (original TS port), `SA-0MVIDI8E00063OOP`
 (schema 2 in the audit skill), `WL-0MVK5SWZE00254Y7` (this repository's
-alignment).
+alignment), `WL-0MWXJH6GF004A7KF` and `SA-0MX1TWA02003XA6F` (schema 3 over the
+ordered acceptance-criteria rows).
 
 ## Why it exists
 
@@ -17,37 +18,70 @@ consumers can take the **primary content gate** instead of the 60 s time gate.
 The digest must be byte-for-byte identical to the value the audit skill stores,
 otherwise every audit looks stale.
 
-## The contract (schema 2)
+## The contract (schema 3, schema 2 accepted during the transition)
 
 ```text
 sha256( json.dumps({
-  "schema":           2,
-  "title_hash":       sha256(title),
-  "description_hash": sha256(description),
+  "schema":             3,
+  "title_hash":         sha256(title),
+  "description_hash":   sha256(description),
+  "acceptance_criteria": [
+    {"id": <ac id>, "position": <0-based order>,
+     "text": <criterion text>, "status": <met|unmet|partial|modified>},
+    ... in the item's stated order
+  ],
 }, sort_keys=True) )
 ```
 
-- **Item data only.** The description carries the acceptance criteria and the
-  Key Files section, so both are covered by `description_hash`.
+Schema 2 — the previous payload — is the same document **without**
+`acceptance_criteria` (and with `"schema": 2`). Schema 3 exists because
+criteria moved out of the description into the `acceptance_criteria` table
+(`WL-0MWXBHODR002ZLJG`): without the rows, re-wording a criterion would change
+neither the title nor the description and an audit of the old wording would
+wrongly read fresh.
+
+- **Item data only.** The description carries the Key Files section, so it is
+  covered by `description_hash`; the ordered AC rows are hashed explicitly.
+- **AC rows are hashed verbatim.** Only `text` goes through the deterministic
+  string coercion; `id`, `position` and `status` hash as stored (`null` when
+  absent). The caller's order is preserved, so reordering criteria moves the
+  digest. `originalText`/`modificationJustification` are **not** hashed: they
+  describe how a criterion changed, not the criterion being audited.
 - **No git state, no comments, no lifecycle fields.** The computation performs
   zero git invocations: unrelated commits, touched-file edits, a dirty working
   tree, comments, assignee changes and stage transitions never invalidate an
-  audit. Only the item's own `title`/`description` do.
+  audit. Only the item's own `title`/`description`/AC rows do.
 - **Deterministic for garbage.** Missing/non-string values are coerced exactly
   as the Python side does (`None` → empty string, others → canonical JSON), so
-  both implementations still agree.
+  both implementations still agree. No AC rows hashes as the empty list.
 - **Serialisation.** Python `json.dumps(..., sort_keys=True)` form: recursively
   sorted keys, `", "` / `": "` separators, `ensure_ascii` escaping, hashed as
   UTF-8. `src/audit-fingerprint.ts` implements this in `canonicalJson`.
 
-Implementation: `computeContentFingerprint({ title, description })` in
-`src/audit-fingerprint.ts`. It takes no git runner and is I/O-free, so a
-`wl list` / `wl worklist` read computes it for every item cheaply — relevant on
-large worklogs (`WL-0MVJC1EQX001QR9W`), where the previous git-based scheme
-spawned `git` per touched path.
+Implementation: `computeContentFingerprint({ title, description,
+acceptanceCriteria, schema? })` in `src/audit-fingerprint.ts`. It takes no git
+runner and is I/O-free, so a `wl list` / `wl worklist` read computes it for
+every item cheaply — relevant on large worklogs (`WL-0MVJC1EQX001QR9W`), where
+the previous git-based scheme spawned `git` per touched path. `schema`
+defaults to the accepted newest (`AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3`);
+schema 2 is computed byte-for-byte only so a transition peer can be compared.
+A schema outside `AUDIT_CONTENT_FINGERPRINT_SCHEMAS` (`[2, 3]`) returns `null`
+(fail open — an unknown formula is never trusted).
+
+Every write path threads the item's AC rows through, so the stored digest and
+the read-time `currentFingerprint` agree:
+
+| Path | Call |
+|---|---|
+| `src/list-enrichment.ts` (`wl list` / `wl worklist`) | `computeContentFingerprint({ title, description, acceptanceCriteria: db.getAcceptanceCriteria(item.id) })` |
+| `src/commands/update.ts` (`wl update --audit-text`) | same, over the **pre-update** item and rows |
+| `src/commands/audit-result.ts` (`wl audit-set`) | same, over the **pre-write** item and rows |
 
 Python counterpart: `audit_runner._compute_content_fingerprint` with
-`_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 2` (SorraAgents `skill/audit`).
+`_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3` and
+`_AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})` (SorraAgents
+`skill/audit`). It reads the rows through
+`shared.tree_coverage.fetch_acceptance_criteria` (table first, prose fallback).
 
 ## Manual (synthetic) audit writes
 
@@ -60,7 +94,7 @@ fingerprint in this order, and the first available value wins:
 | 1 | `--fingerprint <value>` | `--audit-fingerprint <value>` |
 | 2 | `Audit content fingerprint:` line in `--raw-output`/`--audit-file` | `Audit content fingerprint:` line in the audit text |
 | 3 | `Audit content fingerprint:` line in `--summary` | — |
-| 4 | **auto-computed** `computeContentFingerprint({ title, description })` | **auto-computed** `computeContentFingerprint({ title, description })` |
+| 4 | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` |
 
 The fallback exists because manual approvals — the herdr `a-y` chord
 (`wl audit-set --ready-to-close yes --summary 'Approved by manual review'`)
@@ -104,16 +138,28 @@ typically `~/projects/SorraAgents/skill/audit`), so its contract can move ahead
 of (or behind) this repository between installs.
 
 The test therefore probes the **installed** helper's contract
-(`inspect.signature` + `_AUDIT_CONTENT_FINGERPRINT_SCHEMA`) through the shared
-probe in `src/audit-fingerprint-installed.ts`:
+(`inspect.signature` + `_AUDIT_CONTENT_FINGERPRINT_SCHEMA` +
+`_AUDIT_CONTENT_FINGERPRINT_SCHEMAS`) through the shared probe in
+`src/audit-fingerprint-installed.ts`. The schema-2 → schema-3 bump ships **in
+lockstep** with `../SorraAgents/skill/audit/scripts/audit_runner.py`, so the
+probe validates the declared schema against the accepted **set** `{2, 3}`
+rather than a single literal — a one-sided bump must not turn `dev` red:
 
 | Installed helper | Result |
 |---|---|
-| schema 2, accepts `work_item=` | digests compared; a mismatch **fails** |
-| schema ≠ 2 (ahead **or** behind) | **fail** with an actionable message naming the installed path, its schema, the expected schema and the remediation |
+| schema 2 (accepted peer), accepts `work_item=` | digests compared at schema 2; a mismatch **fails** |
+| schema 3 (accepted peer), accepts `work_item=` and `acceptance_criteria=` | digests compared at schema 3; a mismatch **fails** |
+| schema 3 but **no** `acceptance_criteria=` parameter | **fail** — a schema-3 digest that ignores the AC rows is not comparable |
+| schema outside `{2, 3}` (ahead **or** behind) | **fail** with an actionable message naming the installed path, its schema, the accepted set and the remediation |
 | schema undeclared (`_AUDIT_CONTENT_FINGERPRINT_SCHEMA` lookup returned nothing, i.e. a pre-v2 install) | **fail** — an undeclared schema cannot be proven compatible (fail-safe) |
+| declared set shares no formula with `{2, 3}` | **fail** — the transition has no common schema to compare |
 | cannot accept `work_item=` | **fail** naming the installed signature |
 | skill or `python3` missing (or the helper is unimportable) | **skip** naming what is missing |
+
+The digest comparison is made **at the installed declared schema** (2 or 3), so
+the transition stays green whichever side of the lockstep bump this host has:
+`computeContentFingerprint({ ..., schema })` can reproduce the schema-2 payload
+byte for byte.
 
 The fail-on-skew policy is enforced by a **live-host gate** in the same file
 (`liveHostSkewFailure`): when the probe returns `fail` the suite goes **red on
@@ -123,9 +169,9 @@ digest comparison is exactly how a schema-1 host shipped a false-stale audit
 badge (`LP-0MVKSXR4P001V0CM`). `skip` stays green so CI images without the
 agent framework are unaffected.
 
-Fail-on-skew is the contract: any schema skew **fails** the parity test loudly,
-with the installed and expected schema plus the remediation, and never
-masquerades as a code regression. `wl doctor` reports the same skew as the
+Fail-on-skew is the contract: a declaration outside the accepted set **fails**
+the parity test loudly, with the installed schema, the accepted set and the
+remediation, and never masquerades as a code regression. `wl doctor` reports the same skew as the
 warning-level `audit-fingerprint.schema-skew` check, built on the same probe, so
 operators who never run the suite still see it. Only genuine environment
 unavailability (no scripts directory, no `python3`, or an unimportable helper)
@@ -141,9 +187,10 @@ scripts/install_pi.sh          # from this repo, or the framework's installer
 AUDIT_SKILL_SCRIPTS=/path/to/skill/audit/scripts npm --silent test -- tests/unit/audit-fingerprint-parity.test.ts
 ```
 
-A host whose installed skill is **ahead** of this repository (e.g. schema 3)
-fails by design: the message names both schemas, and the remedy is to port this
-repository forward to that schema (bump `AUDIT_CONTENT_FINGERPRINT_SCHEMA` and
+A host whose installed skill declares a schema **outside** the accepted set
+(e.g. schema 4) fails by design: the message names both sides, and the remedy is
+to port this repository forward to that schema (bump
+`AUDIT_CONTENT_FINGERPRINT_SCHEMA`/`AUDIT_CONTENT_FINGERPRINT_SCHEMAS` and
 `computeContentFingerprint`, and update the parity fixtures) — not to suppress
 the test.
 
@@ -151,14 +198,31 @@ To re-run just the parity check and the fingerprint unit tests:
 
 ```sh
 npm --silent test -- tests/unit/audit-fingerprint.test.ts tests/unit/audit-fingerprint-parity.test.ts
+# ...plus the schema-3 sensitivity / doctor wave suites:
+npm --silent test -- tests/unit/audit-fingerprint-stale-wave.test.ts tests/cli/audit-fingerprint-schema3.test.ts
 ```
 
-## Migration note
+## Migration note and the re-audit wave
 
 Changing the schema invalidates previously stored fingerprints exactly once:
-legacy audits fall back to the 60 s time gate until they are re-audited (or
-favourably re-instated by `assessAuditInvalidate`), and the next audit stores a
-schema-2 digest. No data migration is required.
+a stored schema-2 digest can never match a schema-3 digest, so every existing
+fingerprint (358 on the 2026-11 store, mostly old completed items) reads stale
+and those items re-enter the audit gate until they are re-audited (or
+favourably re-instated by `assessAuditInvalidate`). No data migration is
+required — a fingerprint cannot be rewritten retroactively without marking
+changed content as fresh.
+
+The wave is **scheduled, not discovered**: `wl doctor` emits the
+informational `audit-fingerprint.stale-wave` finding
+(`src/doctor/audit-fingerprint-stale-wave.ts`) with the total, stale and fresh
+counts and the sorted list of affected work-item ids. It recomputes each stored
+fingerprint with the same `computeContentFingerprint` the read path uses, so it
+can never disagree with `isAuditFresh`. The check is advisory — severity
+`info`, never auto-fixable, never a gate — matching the "AC status is advisory"
+decision for this delivery.
+
+Run it before the AC strip migration lands, so the re-audit cost is known
+before the descriptions change too.
 
 ## Retained utilities
 
