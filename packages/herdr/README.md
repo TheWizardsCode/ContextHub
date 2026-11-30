@@ -3310,7 +3310,9 @@ This plugin only **reads** the marker; writing/clearing it is the ship release p
 ```bash
 # Run the plugin directly (outside Herdr)
 # src/start.ts is the resilient pane entry (the manifest command); it wraps
-# src/index.ts so a stale @worklog/shared fails with an actionable message.
+# src/index.ts so a module-load failure fails with an actionable message. The
+# diagnostic names the real cause: a stale @worklog/shared build, a stale
+# packages/herdr build, or — when the error text does not say — both.
 npx tsx packages/herdr/src/start.ts
 
 # Run tests
@@ -3353,21 +3355,45 @@ The pane intentionally never dies silently. The entry launcher
 (`src/start.ts`) prints an actionable diagnostic and — when it is attached
 to a real terminal — stays open until you press Enter.
 
-If it reports **"The plugin loaded a STALE copy of the shared Worklog code"**
-(or an ESM error like `does not provide an export named ...`), the compiled
-`packages/shared/dist` predates the current source. Rebuild from the
-repository root and reopen the tab:
+If it reports an ESM `does not provide an export named ...` error, the
+launcher reads the failing specifier from the error text and names the build
+that drifted, with the command that actually repairs it:
 
-```bash
-npm run build
-```
+- **"The plugin loaded a STALE copy of the shared Worklog code"** — the
+  specifier is `@worklog/shared…`, so `packages/shared/dist` predates the
+  current source. Rebuild from the repository root and reopen the tab:
 
-`npm run build` rebuilds `packages/shared/dist` and re-links
-`packages/herdr/node_modules/@worklog/shared` to the live workspace package
-(via `scripts/install-herdr.sh` step 0b / `link-shared.mjs`). If you only
-want to refresh the plugin dependency without a full build, run
+  ```bash
+  npm run build
+  ```
+
+  `npm run build` rebuilds `packages/shared/dist` and re-links
+  `packages/herdr/node_modules/@worklog/shared` to the live workspace package
+  (via `scripts/install-herdr.sh` step 0b / `link-shared.mjs`).
+
+- **"The plugin's own module and its build output disagree"** — the specifier
+  is relative (for example `./downtime-worker.constants.js`), so the compiled
+  `packages/herdr` output predates the current source (typically after a merge
+  or an interrupted build). Rebuild the plugin:
+
+  ```bash
+  npm run build --prefix packages/herdr
+  ```
+
+  A repository-root `npm run build` also compiles `packages/herdr`, so it
+  works as a fallback if you would rather do a full build.
+
+- **"A module the plugin loads is missing an expected export"** — the error
+  text does not identify the drifted build (it names another bare package, or
+  no specifier at all), so the launcher claims no single cause and offers both
+  rebuilds above.
+
+If you only want to refresh the plugin dependency without a full build, run
 `npm install --prefix packages/herdr` (its `postinstall` re-links the
 symlink).
+
+`npm run typecheck` reports type errors but does not emit output, so it cannot
+repair a stale `dist/` — use a build command above.
 
 ### Plugin actions fail with `herdr CLI not found ('…/herdr (deleted)')`
 
