@@ -238,6 +238,17 @@ describe('loadShortcutConfig — production shortcuts.json', () => {
     expect(registry.lookupChordEntry(['f', 'd'], 'both', undefined, false)).toBeDefined();
   });
 
+  it('registers the f f chord for the future view (WL-0MX1T2Q3B008070E)', () => {
+    const registry = loadShortcutConfig();
+    const entry = registry.lookupChordEntry(['f', 'f'], 'list', undefined, false);
+    expect(entry).toBeDefined();
+    expect(entry?.command).toBe('/wl --future');
+    expect(entry?.label).toBe('filter future');
+    expect(entry?.view).toBe('both');
+    // `f f` is a complete chord, not a prefix — it must resolve directly.
+    expect(registry.lookupChordEntry(['f', 'f'], 'both', undefined, false)).toBeDefined();
+  });
+
   it('no longer registers the old single-key stage filter chords (f i, f n, f p, f r) or the single f s sprint chord (WL-0MSKC8T46006999S)', () => {
     const registry = loadShortcutConfig();
     // The old single-key stage chords must NOT resolve — `f i`/`f n`/`f p`/

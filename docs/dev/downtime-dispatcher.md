@@ -3207,16 +3207,20 @@ parity-complete with the CLI's default filter (WL-0MWMGET8N009KG33):
   deterministic under a frozen clock; an unreadable instant fails **open**
   (reads as started). The dispatcher's head read does **not** opt in to
   not-yet-started items, so the CLI default filter and the gate agree.
-- **Visible read-only.** The worklist display opts in to not-yet-started items
-  so a scheduled item is surfaced rather than silently hidden. It carries the
-  per-row marker `[not started until <date>]`, the header count
-  `[Future items: N]`, and — when **zero** window items have started — the
-  banner ``Not started — all N of M dispatch-window item(s) start after
-  <earliest>; no downtime dispatch possible``. The surface mirrors the
-  assignee-hold convention (`dispatch-window-start.ts`): derived from the
-  already-fetched window, no extra `wl` subprocess, no second ranking path,
-  and **strictly read-only** — it never claims an item, writes a status/stage,
-  or changes a `startOn`.
+- **Visible read-only in the future view.** The DEFAULT worklist hides
+  not-yet-started items — its fetch omits `--include-not-started`
+  (WL-0MX1T2Q3B008070E) — so scheduled work never competes with dispatchable
+  work. The dedicated future view (`f-f` → `/wl --future`) opts in with
+  `wl list --status open,in-progress,blocked --include-not-started --root-only`
+  and shows ONLY not-yet-started items, so a scheduled item is still surfaced
+  rather than silently hidden. Every future-view row carries the per-row
+  marker `[not started until <date>]` and the header count
+  `[Future items: N]`; the all-not-started banner is suppressed there (it
+  describes an all-scheduled dispatch window, which that view is by definition).
+  The surface mirrors the assignee-hold convention (`dispatch-window-start.ts`):
+  derived from the already-fetched window, no extra `wl` subprocess, no second
+  ranking path, and **strictly read-only** — it never claims an item, writes a
+  status/stage, or changes a `startOn`.
 
 #### Composition with the other holds and gates
 
@@ -3244,9 +3248,10 @@ Consequences:
   classifier. Readiness is enforced upstream by the candidate feeds — `wl
   next`'s shared `filterCandidates` excludes dependency-blocked items unless
   `--include-blocked` is passed, and the implement-tier candidate lookup keeps
-  that default exclusion — while the Herdr display reads
-  `--include-blocked --include-not-started` so a blocked or scheduled item is
-  still *shown*. The `startOn` gate can only additionally refuse an item; it
+  that default exclusion — while the Herdr default display reads
+  `--include-blocked` and the future view adds `--include-not-started`, so a
+  blocked item is still *shown* and a scheduled item is *shown* in the future
+  view. The `startOn` gate can only additionally refuse an item; it
   never makes a dependency-blocked item eligible. Both markers on the worklist
   are read-only.
 - **With `needsProducerReview`:** the flag is the only persistent refusal, and

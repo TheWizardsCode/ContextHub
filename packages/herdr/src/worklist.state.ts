@@ -17,6 +17,7 @@
  */
 
 import type { WorkItem, BlockerRef } from './fetcher.js';
+import { filterItemsByStartOnView } from './worklist.starton.js';
 import type { FormState } from './form-dialog.js';
 import type { ShipItDialogState } from './ship-it-dialog.js';
 import type {
@@ -222,6 +223,13 @@ export class WorkItemListState {
   activeDispatchFilter = false;
 
   /**
+   * Active future filter (WL-0MX1T2Q3B008070E). The fourth mutually-exclusive
+   * axis: when true the list shows ONLY not-yet-started root items. Any other
+   * filter clears it and vice versa.
+   */
+  activeFutureFilter = false;
+
+  /**
    * Display label for the active filter, axis-qualified, or null when no
    * filter is active (e.g. `stage in_review`, `priority critical`,
    * `dispatches`). The list header renders `(filtered: <label>)` from this
@@ -231,6 +239,7 @@ export class WorkItemListState {
     if (this.activeFilter) return `stage ${this.activeFilter}`;
     if (this.activePriorityFilter) return `priority ${this.activePriorityFilter}`;
     if (this.activeDispatchFilter) return 'dispatches';
+    if (this.activeFutureFilter) return 'future';
     return null;
   }
 
@@ -741,13 +750,9 @@ export class WorkItemListState {
     this.activeFilter = stage;
     this.activePriorityFilter = null; // replace semantics: one axis at a time
     this.activeDispatchFilter = false; // replace semantics: one axis at a time
+    this.activeFutureFilter = false; // replace semantics: one axis at a time
     this._applyFilters();
-    this.selectedIndex = 0;
-    this.scrollOffset = 0;
-    this.mode = 'list';
-    this._resetMetaScroll();
-    // Filter changes the visible item set — invalidate cached previews.
-    clearDescriptionPreviewCache();
+    this._afterFilterChange();
   }
 
   /**
@@ -759,13 +764,9 @@ export class WorkItemListState {
     this.activePriorityFilter = priority;
     this.activeFilter = null; // replace semantics: one axis at a time
     this.activeDispatchFilter = false; // replace semantics: one axis at a time
+    this.activeFutureFilter = false; // replace semantics: one axis at a time
     this._applyFilters();
-    this.selectedIndex = 0;
-    this.scrollOffset = 0;
-    this.mode = 'list';
-    this._resetMetaScroll();
-    // Filter changes the visible item set — invalidate cached previews.
-    clearDescriptionPreviewCache();
+    this._afterFilterChange();
   }
 
   /**
@@ -779,24 +780,40 @@ export class WorkItemListState {
     this.activeDispatchFilter = true;
     this.activeFilter = null; // replace semantics: one axis at a time
     this.activePriorityFilter = null; // replace semantics: one axis at a time
+    this.activeFutureFilter = false; // replace semantics: one axis at a time
     this._applyFilters();
-    this.selectedIndex = 0;
-    this.scrollOffset = 0;
-    this.mode = 'list';
-    this._resetMetaScroll();
-    // Filter changes the visible item set — invalidate cached previews.
-    clearDescriptionPreviewCache();
+    this._afterFilterChange();
+  }
+
+  /** Toggle the future view (WL-0MX1T2Q3B008070E); a second press clears it. */
+  applyFutureFilter(): void {
+    if (this.activeFutureFilter) {
+      this.clearFilter();
+      return;
+    }
+    this.activeFutureFilter = true;
+    this.activeFilter = null; // replace semantics: one axis at a time
+    this.activePriorityFilter = null; // replace semantics: one axis at a time
+    this.activeDispatchFilter = false; // replace semantics: one axis at a time
+    this._applyFilters();
+    this._afterFilterChange();
   }
 
   clearFilter(): void {
     this.activeFilter = null;
     this.activePriorityFilter = null;
     this.activeDispatchFilter = false;
+    this.activeFutureFilter = false;
     this._applyFilters();
+    this._afterFilterChange(false);
+  }
+
+  /** Shared post-filter reset: selection, scroll, list mode, preview cache. */
+  private _afterFilterChange(resetMode = true): void {
     this.selectedIndex = 0;
     this.scrollOffset = 0;
+    if (resetMode) this.mode = 'list';
     this._resetMetaScroll();
-    // Reverting a filter changes the visible item set — invalidate cached previews.
     clearDescriptionPreviewCache();
   }
 
@@ -887,10 +904,14 @@ export class WorkItemListState {
       filtered = filtered.filter((item) => item.stage === this.activeFilter);
     } else if (this.activePriorityFilter) {
       filtered = filtered.filter((item) => item.priority === this.activePriorityFilter);
+    } else if (this.activeFutureFilter) {
+      filtered = filterItemsByStartOnView(filtered, 'future');
+    } else if (!this.activeDispatchFilter) {
+      // Default view never renders a not-yet-started item
+      // (WL-0MX1T2Q3B008070E); the dispatches view is fetched pre-filtered.
+      filtered = filterItemsByStartOnView(filtered, 'default');
     }
-    // The dispatches axis is applied at FETCH time (fetchItemsForView
-    // returns exactly the log-derived rows); there is nothing further to
-    // filter here, so every fetched row passes through unchanged
+    // The dispatches axis is applied at FETCH time and passes through unchanged
     // (WL-0MUL2IZLF002S9X5).
     this.items = filtered;
   }

@@ -2061,11 +2061,13 @@ export async function main(): Promise<void> {
     try {
       const currentSettings = loadSettings();
       const count = clampBrowseItemCount(currentSettings.browseItemCount ?? defaultSettings.browseItemCount);
-      // The WORKLIST is a read-only VIEW: it opts in to not-yet-started items
-      // so a scheduled item is visible with its `[not started until <date>]`
-      // marker (WL-0MWMGEWH7004VUFI). The DISPATCH head below deliberately
-      // does NOT opt in, so a future item is never dispatched or claimed.
-      const items = await fetchNextItems(count, undefined, { includeNotStarted: true });
+      // The WORKLIST default view shows only work that can start today
+      // (WL-0MX1T2Q3B008070E): the fetch deliberately does NOT opt in to
+      // not-yet-started items, so a scheduled item is hidden here and appears
+      // in the dedicated future view (`f-f` → `/wl --future`) instead. The
+      // DISPATCH head below also does not opt in, so a future item is never
+      // dispatched or claimed.
+      const items = await fetchNextItems(count);
       // The pane-existence marker (in-progress status + green-circle icon)
       // is applied by the worklist's `applyPaneMarkers` seam on the initial
       // load and every refresh (WL-0MV1BWETT005GSUJ); no separate

@@ -124,8 +124,9 @@ export async function fetchWorklistBundle(
   dirOverride?: string,
   /**
    * Include not-yet-started items (`--include-not-started`, WL-0MWMGEWH7004VUFI).
-   * The WORKLIST display opts in so a scheduled item is visible read-only with
-   * its marker; the DISPATCH head never does, so a future item is never
+   * The DEFAULT worklist no longer opts in (WL-0MX1T2Q3B008070E): scheduled
+   * items are hidden there and shown by the dedicated future view, which has
+   * its own read. The DISPATCH head never opts in, so a future item is never
    * dispatched or claimed.
    */
   includeNotStarted = false,
