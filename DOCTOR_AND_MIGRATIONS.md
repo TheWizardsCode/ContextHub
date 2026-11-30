@@ -442,6 +442,17 @@ The `acceptance_criteria` table is the worked example
    schema bumps in lockstep with its external counterpart. Only after both
    have shipped may the depending work item reach `in_review`.
 
+The strip landing is `20261128-strip-acceptance-criteria`
+(`WL-0MWXJHABR009PRVP`). It removes only the `## Acceptance Criteria` heading
+and its body (up to the next level-2 heading or the end of the description),
+refuses to remove a section for an item whose `acceptance_criteria` rows are
+missing (recording it as `skipped: no rows`), and records each stripped id in
+the `acceptanceCriteriaStripped` metadata record so a resumed run strips
+exactly the remainder. Its completion sentinel is a separate key
+(`acceptanceCriteriaStripComplete`): the runner treats a sentinel's existence
+as "applied", so keying on the progress record would retire a partial run
+instead of resuming it.
+
 Rules for this pattern:
 
 - Each stage is its own migration entry (own `id`, own `requiredColumn`/

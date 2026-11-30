@@ -77,6 +77,34 @@ agree while both exist.
   runner logger. `wl doctor upgrade --dry-run` prints the same counts read-only (human and
   `--json`), so the operator can approve on evidence.
 
+Acceptance-criteria strip (`20261128-strip-acceptance-criteria`)
+------------------------------------------------------------------
+`WL-0MWXJHABR009PRVP`. The second, separately-runnable landing: it removes the
+`## Acceptance Criteria` section from every description already back-filled into
+the `acceptance_criteria` table, so the table becomes the sole source of truth
+(producer decision Q1 = A). It runs after the back-fill in the same
+`MIGRATION_CATALOG` sequence, inside the runner's single transaction.
+
+- **Section surgery only.** The heading line and its body — up to the next
+  level-2 (`## `) heading or the end of the description — are removed. The title
+  line, preceding content, every other `##` section and any trailing content are
+  preserved byte for byte.
+- **Never drops prose without a table copy.** An item with a section but zero
+  `acceptance_criteria` rows is refused and recorded as `skipped: no rows`; its
+  description is left untouched. Deleted work items are never scanned.
+- **Idempotent.** Keyed on the `acceptanceCriteriaStripComplete` sentinel; a
+  re-run on an upgraded store finds no section left to remove.
+- **Resumable.** Each stripped id is appended to the `acceptanceCriteriaStripped`
+  metadata record as the run proceeds, so a partially applied run resumes and
+  strips exactly the remainder. The progress record is deliberately a different
+  key from the completion sentinel: the runner treats a sentinel's mere existence
+  as "applied", so using the progress record as the sentinel would silently retire
+  a partial run.
+- **Summary and dry-run.** The run reports items scanned, items with a section,
+  criteria inserted (`0` for the strip), descriptions stripped and the ids refused
+  as `skipped: no rows`, through the runner logger. `wl doctor upgrade --dry-run`
+  prints the same counts read-only (human and `--json`), and writes nothing.
+
 Running `wl doctor upgrade`
 ---------------------------
 Examples:

@@ -215,7 +215,15 @@ describe('acceptance-criteria back-fill migration', () => {
     const { tempDir, dbPath, ids } = seedStore([{ id: 'UNCHANGED', description }]);
     try {
       const before = readDescriptions(dbPath);
-      runMigrations({ confirm: true }, dbPath);
+      // Call the back-fill directly: a full `runMigrations` now also runs the
+      // separately-runnable strip migration (WL-0MWXJHABR009PRVP), so the
+      // back-fill's own no-description-change contract is pinned in isolation.
+      const conn = new Database(dbPath);
+      try {
+        backfillAcceptanceCriteria(conn);
+      } finally {
+        conn.close();
+      }
       const after = readDescriptions(dbPath);
       expect(after).toEqual(before);
       expect(after.get(ids[0])).toContain('## Acceptance Criteria');
@@ -379,6 +387,10 @@ describe('acceptance-criteria back-fill migration', () => {
           confirm: true,
           logger: {
             info: (line) => {
+              // Scope to the back-fill line: the strip migration logs its own
+              // four-count summary (`inserted 0 criterion/criteria`) later in
+              // the same run.
+              if (!line.startsWith('Acceptance-criteria back-fill:')) return;
               const match = /inserted (\d+) criterion/.exec(line);
               if (match) inserted = Number(match[1]);
             },

@@ -27,6 +27,33 @@ export const CURRENT_SCHEMA_VERSION = '11';
  */
 const LEGACY_AUDIT_PRESERVED_TABLE = 'legacy_audit_preserved';
 
+/**
+ * Metadata key holding the JSON array of work-item ids whose
+ * `## Acceptance Criteria` section has already been removed by the strip
+ * migration (WL-0MWXJHABR009PRVP).
+ *
+ * This is a **progress record**, written per item as the run proceeds, so a
+ * resumed run skips the items a previous run already handled (AC4). It is
+ * deliberately distinct from {@link ACCEPTANCE_CRITERIA_STRIP_SENTINEL}: the
+ * migration runner treats a `__meta:` sentinel key's mere existence as "this
+ * migration is applied", so if the progress record were the sentinel, a
+ * partially applied run would be silently retired and could never resume.
+ */
+const ACCEPTANCE_CRITERIA_STRIPPED_METADATA_KEY = 'acceptanceCriteriaStripped';
+
+/**
+ * Completion sentinel for the strip migration. Written only once the whole
+ * run has finished, so a partially applied run (progress recorded, sentinel
+ * absent) remains pending and is resumed rather than treated as done.
+ */
+const ACCEPTANCE_CRITERIA_STRIP_SENTINEL = 'acceptanceCriteriaStripComplete';
+
+/** The heading that opens an acceptance-criteria section. */
+const AC_SECTION_HEADER_RE = /^#+\s+Acceptance\s+Criteria/i;
+
+/** The heading that closes an acceptance-criteria section (the extractor rule). */
+const H2_HEADING_RE = /^##\s+/;
+
 export interface MigrationInfo {
   id: string;
   description: string;
@@ -448,6 +475,28 @@ export const MIGRATION_CATALOG: MigrationEntry[] = [
         '1',
       );
     }
+  },
+  {
+    id: '20261128-strip-acceptance-criteria',
+    description:
+      'Remove the ## Acceptance Criteria section from every migrated description so the acceptance_criteria table is the sole source of truth (WL-0MWXJHABR009PRVP)',
+    safe: true,
+    // Keyed on a dedicated completion sentinel, deliberately NOT on the
+    // `acceptanceCriteriaStripped` progress record: the runner treats a
+    // `__meta:` key's mere existence as "migration applied", so keying on the
+    // progress record would let a partially applied run be retired and never
+    // resumed (AC4).
+    requiredColumn: `__meta:${ACCEPTANCE_CRITERIA_STRIP_SENTINEL}`,
+    apply: (db: Database.Database, logger?: RunOptions['logger']) => {
+      const summary = stripAcceptanceCriteriaSections(db);
+      // Same four-count summary shape as the back-fill, so the operator can
+      // compare the two landings directly.
+      logger?.info?.(formatAcceptanceCriteriaStripSummary(summary));
+      db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+        ACCEPTANCE_CRITERIA_STRIP_SENTINEL,
+        '1',
+      );
+    }
   }
 ];
 
@@ -474,8 +523,13 @@ export interface AcceptanceCriteriaBackfillSummary {
    */
   descriptionsStripped: number;
   /**
-   * Ids of items whose AC section parsed to zero criteria, so the run inserted
-   * no rows for them. Listed rather than only counted so the gap is visible.
+   * Ids of items the run skipped rather than inserting into or stripping.
+   *
+   * For the back-fill, a section that parsed to zero criteria (no rows were
+   * inserted). For the strip, an item whose section is **kept** because the
+   * table holds zero rows for it (`skipped: no rows`), so prose is never
+   * dropped without a table copy. Listed rather than only counted so the gap
+   * is visible.
    */
   skippedUnparseable: string[];
 }
@@ -684,6 +738,216 @@ export function formatAcceptanceCriteriaBackfillSummary(
     `inserted ${summary.criteriaInserted} criterion/criteria, ` +
     `stripped ${summary.descriptionsStripped} description(s), ` +
     `skipped/unparseable ${skipped}`
+  );
+}
+
+// ── Acceptance-criteria strip (WL-0MWXJHABR009PRVP) ──────────────────────
+
+/** Read the ids a previous (possibly partial) strip run already handled. */
+function readStrippedIds(db: Database.Database): Set<string> {
+  try {
+    const row = db
+      .prepare('SELECT value FROM metadata WHERE key = ?')
+      .get(ACCEPTANCE_CRITERIA_STRIPPED_METADATA_KEY) as { value: string } | undefined;
+    if (!row) return new Set();
+    const parsed = JSON.parse(String(row.value));
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.map((id) => String(id)));
+  } catch (_e) {
+    // A corrupt progress record must not abort the migration: start fresh and
+    // let the description check (no section left) make the run idempotent.
+    return new Set();
+  }
+}
+
+/** Persist the stripped-id progress record after each item (AC4). */
+function writeStrippedIds(db: Database.Database, ids: Set<string>): void {
+  db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+    ACCEPTANCE_CRITERIA_STRIPPED_METADATA_KEY,
+    JSON.stringify(Array.from(ids)),
+  );
+}
+
+/**
+ * Remove the `## Acceptance Criteria` section from a description.
+ *
+ * Only the heading line and its body are removed: everything from the heading
+ * to the next level-2 heading (`## …`) or the end of the description. That is
+ * exactly the region the extractor treats as the section, so a criterion is
+ * never removed that was not already copied into the table. Every other line —
+ * the title, preceding content, other `##` sections and any trailing content —
+ * is preserved byte for byte (AC5).
+ *
+ * Returns `null` when the description has no AC section.
+ */
+function stripAcceptanceCriteriaSection(description: string): string | null {
+  const lines = description.split('\n');
+  const headingIndex = lines.findIndex((line) => AC_SECTION_HEADER_RE.test(line.trim()));
+  if (headingIndex < 0) return null;
+
+  let endIndex = lines.length;
+  for (let i = headingIndex + 1; i < lines.length; i += 1) {
+    if (H2_HEADING_RE.test(lines[i].trim())) {
+      endIndex = i;
+      break;
+    }
+  }
+
+  // When the section runs to the end of the description, drop the single blank
+  // separator line before it too, so removal does not leave a dangling blank
+  // line (or add a trailing newline the original did not have).
+  let startIndex = headingIndex;
+  if (endIndex === lines.length && startIndex > 0 && lines[startIndex - 1].trim() === '') {
+    startIndex -= 1;
+  }
+
+  return [...lines.slice(0, startIndex), ...lines.slice(endIndex)].join('\n');
+}
+
+/**
+ * Strip the `## Acceptance Criteria` section from every migrated description.
+ *
+ * The table becomes the sole source of truth once this runs (producer decision
+ * Q1 = A). A description is rewritten only when the item already has at least
+ * one `acceptance_criteria` row, so prose is never dropped without a table copy
+ * (AC3): an item with a section but no rows is recorded in `skippedUnparseable`
+ * (as `skipped: no rows`) and left untouched.
+ *
+ * Each stripped id is written to `acceptanceCriteriaStripped` as the run
+ * proceeds (AC4), so a resumed run skips the items a previous run handled.
+ * `maxItems` stops after that many strips, which tests use to simulate an
+ * interruption; `dryRun` computes the same counts without writing anything.
+ *
+ * Runs on a raw `Database.Database` handle because the migration runs inside
+ * the runner's single transaction and must not open a second store connection.
+ */
+export function stripAcceptanceCriteriaSections(
+  db: Database.Database,
+  options: { dryRun?: boolean; maxItems?: number } = {},
+): AcceptanceCriteriaBackfillSummary {
+  const dryRun = options.dryRun === true;
+  const summary: AcceptanceCriteriaBackfillSummary = {
+    itemsScanned: 0,
+    itemsWithSection: 0,
+    // The strip inserts nothing: the rows arrived with the back-fill.
+    criteriaInserted: 0,
+    descriptionsStripped: 0,
+    skippedUnparseable: [],
+  };
+
+  // A partial/legacy `workitems` table may not carry `description`; there is
+  // then nothing to strip and the run is a no-op.
+  const workitemsColumns = new Set(
+    (db.prepare(`PRAGMA table_info('workitems')`).all() as any[]).map((c) => String(c.name)),
+  );
+  if (!workitemsColumns.has('description')) return summary;
+
+  // Row counts per item decide whether prose may be removed. The back-fill
+  // runs before this migration in the catalog, so a normal upgrade already has
+  // the rows; a direct call on a store without the table treats every item as
+  // row-less and refuses to strip (AC3).
+  const rowCounts = new Map<string, number>();
+  if (tablePresent(db, 'acceptance_criteria')) {
+    const rows = db
+      .prepare('SELECT work_item_id, COUNT(*) AS n FROM acceptance_criteria GROUP BY work_item_id')
+      .all() as any[];
+    for (const row of rows) rowCounts.set(String(row.work_item_id), Number(row.n));
+  }
+
+  const filters: string[] = [];
+  if (workitemsColumns.has('status')) filters.push("status <> 'deleted'");
+  if (workitemsColumns.has('deletedBy')) filters.push("trim(COALESCE(deletedBy, '')) = ''");
+  const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+  const rows = db
+    .prepare(`SELECT id, description FROM workitems ${where} ORDER BY id`)
+    .all() as any[];
+
+  const stripped = readStrippedIds(db);
+  const update = dryRun
+    ? null
+    : db.prepare('UPDATE workitems SET description = ? WHERE id = ?');
+
+  for (const row of rows) {
+    summary.itemsScanned += 1;
+    const workItemId = String(row.id);
+    const description = String(row.description ?? '');
+    const withoutSection = stripAcceptanceCriteriaSection(description);
+    // No `## Acceptance Criteria` section: nothing to remove (a previously
+    // stripped item lands here too, which is the natural resumability path).
+    if (withoutSection === null) continue;
+    summary.itemsWithSection += 1;
+
+    // A recorded id whose prose still somehow carries a section is skipped so
+    // the progress record is authoritative.
+    if (stripped.has(workItemId)) continue;
+
+    // A description may be rewritten only when the table holds a copy of its
+    // criteria (AC3).
+    //
+    // A dry run predicts the outcome of the full `runMigrations` sequence, in
+    // which the back-fill runs *before* this migration. So on a store that has
+    // not been back-filled yet (no rows, but a section that parses), the dry
+    // run treats the item as strip-eligible, matching what the applying run
+    // will do. The applying run itself uses the real row counts, never the
+    // prediction: a genuinely row-less item is refused.
+    const hasRows = (rowCounts.get(workItemId) ?? 0) > 0;
+    const wouldBeBackfilled = dryRun && extractAcceptanceCriteria(description).length > 0;
+    if (!hasRows && !wouldBeBackfilled) {
+      summary.skippedUnparseable.push(workItemId);
+      continue;
+    }
+
+    summary.descriptionsStripped += 1;
+    if (update) {
+      update.run(withoutSection, workItemId);
+      // Record progress per item so an interrupted run can resume (AC4).
+      stripped.add(workItemId);
+      writeStrippedIds(db, stripped);
+    }
+
+    if (options.maxItems !== undefined && summary.descriptionsStripped >= options.maxItems) break;
+  }
+
+  return summary;
+}
+
+/**
+ * Read-only strip summary for `wl doctor upgrade` (human and `--json`), so
+ * `--dry-run` prints the same counts the applying run logs without writing.
+ * Returns `null` when the database does not exist or has no `workitems` table.
+ */
+export function acceptanceCriteriaStripSummary(
+  dbPath?: string,
+): AcceptanceCriteriaBackfillSummary | null {
+  const file = resolveDbPath(dbPath);
+  if (!fs.existsSync(file)) return null;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(file, { readonly: true });
+    if (!tablePresent(db, 'workitems')) return null;
+    return stripAcceptanceCriteriaSections(db, { dryRun: true });
+  } catch (_e) {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+/** One human-readable line summing a strip run (or dry run). */
+export function formatAcceptanceCriteriaStripSummary(
+  summary: AcceptanceCriteriaBackfillSummary,
+): string {
+  const skipped =
+    summary.skippedUnparseable.length === 0
+      ? 'none'
+      : `${summary.skippedUnparseable.length} (${summary.skippedUnparseable.join(', ')})`;
+  return (
+    'Acceptance-criteria strip: ' +
+    `scanned ${summary.itemsScanned} item(s), ` +
+    `${summary.itemsWithSection} with an AC section, ` +
+    `inserted ${summary.criteriaInserted} criterion/criteria, ` +
+    `stripped ${summary.descriptionsStripped} description(s), ` +
+    `skipped: no rows ${skipped}`
   );
 }
 

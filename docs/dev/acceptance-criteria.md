@@ -53,6 +53,34 @@ while the skills switch blocks the strip) is broken by landing the back-fill
 representations staying consistent, because the table is written first and the
 strip only removes text already represented as rows.
 
+## The strip migration (landing 3)
+
+Once the skills read the table, `20261128-strip-acceptance-criteria`
+(`WL-0MWXJHABR009PRVP`) removes the prose section so the two representations
+can no longer drift. It is separately runnable (the back-fill does not strip)
+and runs after the back-fill in the catalogue, inside the migration runner's
+single transaction.
+
+- **Only the section is removed.** The `## Acceptance Criteria` heading and its
+  body — up to the next level-2 heading or the end of the description — are
+  deleted. The title, preceding content, every other `##` section and any
+  trailing content are preserved byte for byte.
+- **No prose is dropped without a table copy.** An item that still has a
+  section but zero `acceptance_criteria` rows is refused and recorded as
+  `skipped: no rows`; its description is left as it was. This is what makes
+  the strip safe to run on a store whose back-fill gaps have not been
+  investigated.
+- **Idempotent and resumable.** Each stripped id is appended to the
+  `acceptanceCriteriaStripped` metadata record as the run proceeds, so a
+  partially applied run resumes and strips exactly the remainder. The
+  completion sentinel is a different key (`acceptanceCriteriaStripComplete`)
+  because the runner treats a sentinel's existence as "applied"; sharing the
+  key with the progress record would retire a partial run.
+- **Evidence before applying.** `wl doctor upgrade --dry-run` prints the same
+  counts the applying run logs (items scanned, items with a section, criteria
+  inserted — always `0` — descriptions stripped, and the ids refused as
+  `skipped: no rows`), human and `--json`, without writing.
+
 ## Interim compatibility rule
 
 Until landing 3 runs the strip migration:

@@ -20,6 +20,7 @@ import {
   runMigrations,
   auditPreservationSummary,
   acceptanceCriteriaBackfillSummary,
+  acceptanceCriteriaStripSummary,
   MigrationUnsafeError,
   type AuditPreservationSummary,
   type AcceptanceCriteriaBackfillSummary,
@@ -74,6 +75,16 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
     migrations.some((m) => m.id === BACKFILL_MIGRATION_ID);
 
   /**
+   * The acceptance-criteria strip (WL-0MWXJHABR009PRVP): what the pending strip
+   * would remove, computed read-only so `--dry-run` prints the same counts the
+   * applying run logs without rewriting a single description.
+   */
+  const acStrip = acceptanceCriteriaStripSummary(dbFile);
+  const STRIP_MIGRATION_ID = '20261128-strip-acceptance-criteria';
+  const isStripPending = (migrations: { id: string }[]): boolean =>
+    migrations.some((m) => m.id === STRIP_MIGRATION_ID);
+
+  /**
    * The legacy audit-text blast radius as human lines (WL-0MW1W61CG005K893).
    * One formatter shared by the dry-run and the applying run, so the operator
    * sees the same four counts (candidates, parsed, preserved, orphaned) plus
@@ -108,6 +119,21 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
     ` - criteria to insert: ${s.criteriaInserted}`,
     ` - descriptions to strip: ${s.descriptionsStripped}`,
     ` - skipped/unparseable: ${s.skippedUnparseable.length}`,
+    ...(s.skippedUnparseable.length > 0 ? [`   ${s.skippedUnparseable.join(', ')}`] : []),
+  ];
+
+  /**
+   * Acceptance-criteria strip counts (WL-0MWXJHABR009PRVP), rendered the same
+   * way in the dry-run and the applying run. Preferred ids are reported as
+   * `skipped: no rows`: the strip refuses to drop prose the table has no copy
+   * of, so the operator can see exactly which items keep their section.
+   */
+  const acStripLines = (s: AcceptanceCriteriaBackfillSummary): string[] => [
+    ` - items scanned: ${s.itemsScanned}`,
+    ` - items with an AC section: ${s.itemsWithSection}`,
+    ` - criteria to insert: ${s.criteriaInserted}`,
+    ` - descriptions to strip: ${s.descriptionsStripped}`,
+    ` - skipped: no rows (${s.skippedUnparseable.length})`,
     ...(s.skippedUnparseable.length > 0 ? [`   ${s.skippedUnparseable.join(', ')}`] : []),
   ];
 
@@ -179,6 +205,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
             if (acBackfill !== null && isBackfillPending(pending)) {
               out.acceptanceCriteriaBackfill = acBackfill;
             }
+            if (acStrip !== null && isStripPending(pending)) {
+              out.acceptanceCriteriaStrip = acStrip;
+            }
             output.json(out);
             return;
           }
@@ -198,6 +227,12 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
             console.log('');
             console.log('Acceptance-criteria back-fill:');
             acBackfillLines(acBackfill).forEach(line => console.log(line));
+          }
+          // Acceptance-criteria strip counts, same as the applying run.
+          if (acStrip !== null && isStripPending(pending)) {
+            console.log('');
+            console.log('Acceptance-criteria strip:');
+            acStripLines(acStrip).forEach(line => console.log(line));
           }
           // List outdated hooks
           if (hasOutdatedHooks) {
@@ -235,6 +270,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
             if (preservation !== null) out.preservation = preservation;
             if (acBackfill !== null && isBackfillPending(pending)) {
               out.acceptanceCriteriaBackfill = acBackfill;
+            }
+            if (acStrip !== null && isStripPending(pending)) {
+              out.acceptanceCriteriaStrip = acStrip;
             }
             output.json(out);
             return;
@@ -283,6 +321,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
               ...(acBackfill !== null && isBackfillPending(pending)
                 ? { acceptanceCriteriaBackfill: acBackfill }
                 : {}),
+              ...(acStrip !== null && isStripPending(pending)
+                ? { acceptanceCriteriaStrip: acStrip }
+                : {}),
               hooks: hooksResult,
               hooksApplied,
               hooksSkipped,
@@ -313,6 +354,11 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
           console.log('');
           console.log('Acceptance-criteria back-fill:');
           acBackfillLines(acBackfill).forEach(line => console.log(line));
+        }
+        if (acStrip !== null && isStripPending(pending)) {
+          console.log('');
+          console.log('Acceptance-criteria strip:');
+          acStripLines(acStrip).forEach(line => console.log(line));
         }
         console.log('');
 
@@ -378,6 +424,9 @@ export function registerUpgradeCommand(doctor: Command, ctx: UpgradeCommandConte
               ...(preservation !== null ? { preservation } : {}),
               ...(acBackfill !== null && isBackfillPending(pending)
                 ? { acceptanceCriteriaBackfill: acBackfill }
+                : {}),
+              ...(acStrip !== null && isStripPending(pending)
+                ? { acceptanceCriteriaStrip: acStrip }
                 : {}),
             });
             return;
