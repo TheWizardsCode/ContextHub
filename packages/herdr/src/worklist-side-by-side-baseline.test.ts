@@ -705,3 +705,55 @@ describe('baseline width selection (parent AC2/AC3)', () => {
     }
   });
 });
+
+// ── Resize across the threshold returns to the frozen baseline ─────────
+/**
+ * WL-0MX2K17CX0080YDL (resize verification): a terminal resize across the
+ * threshold must flip the layout on the NEXT rendered frame and, on the narrow
+ * side, reproduce the frozen below-the-list baseline byte for byte — no stale
+ * right-column geometry and no leftover rows from the wide frame.
+ *
+ * The module-scope `renderer` is shared across the two calls, so each render is
+ * literally the next frame after the size change.
+ */
+describe('resize across the threshold (WL-0MX2K17CX0080YDL AC2)', () => {
+  const NARROW = { rows: 24, cols: ONE_COLUMN_BELOW_THRESHOLD } as const;
+  const WIDE = { rows: 24, cols: COMPUTED_THRESHOLD } as const;
+
+  function panelHeaderRow(output: string): number {
+    return output
+      .split('\n')
+      .findIndex((line) => stripAnsi(line).includes(`── ${WIP_ID} ──`));
+  }
+
+  function expectedNarrowFrame(): string {
+    return composeNarrowFrame({
+      rows: baselineRows(),
+      selectedIndex: WIP_SELECTED_INDEX,
+      scrollOffset: 0,
+      termSize: NARROW,
+      metaLastCommand: WIP_LAST_COMMAND,
+    });
+  }
+
+  it('narrow → wide flips to side-by-side on the next frame', () => {
+    const narrow = renderBaseline(baselineRows(), WIP_SELECTED_INDEX, 0, NARROW, WIP_LAST_COMMAND);
+    const wide = renderBaseline(baselineRows(), WIP_SELECTED_INDEX, 0, WIDE, WIP_LAST_COMMAND);
+
+    // The narrow frame is the frozen baseline …
+    expect(narrow).toBe(expectedNarrowFrame());
+    // … and widening moves the panel header onto the header row.
+    expect(panelHeaderRow(narrow)).toBeGreaterThan(0);
+    expect(panelHeaderRow(wide)).toBe(0);
+  });
+
+  it('wide → narrow restores the frozen baseline byte for byte', () => {
+    const wide = renderBaseline(baselineRows(), WIP_SELECTED_INDEX, 0, WIDE, WIP_LAST_COMMAND);
+    const narrow = renderBaseline(baselineRows(), WIP_SELECTED_INDEX, 0, NARROW, WIP_LAST_COMMAND);
+
+    // No stale right-column geometry survives the narrowing: the frame is
+    // byte-for-byte the characterisation baseline.
+    expect(panelHeaderRow(wide)).toBe(0);
+    expect(narrow).toBe(expectedNarrowFrame());
+  });
+});

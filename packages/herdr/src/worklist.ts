@@ -315,14 +315,24 @@ export function computeFrameGeometry(
 
   // Visible window: slice to the budget, then trim for the fold indicators
   // (indicator rows consume budget so the `rows - 1` invariant holds).
+  //
+  // A bottom indicator can APPEAR as a result of trimming the window (the
+  // window reached exactly the end of the list, then lost a row to the top
+  // indicator). It then needs a budget row of its own, so the trim iterates
+  // until the window plus its indicators fits. Without this the body spilled
+  // one row over budget and the safety clamp dropped the footer
+  // (WL-0MX3K7DOF007WP10).
+  const topIndicator = scrollOffset > 0;
   let visibleCount = Math.max(0, Math.min(displayRows.length - scrollOffset, effectiveListHeight));
   if (visibleCount > rowBudget) visibleCount = rowBudget;
-  const topIndicator = scrollOffset > 0;
-  const hasBottomBeforeTrim = scrollOffset + visibleCount < displayRows.length;
-  const indicatorRows = (topIndicator ? 1 : 0) + (hasBottomBeforeTrim ? 1 : 0);
-  const effectiveBudget = rowBudget - indicatorRows;
-  if (visibleCount > effectiveBudget) visibleCount = Math.max(0, effectiveBudget);
-  const bottomIndicator = scrollOffset + visibleCount < displayRows.length;
+  let bottomIndicator = scrollOffset + visibleCount < displayRows.length;
+  while (
+    visibleCount > 0 &&
+    visibleCount + (topIndicator ? 1 : 0) + (bottomIndicator ? 1 : 0) > rowBudget
+  ) {
+    visibleCount -= 1;
+    bottomIndicator = scrollOffset + visibleCount < displayRows.length;
+  }
 
   // Panel dimensions the renderer actually draws at: the right column in
   // side-by-side mode (its height is the header row plus every body row),

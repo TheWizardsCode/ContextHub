@@ -62,7 +62,7 @@ import { loadShortcutConfig, ShortcutRegistry, type ShortcutEntry } from './shor
 import { regroupWorkItems, extractFilePaths } from './grouping.js';
 // New leaf helper: imported from its own module so the frozen barrel
 // consumer baseline (worklist.split-baseline.json) is unchanged.
-import { formatTitleWithAssignee } from './worklist.format.js';
+import { formatTitleWithAssignee, visibleLength } from './worklist.format.js';
 import { setWorklogDir, resetWorklogDir, setExecFileAsync, resetExecFileAsync, type WorkItem } from './fetcher.js';
 import { appendDowntimeLogEntry } from './downtime-log.js';
 import { buildDispatchWorkItem } from './dispatch-view.js';
@@ -7693,6 +7693,439 @@ describe('side-by-side two-column frame (WL-0MX2K0XJG006TENV)', () => {
     expect(lines.length).toBeLessThanOrEqual(termSize.rows - 1);
     for (const line of lines) {
       expect(lineWidth(line)).toBeLessThanOrEqual(termSize.cols);
+    }
+  });
+});
+
+// ── Layout invariants, resize and full-width chrome ─────────────────────
+/**
+ * Verification slice for the side-by-side herdr list (parent
+ * WL-0MX0DTJXK002UGZN, this item WL-0MX2K17CX0080YDL).
+ *
+ * Proves the composed frame holds every pane-level invariant at any size, that
+ * a resize across the threshold flips the layout on the NEXT frame in both
+ * directions (no stale column geometry, no leftover rows), and that the chrome
+ * — the code-freeze/hold/not-started/uninitialised banners above and the
+ * footer (hints, chord footer, tooltip, review-queue banner) below — always
+ * spans the full pane width rather than a single column.
+ *
+ * The fixture header is ` Work Items — 3 item(s)` (23 visible columns), so the
+ * 60-column floor applies and the side-by-side threshold is 120 columns: 119 is
+ * one column below, 120 exactly at, and anything wider is well above it.
+ *
+ * These are RENDERER-level assertions: the geometry helper's arithmetic is
+ * already pinned in `worklist.layout.test.ts`; this suite pins what the user
+ * actually sees when the pane is resized and how the chrome is composed.
+ */
+describe('layout invariants, resize and full-width chrome (WL-0MX2K17CX0080YDL)', () => {
+  const THRESHOLD = 120;
+  const LEFT_WIDTH = 60;
+  const FIXTURE_ID = 'WL-RESIZE00000001';
+
+  /** Visible width of one rendered line, measured in terminal cells. */
+  const widthOf = (line: string): number => visibleLength(stripAnsi(line));
+
+  function resizeItems(): WorkItem[] {
+    return [
+      makeItem(FIXTURE_ID),
+      makeItem('WL-RESIZE00000002'),
+      makeItem('WL-RESIZE00000003'),
+    ];
+  }
+
+  interface FrameOptions {
+    rows?: DisplayRow[];
+    selectedIndex?: number;
+    scrollOffset?: number;
+    termSize?: { rows: number; cols: number };
+    chordState?: ChordState | null;
+    chordHelpHints?: string;
+    codeFreezeActive?: boolean;
+    codeFreezeAmbiguous?: boolean;
+    hoverTooltip?: string[];
+    sprintComplete?: boolean;
+    sprintCompletedCount?: number;
+    browseItemCount?: number;
+    sprintAuditsOutstanding?: boolean;
+    assigneeHoldNotice?: string | null;
+    notStartedNotice?: string | null;
+    uninitialisedNotice?: string | null;
+    showHelpText?: boolean;
+  }
+
+  /**
+   * Render one list frame with every optional surface wired positionally into
+   * `createListRenderer`'s 39-argument signature. The same renderer instance is
+   * passed in by the resize tests so each call is literally the NEXT frame.
+   */
+  function renderFrame(
+    renderer: ReturnType<typeof createListRenderer>,
+    options: FrameOptions = {},
+  ): string {
+    const rows = options.rows ?? resizeItems();
+    const termSize = options.termSize ?? { rows: 24, cols: THRESHOLD };
+    return renderer(
+      rows,
+      options.selectedIndex ?? 0,
+      options.scrollOffset ?? 0,
+      termSize,
+      null, // activeFilter
+      'list', // mode
+      null, // detailItem
+      undefined, // totalCount
+      options.chordState ?? null, // 9: chordState
+      undefined, // detailScrollOffset
+      undefined, // autoRefresh
+      undefined, // expandedItems
+      options.chordHelpHints, // 13: chordHelpHints
+      undefined, // navStackDepth
+      undefined, // panePaused
+      options.codeFreezeActive, // 16: codeFreezeActive
+      undefined, // metaScrollOffset
+      undefined, // metaLastCommand
+      undefined, // readFile
+      undefined, // downtimeStatus
+      undefined, // detailToCIndex
+      undefined, // detailToCFocus
+      undefined, // detailRenderedIndex
+      options.showHelpText, // 24: showHelpText
+      options.codeFreezeAmbiguous, // 25: codeFreezeAmbiguous
+      options.hoverTooltip, // 26: hoverTooltip
+      options.sprintComplete, // 27: sprintComplete
+      options.sprintCompletedCount, // 28: sprintCompletedCount
+      options.browseItemCount, // 29: browseItemCount
+      options.sprintAuditsOutstanding, // 30: sprintAuditsOutstanding
+      undefined, // metaBlockedBy
+      undefined, // detailBlockedBy
+      undefined, // syncNotice
+      undefined, // assigneeHoldStatus
+      options.assigneeHoldNotice, // 35: assigneeHoldNotice
+      undefined, // hostBudgetStatus
+      undefined, // notStartedStatus
+      options.notStartedNotice, // 38: notStartedNotice
+      options.uninitialisedNotice, // 39: uninitialisedNotice
+    );
+  }
+
+  /**
+   * True when the selected item's `── <id> ──` panel header sits on the SAME
+   * row as the list header — the defining property of side-by-side mode.
+   */
+  function isSideBySide(output: string): boolean {
+    return stripAnsi(output.split('\n')[0]).includes(`── ${FIXTURE_ID} ──`);
+  }
+
+  /** Row index of the panel's `── <id>` header (0 = side-by-side). */
+  function panelRow(output: string, id: string = FIXTURE_ID): number {
+    return output
+      .split('\n')
+      .findIndex((line) => stripAnsi(line).includes(`── ${id}`));
+  }
+
+  // ── AC2: resize across the threshold flips on the next frame ──────────
+
+  it('switches to side-by-side on the next frame when the pane widens across the threshold', () => {
+    const renderer = createListRenderer();
+    const narrow = renderFrame(renderer, { termSize: { rows: 24, cols: THRESHOLD - 1 } });
+    const wide = renderFrame(renderer, { termSize: { rows: 24, cols: THRESHOLD } });
+
+    expect(isSideBySide(narrow)).toBe(false);
+    expect(isSideBySide(wide)).toBe(true);
+    // No stale below-the-list geometry survives the widening: the panel starts
+    // on the header row and the left column carries the header in full.
+    expect(panelRow(wide)).toBe(0);
+    expect(stripAnsi(wide.split('\n')[0]).startsWith(' Work Items')).toBe(true);
+  });
+
+  it('returns below the list on the next frame when the pane narrows across the threshold', () => {
+    const renderer = createListRenderer();
+    const wide = renderFrame(renderer, { termSize: { rows: 24, cols: THRESHOLD + 20 } });
+    const narrow = renderFrame(renderer, { termSize: { rows: 24, cols: THRESHOLD - 1 } });
+
+    expect(isSideBySide(wide)).toBe(true);
+    expect(isSideBySide(narrow)).toBe(false);
+    // No leftover right-column rows: the panel is back at the dynamic
+    // below-the-list start below a full-width list.
+    const { listArea } = computeDynamicLayout(
+      resizeItems(),
+      0,
+      0,
+      { rows: 24, cols: THRESHOLD - 1 },
+    );
+    expect(panelRow(narrow)).toBe(listArea);
+  });
+
+  it('flips the layout on the next frame at, one column below and well above the threshold', () => {
+    const renderer = createListRenderer();
+    const cases = [
+      { cols: 100, sideBySide: false },
+      { cols: THRESHOLD - 1, sideBySide: false },
+      { cols: THRESHOLD, sideBySide: true },
+      { cols: 160, sideBySide: true },
+      { cols: 200, sideBySide: true },
+    ];
+    for (const { cols, sideBySide } of cases) {
+      const frame = renderFrame(renderer, { termSize: { rows: 24, cols } });
+      expect(isSideBySide(frame), `cols=${cols}`).toBe(sideBySide);
+    }
+  });
+
+  // ── AC3: banners span the full pane width above both columns ─────────
+
+  it.each([
+    {
+      banner: 'code freeze',
+      options: { codeFreezeActive: true } as FrameOptions,
+      marker: 'CODE FREEZE',
+    },
+    {
+      banner: 'ambiguous code freeze',
+      options: { codeFreezeAmbiguous: true } as FrameOptions,
+      marker: 'Ambiguous Codefreeze',
+    },
+    {
+      banner: 'assignee hold',
+      options: {
+        assigneeHoldNotice:
+          'All dispatch-window items are held by Map — clear the assignee to release scheduling',
+      } as FrameOptions,
+      marker: 'held by Map',
+    },
+    {
+      banner: 'not started',
+      options: {
+        notStartedNotice:
+          'All dispatch-window items are scheduled for the future — nothing is dispatchable yet',
+      } as FrameOptions,
+      marker: 'scheduled for the future',
+    },
+  ])(
+    'renders the $banner banner full width above both columns',
+    ({ options, marker }) => {
+      const cols = 160;
+      const lines = renderFrame(createListRenderer(), {
+        termSize: { rows: 24, cols },
+        ...options,
+      }).split('\n');
+
+      const bannerIndex = lines.findIndex((line) => stripAnsi(line).includes(marker));
+      // Immediately below the header row (the panel's first row), above every
+      // list/panel body row.
+      expect(bannerIndex).toBe(1);
+      // Not clipped to the left column: it spans the full pane width.
+      expect(widthOf(lines[bannerIndex])).toBeGreaterThan(LEFT_WIDTH);
+      expect(widthOf(lines[bannerIndex])).toBeLessThanOrEqual(cols);
+      // Both columns are still composed around it.
+      expect(stripAnsi(lines[0]).startsWith(' Work Items')).toBe(true);
+      expect(stripAnsi(lines[0])).toContain(`── ${FIXTURE_ID} ──`);
+    },
+  );
+
+  it('renders the uninitialised banner full width above the blank columns', () => {
+    const cols = 160;
+    const lines = renderFrame(createListRenderer(), {
+      termSize: { rows: 24, cols },
+      rows: [],
+      uninitialisedNotice:
+        'No .worklog directory could be resolved — run wl init to create one',
+    }).split('\n');
+
+    const bannerIndex = lines.findIndex((line) =>
+      stripAnsi(line).includes('No .worklog directory'),
+    );
+    expect(bannerIndex).toBe(1);
+    expect(widthOf(lines[bannerIndex])).toBeGreaterThan(LEFT_WIDTH);
+    expect(widthOf(lines[bannerIndex])).toBeLessThanOrEqual(cols);
+  });
+
+  // ── AC3: the footer spans the full pane width beneath both columns ────
+
+  it('spans the chord footer across the full pane width', () => {
+    const cols = 140;
+    const chord = createChordState();
+    chord.pendingKeys = ['u'];
+    chord.hints = 'update ...  unassign ...  unwatch ...  ui ...  undo ...';
+    const lines = renderFrame(createListRenderer(), {
+      termSize: { rows: 24, cols },
+      chordState: chord,
+    }).split('\n');
+    const footer = lines[lines.length - 1];
+
+    expect(stripAnsi(footer)).toContain('chord: u');
+    expect(widthOf(footer)).toBeGreaterThan(LEFT_WIDTH);
+    expect(widthOf(footer)).toBeLessThanOrEqual(cols);
+  });
+
+  it('spans the hover tooltip across the full pane width', () => {
+    const cols = 140;
+    const tooltip = [`Hover detail: ${'x'.repeat(90)}`];
+    const lines = renderFrame(createListRenderer(), {
+      termSize: { rows: 24, cols },
+      hoverTooltip: tooltip,
+    }).split('\n');
+    const footer = lines[lines.length - 1];
+
+    expect(stripAnsi(footer)).toContain('Hover detail');
+    expect(widthOf(footer)).toBeGreaterThan(LEFT_WIDTH);
+    expect(widthOf(footer)).toBeLessThanOrEqual(cols);
+  });
+
+  it('spans the review-queue banner across the full pane width', () => {
+    const cols = 140;
+    const lines = renderFrame(createListRenderer(), {
+      termSize: { rows: 24, cols },
+      sprintComplete: true,
+      sprintCompletedCount: 10,
+      browseItemCount: 10,
+      sprintAuditsOutstanding: true,
+    }).split('\n');
+    const footer = lines[lines.length - 1];
+
+    expect(stripAnsi(footer)).toContain('Review queue deep');
+    expect(widthOf(footer)).toBeGreaterThan(LEFT_WIDTH);
+    expect(widthOf(footer)).toBeLessThanOrEqual(cols);
+  });
+
+  // ── AC4: vertical budget and the full frame invariants ───────────────
+
+  it('gives the side-by-side list the full height between banners and footer', () => {
+    const termSize = { rows: 24, cols: 140 };
+    let geometry: FrameGeometry | null = null;
+    const renderer = createListRenderer(undefined, (g) => {
+      geometry = g;
+    });
+    const lines = renderFrame(renderer, {
+      termSize,
+      codeFreezeActive: true,
+    }).split('\n');
+
+    expect(geometry).not.toBeNull();
+    const g = geometry as unknown as FrameGeometry;
+    expect(g.sideBySide).toBe(true);
+    // The list/panel area spans every row between the header+banner chrome and
+    // the footer, keeping the reserved notification row free.
+    expect(g.listArea).toBe(termSize.rows - 1);
+    expect(g.panelHeight).toBe(1 + g.rowBudget);
+    expect(lines.length).toBe(termSize.rows - 1);
+    expect([...lines, ' [Synced]'].length).toBe(termSize.rows);
+  });
+
+  // ── AC4: property sweep across widths and heights ────────────────────
+
+  const SWEEP_WIDTHS = [
+    20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 119, 120, 121, 130, 140, 150,
+    160, 180, 200,
+  ];
+  const SWEEP_HEIGHTS = [8, 10, 12, 16, 20, 24, 30, 40, 50, 60];
+
+  function sweepRows(): DisplayRow[] {
+    // Three groups with SHORT labels ("── A (13) ▼ ──", ~16 cells) plus 40
+    // item rows. Headings are first-class display rows, so the sweep exercises
+    // heading + item + fold-indicator composition at every size; the short
+    // labels keep the pre-existing untruncated narrow-mode heading within the
+    // pathological 20-column width (narrow output is byte-for-byte frozen).
+    const rows: DisplayRow[] = [];
+    const labels = ['A', 'B', 'C'];
+    const counts = [13, 13, 14];
+    let itemIndex = 0;
+    for (let g = 0; g < labels.length; g += 1) {
+      rows.push({
+        kind: 'heading',
+        group: g + 1,
+        groupLabel: labels[g],
+        count: counts[g],
+        collapsed: false,
+      });
+      for (let i = 0; i < counts[g]; i += 1) {
+        rows.push({
+          id: `WL-SWEEP${String(itemIndex).padStart(8, '0')}`,
+          title: `Sweep item ${itemIndex} with a deliberately long title to force truncation`,
+          status: 'open' as const,
+          priority: 'medium' as const,
+          stage: itemIndex % 2 === 0 ? 'plan_complete' : 'idea',
+        });
+        itemIndex += 1;
+      }
+    }
+    return rows;
+  }
+
+  it('keeps the footer when a bottom fold indicator appears after trimming (WL-0MX3K7DOF007WP10)', () => {
+    // 43 display rows with scroll offset 6 leaves EXACTLY the row budget, so
+    // the top indicator trims the window by one and a bottom indicator newly
+    // appears. The window must reserve a row for it rather than spilling and
+    // letting the safety clamp drop the footer.
+    const termSize = { rows: 40, cols: 120 };
+    let geometry: FrameGeometry | null = null;
+    const renderer = createListRenderer(undefined, (g) => {
+      geometry = g;
+    });
+    const lines = renderFrame(renderer, {
+      rows: sweepRows(),
+      selectedIndex: 20,
+      scrollOffset: 6,
+      termSize,
+      chordHelpHints: '?: Help  q:Quit',
+    }).split('\n');
+
+    expect(geometry).not.toBeNull();
+    const g = geometry as unknown as FrameGeometry;
+    expect(g.sideBySide).toBe(true);
+    expect(g.topIndicator).toBe(true);
+    expect(g.bottomIndicator).toBe(true);
+    // The window plus both fold indicators fits the budget exactly.
+    expect(g.visibleCount + 2).toBeLessThanOrEqual(g.rowBudget);
+    // The frame keeps the `rows - 1` budget and the footer survives as the
+    // last line (the pre-fix safety clamp popped it off).
+    expect(lines.length).toBe(termSize.rows - 1);
+    expect(stripAnsi(lines[lines.length - 1])).toContain('?: Help');
+  });
+
+  it('holds the pane invariants across the width/height property sweep', () => {
+    const rows = sweepRows();
+    for (const cols of SWEEP_WIDTHS) {
+      for (const termRows of SWEEP_HEIGHTS) {
+        const termSize = { rows: termRows, cols };
+        const where = `cols=${cols} rows=${termRows}`;
+        let geometry: FrameGeometry | null = null;
+        const renderer = createListRenderer(undefined, (g) => {
+          geometry = g;
+        });
+        const lines = renderFrame(renderer, {
+          rows,
+          selectedIndex: 20,
+          scrollOffset: 6,
+          termSize,
+        }).split('\n');
+
+        // `rows - 1` pane line-count invariant (notification row reserved).
+        expect(lines.length, where).toBeLessThanOrEqual(termRows - 1);
+        expect(lines.length, where).toBeGreaterThan(0);
+        expect([...lines, ' [Synced]'].length, where).toBeLessThanOrEqual(termRows);
+
+        // Header is always the first line, even at pathological tiny sizes.
+        expect(stripAnsi(lines[0]).startsWith(' Work Items'), where).toBe(true);
+
+        // No rendered line exceeds the pane width (no terminal wrap).
+        for (const line of lines) {
+          expect(widthOf(line), where).toBeLessThanOrEqual(cols);
+        }
+
+        // Geometry the renderer drew with stays self-consistent at every size.
+        const g = geometry as unknown as FrameGeometry;
+        expect(g.sideBySide, where).toBe(cols >= g.leftWidth + 60);
+        expect(g.visibleCount + (g.topIndicator ? 1 : 0) + (g.bottomIndicator ? 1 : 0), where)
+          .toBeLessThanOrEqual(g.rowBudget);
+        if (g.sideBySide) {
+          expect(g.listArea, where).toBe(termRows - 1);
+          expect(g.panelWidth, where).toBe(g.rightWidth);
+          expect(g.panelHeight, where).toBe(1 + g.rowBudget);
+          // The panel header is on the header row in side-by-side mode.
+          expect(panelRow(lines.join('\n'), 'WL-SWEEP'), where).toBe(0);
+        } else {
+          expect(g.panelWidth, where).toBe(cols);
+        }
+      }
     }
   });
 });
