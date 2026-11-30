@@ -53,6 +53,7 @@ import {
 } from './worklist.js';
 import type { DisplayRow } from './worklist.js';
 import type { ChordState } from './worklist.js';
+import type { FrameGeometry } from './worklist.js';
 import type { DowntimeWorker } from './downtime-worker.js';
 import { createDowntimeWorker, createDowntimePoller } from './downtime-worker.js';
 import { setLogPath, resetLogPath, recordCommand, getLastCommand } from './command-log.js';
@@ -3780,6 +3781,67 @@ describe('createListRenderer — metadata panel in list mode', () => {
     const withNotification =
       output.split('\n').slice(0, TERM_80x24.rows - 1).join('\n') + '\n' + ' [Synced]';
     expect(withNotification.split('\n').length).toBeLessThanOrEqual(TERM_80x24.rows);
+  });
+});
+
+describe('createListRenderer — side-by-side metadata panel (WL-0MX2K12CD006RF2L)', () => {
+  const WIDE = { rows: 24, cols: 120 };
+
+  /** Render one wide frame and capture the geometry it drew with. */
+  function renderWide(
+    state: WorkItemListState,
+    selectedIndex: number,
+    termSize: { rows: number; cols: number } = WIDE,
+  ): { output: string; geometry: FrameGeometry } {
+    let geometry: FrameGeometry | null = null;
+    const renderer = createListRenderer(undefined, (g) => { geometry = g; });
+    const output = renderer(state.getDisplayRows(), selectedIndex, 0, termSize, null, 'list', null);
+    state.frameGeometry = geometry;
+    state.frameTermSize = termSize;
+    return { output, geometry: geometry as FrameGeometry };
+  }
+
+  it('renders the selected row in the right-hand panel and updates immediately', () => {
+    const state = new WorkItemListState([makeRichItem(), makeItem('WL-SECOND', 'idea')], WIDE);
+
+    const first = renderWide(state, 0);
+    expect(first.geometry.sideBySide).toBe(true);
+    expect(first.output).toContain('── WL-RICH1 ──');
+
+    const second = renderWide(state, 1);
+    expect(second.output).toContain('── WL-SECOND ──');
+    expect(second.output).not.toContain('── WL-RICH1 ──');
+  });
+
+  it('clamps m/M against the rendered right-column width and height', () => {
+    const termSize = { rows: 12, cols: 120 };
+    const blockers = Array.from({ length: 10 }, (_, i) => ({ id: `WL-B${i}`, title: `Blocker ${i}` }));
+    const state = new WorkItemListState([makeRichItem()], termSize);
+    state.metaBlockedBy = blockers;
+
+    const { geometry } = renderWide(state, 0, termSize);
+    expect(geometry.sideBySide).toBe(true);
+
+    // The panel is the right column, so the clamp must use its narrower width
+    // (content wraps taller) and its actual rendered height.
+    const expected = Math.max(
+      0,
+      metadataPanelContentHeight(
+        state.getSelectedItem()!,
+        geometry.panelWidth,
+        geometry.panelHeight,
+        undefined,
+        false,
+        blockers,
+      ) - geometry.panelHeight,
+    );
+    expect(expected).toBeGreaterThan(0);
+
+    state.metaScrollDown(1000, geometry.panelHeight, geometry.panelWidth);
+    expect(state.metaScrollOffset).toBe(expected);
+    // `M` (meta-up) still clamps at zero.
+    state.metaScrollUp(1000);
+    expect(state.metaScrollOffset).toBe(0);
   });
 });
 

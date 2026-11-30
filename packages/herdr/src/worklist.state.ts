@@ -21,6 +21,7 @@ import type { FormState } from './form-dialog.js';
 import type { ShipItDialogState } from './ship-it-dialog.js';
 import type {
   DisplayHeadingRow,
+  FrameGeometry,
   NavigationStackEntry,
   TermSize,
   ViewMode,
@@ -181,6 +182,18 @@ export class WorkItemListState {
 
   /** Vertical scroll offset for the list display. */
   scrollOffset = 0;
+
+  /**
+   * Frame geometry from the most recent render (WL-0MX2K12CD006RF2L). The
+   * renderer publishes it each frame so the mouse mapper and the `m`/`M`
+   * scroll clamp consume exactly the split and panel dimensions that were
+   * drawn — no second derivation. `null` before the first render, in which
+   * case consumers fall back to a conservative computation.
+   */
+  frameGeometry: FrameGeometry | null = null;
+
+  /** Terminal size the cached {@link frameGeometry} was computed for. */
+  frameTermSize: TermSize | null = null;
 
   /** Current view mode. */
   mode: ViewMode = 'list';
@@ -684,17 +697,27 @@ export class WorkItemListState {
     this.metaScrollOffset = Math.max(0, this.metaScrollOffset - amount);
   }
 
-  /** Scroll the metadata panel down (toward the end of the content). */
-  metaScrollDown(amount = 1, panelHeight?: number): void {
+  /** Scroll the metadata panel down (toward the end of the content).
+   *
+   * `panelHeight`/`panelWidth` are the RENDERED panel dimensions (the right
+   * column in side-by-side mode, WL-0MX2K12CD006RF2L). Both are optional for
+   * backwards-compatible narrow-mode callers: omitting `panelHeight` keeps
+   * the legacy fixed-height fallback, and omitting `panelWidth` measures the
+   * content at the full pane width (`termSize.cols`). */
+  metaScrollDown(amount = 1, panelHeight?: number, panelWidth?: number): void {
     // Use the provided panel height (from the renderer's new dynamic layout)
     // or fall back to computing from termSize.
     let ph = panelHeight;
     if (ph === undefined) {
       ph = computeMetadataPanelHeight(this.termSize.rows);
     }
+    // The content wraps to the rendered panel width, so the clamp must be
+    // computed at that width — in side-by-side mode it is narrower than the
+    // pane, so the content is taller and `m` can reach its true bottom.
+    const pw = panelWidth ?? this.termSize.cols;
     const selected = this.getSelectedItem();
     if (!selected) return;
-    const contentHeight = metadataPanelContentHeight(selected, this.termSize.cols, ph, undefined, false, this.metaBlockedBy);
+    const contentHeight = metadataPanelContentHeight(selected, pw, ph, undefined, false, this.metaBlockedBy);
     const maxScroll = Math.max(0, contentHeight - ph);
     this.metaScrollOffset = Math.min(maxScroll, this.metaScrollOffset + amount);
   }
