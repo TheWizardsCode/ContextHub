@@ -53,6 +53,7 @@ import {
   COORDINATION_FILE,
   type CoordinationEntry,
   type CoordinationData,
+  type CoordinationOffer,
 } from './coordination.js';
 
 // ── Fixtures ──────────────────────────────────────────────────────────
@@ -4659,6 +4660,300 @@ describe('audit-budget refusal on the offer path (WL-0MWDDHVF2004PTYX)', () => {
     expect(outcome.detail).toBeUndefined();
     expect(outcome.offerRejections).toBeUndefined();
     expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── Audit-budget FALL-THROUGH regression (WL-0MX1UYM1G003J3M2) ────────────
+//
+// Parent WL-0MX1QP135005CZ0I: a saturated audit budget must not end the tick
+// while an admissible implement/prep offer from the SAME head read is waiting.
+// The offer loop already `continue`s on an audit-budget hold (WL-0MWDDHVF2004PTYX),
+// so these tests PIN that fall-through — and, just as importantly, pin that it
+// does not relax a deliberate gate to manufacture a dispatch.
+//
+// One v2 entry carries both nominees ("same head read"): the audit is refused
+// on `audit-budget`, the implement offer dispatches in the same tick, and the
+// audit refusal is attributed per offer with the `audit-budget` gate token.
+// Test names map to the parent ACs:
+//   - AC3: fall-through dispatch + preserved attribution + non-terminal refusal
+//   - AC2 (behavioural half): dispatch the sibling, attribute the audit refusal
+//   - AC4: no spurious dispatch + unchanged fairness accounting
+//   - Constraints: the leaf-audit pin and the review-queue hold still refuse
+
+/** A v2 entry carrying the per-bucket nominees of ONE head read. */
+function fallThroughEntry(
+  offers: CoordinationOffer[],
+  worklogRoot = '/roots/a',
+): CoordinationEntry {
+  const now = new Date().toISOString();
+  return {
+    instanceId: 'inst-1',
+    worklogRoot,
+    directory: worklogRoot,
+    assignedAt: now,
+    lastUpdated: now,
+    capabilities: [AUDIT_LEASE_CAPABILITY],
+    offers,
+  } as unknown as CoordinationEntry;
+}
+
+/**
+ * Deps for the fall-through block: the AUDIT admission is refused on a
+ * saturated proxy-derived budget; every other tier is admitted. The review
+ * queue defaults to shallow, so the implement nominee is admissible unless a
+ * test deepens it (the drain tie-break then attempts the audit first).
+ */
+function fallThroughDeps(opts: {
+  auditUpdatedAt?: number;
+  auditIds?: readonly string[];
+  implementPriority?: string;
+  reviewQueueDepth?: number;
+  auditScope?: 'leaf' | 'parent';
+} = {}): ReturnType<typeof makeCoordinationDeps> {
+  const auditUpdatedAt = opts.auditUpdatedAt ?? Date.now() - 60_000;
+  const auditIds = new Set(opts.auditIds ?? ['WL-AUD']);
+  return makeCoordinationDeps({
+    getReviewQueueCount: vi.fn().mockResolvedValue(opts.reviewQueueDepth ?? 0),
+    getAuditCandidateScope: vi.fn().mockResolvedValue({ ok: true, scope: opts.auditScope ?? 'parent' }),
+    admitHostDispatch: vi.fn(async (input: { kind: string }) =>
+      input.kind === 'audit'
+        ? { admitted: false, live: 1, max: 1, reason: 'audit-budget-saturated' }
+        : { admitted: true, live: 0, max: 2 },
+    ),
+    fetchItem: vi.fn(async (id: string) => ({
+      ok: true as const,
+      info:
+        auditIds.has(id)
+          ? itemInfo({
+              id,
+              status: 'completed',
+              stage: 'in_review',
+              updatedAt: new Date(auditUpdatedAt).toISOString(),
+            })
+          : itemInfo({
+              id,
+              status: 'open',
+              stage: 'plan_complete',
+              risk: 'Low',
+              effort: 'S',
+              priority: opts.implementPriority ?? 'critical',
+            }),
+    })),
+  });
+}
+
+const auditNominee = (id: string): CoordinationOffer => ({ kind: 'audit', workItemId: id });
+const implementNominee = (id: string): CoordinationOffer => ({ kind: 'implement', workItemId: id });
+
+describe('audit-budget fall-through (WL-0MX1UYM1G003J3M2, parent AC2/AC3/AC4)', () => {
+  it('AC3: with a saturated audit budget and a free implement slot, the implement nominee from the same head read dispatches', async () => {
+    // A deep queue arms the audit-first drain tie-break, so the audit offer is
+    // attempted FIRST; a CRITICAL implement is not held by the review-queue
+    // gate, so it is the admissible sibling the tick must fall through to.
+    const deps = fallThroughDeps({ reviewQueueDepth: 5, implementPriority: 'critical' });
+    const entry = fallThroughEntry([auditNominee('WL-AUD'), implementNominee('WL-IMP')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+      browseItemCount: 5,
+    });
+
+    // The tick does NOT end on the audit refusal — it consumes the sibling.
+    expect(outcome.dispatched).toBe(true);
+    expect(outcome.kind).toBe('implement');
+    const spawn = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(spawn).toContain('/skill:implement WL-IMP');
+    // A successful dispatch outcome carries no terminal refusal at all.
+    expect(outcome.reason).toBeUndefined();
+    expect(outcome.reason).not.toBe('audit-budget-saturated');
+    expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+  });
+
+  it('AC2/AC3: the audit offer keeps its `audit-budget` attribution when the sibling dispatches', async () => {
+    const deps = fallThroughDeps({ reviewQueueDepth: 5, implementPriority: 'critical' });
+    const entry = fallThroughEntry([auditNominee('WL-AUD'), implementNominee('WL-IMP')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+      browseItemCount: 5,
+    });
+
+    expect(outcome.dispatched).toBe(true);
+    // The refusal rides on the SAME entry's dispatch outcome (same head read),
+    // attributed per offer with the stable `audit-budget` gate token — the
+    // refusal stays auditable rather than being masked by the dispatch.
+    expect(outcome.offerRejections).toEqual([
+      { workItemId: 'WL-AUD', worklogRoot: '/roots/a', gate: 'audit-budget' },
+    ]);
+    expect(outcome.offerRejections?.[0].gate).toBe('audit-budget');
+    expect(outcome.reason).not.toBe('audit-budget-saturated');
+  });
+
+  it('AC4: with no other admissible offer the tick still reports `audit-budget-saturated` (never `no-candidate`) and charges no root', async () => {
+    const { loadRoundRobinCursor, ROUND_ROBIN_BY_ROOT_FILE_NAME } = await import(
+      './downtime-round-robin-by-root.js'
+    );
+    // Seed a cursor so a spurious charge would be observable.
+    writeFileSync(
+      join(testDir, ROUND_ROBIN_BY_ROOT_FILE_NAME),
+      JSON.stringify({ '/roots/a': '2026-01-01T00:00:00.000Z' }),
+      'utf-8',
+    );
+    const deps = fallThroughDeps();
+    const entry = fallThroughEntry([auditNominee('WL-AUD')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+    });
+
+    // No sibling to fall through to: the audit rung stays the terminal reason,
+    // so the tick is diagnosable as a saturated budget, not an empty backlog.
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('audit-budget-saturated');
+    expect(outcome.reason).not.toBe('no-candidate');
+    expect(outcome.offerRejections).toEqual([
+      { workItemId: 'WL-AUD', worklogRoot: '/roots/a', gate: 'audit-budget' },
+    ]);
+    expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+    // A refused audit is NOT a consumed dispatch: the root's cursor is untouched.
+    expect(loadRoundRobinCursor(testDir)['/roots/a']).toBe('2026-01-01T00:00:00.000Z');
+    // The offer is KEPT for the next tick once the proxy recovers.
+    expect(getEntry(testDir, 'inst-1')).not.toBeNull();
+  });
+
+  it('AC4: fairness accounting is unchanged for the fall-through and no-fall-through ticks', async () => {
+    const { dispatchDecisionFairness, selectedRootForTick } = await import('./downtime-worker.fairness.js');
+    const { loadRoundRobinCursor } = await import('./downtime-round-robin-by-root.js');
+    const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+
+    async function runTick(
+      coordinationDir: string,
+      offers: CoordinationOffer[],
+    ): Promise<{
+      dispatched: boolean;
+      fairness: Awaited<ReturnType<typeof dispatchDecisionFairness>>;
+      cursor: string | undefined;
+    }> {
+      mkdirSync(coordinationDir, { recursive: true });
+      const entry = fallThroughEntry(offers);
+      writeCoordinationFile(coordinationDir, { version: 2, entries: [entry] });
+      const deps = fallThroughDeps({ auditUpdatedAt: now - 60_000, reviewQueueDepth: 5 });
+      const selectedRoot = selectedRootForTick(coordinationDir, [entry]);
+      const outcome = await dispatchFromCoordination(
+        deps,
+        [entry],
+        {
+          model: 'plan',
+          cwd: '/repo',
+          coordinationDir,
+          freeSlots: 2,
+          effectiveFreeSlots: 2,
+          browseItemCount: 5,
+        },
+        now,
+      );
+      const fairness = await dispatchDecisionFairness({
+        coordinationDir,
+        countingCwd: testDir,
+        tickSelectedRoot: selectedRoot,
+        selectedRootOverride: outcome.selectedRoot,
+        dispatchingRoot: outcome.attemptedRoot,
+        dispatched: outcome.dispatched,
+      });
+      return { dispatched: outcome.dispatched, fairness, cursor: loadRoundRobinCursor(coordinationDir)['/roots/a'] };
+    }
+
+    // Fall-through: audit refused, the CRITICAL implement sibling consumes the
+    // slot. No-fall-through: the same implement offer, no audit nominee at all.
+    const fallThrough = await runTick(join(testDir, 'fall-through'), [
+      auditNominee('WL-AUD'),
+      implementNominee('WL-IMP'),
+    ]);
+    const noFallThrough = await runTick(join(testDir, 'no-fall-through'), [implementNominee('WL-IMP')]);
+
+    expect(fallThrough.dispatched).toBe(true);
+    expect(noFallThrough.dispatched).toBe(true);
+    // The fall-through must not distort the recorded selection, the charged
+    // root, or the run length: both ticks name the same root and run 1, and
+    // only the CONSUMED implement dispatch advances the cursor (to `now`).
+    expect(fallThrough.fairness).toEqual(noFallThrough.fairness);
+    expect(fallThrough.fairness).toEqual({
+      selectedRoot: '/roots/a',
+      dispatchingRoot: '/roots/a',
+      consecutiveRunLength: 1,
+    });
+    expect(fallThrough.cursor).toBe(new Date(now).toISOString());
+    expect(noFallThrough.cursor).toBe(new Date(now).toISOString());
+  });
+
+  it('constraint: the leaf-audit pin still refuses a non-audit offer (`slots-unavailable`) — a fall-through cannot steal the pinned slot', async () => {
+    const deps = fallThroughDeps({ auditScope: 'leaf', auditIds: ['WL-LEAF'] });
+    const entry = fallThroughEntry([auditNominee('WL-LEAF'), implementNominee('WL-IMP')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 1,
+      effectiveFreeSlots: 1,
+      pinnedAuditItemId: 'WL-LEAF',
+    });
+
+    // The relaxed slot belongs to the pinned leaf audit only: even with the
+    // audit refused on budget, the implement nominee is NOT dispatched.
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('leaf-audit-pin-hold');
+    expect(outcome.offerRejections).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ workItemId: 'WL-IMP', gate: 'slots-unavailable' }),
+        expect.objectContaining({ workItemId: 'WL-LEAF', gate: 'audit-budget' }),
+      ]),
+    );
+    expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+  });
+
+  it('constraint: the review-queue hold still holds a non-critical implement — a fall-through cannot inflate the queue', async () => {
+    const deps = fallThroughDeps({ reviewQueueDepth: 5, implementPriority: 'high' });
+    const entry = fallThroughEntry([auditNominee('WL-AUD'), implementNominee('WL-IMP')]);
+    writeCoordinationFile(testDir, { version: 2, entries: [entry] });
+
+    const outcome = await dispatchFromCoordination(deps, [entry], {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+      freeSlots: 2,
+      effectiveFreeSlots: 2,
+      browseItemCount: 5,
+    });
+
+    // The deep queue is a deliberate protection: the non-critical implement is
+    // held, and the review hold outranks the audit rung in the terminal chain.
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('review-queue-hold');
+    expect(outcome.reason).not.toBe('audit-budget-saturated');
+    expect(outcome.offerRejections).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ workItemId: 'WL-IMP', gate: 'review-queue-hold' }),
+        expect.objectContaining({ workItemId: 'WL-AUD', gate: 'audit-budget' }),
+      ]),
+    );
+    expect(deps.spawnAgentPane).not.toHaveBeenCalled();
   });
 });
 
