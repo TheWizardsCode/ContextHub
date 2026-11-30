@@ -205,7 +205,7 @@ import {
   formatDetailContent,
   formatDetailToC,
 } from './worklist.detail.js';
-import { formatTimestamp, formatTitleWithAssignee, truncateLine, visibleLength } from './worklist.format.js';
+import { fitLine, codePointWidth, formatTimestamp, formatTitleWithAssignee, truncateLine, visibleLength } from './worklist.format.js';
 import { computeSideBySideLayout } from './worklist.layout.js';
 
 /**
@@ -383,23 +383,10 @@ export function formatItemLine(
         cp = line.charCodeAt(i);
         i += 1;
       }
-      if (cp >= 0x2300 && cp < 0x2400) charVisLen += 2;
-      else if (cp >= 0x2600 && cp < 0x2700) charVisLen += 2;
-      else if (cp >= 0x1f000) charVisLen += 2;
-      else if (cp >= 0x3000 && cp < 0x3040) charVisLen += 2;
-      else if (cp >= 0x3400 && cp < 0x4DC0) charVisLen += 2;
-      else if (cp >= 0x4E00 && cp < 0xA000) charVisLen += 2;
-      else if (cp >= 0x20000) charVisLen += 2;
-      else if (cp >= 0xAC00 && cp < 0xD800) charVisLen += 2;
-      else if (cp >= 0x1100 && cp < 0x1200) charVisLen += 2;
-      else if (cp >= 0x3130 && cp < 0x3190) charVisLen += 2;
-      else if (cp >= 0x3100 && cp < 0x3130) charVisLen += 2;
-      else if (cp >= 0x31A0 && cp < 0x31C0) charVisLen += 2;
-      else if (cp >= 0xFF01 && cp < 0xFF5F) charVisLen += 2;
-      else if (cp >= 0xFFA0 && cp < 0xFFDD) charVisLen += 2;
-      else if (cp >= 0x3200 && cp < 0x3300) charVisLen += 2;
-      else if (cp >= 0x2460 && cp < 0x2500) charVisLen += 2;
-      else charVisLen += 1;
+      // Shared double-width table (`visibleLength`/`truncateLine`) so the
+      // row's own truncation can never disagree with the column fit
+      // (WL-0MX2K10IZ0042G6U AC1).
+      charVisLen += codePointWidth(cp);
       truncated += ch;
     }
     // Close any open ANSI codes before ellipsis
@@ -425,18 +412,6 @@ export function formatItemLine(
 function reverseWrap(line: string): string {
   const reasserted = line.replace(/\x1b\[0m/g, `${ANSI.reset}${ANSI.reverse}`);
   return `${ANSI.reverse}${reasserted}${ANSI.reset}`;
-}
-
-/**
- * Truncate a rendered line to `width` visible cells and pad it with spaces to
- * exactly `width`, so the next column starts at a fixed offset (the
- * side-by-side frame, WL-0MX2K0XJG006TENV). Width counting strips SGR escapes
- * and counts CJK/emoji as two cells (`truncateLine`/`visibleLength`).
- */
-function fitColumn(line: string, width: number): string {
-  const fitted = truncateLine(line, width);
-  const pad = width - visibleLength(fitted.replace(/\x1b\[[0-9;]*m/g, ''));
-  return pad > 0 ? fitted + ' '.repeat(pad) : fitted;
 }
 
 // ── Hover tooltip rendering (WL-0MT9XRZDK006GMUH) ───────────────────
@@ -599,11 +574,19 @@ export function formatMetadataPanel(
   const safeOffset = Math.min(metaScrollOffset, maxScroll);
   const visible = content.slice(safeOffset, safeOffset + panelRows);
 
-  // Scroll indicator when content overflows
+  // Scroll indicator when content overflows. The indicator is width-reserved
+  // BEFORE the last visible line is fitted, so it stays readable instead of
+  // being clipped away by a full-width line, and the composed row never
+  // exceeds `maxCols` (WL-0MX2K10IZ0042G6U AC1).
   if (content.length > panelRows) {
     const percent = Math.round(((safeOffset + panelRows) / content.length) * 100);
     const indicator = ` ${ANSI.dim}[m/M scroll ${Math.min(percent, 100)}%]${ANSI.reset}`;
-    visible[visible.length - 1] = truncateLine(visible[visible.length - 1] + indicator, maxCols);
+    const lastIndex = visible.length - 1;
+    if (lastIndex >= 0) {
+      const indicatorWidth = visibleLength(indicator);
+      const bodyWidth = Math.max(0, maxCols - indicatorWidth);
+      visible[lastIndex] = truncateLine(fitLine(visible[lastIndex], bodyWidth) + indicator, maxCols);
+    }
   }
 
   // Pad to the panel height
@@ -2844,10 +2827,16 @@ export function createListRenderer(getShowIcons?: () => boolean): (
           );
       // The header is already `output[0]` (banners follow it): pair it with
       // the panel's first line, then pair every body row with the next panel
-      // line.
-      output[0] = fitColumn(header, splitLayout.leftWidth) + (rightPanelLines[0] ?? '');
+      // line. Both columns are fitted to their OWN width — truncate + pad —
+      // so the left column can never bleed into the right column and every
+      // composed row is exactly the pane width, never more
+      // (WL-0MX2K10IZ0042G6U AC1/AC2).
+      output[0] = fitLine(header, splitLayout.leftWidth) + fitLine(rightPanelLines[0] ?? '', splitLayout.rightWidth);
       for (let i = 0; i < bodyLines.length; i += 1) {
-        output.push(fitColumn(bodyLines[i], splitLayout.leftWidth) + (rightPanelLines[i + 1] ?? ''));
+        output.push(
+          fitLine(bodyLines[i], splitLayout.leftWidth) +
+            fitLine(rightPanelLines[i + 1] ?? '', splitLayout.rightWidth),
+        );
       }
       for (const line of footerLines) {
         output.push(line);
