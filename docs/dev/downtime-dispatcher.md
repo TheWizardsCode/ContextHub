@@ -55,7 +55,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.offer-selection.ts` | The leader's drain-aware tie-break over one entry's ADMISSIBLE offers (pure ordering arithmetic — never a gate, never a cross-root ranking) | `entryOffers`, `drainAwareRank`, `orderAdmissibleOffers` |
 | `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open) and the fairness decision evidence | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness` |
 | `downtime-run-ledger.ts` | Machine-scoped consecutive-run ledger (`~/.herdr/downtime/downtime-run-by-root.json`, one `{ root, runLength, at }` record written INSIDE the round-robin charge critical section on every consumed outcome) — the leadership-independent run-length source that replaced the per-leader decision-log tail (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN) | `writeDispatchRunLocked`, `readCurrentDispatchRun`, `loadDispatchRun`, `RUN_LEDGER_FILE_NAME` |
-| `downtime-worker.terminal-reason.ts` | The neutral terminal-reason precedence chain for a tick that dispatched nothing | `resolveTerminalOutcome` |
+| `downtime-worker.terminal-reason.ts` | The neutral terminal-reason precedence chain for a tick that dispatched nothing, attaching the audit rung's clarity evidence | `resolveTerminalOutcome` |
+| `downtime-worker.audit-budget-clarity.ts` | The audit rung's decision-log clarity projection: the head read's advertised buckets plus the non-audit holds recorded OUTSIDE `offerRejections` (pure — never a gate, ranking or verdict) | `collectAuditBudgetClarity` |
+| `downtime-worker.audit-budget-clarity.types.ts` | The clarity evidence shapes as a dependency-free leaf, so `constants.ts` and `dispatch-contract.ts` need no mutual import | `AuditBudgetClarityEvidence`, `AuditBudgetAdvertisedOffer`, `AuditBudgetSilentHold` |
 | `downtime-worker.head-scan.ts` | Bounded head/extension candidate scan over ONE root, plus the registered-root sweep that applies it per root in round-robin order | `dispatchFromOwnHead`, `dispatchFromRegisteredRoots` |
 | `downtime-worker.worker-contract.ts` | The injected dependency boundary (`DowntimeWorkerDeps`) + config/result/handle types | `DowntimeWorker`, `DowntimeWorkerDeps` |
 | `downtime-worker.launch-fence.ts` | One-per-idle-window launch fence (closes the stale-status launch window) | `createIdleWindowLaunchFence` |
@@ -1352,6 +1354,68 @@ The leader keeps ONE entry per instance and iterates the offers **inside** it:
 The motivating regression: with the machine-wide implement budget at 2/2 and
 an implement head offered, the entry's `prep` nominee now dispatches on the
 same tick, and the tick never ends `no-candidate`.
+
+#### Audit-budget fall-through ordering (WL-0MX1UYSMT00946CS)
+
+An audit offer refused on the proxy-derived `audit-budget` gate is a
+**per-offer refusal, never a whole-tick stop**: the leader consumes the next
+admissible offer of the ordering and only ends the tick on the audit rung when
+none is left. The ordering is the unchanged drain-aware tie-break documented
+above (`orderAdmissibleOffers` / `drainAwareRank` in
+`downtime-worker.offer-selection.ts`):
+
+- **Drain armed** — the entry's own review queue is at/over `browseItemCount`:
+  `audit → prep → implement`. The audit is attempted first, so an
+  `audit-budget` refusal is followed by the same entry's `prep` nominee, then
+  its `implement` nominee.
+- **Drain not armed** — `prep → implement → audit`. The audit is attempted
+  last, so the fall-through after an audit refusal is the **outer loop's next
+  entry**, not a sibling inside the same entry.
+
+What does **not** change (parent constraints, pinned by
+`coordination-dispatch.test.ts`):
+
+- the dispatch window is never widened and the audit budget is never bypassed —
+  only *which already-admissible offer* the tick consumes;
+- `classifyItemForDispatch(Detail)` stays the single classifier and the
+  per-offer filter-chain order is untouched;
+- the leaf-audit pin still refuses every non-audit offer (`slots-unavailable`)
+  and the review-queue depth hold still holds a non-critical implement — a
+  fall-through never manufactures a dispatch past either gate;
+- the audit refusal stays an attributable `offerRejections` entry with the
+  `audit-budget` gate token, even when a sibling dispatches (a peer entry's
+  refusal never rides on another entry's outcome).
+
+**Terminal reason when nothing else is admissible.** The audit refusal is
+recorded on its own rung (`auditBudgetHold`), and `resolveTerminalOutcome`
+(`downtime-worker.terminal-reason.ts`) folds the holds in the fixed precedence
+`code-freeze → CPU → review-queue → non-terminal cooldown → attempt budget →
+in-flight → leaf-audit pin → **audit budget** → host budget →
+lease-capability-absent → no-candidate`. A tick whose only surviving hold is
+the audit refusal therefore reports **`audit-budget-saturated`** (or the
+fail-closed `audit-budget-unknown`, with the failing exchange on `detail`) —
+never `no-candidate`, never a strike, cooldown or attempt-budget charge.
+`selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` are unchanged: a
+refused audit is not a consumed dispatch and never advances the round-robin
+cursor; only the dispatch that actually consumes an offer charges its root.
+
+**Which branch shipped (parent AC1 outcome).** The 2026-11-29 replay
+(`WL-0MX1UYIXF0094FTA`, finding `WL-C0MX2ICYV30053IMU`) found the fall-through
+itself already correct and shipped **branch 2 — decision-log clarity**, not
+branch 1: no gate, ordering or attribution was relaxed. The replay could not,
+however, answer *why* no non-audit offer dispatched, because an implement
+nominee refused by the machine-wide implement cap is recorded only on
+`hostBudgetHold` and writes **no** `offerRejections` token — so the line reads
+`audit-budget-saturated` while the implement cap is the real reason nothing
+else ran. The `auditBudgetClarity` evidence added to the audit rung closes that
+gap; see [Audit-budget clarity evidence on the audit
+rung](#audit-budget-clarity-evidence-on-the-audit-rung-wl-0mx1uypah006c0bu).
+
+Tests: the `audit-budget fall-through (WL-0MX1UYM1G003J3M2, parent AC2/AC3/AC4)`
+block in `coordination-dispatch.test.ts` pins the sibling dispatch, the
+preserved `audit-budget` attribution, the `audit-budget-saturated`
+no-fall-through terminal reason, the unchanged fairness accounting, and that
+the leaf-audit pin and review-queue hold still refuse in isolation.
 
 #### Cost of validating every offer (parent AC10)
 
@@ -6821,6 +6885,86 @@ dedicated gate, the shared `classifyWindowHold` helper);
 the `wl-error` entry-kept path and the unchanged no-candidate/entry-removal
 semantics), the leader's per-offer rejections, and that they appear on the
 terminal decision entry.
+
+### Audit-budget clarity evidence on the audit rung (WL-0MX1UYPAH006C0BU)
+
+**The problem it closes.** The audit rung outranks the host/implement rung in
+`resolveTerminalOutcome` deliberately, but a non-audit offer refused by the
+machine-wide *implement* cap is recorded only on `hostBudgetHold`
+(`host-budget-implement`), which writes **no** `offerRejections` entry. Such a
+tick reports `audit-budget-saturated` while the implement cap is the reason
+nothing else dispatched, and the decision line carried only the audit `budget`
+— so the retained log could not distinguish three different situations. The
+additive `auditBudgetClarity` evidence makes the tick self-describing (parent
+branch 2; ordering and terminal reason documented in [Audit-budget fall-through
+ordering](#audit-budget-fall-through-ordering-wl-0mx1uysmt00946cs)).
+
+**Shape.** Present **only** on the audit-budget rung (absent on every other
+outcome), attached by `withAuditBudgetClarity` and forwarded verbatim onto the
+no-dispatch decision entry by `refusalDecisionFields`
+(`downtime-worker.orchestrator-signals.ts`), beside the audit `budget`:
+
+| Field | Meaning |
+|---|---|
+| `auditBudgetClarity.advertisedOffers[]` | One element per offer the tick's head read advertised: `{ worklogRoot, workItemId, bucket }`. `bucket` is the offer's **declared** bucket (`implement` / `audit` / `prep`) — evidence only, never a gate verdict — or `unclassified` for a legacy v1 bare head, whose bucket only the classifier knows. |
+| `auditBudgetClarity.silentHolds[]` | Every **non-audit** hold the tick recorded *outside* `offerRejections`: `{ source, bucket, reason, budget? }`. `source` is `offer-path` (the leader's offer loop → `hostBudgetHold`) or `own-head` (the own-backlog fallback / registered-root sweep / audit-batch continuation → `HeadScanHolds.hostBudget`); `reason` is the hold's gate token (`host-budget-implement` / `host-budget-unknown`); `budget` is its `{ live, max }`. Empty when no silent hold was recorded. |
+
+Both arrays come from one pure projection, `collectAuditBudgetClarity`
+(`downtime-worker.audit-budget-clarity.ts`), over the head read plus holds the
+tick already recorded — no fetch, no re-classification, no gate. The evidence
+types live in the dependency-free leaf
+`downtime-worker.audit-budget-clarity.types.ts`, so `constants.ts` and
+`dispatch-contract.ts` need no mutual import.
+
+**How to read the line.** The three readings an operator needs are
+distinguishable without reading the dispatcher:
+
+| What the decision entry shows | What happened |
+|---|---|
+| `silentHolds: []` and `advertisedOffers` audit-only (or empty) | **No non-audit nominee was advertised** on this head read — a supply gap, not a gate. The audit rung is the whole story. |
+| `silentHolds` names `host-budget-implement` (with its `budget`) | A non-audit nominee **was** advertised and was refused by the machine-wide implement cap; the audit rung merely outranks it in reporting. `source` says whether the offer path or an own-head/sweep scan recorded the hold. |
+| a non-audit `offerRejections` token (`review-queue-hold`, `cpu-saturated`, `slots-unavailable`, …) | A non-audit offer was refused by that named gate — which, not the audit budget, is why nothing else dispatched. |
+
+**Worked example.** The retained 2026-11-29 lines predate the field, so no
+verbatim captured entry exists. The JSON below is the shape the same tick now
+records, using the replay's observed facts (audit `budget` `{live:1,max:1}`,
+`freeSlots` 2, one audit rejection) and the pinned fixture's implement-cap
+figures:
+
+```json
+{"kind":"decision","operation":"no-dispatch","instanceId":"8aed93da",
+ "reason":"audit-budget-saturated","freeSlots":2,"totalSlots":2,
+ "budget":{"live":1,"max":1},
+ "offerRejections":[{"workItemId":"WL-AUD","worklogRoot":"/repo/a",
+                     "gate":"audit-budget"}],
+ "auditBudgetClarity":{
+   "advertisedOffers":[
+     {"worklogRoot":"/repo/a","workItemId":"WL-AUD","bucket":"audit"},
+     {"worklogRoot":"/repo/a","workItemId":"WL-IMP","bucket":"implement"}],
+   "silentHolds":[
+     {"source":"offer-path","bucket":"implement",
+      "reason":"host-budget-implement","budget":{"live":5,"max":5}}]},
+ "at":"2026-11-29T09:38:35.045Z"}
+```
+
+Read it as: the audit offer `WL-AUD` was advertised and refused by the audit
+budget (the `offerRejections` entry + `budget`); the implement nominee
+`WL-IMP` was **also** advertised and was held by the implement cap at 5/5
+(`silentHolds`). Before the field, the second half was invisible — which is
+exactly why the replay left all 75 retained `audit-budget-saturated` ticks
+indeterminate. For the "nothing else was advertised" reading the same entry
+carries an audit-only `advertisedOffers` and `silentHolds: []`; for "refused by
+a named gate" the non-audit gate token appears in `offerRejections` instead.
+
+**Evidence only.** The field changes no verdict, ordering or attribution: the
+audit refusal stays an `offerRejections` entry with the `audit-budget` token,
+the terminal precedence is untouched, and the evidence rides the *existing*
+rate-limited no-dispatch line (no new line). Pinned by the `audit-budget
+decision-log clarity (WL-0MX1UYPAH006C0BU)` block in
+`coordination-dispatch.test.ts`: both readings (an audit-only head read →
+`silentHolds: []`; an advertised implement nominee held at 5/5 surfaced beside
+the attributable audit rejection), the decision-entry forwarding through
+`refusalDecisionFields`, and the own-head / `unclassified` legacy case.
 
 ### Decision-log entries: reservation evidence (parent WL-0MVIKRFP0005JDL8 AC4, slice C2)
 

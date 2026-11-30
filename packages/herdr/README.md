@@ -641,7 +641,12 @@ dispatches; the other herdr instances coordinate instead of polling:
     `GET {proxyUrl}/llama/local/audit/availability` (URL from `downtimeProxyUrl`),
     mapping the verdict to a refusal with the proxy's own tokens
     (`audit-budget-saturated`; or `audit-budget-unknown` when the read fails
-    closed). A proxy/local disagreement is logged with both sides' evidence
+    closed). A tick that ends on that rung while an implement nominee was held
+    by the machine-wide implement cap records `auditBudgetClarity` on the
+    decision entry (the advertised buckets plus the silent
+    `host-budget-implement` hold with its `live`/`max`), so `audit-budget-saturated`
+    is distinguishable from an empty backlog without reading the dispatcher.
+    A proxy/local disagreement is logged with both sides' evidence
     (`audit-budget-divergence`); when that disagreement persists past the
     `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` grace window (default 10
     minutes, `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` override) with the proxy serving
@@ -706,6 +711,21 @@ dispatches; the other herdr instances coordinate instead of polling:
     neutral refusal (never `no-candidate`, never a strike, never a cooldown).
     See *Continuable vs terminal outcomes* in
     [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#continuable-vs-terminal-outcomes-wl-0mwbt76wy00298ay).
+  - **An `audit-budget` refusal is a per-offer refusal, never a whole-tick
+    stop.** The leader consumes the next offer of its drain-aware ordering
+    (`audit → prep → implement` when the root's review queue is deep, else
+    `prep → implement → audit`, then the next entry) and only ends the tick on
+    the audit rung when nothing else is admissible — `audit-budget-saturated`
+    (or `audit-budget-unknown`), never `no-candidate`. Neither the leaf-audit
+    pin nor the review-queue hold is relaxed to manufacture that dispatch, and
+    the audit refusal stays an attributable `offerRejections` entry with the
+    `audit-budget` token. Because an implement nominee refused by the silent
+    machine-wide implement cap writes no `offerRejections` token, the audit
+    rung also carries `auditBudgetClarity` (`advertisedOffers` + `silentHolds`),
+    so the decision line distinguishes "no non-audit nominee was advertised"
+    from "one was held, by which gate". See *Audit-budget fall-through ordering*
+    and *Audit-budget clarity evidence on the audit rung* in
+    [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-budget-fall-through-ordering-wl-0mx1uysmt00946cs).
   - User-fired `/skill:implement` / `/skill:audit` shortcuts (pane **and**
     headless `open_pane: false`) instead open a bottom-anchored dialog when the
     tier is at cap — `Enter`/`y` proceeds, `Esc`/`n` cancels;
