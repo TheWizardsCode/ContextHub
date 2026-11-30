@@ -4,9 +4,8 @@
  *
  * Single responsibility: turn a line/timestamp into its display form —
  * `visibleLength` (terminal cell width), `truncateLine` (width-safe
- * truncation with an ellipsis), `padToWidth`/`fitLine` (ANSI-aware padding to
- * an exact column width, WL-0MX2K10IZ0042G6U), `formatTitleWithAssignee` (the
- * shared `[assignee] title` prefix) and `formatTimestamp` (`DD/MM/YY HH:MM`).
+ * truncation with an ellipsis), `formatTitleWithAssignee` (the shared
+ * `[assignee] title` prefix) and `formatTimestamp` (`DD/MM/YY HH:MM`).
  * Leaf module: imports the ANSI vocabulary from `worklist.constants.ts` only
  * (parent WL-0MVGKGD2Y0038S6B AC4 — no barrel imports, no new cycles).
  *
@@ -16,14 +15,10 @@
 
 import { ANSI } from './worklist.constants.js';
 
-/** SGR escape sequence (colours/attributes) — zero terminal cells wide. */
-const SGR_ESCAPE = /\x1b\[[0-9;]*m/g;
-
-/** Remove every SGR escape sequence, leaving only visible text. */
-export function stripAnsi(s: string): string {
-  return s.replace(SGR_ESCAPE, '');
-}
-
+/**
+ * Ensure a line (possibly with ANSI codes) fits within the given width
+ * by truncating and appending an ellipsis if necessary.
+ */
 /**
  * Compute the visual (terminal) width of a string, accounting for
  * multi-width characters that render as 2 cells.
@@ -47,64 +42,47 @@ export function stripAnsi(s: string): string {
  *   • U+3200–U+32FF  Enclosed CJK
  *   • U+2460–U+24FF  Enclosed Alphanumeric
  */
-/**
- * Terminal cell width of a single code point. Single source of truth for the
- * double-width table shared by {@link visibleLength} and {@link truncateLine}
- * (WL-0MX2K10IZ0042G6U AC1): the two must never disagree, or a line truncated
- * against one measure can still overflow the other.
- */
-export function codePointWidth(cp: number): number {
-  // Double-width ranges: emoji, CJK, Hangul, fullwidth forms
-  if (cp >= 0x2300 && cp < 0x2400) return 2;            // ⏳ misc technical
-  if (cp >= 0x2600 && cp < 0x2700) return 2;            // ⚠, ⛔ symbols
-  if (cp >= 0x1f000) return 2;                          // emoji (incl. supplementary)
-  if (cp >= 0x3000 && cp < 0x3040) return 2;            // CJK punctuation (ideographic space)
-  if (cp >= 0x3400 && cp < 0x4DC0) return 2;            // CJK Extension A
-  if (cp >= 0x4E00 && cp < 0xA000) return 2;            // CJK Unified Ideographs
-  if (cp >= 0x20000) return 2;                          // CJK Extension B+
-  if (cp >= 0xAC00 && cp < 0xD800) return 2;            // Hangul Syllables
-  if (cp >= 0x1100 && cp < 0x1200) return 2;            // Hangul Jamo
-  if (cp >= 0x3130 && cp < 0x3190) return 2;            // Hangul Compatibility Jamo
-  if (cp >= 0x3100 && cp < 0x3130) return 2;            // Bopomofo
-  if (cp >= 0x31A0 && cp < 0x31C0) return 2;            // Bopomofo Extended
-  if (cp >= 0xFF01 && cp < 0xFF5F) return 2;            // Fullwidth ASCII
-  if (cp >= 0xFFA0 && cp < 0xFFDD) return 2;            // Fullwidth Hangul
-  if (cp >= 0x3200 && cp < 0x3300) return 2;            // Enclosed CJK
-  if (cp >= 0x2460 && cp < 0x2500) return 2;            // Enclosed Alphanumeric
-  return 1;
-}
-
 export function visibleLength(s: string): number {
   let width = 0;
-  // `for…of` iterates code points, so a surrogate pair is measured once and
-  // a lone surrogate is measured as the 1-cell fallback it renders as.
-  for (const ch of stripAnsi(s)) {
-    width += codePointWidth(ch.codePointAt(0) ?? 0);
+  for (let i = 0; i < s.length; i++) {
+    // Handle surrogate pairs
+    let cp: number;
+    if (s.charCodeAt(i) >= 0xd800 && s.charCodeAt(i) < 0xdc00 && i + 1 < s.length) {
+      cp = 0x10000 + ((s.charCodeAt(i) - 0xd800) << 10) + (s.charCodeAt(i + 1) - 0xdc00);
+      i += 1;
+    } else {
+      cp = s.charCodeAt(i);
+    }
+    // Double-width ranges: emoji, CJK, Hangul, fullwidth forms
+    if (cp >= 0x2300 && cp < 0x2400) width += 2;            // ⏳ misc technical
+    else if (cp >= 0x2600 && cp < 0x2700) width += 2;       // ⚠, ⛔ symbols
+    else if (cp >= 0x1f000) width += 2;                      // emoji (incl. supplementary)
+    else if (cp >= 0x3000 && cp < 0x3040) width += 2;       // CJK punctuation (ideographic space)
+    else if (cp >= 0x3400 && cp < 0x4DC0) width += 2;       // CJK Extension A
+    else if (cp >= 0x4E00 && cp < 0xA000) width += 2;       // CJK Unified Ideographs
+    else if (cp >= 0x20000) width += 2;                      // CJK Extension B+
+    else if (cp >= 0xAC00 && cp < 0xD800) width += 2;       // Hangul Syllables
+    else if (cp >= 0x1100 && cp < 0x1200) width += 2;       // Hangul Jamo
+    else if (cp >= 0x3130 && cp < 0x3190) width += 2;       // Hangul Compatibility Jamo
+    else if (cp >= 0x3100 && cp < 0x3130) width += 2;       // Bopomofo
+    else if (cp >= 0x31A0 && cp < 0x31C0) width += 2;       // Bopomofo Extended
+    else if (cp >= 0xFF01 && cp < 0xFF5F) width += 2;       // Fullwidth ASCII
+    else if (cp >= 0xFFA0 && cp < 0xFFDD) width += 2;       // Fullwidth Hangul
+    else if (cp >= 0x3200 && cp < 0x3300) width += 2;       // Enclosed CJK
+    else if (cp >= 0x2460 && cp < 0x2500) width += 2;       // Enclosed Alphanumeric
+    else width += 1;
   }
   return width;
 }
 
-/**
- * Ensure a line (possibly with ANSI codes) fits within the given width by
- * truncating and appending an ellipsis if necessary.
- *
- * The cut point is measured in terminal cells on the SAME double-width table
- * as {@link visibleLength}, and one cell is reserved for the ellipsis, so the
- * result never exceeds `maxWidth` — even when the cut lands next to a CJK or
- * emoji glyph (WL-0MX2K10IZ0042G6U AC1). ANSI sequences are copied whole
- * (never split) and a glyph is never cut in half. A line that already fits is
- * returned byte-identically.
- */
 export function truncateLine(line: string, maxWidth: number): string {
-  if (maxWidth <= 0) return '';
-  if (visibleLength(line) <= maxWidth) return line;
+  const visibleLen = visibleLength(line.replace(/\x1b\[[0-9;]*m/g, ''));
+  if (visibleLen <= maxWidth) return line;
 
-  const ellipsis = '…';
-  const budget = maxWidth - visibleLength(ellipsis);
   let result = '';
-  let width = 0;
+  let visLen = 0;
   let i = 0;
-  while (i < line.length) {
+  while (visLen < maxWidth - 1 && i < line.length) {
     if (line[i] === '\x1b' && line[i + 1] === '[') {
       const end = line.indexOf('m', i);
       if (end >= 0) {
@@ -113,42 +91,34 @@ export function truncateLine(line: string, maxWidth: number): string {
         continue;
       }
     }
-    // Take the FULL code point (both surrogate halves) so truncation never
-    // leaves a lone surrogate that would encode to U+FFFD (�) on write
-    // (WL-0MU3U1AMP0044WUX).
-    const cp = line.codePointAt(i) ?? 0;
-    const ch = String.fromCodePoint(cp);
-    const charWidth = codePointWidth(cp);
-    if (width + charWidth > budget) break;
+    // Count visual width (multi-width chars add 2). Append the FULL
+    // character (both surrogate halves) so truncation never leaves a lone
+    // surrogate that would encode to U+FFFD (�) on write (WL-0MU3U1AMP0044WUX).
+    let ch: string;
+    let cp: number;
+    if (line.charCodeAt(i) >= 0xd800 && line.charCodeAt(i) < 0xdc00 && i + 1 < line.length) {
+      ch = line.slice(i, i + 2); // both halves of the surrogate pair
+      cp = 0x10000 + ((line.charCodeAt(i) - 0xd800) << 10) + (line.charCodeAt(i + 1) - 0xdc00);
+      i += 2;
+    } else {
+      ch = line[i];
+      cp = line.charCodeAt(i);
+      i += 1;
+    }
+    if (cp >= 0x2300 && cp < 0x2400) {
+      visLen += 2; // ⏳ etc.
+    } else if (cp >= 0x2600 && cp < 0x2700) {
+      visLen += 2; // ⚠, ⛔
+    } else if (cp >= 0x1f000) {
+      visLen += 2; // emoji
+    } else {
+      visLen += 1;
+    }
     result += ch;
-    width += charWidth;
-    i += ch.length;
   }
   // Close open ANSI and append ellipsis
-  return `${result}${ANSI.reset}${ellipsis}`;
-}
-
-/**
- * Pad a rendered line with spaces to exactly `width` terminal cells
- * (ANSI-aware). A line already at or over the width is returned unchanged —
- * call {@link truncateLine} (or {@link fitLine}) first when it must fit.
- */
-export function padToWidth(line: string, width: number): string {
-  const pad = width - visibleLength(line);
-  return pad > 0 ? line + ' '.repeat(pad) : line;
-}
-
-/**
- * Truncate a rendered line to `width` terminal cells and pad it with spaces to
- * exactly `width`, so the next column always starts at a fixed offset.
- *
- * Single helper for every side-by-side column fit (WL-0MX2K10IZ0042G6U): the
- * visible width is measured on the shared table (`visibleLength`) and the cut
- * is made by `truncateLine`, so escapes are preserved and wide glyphs are
- * never split.
- */
-export function fitLine(line: string, width: number): string {
-  return padToWidth(truncateLine(line, width), width);
+  result += `${ANSI.reset}…`;
+  return result;
 }
 
 /**

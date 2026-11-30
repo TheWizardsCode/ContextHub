@@ -125,7 +125,6 @@ import type {
   ChordState,
   DisplayHeadingRow,
   ExecuteResult,
-  FrameGeometry,
   HelpIconRow,
   KeyAction,
   MouseAction,
@@ -160,7 +159,6 @@ export type {
   ChordState,
   DisplayHeadingRow,
   ExecuteResult,
-  FrameGeometry,
   HelpIconRow,
   KeyAction,
   MouseAction,
@@ -208,18 +206,10 @@ import {
   formatDetailContent,
   formatDetailToC,
 } from './worklist.detail.js';
-import { fitLine, codePointWidth, formatTimestamp, formatTitleWithAssignee, truncateLine, visibleLength } from './worklist.format.js';
-import { computeSideBySideLayout } from './worklist.layout.js';
+import { formatTimestamp, formatTitleWithAssignee, truncateLine, visibleLength } from './worklist.format.js';
 
 /**
  * Compute the dynamic list / metadata panel layout (WL-0MSQ44MDX008U69J).
- *
- * This is the NARROW-MODE path: it stacks the metadata panel below the list
- * and splits the pane vertically. When the pane is wide enough for the
- * side-by-side layout (`computeSideBySideLayout`, WL-0MX2K0XJG006TENV) the
- * renderer bypasses this split: the list keeps the full height between the
- * banners and the footer and the panel fills a right-hand column instead,
- * so this function's panel height is not used for the right column.
  *
  * The selection list takes as much vertical space as its content needs, up to
  * the maximum available (pane rows minus the reserved notification row and the
@@ -268,91 +258,6 @@ export function computeDynamicLayout(
   // a short list is never truncated just because the metadata panel expanded.
   const listHeight = Math.max(3, termRows - 4 - minMeta);
   return { panelHeight, listArea, listHeight };
-}
-
-/**
- * Compute the complete rendered frame geometry for one list frame: the
- * horizontal split, the list window and the metadata-panel dimensions.
- *
- * This is the SINGLE SOURCE OF TRUTH shared by the renderer
- * (`createListRenderer`), the mouse row/column mapper (`mapListRowToIndex` /
- * `mapMouseToAction` / `mapMouseDrag`) and the `m`/`M` panel-scroll clamp
- * (`WorkItemListState.metaScrollDown`) — WL-0MX2K12CD006RF2L. No consumer may
- * re-derive the split or the visible window, so hit-testing and scrolling can
- * never disagree with what was drawn.
- *
- * The renderer measures the UNTRUNCATED header width (`headerVisibleWidth`)
- * and passes it together with the frame's `bannerCount`; the mouse mapper and
- * the scroll clamp consume the geometry the renderer published on the state
- * (`frameGeometry`), so they inherit the exact same inputs.
- *
- * @param displayRows - Display rows (headings + items) to display.
- * @param scrollOffset - Current scroll offset into the display rows.
- * @param termSize - Terminal size.
- * @param bannerCount - Number of banner chrome rows rendered above the list.
- * @param headerVisibleWidth - Visible width of the untruncated header line.
- * @returns The frame geometry shared by every consumer.
- */
-export function computeFrameGeometry(
-  displayRows: DisplayRow[],
-  scrollOffset: number,
-  termSize: TermSize,
-  bannerCount: number,
-  headerVisibleWidth: number,
-): FrameGeometry {
-  const { rows } = termSize;
-  const split = computeSideBySideLayout(headerVisibleWidth, termSize);
-  const narrow = computeDynamicLayout(displayRows, scrollOffset, bannerCount, termSize);
-  const chromeLines = 2 + bannerCount; // header + banners + footer
-
-  // Side-by-side mode bypasses the below-the-list vertical split: the panel
-  // moves into the right column, so the list keeps the full height between
-  // the banners and the footer (pane rows minus the notification row).
-  const sideBySide = split.sideBySide;
-  const listArea = sideBySide ? Math.max(1, rows - 1) : narrow.listArea;
-  const rowBudget = Math.max(0, listArea - chromeLines);
-  const effectiveListHeight = sideBySide ? rowBudget : narrow.listHeight;
-
-  // Visible window: slice to the budget, then trim for the fold indicators
-  // (indicator rows consume budget so the `rows - 1` invariant holds).
-  //
-  // A bottom indicator can APPEAR as a result of trimming the window (the
-  // window reached exactly the end of the list, then lost a row to the top
-  // indicator). It then needs a budget row of its own, so the trim iterates
-  // until the window plus its indicators fits. Without this the body spilled
-  // one row over budget and the safety clamp dropped the footer
-  // (WL-0MX3K7DOF007WP10).
-  const topIndicator = scrollOffset > 0;
-  let visibleCount = Math.max(0, Math.min(displayRows.length - scrollOffset, effectiveListHeight));
-  if (visibleCount > rowBudget) visibleCount = rowBudget;
-  let bottomIndicator = scrollOffset + visibleCount < displayRows.length;
-  while (
-    visibleCount > 0 &&
-    visibleCount + (topIndicator ? 1 : 0) + (bottomIndicator ? 1 : 0) > rowBudget
-  ) {
-    visibleCount -= 1;
-    bottomIndicator = scrollOffset + visibleCount < displayRows.length;
-  }
-
-  // Panel dimensions the renderer actually draws at: the right column in
-  // side-by-side mode (its height is the header row plus every body row),
-  // the full pane width / dynamic below-the-list height otherwise.
-  const panelWidth = sideBySide ? split.rightWidth : termSize.cols;
-  const panelHeight = sideBySide ? 1 + rowBudget : narrow.panelHeight;
-
-  return {
-    sideBySide,
-    leftWidth: split.leftWidth,
-    rightWidth: split.rightWidth,
-    listArea,
-    rowBudget,
-    panelWidth,
-    panelHeight,
-    topIndicator,
-    bottomIndicator,
-    visibleStart: scrollOffset,
-    visibleCount,
-  };
 }
 
 // ── Formatting functions ──────────────────────────────────────────────
@@ -471,10 +376,23 @@ export function formatItemLine(
         cp = line.charCodeAt(i);
         i += 1;
       }
-      // Shared double-width table (`visibleLength`/`truncateLine`) so the
-      // row's own truncation can never disagree with the column fit
-      // (WL-0MX2K10IZ0042G6U AC1).
-      charVisLen += codePointWidth(cp);
+      if (cp >= 0x2300 && cp < 0x2400) charVisLen += 2;
+      else if (cp >= 0x2600 && cp < 0x2700) charVisLen += 2;
+      else if (cp >= 0x1f000) charVisLen += 2;
+      else if (cp >= 0x3000 && cp < 0x3040) charVisLen += 2;
+      else if (cp >= 0x3400 && cp < 0x4DC0) charVisLen += 2;
+      else if (cp >= 0x4E00 && cp < 0xA000) charVisLen += 2;
+      else if (cp >= 0x20000) charVisLen += 2;
+      else if (cp >= 0xAC00 && cp < 0xD800) charVisLen += 2;
+      else if (cp >= 0x1100 && cp < 0x1200) charVisLen += 2;
+      else if (cp >= 0x3130 && cp < 0x3190) charVisLen += 2;
+      else if (cp >= 0x3100 && cp < 0x3130) charVisLen += 2;
+      else if (cp >= 0x31A0 && cp < 0x31C0) charVisLen += 2;
+      else if (cp >= 0xFF01 && cp < 0xFF5F) charVisLen += 2;
+      else if (cp >= 0xFFA0 && cp < 0xFFDD) charVisLen += 2;
+      else if (cp >= 0x3200 && cp < 0x3300) charVisLen += 2;
+      else if (cp >= 0x2460 && cp < 0x2500) charVisLen += 2;
+      else charVisLen += 1;
       truncated += ch;
     }
     // Close any open ANSI codes before ellipsis
@@ -662,19 +580,11 @@ export function formatMetadataPanel(
   const safeOffset = Math.min(metaScrollOffset, maxScroll);
   const visible = content.slice(safeOffset, safeOffset + panelRows);
 
-  // Scroll indicator when content overflows. The indicator is width-reserved
-  // BEFORE the last visible line is fitted, so it stays readable instead of
-  // being clipped away by a full-width line, and the composed row never
-  // exceeds `maxCols` (WL-0MX2K10IZ0042G6U AC1).
+  // Scroll indicator when content overflows
   if (content.length > panelRows) {
     const percent = Math.round(((safeOffset + panelRows) / content.length) * 100);
     const indicator = ` ${ANSI.dim}[m/M scroll ${Math.min(percent, 100)}%]${ANSI.reset}`;
-    const lastIndex = visible.length - 1;
-    if (lastIndex >= 0) {
-      const indicatorWidth = visibleLength(indicator);
-      const bodyWidth = Math.max(0, maxCols - indicatorWidth);
-      visible[lastIndex] = truncateLine(fitLine(visible[lastIndex], bodyWidth) + indicator, maxCols);
-    }
+    visible[visible.length - 1] = truncateLine(visible[visible.length - 1] + indicator, maxCols);
   }
 
   // Pad to the panel height
@@ -1516,9 +1426,6 @@ export function keyToAction(key: string): KeyAction {
  * @param panelHeight - Dynamic metadata panel height (WL-0MSQ44MDX008U69J),
  *                      used to clamp m/M metadata scrolling; falls back to
  *                      the legacy fixed-height computation when omitted.
- * @param panelWidth - Rendered metadata panel width (WL-0MX2K12CD006RF2L):
- *                     the right column in side-by-side mode. Falls back to
- *                     the full pane width when omitted.
  * @returns The action string, or null if unhandled
  */
 export function handleKeypress(
@@ -1526,7 +1433,6 @@ export function handleKeypress(
   key: string,
   termSize: TermSize,
   panelHeight?: number,
-  panelWidth?: number,
 ): KeyAction {
   if (state.mode === 'detail') {
     if (key === '\x1b' || key === 'q') {
@@ -1704,7 +1610,7 @@ export function handleKeypress(
       break;
     case 'meta-down':
       // Scroll the metadata panel (independent of list navigation)
-      state.metaScrollDown(1, panelHeight, panelWidth);
+      state.metaScrollDown(1, panelHeight);
       break;
     case 'meta-up':
       state.metaScrollUp(1);
@@ -1834,24 +1740,54 @@ export function consumeMouseChunk(chunk: string): ParsedMouseEvent | null {
 }
 
 /**
- * Resolve the frame geometry the renderer drew this frame, falling back to a
- * conservative computation when no frame has been rendered yet (direct
- * test/unit callers, or the very first input before the initial render).
+ * The list-mode row budget the renderer uses for the visible window — the
+ * header, fold indicators, footer and metadata panel are chrome rows and
+ * never map to display rows. Mirrors createListRenderer's window computation
+ * so click mapping can never diverge from what is drawn.
  *
- * The renderer publishes `state.frameGeometry` / `state.frameTermSize` each
- * frame, so hit-testing consumes exactly the split and window that were drawn
- * — this is what keeps the mouse mapper aligned with the rendered columns
- * (WL-0MX2K12CD006RF2L AC3/AC5). The fallback assumes the narrow baseline
- * header width (0) and no banners, matching the pre-existing mapper behaviour
- * for narrow panes.
+ * With the display-rows model (WL-0MSL5MPSZ003TG94) heading rows are
+ * first-class rows in the window, so no extra separator accounting is needed.
  */
-function resolveFrameGeometry(state: WorkItemListState, termSize: TermSize): FrameGeometry {
-  const cached = state.frameGeometry;
-  const cachedSize = state.frameTermSize;
-  if (cached && cachedSize && cachedSize.rows === termSize.rows && cachedSize.cols === termSize.cols) {
-    return cached;
+interface ListRowLayout {
+  topIndicator: boolean;
+  bottomIndicator: boolean;
+  visibleStart: number;
+  visibleCount: number;
+}
+
+function computeListRowLayout(state: WorkItemListState, termSize: TermSize): ListRowLayout {
+  const displayRows = state.getDisplayRows();
+  // Use dynamic layout with bannerCount=0 — this path is the mouse click
+  // mapper and does not have the banner state; the layout is a close
+  // approximation that keeps click mapping consistent with the renderer.
+  const { listArea, listHeight } = computeDynamicLayout(
+    displayRows,
+    state.scrollOffset,
+    /* bannerCount = */ 0,
+    termSize,
+  );
+  const chromeLines = 2; // header + footer (no banners in this path)
+  const budgetForRows = Math.max(0, listArea - chromeLines);
+
+  let visible = displayRows.slice(state.scrollOffset, state.scrollOffset + listHeight);
+  while (visible.length > 0 && visible.length > budgetForRows) {
+    visible = visible.slice(0, -1);
   }
-  return computeFrameGeometry(state.getDisplayRows(), state.scrollOffset, termSize, 0, 0);
+  const hasTopIndicator = state.scrollOffset > 0;
+  const hasBottomIndicator = state.scrollOffset + visible.length < displayRows.length;
+  const indicatorRows = (hasTopIndicator ? 1 : 0) + (hasBottomIndicator ? 1 : 0);
+  const effectiveBudget = budgetForRows - indicatorRows;
+  while (visible.length > 0 && visible.length > effectiveBudget) {
+    visible = visible.slice(0, -1);
+  }
+  const bottomIndicator = state.scrollOffset + visible.length < displayRows.length;
+
+  return {
+    topIndicator: hasTopIndicator,
+    bottomIndicator,
+    visibleStart: state.scrollOffset,
+    visibleCount: visible.length,
+  };
 }
 
 /** Map a 1-based list row to the display-row index under it, or null when
@@ -1859,15 +1795,22 @@ function resolveFrameGeometry(state: WorkItemListState, termSize: TermSize): Fra
  * map to their own display-row index (they are selectable, WL-0MSL5MPSZ003TG94). */
 function mapListRowToIndex(state: WorkItemListState, y: number, termSize: TermSize): number | null {
   if (y <= 1) return null; // header
-  const geometry = resolveFrameGeometry(state, termSize);
-  if (y > 1 + geometry.listArea) return null; // footer, metadata panel, notification
+  const displayRows = state.getDisplayRows();
+  const { listArea } = computeDynamicLayout(
+    displayRows,
+    state.scrollOffset,
+    /* bannerCount = */ 0,
+    termSize,
+  );
+  if (y > 1 + listArea) return null; // footer, metadata panel, notification
+  const layout = computeListRowLayout(state, termSize);
   let row = 2;
-  if (geometry.topIndicator) {
+  if (layout.topIndicator) {
     if (y === 2) return null; // '▲ more'
     row = 3;
   }
-  for (let i = 0; i < geometry.visibleCount; i++) {
-    if (y === row) return geometry.visibleStart + i;
+  for (let i = 0; i < layout.visibleCount; i++) {
+    if (y === row) return layout.visibleStart + i;
     row++;
   }
   return null; // '▼ more' or blank fill
@@ -1907,25 +1850,12 @@ export function mapMouseToAction(
 ): MouseAction {
   // Release events are consumed but inert — presses drive selection (AC6).
   if (ev.release) return null;
-
-  // Column awareness (WL-0MX2K12CD006RF2L AC2/AC3): in side-by-side mode the
-  // right column is the metadata panel and is inert for list navigation — an
-  // `x` past the rendered left column must never select, open, hover or wheel
-  // the list. The split comes from the SAME geometry the renderer drew.
-  const listGeometry = state.mode === 'list' ? resolveFrameGeometry(state, termSize) : null;
-  const inRightColumn = listGeometry !== null
-    && listGeometry.sideBySide
-    && ev.x > listGeometry.leftWidth;
-
   // Motion events (button & 32): button-less motion triggers the hover
   // tooltip in list mode; left-button-held motion is handled separately
   // in handleMouseInput via mapMouseDrag (AC4).
   if ((ev.button & 32) !== 0 && (ev.button & 3) === 3) {
     // Button-less motion → hover tooltip (WL-0MT9XRZDK006GMUH).
     if (state.mode === 'list') {
-      // Right-column motion shows no row tooltip; hover-none clears any stale
-      // hover state left over from the left column without navigating.
-      if (inRightColumn) return { type: 'hover-none' };
       const index = mapListRowToIndex(state, ev.y, termSize);
       return index !== null ? { type: 'hover-row', index } : { type: 'hover-none' };
     }
@@ -1933,12 +1863,12 @@ export function mapMouseToAction(
   }
   // Wheel buttons 64/65 (AC4).
   if (ev.button === 64) {
-    if (state.mode === 'list') return inRightColumn ? null : { type: 'wheel-up' };
+    if (state.mode === 'list') return { type: 'wheel-up' };
     if (state.mode === 'detail') return { type: 'scroll-detail-up' };
     return null; // filter mode: wheel ignored (plan A2)
   }
   if (ev.button === 65) {
-    if (state.mode === 'list') return inRightColumn ? null : { type: 'wheel-down' };
+    if (state.mode === 'list') return { type: 'wheel-down' };
     if (state.mode === 'detail') return { type: 'scroll-detail-down' };
     return null;
   }
@@ -1956,8 +1886,6 @@ export function mapMouseToAction(
   if (isDoubleClick) {
     if (state.mode === 'detail') return { type: 'back' };
     if (state.mode === 'list') {
-      // A right-column press never opens the detail view (inert column).
-      if (inRightColumn) return null;
       const index = mapListRowToIndex(state, ev.y, termSize);
       // Repeated clicks on inert rows stay inert (AC3).
       return index !== null ? { type: 'open-detail' } : null;
@@ -1971,8 +1899,6 @@ export function mapMouseToAction(
     const index = filterStageIndexForColumn(ev.x);
     return index !== null ? { type: 'filter-stage', index } : null;
   }
-  // Left-column clicks map exactly as before; right-column clicks are inert.
-  if (inRightColumn) return null;
   const index = mapListRowToIndex(state, ev.y, termSize);
   return index !== null ? { type: 'select-row', index } : null;
 }
@@ -2033,14 +1959,6 @@ export function mapMouseDrag(
   const deltaY = ev.y - dragState.origin.y;
 
   if (state.mode === 'list') {
-    // Column awareness (WL-0MX2K12CD006RF2L AC2/AC3): a drag that began in
-    // the inert right (metadata) column never scrolls the list. The origin —
-    // not the current cell — decides, so a left-column drag that wanders over
-    // the panel keeps scrolling and a right-column drag stays inert.
-    const geometry = resolveFrameGeometry(state, termSize);
-    if (geometry.sideBySide && dragState.origin.x > geometry.leftWidth) {
-      return null;
-    }
     // List mode: scroll proportional to vertical movement, snapped to whole
     // rows. A fractional accumulator converts continuous movement into
     // discrete row steps.
@@ -2342,17 +2260,7 @@ export function reviewQueueBannerText(state: ReviewQueueBannerState): string | n
   return `Review queue deep${countDisplay} — focus on audits`;
 }
 
-export function createListRenderer(
-  getShowIcons?: () => boolean,
-  /**
-   * Optional sink for the frame geometry the renderer draws with
-   * (WL-0MX2K12CD006RF2L). The main TUI loop publishes it on the state
-   * (`state.frameGeometry`) so the mouse mapper and the `m`/`M` clamp consume
-   * exactly the split and panel dimensions that were drawn. Omitted by direct
-   * renderer tests, which assert the drawn output instead.
-   */
-  onFrameGeometry?: (geometry: FrameGeometry) => void,
-): (
+export function createListRenderer(getShowIcons?: () => boolean): (
   displayRows: DisplayRow[],
   selectedIndex: number,
   scrollOffset: number,
@@ -2606,48 +2514,6 @@ export function createListRenderer(
     if (syncNotice) {
       header += ` ${ANSI.fg(45)}${syncNotice}${ANSI.reset}`;
     }
-    // ── Horizontal split measurement (WL-0MX2K0XJG006TENV) ─────────
-    // The header line's UNTRUNCATED visible width (ANSI stripped, after every
-    // optional segment was appended) is the left column's minimum: the list
-    // header must render in full in side-by-side mode. `computeFrameGeometry`
-    // owns the split, the list window and the panel dimensions — this
-    // renderer must never re-derive them locally.
-    const headerVisibleWidth = visibleLength(header.replace(/\x1b\[[0-9;]*m/g, ''));
-
-    // Count the banner chrome rows BEFORE computing the geometry so the
-    // split, the list window and the panel height are derived once for the
-    // whole frame. Each banner consumes exactly one chrome row
-    // (WL-0MSAAON63003N6LO).
-    const bannerCount =
-      (codeFreezeActive ? 1 : 0) +
-      (codeFreezeAmbiguous ? 1 : 0) +
-      (assigneeHoldNotice ? 1 : 0) +
-      (notStartedNotice ? 1 : 0) +
-      (uninitialisedNotice && displayRows.length === 0 ? 1 : 0);
-
-    // ── Single source of truth for this frame (WL-0MX2K12CD006RF2L) ──
-    // The renderer draws with this geometry and publishes it (via
-    // `onFrameGeometry`) so the mouse mapper and the `m`/`M` clamp consume
-    // exactly the same split and panel dimensions — hit-testing and scrolling
-    // can never disagree with what was drawn.
-    const geometry = computeFrameGeometry(
-      displayRows,
-      scrollOffset,
-      termSize,
-      bannerCount,
-      headerVisibleWidth,
-    );
-    onFrameGeometry?.(geometry);
-    const {
-      sideBySide,
-      panelHeight,
-      rowBudget: budgetForRows,
-      topIndicator: hasTopIndicator,
-      bottomIndicator: bottomIndicatorActive,
-      visibleStart,
-      visibleCount,
-    } = geometry;
-
     // ── Header truncation guard (WL-0MSNI6TQ5003JY1Z) ────────────
     // In narrow panes the concatenated header can exceed `cols`,
     // causing the terminal to wrap it onto a second physical row.
@@ -2658,7 +2524,7 @@ export function createListRenderer(
     // occupies one output row, preserving the `rows - 1` invariant
     // and keeping the header visible at row 0. ANSI styling is
     // preserved; trailing segments are dropped with an ellipsis.
-    header = truncateLine(header, sideBySide ? geometry.leftWidth : cols);
+    header = truncateLine(header, cols);
     output.push(header);
 
     // Code Freeze banners — a prominent warning that implementation is
@@ -2667,17 +2533,20 @@ export function createListRenderer(
     // corrupt JSON, wrong shape): the downtime dispatcher treats ambiguity
     // as frozen (fail-closed), so the operator sees why implement/audit
     // dispatch is disabled (WL-0MSQ0RPQP00636JY). Each banner consumes one
-    // chrome row (already counted in `bannerCount`) so the `rows - 1` pane
+    // chrome row (chromeLines accounts for them) so the `rows - 1` pane
     // line-count invariant still holds (WL-0MSAAON63003N6LO).
+    let bannerCount = 0;
     if (codeFreezeActive) {
       const bannerText = `⛔ CODE FREEZE — ship release in progress; implement actions blocked`;
       const bannerLine = `${ANSI.bg(196)}${ANSI.fg(231)} ${bannerText} ${ANSI.reset}`;
       output.push(truncateLine(bannerLine, cols));
+      bannerCount++;
     }
     if (codeFreezeAmbiguous) {
       const bannerText = `⚠ Ambiguous Codefreeze marker — implement/audit dispatch disabled`;
       const bannerLine = `${ANSI.bg(220)}${ANSI.fg(0)} ${bannerText} ${ANSI.reset}`;
       output.push(truncateLine(bannerLine, cols));
+      bannerCount++;
     }
     // Assignee scheduling-hold banner (AC2 — WL-0MVR8FN1D002SCIR): a
     // dispatch window with ZERO dispatchable items solely because every item
@@ -2691,6 +2560,7 @@ export function createListRenderer(
       const bannerText = `⚠ ${assigneeHoldNotice}`;
       const bannerLine = `${ANSI.bg(220)}${ANSI.fg(0)} ${bannerText} ${ANSI.reset}`;
       output.push(truncateLine(bannerLine, cols));
+      bannerCount++;
     }
     // Not-yet-started banner (WL-0MWMGEWH7004VUFI): a dispatch window with
     // ZERO already-started items because every item is scheduled for the
@@ -2702,6 +2572,7 @@ export function createListRenderer(
       const bannerText = `⚠ ${notStartedNotice}`;
       const bannerLine = `${ANSI.bg(220)}${ANSI.fg(0)} ${bannerText} ${ANSI.reset}`;
       output.push(truncateLine(bannerLine, cols));
+      bannerCount++;
     }
     // Uninitialised-worklog banner (WL-0MW4P4GNV002V532): when no valid
     // `.worklog/` can be resolved the caller supplies a notice and the list is
@@ -2718,24 +2589,54 @@ export function createListRenderer(
       const bannerText = `⚠ ${singleLine}`;
       const bannerLine = `${ANSI.bg(196)}${ANSI.fg(231)} ${bannerText} ${ANSI.reset}`;
       output.push(truncateLine(bannerLine, cols));
+      bannerCount++;
     }
 
     // The caller passes the display-rows model (headings + items) — the
     // renderer renders exactly those rows and does NOT derive group
     // separators from group transitions (WL-0MSL5MPSZ003TG94 AC3).
 
-    // The visible window (and its fold indicators) comes straight from the
-    // shared geometry: the renderer draws exactly the rows the mapper
-    // hit-tests (WL-0MX2K12CD006RF2L AC5). Heading rows are first-class rows
-    // in the display model, so the window's row count already includes them.
+    // Dynamic layout (WL-0MSQ44MDX008U69J): chrome rows already rendered are
+    // header + banners.  Compute the list's content need from its rows, then
+    // let the metadata panel fill whatever space remains (≥ 3-row minimum).
+    const { panelHeight, listArea, listHeight } = computeDynamicLayout(
+      displayRows,
+      scrollOffset,
+      bannerCount,
+      termSize,
+    );
+    const chromeLines = 2 + bannerCount; // header + banners + footer
+
+    // Heading rows are first-class rows in the display model, so the visible
+    // window's row count already includes them — no separate separator
+    // accounting (WL-0MSAAON63003N6LO keeps the `rows - 1` invariant).
     // The active stage filter is indicated in the header only (filterLabel)
     // — no standalone filter bar is rendered.
-    const visible = displayRows.slice(visibleStart, visibleStart + visibleCount);
+    const budgetForRows = Math.max(0, listArea - chromeLines);
+    let visible = displayRows.slice(scrollOffset, scrollOffset + listHeight);
+    while (visible.length > 0 && visible.length > budgetForRows) {
+      // Drop trailing rows until the window fits the pane height.
+      visible = visible.slice(0, -1);
+    }
 
+    // ── Fold indicators (WL-0MSG8YXYJ008PWJJ) ─────────────────────
+    // Show dim `▲ more` / `▼ more` markers so users can tell the list
+    // is scrolled or truncated.  Indicator rows consume budget so the
+    // `rows - 1` invariant still holds.
+    const hasTopIndicator = scrollOffset > 0;
+    const hasBottomIndicator = scrollOffset + visible.length < displayRows.length;
+    const indicatorRows = (hasTopIndicator ? 1 : 0) + (hasBottomIndicator ? 1 : 0);
+    const effectiveBudget = budgetForRows - indicatorRows;
+    while (visible.length > 0 && visible.length > effectiveBudget) {
+      // Drop trailing rows until rows + indicators fit.
+      visible = visible.slice(0, -1);
+    }
+    // Edge case: the trim may have made the list fully fit — the bottom
+    // indicator is then omitted. This terminates in a single pass (no loop).
+    const bottomIndicatorActive = scrollOffset + visible.length < displayRows.length;
     // Top indicator — first row of the items region when scrolled down.
-    const bodyLines: string[] = [];
     if (hasTopIndicator) {
-      bodyLines.push(` ${ANSI.dim}▲ more${ANSI.reset}`);
+      output.push(` ${ANSI.dim}▲ more${ANSI.reset}`);
     }
     let numHeadings = 0;
     // One frame instant for every row, so the not-started marker is consistent
@@ -2763,35 +2664,34 @@ export function createListRenderer(
         // headings render exactly as before (no background escape).
         const headingBg = row.groupLabel === 'In Review' ? ANSI.bg(238) : '';
         const line = `${indent} ${headingBg}${ANSI.fg(stageColor(undefined))}${ANSI.bold}── ${row.groupLabel} (${row.count}) ${arrow} ──${ANSI.reset}`;
-        bodyLines.push(isSelected ? reverseWrap(line) : line);
+        output.push(isSelected ? reverseWrap(line) : line);
         continue;
       }
 
-      // Item row: existing hierarchy + icon rendering. In side-by-side mode
-      // the row truncates to the left column width, never the pane width.
+      // Item row: existing hierarchy + icon rendering.
       const item = row;
       const hasChildCount = item.childCount !== undefined && item.childCount > 0;
       const isExpanded = expandedItems?.has(item.id) ?? false;
       const expandedItem = { ...item, _expanded: hasChildCount && isExpanded };
 
-      const itemMaxCols = sideBySide ? geometry.leftWidth : cols;
-      const line = formatItemLine(expandedItem, itemMaxCols, isSelected, noIcons, frameNow);
+      const line = formatItemLine(expandedItem, cols, isSelected, noIcons, frameNow);
       if (isSelected) {
-        bodyLines.push(reverseWrap(line));
+        output.push(reverseWrap(line));
       } else {
-        bodyLines.push(line);
+        output.push(line);
       }
     }
 
     // Bottom indicator — last row of the rows region when rows remain
     // below the fold (after the trimming edge case is resolved).
     if (bottomIndicatorActive) {
-      bodyLines.push(` ${ANSI.dim}▼ more${ANSI.reset}`);
+      output.push(` ${ANSI.dim}▼ more${ANSI.reset}`);
     }
 
-    // Fill remaining rows (indicators + rows) up to the row budget.
-    while (bodyLines.length < budgetForRows) {
-      bodyLines.push('');
+    // Fill remaining rows (header + indicators + rows)
+    const used = chromeLines + (hasTopIndicator ? 1 : 0) + (bottomIndicatorActive ? 1 : 0) + visible.length;
+    for (let i = used; i < listArea; i++) {
+      output.push('');
     }
 
     // Footer with keyboard hints (dynamic — includes chord hints if available).
@@ -2817,22 +2717,19 @@ export function createListRenderer(
     const isSprintComplete = sprintComplete ?? false;
     const completedCount = sprintCompletedCount ?? 0;
     const helpEnabled = showHelpText ?? true;
-    // The footer is chrome: it always spans the full pane width, beneath both
-    // columns in side-by-side mode (WL-0MX2K0XJG006TENV AC3).
     const bannerText = reviewQueueBannerText({
       queueDeep: isSprintComplete,
       completedCount,
       browseItemCount,
       auditsOutstanding: sprintAuditsOutstanding ?? false,
     });
-    const footerLines: string[] = [];
     if (bannerText !== null && helpEnabled) {
       const bannerLine = `${ANSI.bg(40)}${ANSI.fg(255)} ${bannerText} ${ANSI.reset}`;
-      footerLines.push(truncateLine(bannerLine, cols));
+      output.push(truncateLine(bannerLine, cols));
     } else if (hoverTooltip && hoverTooltip.length > 0) {
       // Hover tooltip — replace the footer hints
       for (const line of formatTooltipOverlay(cols, hoverTooltip)) {
-        footerLines.push(line);
+        output.push(line);
       }
     } else {
       const isChordActive = chordState && chordState.pendingKeys.length > 0;
@@ -2842,7 +2739,7 @@ export function createListRenderer(
           ? `  ${ANSI.dim}${chordState!.hints}${ANSI.reset}`
           : '';
         const footerLine = ` ${ANSI.reverse} chord: ${pendingStr} _ ${ANSI.reset}${hintStr}`;
-        footerLines.push(truncateLine(footerLine, cols));
+        output.push(truncateLine(footerLine, cols));
       } else {
         const navHint = (navStackDepth && navStackDepth > 0)
           ? ` ${ANSI.dim}[esc] back${navStackDepth > 1 ? ` (${navStackDepth} levels)` : ''}${ANSI.reset}`
@@ -2863,7 +2760,7 @@ export function createListRenderer(
         // WL-0MSNI6TQ5003JY1Z). Truncating to exactly `cols` visible
         // characters guarantees the footer occupies one output row
         // and preserves the `rows - 1` invariant.
-        footerLines.push(truncateLine(footerLine, cols));
+        output.push(truncateLine(footerLine, cols));
       }
     }
 
@@ -2877,70 +2774,21 @@ export function createListRenderer(
     const selectedRow = selectedIndex >= 0 && selectedIndex < displayRows.length
       ? displayRows[selectedIndex]
       : null;
-
-    if (sideBySide) {
-      // ── Two-column frame (WL-0MX2K0XJG006TENV AC2–AC4) ──────────
-      // Left column: header row + list rows (each fitted to `leftWidth`).
-      // Right column: the panel, top-aligned with the header, filling the
-      // whole list area — its height is the header row plus every body row.
-      // Banners were emitted above at the full pane width, so the panel does
-      // not render into their rows. The footer spans the full width beneath
-      // both columns. The panel height is the shared geometry's panel height
-      // (header row plus every body row) — no local re-derivation.
-      // Heading selection → group info panel (WL-0MSL5MPSZ003TG94 T5 AC1);
-      // item selection → the normal metadata panel, wrapped to `rightWidth`.
-      const rightPanelLines = selectedRow !== null && isHeadingRow(selectedRow)
-        ? formatGroupInfoPanel(selectedRow, geometry.rightWidth, geometry.panelHeight)
-        : formatMetadataPanel(
-            selectedRow,
-            geometry.rightWidth,
-            geometry.panelHeight,
-            metaScrollOffset ?? 0,
-            metaLastCommand,
-            noIcons,
-            metaBlockedBy,
-          );
-      // The header is already `output[0]` (banners follow it): pair it with
-      // the panel's first line, then pair every body row with the next panel
-      // line. Both columns are fitted to their OWN width — truncate + pad —
-      // so the left column can never bleed into the right column and every
-      // composed row is exactly the pane width, never more
-      // (WL-0MX2K10IZ0042G6U AC1/AC2).
-      output[0] = fitLine(header, geometry.leftWidth) + fitLine(rightPanelLines[0] ?? '', geometry.rightWidth);
-      for (let i = 0; i < bodyLines.length; i += 1) {
-        output.push(
-          fitLine(bodyLines[i], geometry.leftWidth) +
-            fitLine(rightPanelLines[i + 1] ?? '', geometry.rightWidth),
+    // Heading selection → group info panel (WL-0MSL5MPSZ003TG94 T5 AC1);
+    // item selection → the normal metadata panel.
+    const panelLines = selectedRow !== null && isHeadingRow(selectedRow)
+      ? formatGroupInfoPanel(selectedRow, cols, panelHeight)
+      : formatMetadataPanel(
+          selectedRow,
+          cols,
+          panelHeight,
+          metaScrollOffset ?? 0,
+          metaLastCommand,
+          noIcons,
+          metaBlockedBy,
         );
-      }
-      for (const line of footerLines) {
-        output.push(line);
-      }
-    } else {
-      // Narrow mode: the unchanged below-the-list composition (byte-for-byte
-      // pinned by the baseline suite).
-      for (const line of bodyLines) {
-        output.push(line);
-      }
-      for (const line of footerLines) {
-        output.push(line);
-      }
-      // Heading selection → group info panel (WL-0MSL5MPSZ003TG94 T5 AC1);
-      // item selection → the normal metadata panel.
-      const panelLines = selectedRow !== null && isHeadingRow(selectedRow)
-        ? formatGroupInfoPanel(selectedRow, cols, panelHeight)
-        : formatMetadataPanel(
-            selectedRow,
-            cols,
-            panelHeight,
-            metaScrollOffset ?? 0,
-            metaLastCommand,
-            noIcons,
-            metaBlockedBy,
-          );
-      for (const line of panelLines) {
-        output.push(line);
-      }
+    for (const line of panelLines) {
+      output.push(line);
     }
 
     // Safety clamp: never exceed the renderer's `rows - 1` budget so the
@@ -4046,12 +3894,7 @@ export async function runWorklistTui(
   // Icons are gated by the getShowIcons getter (re-read on every render so a
   // showIcons setting change applies without a plugin restart — same pattern
   // as getShowHelpText). The renderer is created per-TUI-run with the getter.
-  // Each frame's geometry is published on the state so the mouse mapper and
-  // the `m`/`M` clamp consume exactly what was drawn (WL-0MX2K12CD006RF2L).
-  const renderer = createListRenderer(opts.getShowIcons, (geometry) => {
-    state.frameGeometry = geometry;
-    state.frameTermSize = termSize;
-  });
+  const renderer = createListRenderer(opts.getShowIcons);
 
   // ── Metadata-panel dependency blockers (WL-0MV8EZRDJ001TDA8) ────────
   // Resolved for the SELECTED item only (never every list row) and cached by
@@ -5498,30 +5341,20 @@ export async function runWorklistTui(
     // Save mode before processing — selectItem() changes mode to 'detail',
     // but we need to distinguish "just entered detail" from "confirm in detail".
     const prevMode = state.mode;
-    // `m`/`M` clamp against the RENDERED panel geometry (WL-0MX2K12CD006RF2L):
-    // in side-by-side mode that is the right column (narrower and shorter than
-    // the below-the-list panel), so a long panel can be scrolled to its true
-    // bottom. The renderer publishes this geometry each frame; before the
-    // first render we fall back to the narrow dynamic layout.
-    const frameGeometry = state.frameGeometry;
-    let panelHeight: number;
-    let panelWidth: number | undefined;
-    if (frameGeometry !== null) {
-      panelHeight = frameGeometry.panelHeight;
-      panelWidth = frameGeometry.panelWidth;
-    } else {
-      const displayItems = state.mode === 'list'
-        ? state.getDisplayRows()
-        : state.items;
-      const bannerCount = (codeFreezeActive ? 1 : 0) + (codeFreezeAmbiguous ? 1 : 0);
-      ({ panelHeight } = computeDynamicLayout(
-        displayItems,
-        state.scrollOffset,
-        bannerCount,
-        termSize,
-      ));
-    }
-    const action = handleKeypress(state, key, termSize, panelHeight, panelWidth);
+    // Compute the dynamic panel height so metaScrollDown clamps correctly
+    // (WL-0MSQ44MDX008U69J). The value is used only for the m/M scroll
+    // clamping — the actual rendering is done by createListRenderer.
+    const displayItems = state.mode === 'list'
+      ? state.getDisplayRows()
+      : state.items;
+    const bannerCount = (codeFreezeActive ? 1 : 0) + (codeFreezeAmbiguous ? 1 : 0);
+    const { panelHeight } = computeDynamicLayout(
+      displayItems,
+      state.scrollOffset,
+      bannerCount,
+      termSize,
+    );
+    const action = handleKeypress(state, key, termSize, panelHeight);
 
     // If key wasn't handled as navigation and chord registry exists,
     // check if it's a shortcut or part of a chord sequence

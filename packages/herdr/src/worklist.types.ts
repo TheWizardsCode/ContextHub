@@ -19,49 +19,6 @@ export interface TermSize {
 }
 
 /**
- * Rendered frame geometry for one list frame — the single source of truth
- * shared by the renderer, the mouse row mapper and the `m`/`M` panel-scroll
- * clamp (WL-0MX2K12CD006RF2L, parent WL-0MX0DTJXK002UGZN).
- *
- * `computeFrameGeometry()` (in `worklist.ts`) produces it; nothing else may
- * re-derive the horizontal split or the visible row window, so hit-testing
- * and the scroll clamp can never disagree with what was drawn.
- *
- * - `leftWidth`/`rightWidth` are the drawn column widths (`rightWidth` is
- *   only meaningful when `sideBySide`).
- * - `listArea`/`rowBudget` are the list's vertical budget after chrome.
- * - `panelWidth`/`panelHeight` are the dimensions the metadata panel is
- *   actually rendered at (the right column in side-by-side mode, the full
- *   pane width otherwise).
- * - `visibleStart`/`visibleCount` describe the rendered list window and
- *   `topIndicator`/`bottomIndicator` the `▲ more`/`▼ more` fold markers.
- */
-export interface FrameGeometry {
-  /** True when the list and metadata panel render in two columns. */
-  sideBySide: boolean;
-  /** Drawn width of the left (list) column, in visible terminal columns. */
-  leftWidth: number;
-  /** Drawn width of the right (metadata panel) column (side-by-side only). */
-  rightWidth: number;
-  /** Effective list area in rows (side-by-side = full pane height). */
-  listArea: number;
-  /** Rows available to list body lines after header, banners and footer. */
-  rowBudget: number;
-  /** Width the metadata panel is rendered at. */
-  panelWidth: number;
-  /** Height the metadata panel is rendered at (content viewport). */
-  panelHeight: number;
-  /** True when a `▲ more` top fold indicator is drawn. */
-  topIndicator: boolean;
-  /** True when a `▼ more` bottom fold indicator is drawn. */
-  bottomIndicator: boolean;
-  /** First display-row index in the rendered window. */
-  visibleStart: number;
-  /** Number of display rows in the rendered window. */
-  visibleCount: number;
-}
-
-/**
  * A single entry on the navigation stack, representing a parent context
  * that the user can return to via Escape.
  */

@@ -24,7 +24,7 @@ A Herdr plugin that provides a keyboard-navigable work item selection list for b
 - **Tab-based opening** — The worklist opens in a new tab in the current workspace, providing full-screen access without reducing space for existing panes
 - **Worklog tab** — The `open-worklog-tab` action (bound to `prefix+l`) opens the worklist pane in a new tab and renames that tab to **`Worklog`** so it is instantly recognisable in the tab row among other open tabs. See [Worklog tab](#worklog-tab).
 - **Quit** — Press `q` to exit
-- **Metadata panel** — The selected item's metadata (ID, title, status, stage, priority, type, risk, effort, **assignee**, tags, audit info, its **active dependency blockers**, and more, plus a **description preview** — first up-to-3 lines of the item's description) is shown in a panel beside or below the list. On a **wide pane** the panel moves into a column to the **right** of the list, so the list keeps its full height and you see more rows while the details stay in view; when the pane is too narrow the panel returns **below** the list, filling whatever vertical space remains (expanding when the list is short, sitting at the bottom with a minimum of 3 rows when the list is long). The panel scrolls independently with `m`/`M` (down/up) in both layouts so long metadata never affects list navigation. See [Metadata panel](#metadata-panel).
+- **Metadata panel** — The selected item's metadata (ID, title, status, stage, priority, type, risk, effort, **assignee**, tags, audit info, its **active dependency blockers**, and more, plus a **description preview** — first up-to-3 lines of the item's description) is shown in a panel below the list. The list takes as much vertical space as its content needs, up to the full pane height; the metadata panel fills whatever space remains — expanding when the list is short, and sitting at the bottom (minimum 3 rows) when the list is long. The panel scrolls independently with `m`/`M` (down/up) so long metadata never affects list navigation. See [Metadata panel](#metadata-panel).
 - **Command log** — Every plugin-dispatched command that targets a work item (via `<id>` substitution or an explicit item ID) is recorded to a local JSON log. For `in_progress` items the panel shows the **last command** at the bottom, so you can see exactly what was last dispatched against the item. See [Command log](#command-log).
 - **Priority-band grouping** — Work items are bucketed by **priority band first** (`critical` → `high` → `medium` → `low`), with `In Review` pinned last as a single global section; stage only sub-divides inside a band (`in-progress` → `plan_complete` → `intake_complete` → `idea` → other), so a high-priority `idea` item always renders above a medium-priority `plan_complete` item (WL-0MWMQ6AV6007ZUNK). Grouping uses the standard lifecycle stages only (`idea`, `intake_complete`, `plan_complete`, `in_review`, `done` — no custom stage values); actively-worked items are identified by `status = in-progress`, not by a stage. Podcast episode items group exactly as their frontmatter stages map 1:1 (PRD §7.2). See [Priority-band grouping](#priority-band-grouping).
 - **Generic md viewer** — When a work item's description carries a `Key Files:` path to a markdown document (e.g. a podcast episode `.podcast.md`), the detail view renders the file with a generic markdown viewer (frontmatter skipped, full GFM rendering: headings, lists, tables, blockquotes, code, links) as a preview. The description section is rendered with the same markdown renderer. A persistent **Related Docs** table of contents at the top of the detail view lists every `.md` Key File (`↑↓/j:k` to navigate, `Enter` to open in the viewer), and the metadata panel shows a display-only `Related Docs` row. See [Markdown viewer](#markdown-viewer).
@@ -2698,79 +2698,15 @@ disabled, the `?: Help` footer hint and the `?` overlay are not offered.
 
 ## Metadata panel
 
-The list view shows the **selected** row's metadata in a panel that sits
-**side by side** with the list on a wide pane and **below** it when the pane
-is narrower (WL-0MX0DTJXK002UGZN, WL-0MX2K0XJG006TENV).
-
-### Side-by-side layout (wide panes)
-
-The panel moves into a right-hand column when the pane is at least as wide as
-the list's header line plus a usable panel column:
-
-```
-cols >= max(header line width, 60) + 60
-```
-
-where `header line width` is the visible width of the fully rendered
-` Work Items — N item(s) …` line (filter / paused / downtime / held / budget /
-not-started / sync segments included) measured **before truncation**. The
-`60`-column floor on the left column stops a short header leaving a
-pathologically narrow list, and the `60`-column minimum on the right column is
-the smallest usable panel width (the panel's own leading space included — no
-vertical divider is drawn). Both numbers are tuning constants
-(`MIN_LEFT_COLUMN_WIDTH` / `MIN_RIGHT_COLUMN_WIDTH` in `worklist.layout.ts`),
-not user settings, so the trigger is never below 120 columns.
-
-- **Columns** — the left column holds the header line and the list rows (and
-the `▼ more` / `▲ more` fold indicators); the right column holds the metadata
-panel (or the group-info panel when a group heading is selected). The left
-column is exactly `max(header line width, 60)` wide and the right column
-receives **all** remaining width.
-- **Chrome spans the pane** — the footer (shortcut hints, chord footer, hover
-tooltip, review-queue banner) and the top banners (code freeze, hold,
-not-started, uninitialised) span the **full pane width** beneath and above
-both columns respectively. The header line stays in the left column and is
-never truncated while side-by-side is active.
-- **Vertical budget** — the list uses the full height between the banners and
-the footer; the panel is top-aligned with the header and fills the right
-column for that whole area. The `rows - 1` line-count invariant and the
-reserved notification row are preserved.
-- **Per-column truncation** — item rows, group heading rows and fold
-indicators truncate to the **left** column width; panel lines, the
-`── <id> ──` header and the `[m/M scroll …]` indicator truncate to the
-**right** column width. ANSI styling and multi-width (CJK/emoji) characters
-are accounted for, and no composed line exceeds the pane width.
-- **Interaction is unchanged** — the right-hand panel reflects the selected
-row and updates immediately on every selection change (arrows, `j`/`k`,
-PgUp/PgDn, `g`/`G`, wrap, filter changes, group-heading selection), and
-`m`/`M` scroll it with the clamp computed from the **actual rendered panel
-width and height**. Clicking or dragging in the right column never changes the
-list selection or scrolls the list; left-column clicks map to list rows
-exactly as before and the hover tooltip keeps working over left-column rows.
-
-Narrowing the pane below the threshold returns the panel to the
-below-the-list layout on the next frame; widening it back moves the panel beside
-the list again. Because the header is measured per frame, a transient header
-segment (filter label, paused notice, budget counter, …) can cross the
-threshold and flip the layout for one frame — hysteresis is a possible future
-refinement, not current behaviour.
-
-### Below-the-list layout (narrow panes)
-
-The selection list takes as much vertical space as its content needs —
-header + display rows (headings + items) + fold indicators + footer — up to
-the full available pane height. The metadata panel fills whatever space
-remains: when the list is short the panel expands into the leftover space;
-when the list fills the pane the panel keeps a minimum of 3 rows at the bottom
-(its content scrolls independently, see below) so it stays usable. The view
-always starts at the top of the selection list (header + first rows), so a
-long list never scrolls off the top.
-
-Narrow-mode rendering is **byte-for-byte identical** to the pre-side-by-side
-output: the existing renderer baseline tests are the contract, and the
-two-column composition is only entered when `sideBySide` is true.
-
-### Panel content (both layouts)
+The list view shows the **selected** row's metadata in a panel below the
+list. The selection list takes as much vertical space as its content needs
+— header + display rows (headings + items) + fold indicators + footer —
+up to the full available pane height. The metadata panel fills whatever
+space remains: when the list is short the panel expands into the leftover
+space; when the list fills the pane the panel keeps a minimum of 3 rows at
+the bottom (its content scrolls independently, see below) so it stays
+usable. The view always starts at the top of the selection list (header +
+first rows), so a long list never scrolls off the top.
 
 - Selecting a **heading row** renders the group's info — label, item
   count, group number, and collapse state (with a hint that Tab toggles
@@ -3190,7 +3126,7 @@ packages/herdr/
   - The merge is **deterministic and deduplicated** (dedup key = `view` + `chord`); within the local file, later entries win for the same `view`+`chord`.
   - Local entries are validated with the same rules as bundled entries: an invalid entry is **logged and skipped**, and a missing/malformed local file (bad JSON, non-array) falls back to bundled-only with an error logged — a broken local file never crashes the plugin.
   - When no worklog root is resolved (uninitialized project) or no local file exists, the registry is exactly the bundled defaults and all dispatch behaviour is unchanged.
-- **Metadata panel** — The selected item's metadata is shown in a panel composed side by side with the list on wide panes and below it otherwise (`formatMetadataPanel` in `worklist.ts`). The horizontal split is decided by the pure helper `computeSideBySideLayout` (`worklist.layout.ts`: `leftWidth = max(header visible width, MIN_LEFT_COLUMN_WIDTH = 60)`, `sideBySide = cols >= leftWidth + MIN_RIGHT_COLUMN_WIDTH = 60`, `rightWidth = cols - leftWidth`), and `computeFrameGeometry` (`worklist.ts`) publishes the one frame geometry — split, visible window, panel width/height — that the renderer, the mouse mapper and the `m`/`M` clamp all consume (`state.frameGeometry`), so drawing and hit-testing can never diverge (WL-0MX2K12CD006RF2L). In the narrow below-the-list layout the list takes up to the full pane height and the panel fills the remaining space (minimum 3 rows), computed via `computeDynamicLayout` (WL-0MSQ44MDX008U69J); **narrow-mode output is byte-for-byte unchanged** (the renderer baseline tests pin it). In both layouts the panel scrolls independently (`m`/`M`) with a scroll indicator. Row building is shared with the detail view via `buildMetaRows` (`worklist.meta.ts`), so the two views never drift apart (see WL-0MSAYNVBY006LM9X). **`Assignee` (WL-0MVTPEB3A0091RDH):** `buildMetaRows` emits an `Assignee` row (raw stored value) immediately after `Effort` whenever the assignee is a non-empty, non-whitespace string, and every title-bearing surface routes through the shared `formatTitleWithAssignee` helper (`worklist.format.ts`) for the `[<assignee>] ` prefix — the list row (`formatItemLine`, inside the priority-coloured title segment), the panel `Title` row, the detail header (`formatDetailContent`) and `formatTooltipLines`. **`Blocked By` rows (WL-0MV8EZRDJ001TDA8, flicker fix WL-0MV8Q5X8U004KKAP; detail-view parity and blocker status WL-0MVBMLY2Z0032CYR):** the selected item's active blockers are resolved via `fetchBlockersForItem` (`fetcher.api.ts`: `wl dep list <id> --json` + `wl show` stage enrichment, filtered with the shared `isActiveBlocker` predicate and parsed with `parseDepListBlockersOutput`), cached per item ID in `runWorklistTui` and **kept across refreshes** — the cache is invalidated per item only when its payload signature (`status`/`stage`/`updatedAt`) changes, so unrelated refresh cycles reuse the resolved rows instead of re-entering the unresolved frame (this was the endless `Blocked By` flicker: `blockerCache.clear()` ran on every refresh); while a re-resolve is in flight the last known value is still rendered (single-flight, no duplicate spawns). Each `wl dep list` edge's `status` is passed through on the `BlockerRef` and rendered as an icon + text suffix on the row (a status-less edge renders the ID + title alone). `formatMetadataPanel` appends one `Blocked By  <id> — <title> [<status>]` row per blocker at the end of the metadata rows, and `formatDetailContent` renders the SAME rows in the detail-view metadata table (the detail view resolves blockers through the same single-flight + signature-keyed cache, so the two surfaces never spawn duplicate lookups or flicker; a failed lookup yields no rows — fail-open). The detail-view scroll clamp (`detailScrollDown`) counts the rows so they are reachable when the view scrolls. The `m`/`M` scroll clamp uses the unpadded content height (`metadataPanelContentHeight`) so the offset reaches the true bottom of the panel.
+- **Metadata panel** — The selected item's metadata is shown in a panel below the list (`formatMetadataPanel` in `worklist.ts`). The list takes up to the full pane height and the panel fills the remaining space (minimum 3 rows), computed via `computeDynamicLayout` (WL-0MSQ44MDX008U69J); the panel scrolls independently (`m`/`M`) with a scroll indicator. Row building is shared with the detail view via `buildMetaRows` (`worklist.meta.ts`), so the two views never drift apart (see WL-0MSAYNVBY006LM9X). **`Assignee` (WL-0MVTPEB3A0091RDH):** `buildMetaRows` emits an `Assignee` row (raw stored value) immediately after `Effort` whenever the assignee is a non-empty, non-whitespace string, and every title-bearing surface routes through the shared `formatTitleWithAssignee` helper (`worklist.format.ts`) for the `[<assignee>] ` prefix — the list row (`formatItemLine`, inside the priority-coloured title segment), the panel `Title` row, the detail header (`formatDetailContent`) and `formatTooltipLines`. **`Blocked By` rows (WL-0MV8EZRDJ001TDA8, flicker fix WL-0MV8Q5X8U004KKAP; detail-view parity and blocker status WL-0MVBMLY2Z0032CYR):** the selected item's active blockers are resolved via `fetchBlockersForItem` (`fetcher.api.ts`: `wl dep list <id> --json` + `wl show` stage enrichment, filtered with the shared `isActiveBlocker` predicate and parsed with `parseDepListBlockersOutput`), cached per item ID in `runWorklistTui` and **kept across refreshes** — the cache is invalidated per item only when its payload signature (`status`/`stage`/`updatedAt`) changes, so unrelated refresh cycles reuse the resolved rows instead of re-entering the unresolved frame (this was the endless `Blocked By` flicker: `blockerCache.clear()` ran on every refresh); while a re-resolve is in flight the last known value is still rendered (single-flight, no duplicate spawns). Each `wl dep list` edge's `status` is passed through on the `BlockerRef` and rendered as an icon + text suffix on the row (a status-less edge renders the ID + title alone). `formatMetadataPanel` appends one `Blocked By  <id> — <title> [<status>]` row per blocker at the end of the metadata rows, and `formatDetailContent` renders the SAME rows in the detail-view metadata table (the detail view resolves blockers through the same single-flight + signature-keyed cache, so the two surfaces never spawn duplicate lookups or flicker; a failed lookup yields no rows — fail-open). The detail-view scroll clamp (`detailScrollDown`) counts the rows so they are reachable when the view scrolls. The `m`/`M` scroll clamp uses the unpadded content height (`metadataPanelContentHeight`) so the offset reaches the true bottom of the panel.
 - **Command log** — Dispatched commands targeting a work item are recorded in `command-log.ts` before execution; the panel surfaces the last command for `in_progress` items. Recording is fire-and-forget (never breaks dispatch) and the log file is written atomically (see WL-0MSAYNVBY006LM9X).
 
 ## Code Freeze

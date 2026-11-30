@@ -150,9 +150,8 @@ import {
   createDragState,
   mapMouseDrag,
   runWorklistTui,
-  createListRenderer,
 } from './worklist.js';
-import type { ParsedMouseEvent, MouseAction, MouseClickState, MouseDragState, TermSize, FrameGeometry } from './worklist.js';
+import type { ParsedMouseEvent, MouseAction, MouseClickState, MouseDragState, TermSize } from './worklist.js';
 import type { WorkItem } from './fetcher.js';
 import { setExecFileAsync, resetExecFileAsync } from './fetcher.js';
 
@@ -343,91 +342,6 @@ describe('mapMouseToAction — list mode row mapping (AC2)', () => {
     expect(mapMouseToAction(state, press(0, 5, 5), TERM_80x24)).toEqual({ type: 'select-row', index: 3 }); // h2
     expect(mapMouseToAction(state, press(0, 5, 6), TERM_80x24)).toEqual({ type: 'select-row', index: 4 }); // c
     expect(mapMouseToAction(state, press(0, 5, 7), TERM_80x24)).toEqual({ type: 'select-row', index: 5 }); // d
-  });
-});
-
-// ── AC2/AC3 (WL-0MX2K12CD006RF2L): side-by-side column awareness ─────
-
-/**
- * Render a wide (side-by-side) frame and publish the geometry on the state,
- * mirroring the main TUI loop. The mouse mapper and drag mapper consume that
- * geometry, so these tests exercise exactly the split that was drawn.
- */
-function renderSideBySideState(items: WorkItem[], termSize: TermSize): WorkItemListState {
-  const state = new WorkItemListState(items, termSize);
-  let captured: FrameGeometry | null = null;
-  const renderer = createListRenderer(undefined, (geometry) => {
-    captured = geometry;
-  });
-  renderer(state.getDisplayRows(), 0, 0, termSize, null, 'list', null);
-  state.frameGeometry = captured;
-  state.frameTermSize = termSize;
-  return state;
-}
-
-const TERM_120x24: TermSize = { rows: 24, cols: 120 };
-
-describe('mapMouseToAction — side-by-side column awareness (AC2/AC3)', () => {
-  it('maps left-column clicks to rows exactly as in narrow mode', () => {
-    const state = renderSideBySideState(Array.from({ length: 30 }, (_, i) => makeItem(String(i))), TERM_120x24);
-    const leftWidth = state.frameGeometry!.leftWidth;
-    expect(state.frameGeometry!.sideBySide).toBe(true);
-
-    expect(mapMouseToAction(state, press(0, 5, 2), TERM_120x24)).toEqual({ type: 'select-row', index: 0 });
-    expect(mapMouseToAction(state, press(0, leftWidth, 2), TERM_120x24)).toEqual({ type: 'select-row', index: 0 });
-    expect(mapMouseToAction(state, press(0, leftWidth, 5), TERM_120x24)).toEqual({ type: 'select-row', index: 3 });
-  });
-
-  it('keeps right-column clicks inert (no select-row / open-detail)', () => {
-    const state = renderSideBySideState(Array.from({ length: 30 }, (_, i) => makeItem(String(i))), TERM_120x24);
-    const rightX = state.frameGeometry!.leftWidth + 1;
-
-    expect(mapMouseToAction(state, press(0, rightX, 2), TERM_120x24)).toBeNull();
-    expect(mapMouseToAction(state, press(0, rightX, 6), TERM_120x24)).toBeNull();
-    const click: MouseClickState = { lastClick: { x: rightX, y: 2, at: 1000 }, now: 1100 };
-    expect(mapMouseToAction(state, press(0, rightX, 2), TERM_120x24, click)).toBeNull();
-  });
-
-  it('never produces a row hover in the right column (clears stale hover)', () => {
-    const state = renderSideBySideState(Array.from({ length: 30 }, (_, i) => makeItem(String(i))), TERM_120x24);
-    const leftWidth = state.frameGeometry!.leftWidth;
-
-    state.hoveredRowIndex = 2;
-    expect(mapMouseToAction(state, press(35, leftWidth + 1, 4), TERM_120x24)).toEqual({ type: 'hover-none' });
-    expect(mapMouseToAction(state, press(35, 5, 4), TERM_120x24)).toEqual({ type: 'hover-row', index: 2 });
-  });
-
-  it('ignores wheel events in the right column (no list navigation)', () => {
-    const state = renderSideBySideState(Array.from({ length: 30 }, (_, i) => makeItem(String(i))), TERM_120x24);
-    const rightX = state.frameGeometry!.leftWidth + 1;
-
-    expect(mapMouseToAction(state, press(64, rightX, 5), TERM_120x24)).toBeNull();
-    expect(mapMouseToAction(state, press(65, rightX, 5), TERM_120x24)).toBeNull();
-    // Left column still navigates as before.
-    expect(mapMouseToAction(state, press(65, 5, 5), TERM_120x24)).toEqual({ type: 'wheel-down' });
-  });
-
-  it('never scrolls the list for a drag that begins in the right column', () => {
-    const state = renderSideBySideState(Array.from({ length: 30 }, (_, i) => makeItem(String(i))), TERM_120x24);
-    const rightX = state.frameGeometry!.leftWidth + 1;
-    const dragState = createDragState();
-
-    expect(mapMouseDrag(state, press(0, rightX, 2), dragState, TERM_120x24))
-      .toEqual({ type: 'drag-start' });
-    // Left-held motion (button 32) past the threshold would scroll in the
-    // left column, but a right-column drag stays inert.
-    expect(mapMouseDrag(state, press(32, rightX, 8), dragState, TERM_120x24)).toBeNull();
-    expect(mapMouseDrag(state, press(32, rightX, 14), dragState, TERM_120x24)).toBeNull();
-  });
-
-  it('still scrolls the list for a drag that begins in the left column', () => {
-    const state = renderSideBySideState(Array.from({ length: 30 }, (_, i) => makeItem(String(i))), TERM_120x24);
-    const dragState = createDragState();
-
-    mapMouseDrag(state, press(0, 5, 2), dragState, TERM_120x24);
-    // Six rows of motion, one row per cell (DRAG_THRESHOLD_CELLS === 1).
-    expect(mapMouseDrag(state, press(32, 5, 8), dragState, TERM_120x24))
-      .toEqual({ type: 'drag-list', rows: 6 });
   });
 });
 
