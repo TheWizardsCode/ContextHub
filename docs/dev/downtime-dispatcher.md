@@ -66,7 +66,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.orchestrator-tick.ts` | The per-tick state machine: markers, leader/check-in, cooldown/three-strike, decision log | *(internal to the orchestrator)* |
 | `downtime-worker.orchestrator.ts` | The worker factory and returned handle | `createDowntimeWorker` |
 | `host-dispatch-budget.ts` | Machine-scoped dispatch-budget ledger + machine configuration (`budget.json`, env overrides, clamps) and its pure decision helpers (F1) | `readBudget`, `reserve`, `release`, `reap`, `sweepClosedPanes`, `liveCount`, `freshCount`, `readBudgetConfig`, `computeOverQuota`, `reduceAuditDisplayCounts` |
-| `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed + self-heal repair) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
+| `host-dispatch-budget.audit.ts` | Append-only audit trail for ledger mutations: one JSONL line per reserve/confirm/release/reap/sweep/repair, bounded by the coordination-log retention policy, fail-open (WL-0MWFJDGXQ001OXP8) | `appendBudgetAuditLine`, `budgetAuditTrailPath`, `readBudgetAuditTrail`, `budgetAuditRotatedFiles` |
+| `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed; the bounded audit-lease leak self-heal) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
+| `host-dispatch-budget.repair.ts` | Explicit operator repair of a damaged ledger from the live pane list: decoration-stripping label decode for every dispatcher form, conservative tier fallback, all-or-nothing reconstruction (WL-0MWFJD8ZO000J1R8) | `decodeBudgetPaneLabel`, `planBudgetRepair`, `repairBudgetLedgerFromPanes` |
 | `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
 | `host-dispatch-budget.audit-leak-heal.ts` | The bounded, idempotent self-heal for a confirmed leak: release the SAME still-served stale lease, or escalate (fail closed) — never admits a dispatch | `decideAuditLeakHeal`, `performAuditLeakHeal` |
 | `host-dispatch-budget.interactive.ts` | User-fired over-quota gate half: kind detection (all five kinds) and prompt-then-claim (F4) | `budgetKindForAgentCommand`, `prepareInteractiveAgentDispatch` |
@@ -4551,13 +4553,116 @@ entered and the next idle tick re-checks (as with `audit-budget-saturated`).
 | audit (legacy path) | at cap at ANY `audit` cap (including the `1` default and `0`) | skip that candidate and keep scanning | `host-budget-audit` | `budget-audit` |
 | audit (either path) | the proxy verdict and the local (observability-only) ledger disagree about capacity | decision unchanged — the proxy wins; ONE evidence entry with both sides' figures | `audit-budget-divergence` | — |
 | audit (proxy path, confirmed leak past the grace window) | the proxy keeps serving a lease the local ledger shows finished after the `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` window | decision unchanged — refuse; ONE bounded self-heal releases the SAME still-served stale lease via the shared `DELETE` verb (or escalates, fail closed) | `audit-budget-leak-healed` / `audit-budget-leak-escalated` (once per episode) | — |
-| any capped kind | ledger exists but cannot be trusted (corrupt/unreadable bytes, or the reservation lock/I/O failed) | **fail closed** — skip that candidate and keep scanning, then rewrite the ledger from the live pane list **when the pane read succeeded**; an unknown pane read (failed `hostBudgetLivePanes`) skips the rewrite so the corrupt ledger is never replaced by an empty one (WL-0MW9VQX5T001GCUP) | `host-budget-unknown` | `budget-unknown` |
+| any capped kind | ledger exists but cannot be read as a valid document (corrupt/unreadable bytes) | **fail closed** — skip that candidate and keep scanning; the ledger stays **byte-identical**, because an admission read never repairs it (WL-0MWFJD8ZO000J1R8; recovery is the explicit operator repair below) | `host-budget-corrupt` | `budget-unknown` |
+| any capped kind | the reservation lock or an I/O read fails — the ledger's state is unknown rather than corrupt | **fail closed** — skip that candidate and keep scanning | `host-budget-unknown` | `budget-unknown` |
 | audit (proxy path) | local ledger unreadable | **no effect on admission** — the proxy is authoritative, the local entry is observability only; the local ledger is never read to refuse an audit | — | — |
 | any kind | coordination dir unresolvable | admit — no ledger, no new failure mode; the audit tier still consults the proxy (degrades exactly as before the budget existed) | — | — |
 
 Beneath the table, existing capacity gates remain the inner limiter: free-slot
 minimums, the local reservation/prefill pacing, contention and the host-CPU
 gate all still apply, in their existing order.
+
+**Release identity (WL-0MWFJD5T4003OM91).** An entry is keyed by
+`(itemId, kind)` and released only by **full identity**: `itemId` + `kind` plus
+either the `attemptId` that `reserve` minted (returned by admission as
+`attemptId`) or the confirmed `paneId`. `release` removes at most that one
+entry and reports:
+
+| Request | Result | Why |
+|---|---|---|
+| identity matches the stored entry | `removed: true` | the caller owns it |
+| the item's entry exists but belongs to another attempt/kind/pane | `removed: false, refused: true, reason: 'identity-mismatch'` | another dispatch still holds the slot |
+| neither `attemptId` nor `paneId` supplied | `removed: false, refused: true, reason: 'incomplete-identity'` | the item-id-keyed primitive that deleted live entries is gone |
+| nothing stored for that item (and kind) | `removed: false, refused: false` | idempotent no-op, every release path may call it unconditionally |
+
+The four claim-pipeline aborts (`admission-refused`, `marker-write-failed`,
+`spawn-failed`, `anchor-unavailable`) and the pane-close paths
+(`recordPaneClose`, the pane-close reaper) all pass that identity; the
+`reason` and `actor` land in the ledger's audit trail, so a deletion names the
+operation that performed it. Every `kind` shares the same release point, so an
+implement abort can never remove an audit entry for the same item, and closing
+an item's finished `intake`/`plan`/`audit` pane can never remove its running
+`implement` entry.
+
+**A damaged ledger is never repaired by a read (WL-0MWFJD8ZO000J1R8).** An
+admission read (implement tier or the audit pre-check) never rewrites
+`dispatch-budget.json`. When the ledger exists but cannot be trusted the tick
+fails closed with **`host-budget-corrupt`**, the ledger stays **byte-identical**
+and the reason lands in the decision log, so the operator can act instead of
+silently losing slots. The previous behaviour — rewriting the whole document
+from the live pane list — reconstructed entries only from panes whose title
+started with `Downtime`, dropping herdr's `⚠️`/`🚫`-decorated panes and
+`Manually triggered` panes (6 of the 10 running implements on 2026-11-13).
+
+Repair is an **explicit operator action**:
+
+```bash
+node packages/herdr/dist/pane-close-cli.js --repair-budget-ledger
+```
+
+It decodes every dispatcher label form — `Downtime triggered …`,
+`Downtime <kind> …` and `Manually triggered …`, with leading emoji/status
+decoration and whitespace stripped first — and derives the tier from the token
+after the prefix. An unrecognised tier is counted against `implement`
+(over-counting refuses a dispatch; under-counting would admit work the operator
+capped). It then:
+
+| Situation | Behaviour |
+|---|---|
+| every live dispatcher pane yields a work-item id | rewrites the ledger from the live panes and prints `{ repaired: true, count, entries, accountedPaneIds }` |
+| a live dispatcher pane has no work-item id in its label | **refuses** (`repaired: false, reason: "incomplete"`), prints the blocking panes with their per-pane decode, and leaves the ledger untouched |
+| the pane list cannot be read or parsed | refuses — an unknown pane list must never be repaired as empty |
+
+A plan/intake/risk-effort/prompt pane is not dispatch evidence and is ignored
+by both the plan and the refusal check.
+
+#### The ledger's audit trail (WL-0MWFJDGXQ001OXP8)
+
+The ledger keeps current state only, so "the in-flight count is wrong" used to
+be undiagnosable: nothing recorded *which* operation removed an entry, for
+which item or pane, or why. Every mutation now writes one JSONL line to
+`~/.herdr/downtime/dispatch-budget.log` (`host-dispatch-budget.audit.ts`):
+
+```json
+{"at":"2026-11-13T19:40:02.114Z","op":"release","kind":"implement",
+ "itemId":"AH-0MW0KSCU20096B02","paneId":"w50:p64",
+ "instanceId":"herdr:2711","reason":"anchor-unavailable",
+ "actor":"herdr:2711","liveBefore":5,"liveAfter":4}
+```
+
+- `op` — `reserve` | `confirm` | `release` | `reap` | `sweep` | `repair`.
+  `reap`/`sweep` emit **one line per removed entry**, so each deletion is
+  attributable (the RCA question). `repair` is one line with `kind: "all"`
+  and `itemId: ""`.
+- `reason` — the abort path that caused it (`anchor-unavailable`,
+  `admission-refused`, `marker-write-failed`, `spawn-failed`, `pane-close`) or
+  the operation default (`reap-stale`, `sweep-closed-pane`,
+  `dispatch-reserve`, `dispatch-confirm`, `dispatch-release`,
+  `repair-from-live-panes`).
+- `actor` — who performed the mutation (`herdr:<pid>` by default).
+- `liveBefore` / `liveAfter` — entries of that `kind` before and after the
+  mutation; `-1` means unknowable (a repair over unreadable bytes).
+
+Retention reuses the coordination-log policy (500 lines per file, 3 numbered
+siblings ⇒ 1 501–2 000 retained lines) through the shared rolling-write plan in
+`downtime-log-storage.ts`, so the trail cannot grow without bound. The write is
+**fail-open**: a read-only, full or malformed trail never throws, never blocks a
+dispatch and never changes an admission decision. The over-quota dialog names
+the trail path.
+
+**RCA procedure when the counter disagrees with reality.**
+
+1. `herdr pane list | jq -r '.result.panes[] | select(.label) | .label'` — the
+   panes actually running.
+2. `cat ~/.herdr/downtime/dispatch-budget.json` — the entries the counter
+   believes in.
+3. `grep -h . ~/.herdr/downtime/dispatch-budget.log* | jq -s` (the current file
+   **and** its `.1`…`.3` siblings) and filter by the item or pane in question:
+   every `release`/`reap`/`sweep`/`repair` line names the operation, the
+   reason, the actor and the count before/after, so the operation that removed
+   a live entry is identified by name.
+4. Compare `liveBefore`/`liveAfter` per line against the header figure to see
+   which tick moved the number.
 
 #### Continuable vs terminal outcomes (WL-0MWBT76WY00298AY)
 
@@ -4602,15 +4707,19 @@ decision, not an inconsistency:
 
 | Path | Unreadable/corrupt ledger | Rationale |
 |---|---|---|
-| Dispatcher (admission) | **fail closed** — reason `host-budget-unknown`, plus a self-healing rewrite from the live pane list | nobody is watching an automated tick; a dropped/ignored unknown read would under-count and admit work the operator capped, and over-admitting is unbounded |
+| Dispatcher (admission) | **fail closed** — reason `host-budget-corrupt` (a corrupt/unreadable document) or `host-budget-unknown` (lock/I-O failure); the ledger is **never** rewritten by the read | nobody is watching an automated tick; a dropped/ignored unknown read would under-count and admit work the operator capped, and over-admitting is unbounded |
 | Interactive (`/skill:implement` / `/skill:audit` fired by a human) | **fail open with a visible notice** — `Host dispatch budget ledger unreadable — proceeding without the quota check.` (the corrupt bytes are never rewritten here) | a human is present and owns the decision; a corrupt ledger must not block their shortcut |
 
-The fail-closed arm is deliberately self-healing rather than sticky: the
-rewrite rebuilds the ledger from the leader's live pane list, so one corrupt
-read costs at most one tick — a crashed leader cannot wedge the host. The
-rewrite is gated on a **known** pane list: a failed/unparseable pane read is
-UNKNOWN and must never rewrite a corrupt ledger as empty (WL-0MW9VQX5T001GCUP),
-so the next pane-carrying tick self-heals instead.
+The fail-closed arm is deliberately not sticky, but it is **not self-healing
+either**: an admission read never rewrites the document (WL-0MWFJD8ZO000J1R8).
+A corrupt ledger stays byte-identical — and every budgeted tier stays refused —
+until the operator runs the explicit repair
+(`node packages/herdr/dist/pane-close-cli.js --repair-budget-ledger`, see
+*A damaged ledger is never repaired by a read* above). The retired automatic
+rewrite reconstructed entries only from panes whose title started with
+`Downtime`, so it silently dropped the decorated and manually-triggered panes
+(6 of the 10 running implements on 2026-11-13), and an UNKNOWN pane read would
+have replaced a corrupt ledger with an empty one (WL-0MW9VQX5T001GCUP).
 
 **Empty vs unknown pane list (WL-0MW9VQX5T001GCUP).** The machine-wide pane
 read (`hostBudgetLivePanes`) is **tri-state**, mirroring the `InFlightPanes`
@@ -4619,11 +4728,11 @@ list genuinely means "no downtime panes"), while `{ok:false}` means pane
 liveness is **UNKNOWN** (a failed, unparseable or unwired read). The two must
 never be conflated — they fail in opposite directions:
 
-| State | Counting rule | Reap | Repair |
+| State | Counting rule | Reap | Repair (on read) |
 |---|---|---|---|
-| pane list **known** (successful read) | fresh AND pane in list (implement) / pane-aware display (audit) | stale, pane-less entries reaped | unreadable ledger repaired from the list |
+| pane list **known** (successful read) | fresh AND pane in list (implement) / pane-aware display (audit) | stale, pane-less entries reaped | never — no read repairs the ledger (WL-0MWFJD8ZO000J1R8; the operator repair decides, not the pane list) |
 | pane list **empty but known** (successful read, no panes) | zero in-flight | stale entries reaped (existing behaviour, pinned by AC2) | — |
-| pane list **UNKNOWN** (failed read) | fresh entries, no pane requirement (the freshness rule) | **never** — reaping on unknown would delete live entries (heartbeats are only written at reserve/confirm, so a reaped live entry never comes back) | skipped — a corrupt ledger stays corrupt until a pane-carrying tick |
+| pane list **UNKNOWN** (failed read) | fresh entries, no pane requirement (the freshness rule) | **never** — reaping on unknown would delete live entries (heartbeats are only written at reserve/confirm, so a reaped live entry never comes back) | never — a corrupt ledger stays corrupt until the operator runs `--repair-budget-ledger` |
 
 This is why the same value cannot serve both directions: admission is
 **fail-open** on unknown (a herdr hiccup never silently wedges dispatch — the
@@ -4894,7 +5003,7 @@ disagree:
 
 | Surface | What it shows | Source |
 |---|---|---|
-| Decision log (`.worklog/downtime-coordination.log`) | the refusal token (`host-budget-<kind>` for every capped kind — `host-budget-implement`, `audit-budget-saturated` / `audit-budget-unknown` for the proxy-derived audit tier, `host-budget-audit` / `host-budget-unknown` under `HERDR_AUDIT_LOCAL_BUDGET=1`, and `host-budget-plan` / `host-budget-intake` / `host-budget-risk-effort` when those kinds are capped) plus a `budget` evidence figure (`live`/`max` for the kind) and, on a fail-closed audit read, the failing exchange as `detail` (`http-404` / `timeout` / `network` / `bad-body` / `seam-absent`) — the decision entry names the broken proxy contract without reading code (WL-0MWDDHVF2004PTYX AC3); plus the `audit-budget-divergence` / `audit-budget-legacy` evidence entries; plus `budgetRelief` evidence (`kind`, `baseCap`, `effectiveCap`, `blockedPaneIds`, `reason`, `until`) on any admission or refusal that touched a model-blocked pane (WL-0MWTAD9NV000IVK5 AC9) | `downtime-log.ts` + `downtime-log-budget.ts` vocabulary, written by the tick |
+| Decision log (`.worklog/downtime-coordination.log`) | the refusal token (`host-budget-<kind>` for every capped kind — `host-budget-implement`, `audit-budget-saturated` / `audit-budget-unknown` for the proxy-derived audit tier, `host-budget-audit` / `host-budget-unknown` under `HERDR_AUDIT_LOCAL_BUDGET=1`, `host-budget-corrupt` for an unreadable ledger document, and `host-budget-plan` / `host-budget-intake` / `host-budget-risk-effort` when those kinds are capped) plus a `budget` evidence figure (`live`/`max` for the kind) and, on a fail-closed audit read, the failing exchange as `detail` (`http-404` / `timeout` / `network` / `bad-body` / `seam-absent`) — the decision entry names the broken proxy contract without reading code (WL-0MWDDHVF2004PTYX AC3); plus the `audit-budget-divergence` / `audit-budget-legacy` evidence entries; plus `budgetRelief` evidence (`kind`, `baseCap`, `effectiveCap`, `blockedPaneIds`, `reason`, `until`) on any admission or refusal that touched a model-blocked pane (WL-0MWTAD9NV000IVK5 AC9) | `downtime-log.ts` + `downtime-log-budget.ts` vocabulary, written by the tick |
 | Herdr header token | `budget-<kind>` per capped kind (`budget-implement`, `budget-audit`, `budget-plan`, `budget-intake`, `budget-risk-effort`) plus `budget-unknown`, from the shared `decisionHeaderToken` mapping, so the header says *why* the tick stopped — consistent with `contention` / `slot-owner` / `saturated` | `downtime-worker.constants.ts` |
 | stderr skip line | `[worklog-plugin] Downtime <kind> tier skipped: <reason> (live=n, max=m)` (`kind` is `budget` for `audit-budget-unknown` / `host-budget-unknown`); an uncapped kind can never produce this line | `hostBudgetSkipLine` (`host-budget-status.ts`) |
 | Worklist header counter | read-only `[budget: implement n/max · audit n/max]`, extended with one segment per further configured kind (`[budget: implement 1/2 · audit 0/1 · plan 0/3]`, canonical `HOST_BUDGET_KINDS` order); rendered from already-available state, it never spawns `wl`, never mutates and never changes a dispatch decision, lists **no segment for an uncapped kind**, and renders nothing when the budget is unavailable (no chrome in the common case). While a model-blocked pane raises a kind's cap (WL-0MWTAD9NV000IVK5 AC9) the segment shows the **effective** cap with the `budget-relief` token — `[budget: implement 1/4 (budget-relief) · audit 0/1]` — so a doubled cap cannot be mistaken for a configured one | `readHostBudgetStatus` (`host-budget-status.ts`) |
@@ -5015,7 +5124,9 @@ old single-machine note in `machine-coordination.ts`; see *Proxy-derived audit
 admission* above.
 
 **Tests.** `host-dispatch-budget.machine.test.ts` pins the audit matrix
-(`maxAudit` 0/1/2), the release points and the fail-closed self-heal;
+(`maxAudit` 0/1/2), the release points and the fail-closed behaviour on an
+untrustworthy ledger (bytes untouched, `host-budget-corrupt`; the repair is the
+explicit operator action);
 `host-dispatch-budget.test.ts` pins the freshness-only counting
 (`freshCount`, `reduceFreshCounts`); `index.test.ts`
 exercises the real `createDowntimeDeps` wiring (`getActiveAudit` reads the
@@ -5068,7 +5179,7 @@ dispatcher's log can never disagree.
 
 | Path | Unreadable ledger | Rationale |
 |---|---|---|
-| Dispatcher (admission) | **fail closed** — skip that candidate and keep scanning, reason `host-budget-unknown`, self-healing rewrite from the live pane list | nobody is watching; over-admitting is unbounded |
+| Dispatcher (admission) | **fail closed** — skip that candidate and keep scanning, reason `host-budget-corrupt` (corrupt bytes) / `host-budget-unknown` (lock or I/O failure); no repair from the read (WL-0MWFJD8ZO000J1R8) | nobody is watching; over-admitting is unbounded |
 | Interactive (this gate) | **fail open + visible notice** | a human is present and owns the decision; a corrupt ledger must never block their shortcut |
 
 **Modules.** `host-budget-dialog.ts` is the pure dialog half — the copy helper,
@@ -6659,7 +6770,8 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/downtime-coordination.lock` | Coordination lock (machine dir, guards anchor provisioning + coordination writes) |
 | `~/.herdr/downtime/downtime-round-robin-by-root.json` | Global per-`worklogRoot` round-robin cursor `{ "<root>": "<ISO-8601>" }` — records each root's LAST DISPATCH; the least-recently-dispatched root starts the offer ordering and the registered-root sweep. Selection is a pure read; only a consumed offer charges the cursor (WL-0MTJDX4M4007YH5U, WL-0MWFIZ8H5005FVNN; fail-open) |
 | `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open) |
-| `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB); audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
+| `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
+| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (500 lines/file × 4 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.3` |
 | `~/.herdr/downtime/budget.json` | Optional per-kind caps as a map over kinds, e.g. `{ "implement": 2, "audit": 1, "plan": 3 }` (absent → the `implement: 2` / `audit: 1` defaults, every other kind uncapped; `0` disables a kind; `HERDR_HOST_MAX_<KIND>` overrides — the single env vocabulary). **Implement-tier only for admission**: `maxAudit` is **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local figure the divergence log compares against |
 | `~/.herdr/downtime/active-audit` | ~~Host-wide audit serialisation marker~~ **Retired and deleted** (WL-0MVXY0XPF006YUHA F2, WL-0MWF34IEP00221NU): no reader, writer or remover remains; a leftover file is ignored entirely |
 | `<worklog-root>/.worklog/downtime-leader.lock` | Legacy per-worklog lock (orphaned after F6, ignored) |
@@ -6673,6 +6785,16 @@ likewise re-read live every tick and clamped on load
 - **Pane landed in the project workspace but not under the item tab:** the item-ID tab invariant is anchor-by-ID — every automated pane must split the item tab's root pane. Check (a) `herdr tab list --workspace <workspaceId>` shows a tab labelled exactly the work-item id and `herdr pane get <tabRootPaneId>` is alive; (b) the resolved project workspace is the one whose `Work Items` plugin pane has `HERDR_RESOLVED_CWD` equal to the item's worklog root (`herdr pane process-info --pane <pluginPane>` → `shell_pid` → `grep HERDR_RESOLVED_CWD /proc/<pid>/environ`); (c) the running plugin loads this repo's code — `herdr plugin list` must show `worklog-selection-list` → `local:/…/packages/herdr` (stale `dist/` or a dangling worktree link breaks resolution; rebuild with `npm run build` in `packages/herdr`). To reset an item tab, close it (`herdr tab close <tabId>`) — the next dispatch re-creates it under the coordination lock.
 - **No `Downtime triggered …` pane but `anchor-unavailable` in logs:** neither the project workspace/item tab nor the Dispatcher fallback anchor could be provisioned (fail-closed, never the leader's pane). For the project path check the `pane list` / `process-info` / `/proc/<pid>/environ` reads (no `Work Items` pane for the root, missing `HERDR_RESOLVED_CWD`, or unreadable `/proc` on non-Linux); for the fallback check `~/.herdr/downtime/` writability, coordination lock contention (`downtime-coordination.lock`), and the `herdr workspace create --label Dispatcher` / `herdr tab create --workspace <id> --label <itemId> --no-focus` JSON parse (shape drift across herdr versions). The worker degrades to “no dispatch this cycle” and retries next idle tick; an empty/missing anchor file or unreadable machine dir is treated as missing (never a crash).
 - **Pane landed in the wrong project's workspace:** resolution is fail-closed — it never selects another root's workspace. Check (a) the item's `cwd` (worklog root) matches exactly the plugin pane's `HERDR_RESOLVED_CWD` (trailing-slash tolerant); (b) when ≥2 `Work Items` panes resolve to the same root the focused pane wins, else the lowest pane id — close the surplus plugin pane to remove the ambiguity; (c) stale `dist/` in the running plugin (rebuild with `npm run build` in `packages/herdr`). If no plugin pane resolves, panes intentionally fall back to the `Dispatcher` workspace — that is AC4, not a misroute.
+- **`host-budget-corrupt` in the decision log / the worklist counter
+  disappears:** the machine ledger exists but cannot be read as a valid
+  document (a partial write from an older version, a hand edit, a byte-level
+  truncation). Admission fails closed and never rewrites it, so every budgeted
+  tier stays refused until it is repaired. Inspect
+  `~/.herdr/downtime/dispatch-budget.json`, keep a copy, then rebuild it from
+  the running panes with `node packages/herdr/dist/pane-close-cli.js
+  --repair-budget-ledger` (it refuses rather than writing a partial
+  reconstruction — close or rename any listed pane whose label carries no
+  work-item id, then re-run).
 - **No dispatches happening:** confirm a leader is elected (lease file
   present + recent `lastUpdated` refresh), the proxy reports idle for ≥ 75 s
   continuously, and the coordination list has offers. Check

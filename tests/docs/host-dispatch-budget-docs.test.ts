@@ -96,10 +96,15 @@ describe('downtime-dispatcher deep-dive documents the host-wide budget', () => {
     expect(dispatcherDoc).toContain('`budget-unknown`');
   });
 
-  it('records the deliberate per-path fail directions and the self-healing rewrite', () => {
+  it('records the deliberate per-path fail directions and the no-repair-on-read rule', () => {
     expect(dispatcherDoc).toContain('**fail closed**');
     expect(dispatcherDoc).toContain('**fail open with a visible notice**');
-    expect(dispatcherDoc).toContain('self-healing rewrite from the live pane list');
+    // An admission read never repairs the ledger (WL-0MWFJD8ZO000J1R8): the
+    // retired automatic rewrite must not reappear as current behaviour.
+    expect(dispatcherDoc).toContain(
+      'the ledger is **never** rewritten by the read',
+    );
+    expect(dispatcherDoc).not.toContain('self-healing rewrite from the live pane list');
     expect(dispatcherDoc).toContain(
       'Host dispatch budget ledger unreadable — proceeding without the quota check.',
     );

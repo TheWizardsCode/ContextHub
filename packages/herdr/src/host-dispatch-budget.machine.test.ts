@@ -15,8 +15,9 @@
  *    dispatch from EITHER instance.
  *  - AC8: a seeded crash-leader entry (stale heartbeat, pane gone) is reaped
  *    and dispatch resumes.
- *  - AC6: an unreadable ledger fails closed with `host-budget-unknown`, is
- *    rewritten from the live pane list, and a later tick dispatches.
+ *  - AC6: an unreadable ledger fails closed, is NEVER rewritten by a read
+ *    (`host-budget-corrupt`, WL-0MWFJD8ZO000J1R8), and the explicit operator
+ *    repair is what restores dispatch.
  *  - AC4: `maxImplement: 0` disables the tier host-wide (refused `0/0`).
  *  - Parent AC11: an unresolvable coordination dir degrades to no ledger.
  *
