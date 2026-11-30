@@ -1,6 +1,6 @@
 # Data Format
 
-Work items and comments are stored in JSONL (JSON Lines) format, with each line representing one item. This format is Git-friendly as changes to individual items create minimal diffs.
+Work items, comments, acceptance criteria and audit results are stored in JSONL (JSON Lines) format, with each line representing one record. This format is Git-friendly as changes to individual records create minimal diffs.
 
 ## Storage Architecture
 
@@ -109,6 +109,47 @@ Worklog uses a **dual-storage model** to combine the benefits of persistent data
 - **comment**: Comment text in markdown format
 - **createdAt**: ISO timestamp of creation
 - **references**: Array of references (work item IDs, relative file paths, or URLs)
+
+## Acceptance Criterion Structure
+
+Acceptance criteria are first-class records (WL-0MWXJGXSM009QA25), exported as
+their own `acceptance_criterion` JSONL record type alongside `workitem`,
+`comment` and `audit_result`. Criteria are emitted in deterministic
+owning-item-then-position order:
+
+```json
+{
+  "type": "acceptance_criterion",
+  "data": {
+    "id": "WI-A0J8L1JQ3H8ZQ2K6F",
+    "workItemId": "WI-0J8L1JQ3H8ZQ2K6D",
+    "position": 0,
+    "text": "Full project test suite must pass",
+    "status": "unmet",
+    "originalText": null,
+    "modificationJustification": null
+  }
+}
+```
+
+### Acceptance Criterion Fields
+
+- **id**: Stable criterion id (auto-generated, format: `PREFIX-A<unique>`; never collides with a work-item or comment id)
+- **workItemId**: ID of the owning work item; the row is deleted with the item (`ON DELETE CASCADE`)
+- **position**: 0-based stated order within the owning item; unique per item and kept compact, so inserting, reordering or deleting a criterion renumbers the owning item's set rather than leaving gaps
+- **text**: The criterion as it currently stands
+- **status**: `met`, `unmet`, `partial` or `modified` (default `unmet`). Status is advisory: no gate blocks or warns on it
+- **originalText**: Original wording, populated only for a `modified` row (otherwise `null`)
+- **modificationJustification**: Why the criterion changed, populated only for a `modified` row (otherwise `null`)
+
+A full export → import into an empty store reproduces every row exactly. A
+parser that only knows the legacy record types skips `acceptance_criterion`
+records without error. Criteria carry no per-record timestamp, so a single-row
+change advances the owning work item's `updatedAt`; the delta export then
+carries the item's complete criterion set, which is how a deletion travels with
+the item instead of being silently omitted. See the
+[acceptance-criteria contract](docs/dev/acceptance-criteria.md) for the table
+shape, `wl ac` CLI and migrations.
 
 ## Git Workflow
 

@@ -764,11 +764,11 @@ Subcommands:
   criterion text and the justification; the invocation exits non-zero when
   either is missing.
 - `delete <criterionId>` — Delete a criterion; the remaining positions stay
-  compact.
+  compact. Accepts `--prefix <prefix>`.
 - `show <workItemId>` — List the item's criteria in document order with their
-  status.
+  status. Accepts `--prefix <prefix>`.
 - `search <text>` — Return matching criteria (current or original wording)
-  with their owning work-item id and title.
+  with their owning work-item id and title. Accepts `--prefix <prefix>`.
 
 All five support `--json` and exit non-zero for an unknown id or an invalid
 argument. The JSON read shape is
@@ -998,6 +998,18 @@ When `--json` is used the error output is always valid JSON:
 - **Not found** — `{"success": false, "error": "Work item not found: <id>"}`
 
 The output always includes `Risk` and `Effort` fields. When a field has no value a placeholder `—` is shown so the field is consistently visible for triage and prioritization.
+
+#### Acceptance criteria
+
+`wl show` renders the item's acceptance criteria from the `acceptance_criteria`
+table — in position order, each with its status and, for a `modified` row, its
+original wording and justification. In `--json` mode the item carries an
+`acceptanceCriteria` array, and `--children` adds an
+`acceptanceCriteriaByItemId` map for the displayed descendants, so a consumer
+needs no second query (WL-0MWXJH2DA007IGC2). For an item with no table rows — an
+unmigrated store, or an item created before the back-fill reached it — `wl show`
+falls back to the `## Acceptance Criteria` prose section; see the
+[acceptance-criteria contract](docs/dev/acceptance-criteria.md#interim-compatibility-rule).
 
 Examples:
 
