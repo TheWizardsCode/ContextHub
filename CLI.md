@@ -683,7 +683,7 @@ What a restore does:
 - Clears `assignee` (a stale claim is a scheduling hold) unless `--assignee` is given.
 - Restores **cascade-deleted descendants** by default: a descendant whose `deleteReason` starts with `cascade from <id>` was swept with the parent and comes back with it. A descendant retired in its own right keeps its tombstone and is reported as skipped. `wl delete` no longer re-attributes an already-retired descendant, which is what makes this distinction reliable.
 - Records an **audit comment** on the item naming the restoring identity, the previous `status`, `deletedBy` and `deleteReason`, so the delete/restore history survives log rotation.
-- Runs the automatic post-batch sync exactly once (`--no-sync` opts out), the same contract `wl delete` uses, so the restore propagates to peers instead of being undone by the next pull. Sync/merge treats a restore as the newer write: an older attributed tombstone no longer re-tombstones a restored item, while a later delete still wins.
+- Runs the automatic post-batch sync exactly once (`--no-sync` opts out), the same contract `wl delete` uses, so the restore propagates to peers instead of being undone by the next pull. Sync/merge treats a restore as the newer write: an older attributed tombstone no longer re-tombstones a restored item, while a later delete still wins. A cleared attribution is **authoritative**: once the reconciled winner is live, a stale snapshot (even one that agrees on a live `status` or is newer) can never reinstate `deletedBy`/`deleteReason`, so the restored item stays updatable across full and delta syncs and repeated peer cycles (WL-0MWUSJTZN000MXTF).
 
 Options:
 
