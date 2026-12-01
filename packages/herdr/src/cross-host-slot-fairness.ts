@@ -186,6 +186,36 @@ export interface OwnerSlotShare {
   share: number;
 }
 
+/**
+ * One dispatcher record that can contribute a session→hostId link
+ * (WL-0MX3LR5JE002Z4PS). Structurally the subset of the rolling dispatch log
+ * (`downtime-log-entries.ts`) the join needs: a dispatch marker/enrichment
+ * carries `hostId` + `paneId`, a `route-outcome` entry carries `sessionId` +
+ * `paneId`, and a record carrying `sessionId` + `hostId` directly is used as-is.
+ * Every field is `unknown` so a malformed record is ignored rather than trusted.
+ */
+export interface DispatchHostRecord {
+  hostId?: unknown;
+  paneId?: unknown;
+  sessionId?: unknown;
+}
+
+/** Per-hostId local-slot usage, joined from the dispatcher's own records. */
+export interface LocalHostSlotStats {
+  /** Stable dispatcher host id (`host-identity.ts`). */
+  hostId: string;
+  /** Seconds this host's sessions owned the global local slots in the window. */
+  localSlotSeconds: number;
+  /** `localSlotSeconds / total owned local-slot seconds` (0 when none). */
+  localSlotShare: number;
+  /** Distinct owner sessions attributed to this host. */
+  ownerSessions: number;
+  /** `local_dispatch_outcome` counts for this host's sessions. */
+  dispatchOutcomes: Record<string, number>;
+  /** `local_accepted` outcomes for this host's sessions. */
+  localAcceptedDispatches: number;
+}
+
 /** The complete cross-host fairness measurement for one log window. */
 export interface CrossHostFairnessReport {
   /** Earliest parsed timestamp in the window (epoch ms), or `null`. */
@@ -215,12 +245,90 @@ export interface CrossHostFairnessReport {
   dispatchOutcomes: Record<string, number>;
   /** Sessions that dispatched locally but had no host attribution. */
   unattributedSessions: string[];
+  /**
+   * Local-slot-seconds by dispatcher `hostId` (WL-0MX3LR5JE002Z4PS AC4): the
+   * JOIN product. A session's ownership seconds come from the proxy's
+   * `local_owner_session_id` timeline; its host comes from the dispatcher's
+   * `session → hostId` map. Empty when no map was supplied, in which case every
+   * owned second is reported as unattributed (honest, never silently dropped).
+   */
+  localSlotAttribution: LocalHostSlotStats[];
+  /** Owned local-slot seconds attributable to a host. */
+  attributedLocalSlotSeconds: number;
+  /** Owned local-slot seconds whose session has no `hostId` (never dropped). */
+  unattributedLocalSlotSeconds: number;
+  /** Owner sessions that could not be attributed to a host (sorted). */
+  unattributedLocalSlotSessions: string[];
 }
 
 /** Options for {@link reduceCrossHostSlotFairness}. */
 export interface CrossHostFairnessOptions {
   /** How many owner-session shares to report (default 10). */
   topOwners?: number;
+  /**
+   * The dispatcher's `sessionId → hostId` map (WL-0MX3LR5JE002Z4PS AC4). Build
+   * it with {@link buildSessionHostMap} from the rolling dispatch log. Absent
+   * on a proxy-only measurement, where every owned second is unattributed.
+   */
+  hostOfSession?: ReadonlyMap<string, string> | Record<string, string>;
+}
+
+/**
+ * Build the `sessionId → hostId` join map from parsed rolling-dispatch-log
+ * records (WL-0MX3LR5JE002Z4PS AC4). Pure and total:
+ *
+ *  1. A record carrying BOTH `hostId` and `sessionId` links them directly.
+ *  2. A record carrying BOTH `hostId` and `paneId` (the dispatch marker and its
+ *     post-spawn enrichment) builds `paneId → hostId`.
+ *  3. A record carrying BOTH `sessionId` and `paneId` (the `route-outcome`
+ *     entry written at pane close) is then joined through step 2.
+ *
+ * Later records win (the log is append-only and last-entry-wins elsewhere).
+ * Non-string / empty values are ignored; an empty input yields an empty map;
+ * never throws.
+ */
+export function buildSessionHostMap(
+  records: readonly DispatchHostRecord[],
+): Map<string, string> {
+  const paneHost = new Map<string, string>();
+  const direct = new Map<string, string>();
+  const sessionPane = new Map<string, string>();
+  for (const record of records) {
+    if (typeof record !== 'object' || record === null) continue;
+    const hostId = stringField(record.hostId);
+    const paneId = stringField(record.paneId);
+    const sessionId = stringField(record.sessionId);
+    if (hostId !== null && paneId !== null) paneHost.set(paneId, hostId);
+    if (hostId !== null && sessionId !== null) direct.set(sessionId, hostId);
+    if (sessionId !== null && paneId !== null) sessionPane.set(sessionId, paneId);
+  }
+  const out = new Map<string, string>(direct);
+  for (const [sessionId, paneId] of sessionPane) {
+    const hostId = paneHost.get(paneId);
+    if (hostId !== undefined) out.set(sessionId, hostId);
+  }
+  return out;
+}
+
+/** A non-empty string field, or `null`. */
+function stringField(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/** Normalise a supplied `session → hostId` map into a `Map`, dropping empties. */
+function normaliseHostMap(
+  input: CrossHostFairnessOptions['hostOfSession'],
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (input === undefined) return out;
+  const entries: Iterable<[string, string]> =
+    input instanceof Map ? input.entries() : Object.entries(input);
+  for (const [session, host] of entries) {
+    if (typeof session === 'string' && session !== '' && typeof host === 'string' && host !== '') {
+      out.set(session, host);
+    }
+  }
+  return out;
 }
 
 // ── Reduction ─────────────────────────────────────────────────────────
@@ -311,6 +419,7 @@ export function reduceCrossHostSlotFairness(
   options: CrossHostFairnessOptions = {},
 ): CrossHostFairnessReport {
   const topOwners = Math.max(0, Math.trunc(options.topOwners ?? DEFAULT_TOP_OWNERS));
+  const hostOfSession = normaliseHostMap(options.hostOfSession);
 
   // Session → host attribution, gathered from EVERY event that carries both.
   // Deliberately first pass: a dispatch outcome may precede the client_ip line.
@@ -334,6 +443,21 @@ export function reduceCrossHostSlotFairness(
   const dispatchOutcomes: Record<string, number> = {};
   const unattributed = new Set<string>();
   const pollSamples: Array<{ ts: number; owner: string | null }> = [];
+  // Per-hostId local-dispatch evidence (WL-0MX3LR5JE002Z4PS AC4): the 39-session
+  // gap this closes — a session the proxy names WITHOUT a client_ip is still
+  // attributable through the dispatcher's hostId.
+  const hostDispatchOutcomes = new Map<
+    string,
+    { dispatchOutcomes: Record<string, number>; localAcceptedDispatches: number }
+  >();
+  const hostOutcomeAcc = (hostId: string) => {
+    let acc = hostDispatchOutcomes.get(hostId);
+    if (acc === undefined) {
+      acc = { dispatchOutcomes: {}, localAcceptedDispatches: 0 };
+      hostDispatchOutcomes.set(hostId, acc);
+    }
+    return acc;
+  };
 
   let minTs: number | null = null;
   let maxTs: number | null = null;
@@ -392,6 +516,14 @@ export function reduceCrossHostSlotFairness(
       dispatchOutcomes[outcome] = (dispatchOutcomes[outcome] ?? 0) + 1;
       const session = text(line.fields, 'session');
       if (session === null) continue;
+      // Dispatcher-host attribution (AC4): an explicit session → hostId join
+      // attributes the outcome even when the proxy never logged a client_ip.
+      const dispatcherHost = hostOfSession.get(session);
+      if (dispatcherHost !== undefined) {
+        const acc = hostOutcomeAcc(dispatcherHost);
+        acc.dispatchOutcomes[outcome] = (acc.dispatchOutcomes[outcome] ?? 0) + 1;
+        if (outcome === 'local_accepted') acc.localAcceptedDispatches += 1;
+      }
       const host = sessionHost.get(session);
       if (host === undefined) {
         unattributed.add(session);
@@ -466,6 +598,57 @@ export function reduceCrossHostSlotFairness(
     .sort((a, b) => b.seconds - a.seconds)
     .slice(0, topOwners);
 
+  // Local-slot-seconds per dispatcher hostId (WL-0MX3LR5JE002Z4PS AC4): join
+  // each owner session's timeline seconds to its host. A session with no host
+  // is counted EXPLICITLY rather than dropped — the unattributed remainder is
+  // the measurement's honesty contract.
+  const localHostMs = new Map<string, number>();
+  const localHostSessions = new Map<string, Set<string>>();
+  const unattributedSlotSessions: string[] = [];
+  let attributedMs = 0;
+  let unattributedMs = 0;
+  for (const [session, ms] of ownerSeconds) {
+    if (session === null || ms <= 0) continue;
+    const hostId = hostOfSession.get(session);
+    if (hostId === undefined) {
+      unattributedMs += ms;
+      unattributedSlotSessions.push(session);
+      continue;
+    }
+    attributedMs += ms;
+    localHostMs.set(hostId, (localHostMs.get(hostId) ?? 0) + ms);
+    let sessions = localHostSessions.get(hostId);
+    if (sessions === undefined) {
+      sessions = new Set<string>();
+      localHostSessions.set(hostId, sessions);
+    }
+    sessions.add(session);
+  }
+  const ownedSeconds = ownedMs / 1000;
+  // Union of hosts that OWNED slot time and hosts that only DISPATCHED in the
+  // window: a host with local dispatch evidence but no observed ownership is
+  // still reported (0 s) rather than silently omitted.
+  const attributedHostIds = new Set<string>([
+    ...localHostMs.keys(),
+    ...hostDispatchOutcomes.keys(),
+  ]);
+  const localSlotAttribution: LocalHostSlotStats[] = [...attributedHostIds]
+    .map((hostId) => {
+      const ms = localHostMs.get(hostId) ?? 0;
+      const outcomes = hostDispatchOutcomes.get(hostId);
+      return {
+        hostId,
+        localSlotSeconds: ms / 1000,
+        localSlotShare: ownedMs === 0 ? 0 : ms / ownedMs,
+        ownerSessions: localHostSessions.get(hostId)?.size ?? 0,
+        dispatchOutcomes: { ...(outcomes?.dispatchOutcomes ?? {}) },
+        localAcceptedDispatches: outcomes?.localAcceptedDispatches ?? 0,
+      };
+    })
+    .sort(
+      (a, b) => b.localSlotSeconds - a.localSlotSeconds || a.hostId.localeCompare(b.hostId),
+    );
+
   return {
     windowStartMs: minTs,
     windowEndMs: maxTs,
@@ -473,12 +656,16 @@ export function reduceCrossHostSlotFairness(
     totalStatusPolls,
     hosts: hostStats,
     totalAuditSlotSeconds,
-    ownedSlotSeconds: ownedMs / 1000,
+    ownedSlotSeconds: ownedSeconds,
     idleSlotSeconds: idleMs / 1000,
     ownedSlotShare: pollWindowMs === 0 ? 0 : ownedMs / pollWindowMs,
     topOwnerShares,
     dispatchOutcomes,
     unattributedSessions: [...unattributed].sort(),
+    localSlotAttribution,
+    attributedLocalSlotSeconds: attributedMs / 1000,
+    unattributedLocalSlotSeconds: unattributedMs / 1000,
+    unattributedLocalSlotSessions: unattributedSlotSessions.sort(),
   };
 }
 
@@ -568,6 +755,34 @@ export function formatCrossHostFairnessTable(report: CrossHostFairnessReport): s
       `sessions with no host attribution: ${report.unattributedSessions.length} ` +
         '(general local leases carry no client_ip — see the report)',
     );
+  }
+  // Per-host local slot-seconds (WL-0MX3LR5JE002Z4PS AC4): the join of the
+  // proxy's owner-session timeline to the dispatcher's hostId. The unattributed
+  // remainder is printed explicitly, never silently folded into a host.
+  if (report.localSlotAttribution.length > 0 || report.unattributedLocalSlotSeconds > 0) {
+    lines.push('');
+    lines.push('local slot-seconds by dispatcher hostId:');
+    lines.push(
+      ['hostId'.padEnd(40), 'slot-s'.padStart(9), 'share'.padStart(8), 'sessions'.padStart(9), 'local-acc'.padStart(10)].join(' '),
+    );
+    for (const h of report.localSlotAttribution) {
+      lines.push(
+        [
+          h.hostId.slice(0, 38).padEnd(40),
+          h.localSlotSeconds.toFixed(0).padStart(9),
+          formatShare(h.localSlotShare).padStart(8),
+          String(h.ownerSessions).padStart(9),
+          String(h.localAcceptedDispatches).padStart(10),
+        ].join(' '),
+      );
+    }
+    if (report.unattributedLocalSlotSeconds > 0) {
+      lines.push(
+        `  unattributed: ${report.unattributedLocalSlotSeconds.toFixed(0)} s ` +
+          `from ${report.unattributedLocalSlotSessions.length} session(s) ` +
+          '(pass --dispatch-log to attribute them)',
+      );
+    }
   }
   return lines.join('\n');
 }

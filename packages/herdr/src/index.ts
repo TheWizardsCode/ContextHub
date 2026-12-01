@@ -205,6 +205,10 @@ import {
   resolveSourceIdentity,
 } from './source-identity.js';
 import {
+  configureDispatcherHostIdentity,
+  resolveHostIdentity,
+} from './host-identity.js';
+import {
   resumeStalledPane,
   scanStalledPanes,
   type StalledPaneCandidate,
@@ -2244,6 +2248,14 @@ export async function main(): Promise<void> {
   const sourceIdentity = resolveSourceIdentity();
   configureDispatcherSourceIdentity(sourceIdentity);
   await logDispatcherStart(downtimeWorker.instanceId, targetCwd, sourceIdentity);
+
+  // Stable host identity (WL-0MX3LR5JE002Z4PS): resolve ONCE per process — the
+  // persisted UUID under `~/.herdr/downtime/host-id`, else a hostname-derived
+  // id, else absent — and attach it to every decision entry and dispatch marker
+  // written by this pane. Fail-open: a resolution failure leaves the fields
+  // absent and never blocks a dispatch. Resolving here (not per tick) keeps the
+  // dispatch hot path free of filesystem work.
+  configureDispatcherHostIdentity(resolveHostIdentity());
 
   const selectedItem = await runWorklistTui(
     fetcher,

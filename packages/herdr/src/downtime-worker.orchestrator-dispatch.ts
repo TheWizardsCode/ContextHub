@@ -24,7 +24,7 @@
  */
 
 import { resolveSprintViewWindow } from './browse-window.js';
-import { DEFAULT_LEASE_TTL_SECONDS } from './leader-election.js';
+import { DEFAULT_LEASE_TTL_SECONDS, type LeaderElectionManager } from './leader-election.js';
 import {
   appendCoordinationLogEntry,
   coordinationLogPolicyFromConfig,
@@ -55,6 +55,7 @@ import {
 } from './downtime-worker.orchestrator-signals.js';
 import type { LeafAuditAdmission } from './downtime-worker.gates.js';
 import { hostBudgetSkipLine } from './host-budget-status.js';
+import { withHostIdentity } from './host-identity.js';
 import type {
   IdleTracker,
   IdleWindowLaunchFence,
@@ -63,7 +64,6 @@ import type {
   PerSlotIdleTracker,
 } from './downtime-worker.types.js';
 import type { CapacityStarvationTracker } from './capacity-starvation.js';
-import type { LeaderElectionManager } from './leader-election.js';
 import type { DowntimeWorkerConfig } from './downtime-worker.worker-contract.js';
 
 //
@@ -309,7 +309,7 @@ export async function recordDecision(
       lastUpdated: new Date(now).toISOString(),
     });
   }
-  const entry: CoordinationLogEntry = {
+  const entry: CoordinationLogEntry = withHostIdentity({
     kind: 'decision',
     operation,
     outcome: operation === 'dispatch' ? 'dispatched' : 'no-dispatch',
@@ -317,7 +317,7 @@ export async function recordDecision(
     reason,
     ...fields,
     at: new Date(now).toISOString(),
-  };
+  });
   try {
     if (typeof ctx.opts.deps.recordDecision === 'function') {
       await ctx.opts.deps.recordDecision(entry, cwd);

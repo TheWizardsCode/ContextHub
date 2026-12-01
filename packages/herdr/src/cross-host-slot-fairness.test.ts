@@ -12,6 +12,7 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  buildSessionHostMap,
   parseProxyLogLine,
   parseProxyLogText,
   unwrapProxyLogPayload,
@@ -19,6 +20,7 @@ import {
   reduceCrossHostSlotFairness,
   formatCrossHostFairnessTable,
   formatShare,
+  type DispatchHostRecord,
   type ProxyLogLine,
 } from './cross-host-slot-fairness.js';
 
@@ -255,6 +257,120 @@ describe('reduceCrossHostSlotFairness — local dispatch attribution', () => {
   });
 });
 
+// ── dispatcher hostId join (WL-0MX3LR5JE002Z4PS) ─────────────────────
+
+describe('buildSessionHostMap (AC4)', () => {
+  it('links a route-outcome session to the marker hostId through the shared paneId', () => {
+    const records: DispatchHostRecord[] = [
+      // Dispatch marker / enrichment: hostId + paneId, no sessionId.
+      { itemId: 'WL-A', paneId: 'w1:p1', hostId: 'host-1' },
+      // Route outcome (pane close): sessionId + paneId, joining the two.
+      { entryType: 'route-outcome', paneId: 'w1:p1', sessionId: 'herdr-A' },
+    ];
+    expect([...buildSessionHostMap(records)]).toEqual([['herdr-A', 'host-1']]);
+  });
+
+  it('uses a direct sessionId+hostId record when present', () => {
+    expect([...buildSessionHostMap([{ sessionId: 'herdr-B', hostId: 'host-2' }])]).toEqual([
+      ['herdr-B', 'host-2'],
+    ]);
+  });
+
+  it('is total over malformed records and empty input', () => {
+    expect(buildSessionHostMap([]).size).toBe(0);
+    expect(
+      buildSessionHostMap([
+        {},
+        { hostId: 42, paneId: 'p1' },
+        { hostId: '', sessionId: 's' },
+        { paneId: 'p2', sessionId: 's2' },
+      ]).size,
+    ).toBe(0);
+  });
+
+  it('lets the latest record win (append-only log, last-entry-wins)', () => {
+    const map = buildSessionHostMap([
+      { paneId: 'p1', hostId: 'old' },
+      { paneId: 'p1', hostId: 'new' },
+      { paneId: 'p1', sessionId: 's1' },
+    ]);
+    expect(map.get('s1')).toBe('new');
+  });
+});
+
+describe('reduceCrossHostSlotFairness — per-host local slot-seconds (AC4)', () => {
+  /** A owns 20 s, B owns 20 s (one owner session each). */
+  function ownerFixture(): ProxyLogLine[] {
+    return parseProxyLogText(
+      [
+        line('10:00:00,000', 'status_request', 'client_ip=10.0.0.1 local_owner_session_id=herdr-A'),
+        line('10:00:20,000', 'status_request', 'client_ip=10.0.0.2 local_owner_session_id=herdr-B'),
+        line('10:00:40,000', 'status_request', 'client_ip=10.0.0.2 local_owner_session_id=herdr-B'),
+      ].join('\n'),
+    );
+  }
+
+  it('attributes each owner session’s seconds to its dispatcher hostId', () => {
+    const r = reduceCrossHostSlotFairness(ownerFixture(), {
+      hostOfSession: new Map([
+        ['herdr-A', 'host-1'],
+        ['herdr-B', 'host-2'],
+      ]),
+    });
+    expect(r.attributedLocalSlotSeconds).toBe(40);
+    expect(r.unattributedLocalSlotSeconds).toBe(0);
+    expect(r.unattributedLocalSlotSessions).toEqual([]);
+    const byHost = Object.fromEntries(r.localSlotAttribution.map((h) => [h.hostId, h]));
+    expect(byHost['host-1']).toMatchObject({ localSlotSeconds: 20, ownerSessions: 1 });
+    expect(byHost['host-2']).toMatchObject({ localSlotSeconds: 20, ownerSessions: 1 });
+    expect(byHost['host-1'].localSlotShare).toBeCloseTo(0.5);
+    expect(byHost['host-2'].localSlotShare).toBeCloseTo(0.5);
+  });
+
+  it('counts a session with no hostId explicitly instead of dropping it', () => {
+    const r = reduceCrossHostSlotFairness(ownerFixture(), {
+      hostOfSession: { 'herdr-A': 'host-1' },
+    });
+    expect(r.attributedLocalSlotSeconds).toBe(20);
+    expect(r.unattributedLocalSlotSeconds).toBe(20);
+    expect(r.unattributedLocalSlotSessions).toEqual(['herdr-B']);
+    expect(r.localSlotAttribution).toHaveLength(1);
+  });
+
+  it('reports every owned second as unattributed without a host map (total, no NaN)', () => {
+    const r = reduceCrossHostSlotFairness(ownerFixture());
+    expect(r.localSlotAttribution).toEqual([]);
+    expect(r.attributedLocalSlotSeconds).toBe(0);
+    expect(r.unattributedLocalSlotSeconds).toBe(40);
+    expect(r.unattributedLocalSlotSessions).toEqual(['herdr-A', 'herdr-B']);
+    expect(Number.isNaN(r.unattributedLocalSlotSeconds)).toBe(false);
+  });
+
+  it('attributes local_dispatch_outcome evidence through the dispatcher hostId (the 39-session gap)', () => {
+    const lines = parseProxyLogText(
+      [
+        // No client_ip anywhere: the proxy cannot attribute these sessions.
+        line('10:00:00,000', 'local_dispatch_outcome', 'session=herdr-A outcome=local_accepted'),
+        line('10:00:01,000', 'local_dispatch_outcome', 'session=herdr-A outcome=local_refused'),
+        line('10:00:02,000', 'local_dispatch_outcome', 'session=herdr-Z outcome=local_accepted'),
+      ].join('\n'),
+    );
+    const r = reduceCrossHostSlotFairness(lines, {
+      hostOfSession: new Map([['herdr-A', 'host-1']]),
+    });
+    // Proxy-client_ip attribution is unchanged (still unattributed here) …
+    expect(r.unattributedSessions).toEqual(['herdr-A', 'herdr-Z'].sort());
+    // … but the dispatcher hostId attributes herdr-A's outcomes.
+    expect(r.localSlotAttribution).toEqual([
+      expect.objectContaining({
+        hostId: 'host-1',
+        dispatchOutcomes: { local_accepted: 1, local_refused: 1 },
+        localAcceptedDispatches: 1,
+      }),
+    ]);
+  });
+});
+
 describe('reduceCrossHostSlotFairness — global local-slot ownership', () => {
   it('integrates the owner-session step function across interleaved polls', () => {
     // herdr-A owns 0–20 s (10 s + 10 s), then herdr-B owns 20–40 s.
@@ -318,6 +434,10 @@ describe('reduceCrossHostSlotFairness — fail-open edge cases', () => {
     expect(r.hosts).toEqual([]);
     expect(r.topOwnerShares).toEqual([]);
     expect(r.dispatchOutcomes).toEqual({});
+    expect(r.localSlotAttribution).toEqual([]);
+    expect(r.attributedLocalSlotSeconds).toBe(0);
+    expect(r.unattributedLocalSlotSeconds).toBe(0);
+    expect(r.unattributedLocalSlotSessions).toEqual([]);
   });
 
   it('returns a zeroed report for input with no parseable lines', () => {
@@ -359,5 +479,22 @@ describe('formatShare / formatCrossHostFairnessTable', () => {
   it('renders without throwing on an empty report', () => {
     const text = formatCrossHostFairnessTable(reduceCrossHostSlotFairness([]));
     expect(text).toContain('window: - → -');
+  });
+
+  it('renders the per-host local slot-seconds section and the unattributed remainder', () => {
+    const lines = parseProxyLogText(
+      [
+        line('10:00:00,000', 'status_request', 'client_ip=10.0.0.1 local_owner_session_id=herdr-A'),
+        line('10:00:20,000', 'status_request', 'client_ip=10.0.0.2 local_owner_session_id=herdr-B'),
+        line('10:00:40,000', 'status_request', 'client_ip=10.0.0.2 local_owner_session_id=herdr-B'),
+      ].join('\n'),
+    );
+    const r = reduceCrossHostSlotFairness(lines, {
+      hostOfSession: new Map([['herdr-A', 'host-1']]),
+    });
+    const text = formatCrossHostFairnessTable(r);
+    expect(text).toContain('local slot-seconds by dispatcher hostId');
+    expect(text).toContain('host-1');
+    expect(text).toContain('unattributed: 20 s');
   });
 });

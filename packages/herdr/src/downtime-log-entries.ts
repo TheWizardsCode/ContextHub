@@ -185,6 +185,22 @@ export interface DowntimeLogEntry {
    * entries.
    */
   itemTitle?: string;
+  /**
+   * Stable machine identity of the host that wrote a record
+   * (WL-0MX3LR5JE002Z4PS): written on the dispatch marker and its post-spawn
+   * enrichment by `dispatchHostFields()`. Absent on legacy entries and when the
+   * host cannot be resolved. Additive/optional — marker readers ignore it.
+   */
+  hostId?: string;
+  /** OS hostname recorded alongside `hostId` (auditor mapping to `client_ip`). */
+  hostName?: string;
+  /**
+   * Pi session id recorded on a `route-outcome` entry at the pane's
+   * work-window close (WL-0MVWEZF4Z004UNYT). Parsed here so the fairness join
+   * can map the proxy's session-keyed evidence to the dispatch marker's
+   * `hostId` through the shared `paneId`. Absent on markers and legacy entries.
+   */
+  sessionId?: string;
 }
 
 /**

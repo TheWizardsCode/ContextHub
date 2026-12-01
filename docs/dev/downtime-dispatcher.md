@@ -3284,6 +3284,63 @@ or a git timeout resolves no identity — the start record is still written
 (without source fields) and no warning is emitted. A log-write failure is
 swallowed, so freshness observability can never crash the dispatcher.
 
+### Host identity — which machine produced this decision? (WL-0MX3LR5JE002Z4PS)
+
+The cross-host fairness measurement (WL-0MWNYIL3Y0093GY0) could not attribute
+**39 sessions** to a host: the proxy's general local `local_dispatch_outcome` /
+lease events carry `session` but not `client_ip`, and the dispatcher's own
+decision log carried no host identity at all. The dispatcher now resolves ONE
+stable `hostId` per machine and writes it on its own records, so per-host local
+slot-seconds can be computed **without a proxy change** (the proxy half remains
+`LP-0MX3LR5JE002Z4PS`'s sibling items).
+
+**Derivation (reproducible).** `packages/herdr/src/host-identity.ts` resolves, in
+order:
+
+1. a persisted UUID at `~/.herdr/downtime/host-id` (one token, read and
+   validated at startup; created once with an exclusive `O_EXCL` write so racing
+   dispatcher instances agree on the same value). This is what makes the id
+   **stable across process and pane restarts**;
+2. a hostname fallback `host:<normalised os.hostname()>` when the file cannot be
+   read or created (read-only home, corrupt file);
+3. **absent** when neither resolves — never the string `unknown`, because a
+   fabricated identity would corrupt per-host attribution.
+
+An operator can reproduce the value with `cat ~/.herdr/downtime/host-id` (or the
+`hostId` on any record). The OS hostname is recorded alongside as `hostName` (when
+it resolves) so an auditor can map a `hostId` to the proxy's `client_ip`.
+
+**Fail-open, once per process.** Resolution runs exactly once in `main()` in
+`packages/herdr/src/index.ts`, beside the source identity; a resolution failure
+leaves the fields absent and never delays, blocks or refuses a dispatch. Every
+log write only projects the cached ambient identity, so the hot path pays no
+filesystem, subprocess or network cost.
+
+**Decision log** (`.worklog/downtime-coordination.log`) — every `kind: 'decision'`
+entry (`outcome: 'dispatched'` and `'no-dispatch'` alike) carries the fields,
+both through the central `appendCoordinationLogEntry` and through a wired
+`deps.recordDecision` seam:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `hostId` | string (optional) | Stable machine id (UUID, or `host:<hostname>`); absent when unresolved. |
+| `hostName` | string (optional) | Normalised OS hostname for auditor mapping to `client_ip`; absent when unresolved. |
+
+**Dispatch log** (`.worklog/downtime-dispatches.log`) — the dispatch **marker**
+and its post-spawn **enrichment** (the local dispatch record naming the
+pane/session that holds a local slot), plus the spawn-failure trace and the
+scheduled-prompt marker, carry the same `hostId` / `hostName`. The record is
+still written when the host is unresolved; the fields are simply absent. The
+`route-outcome` entry written at pane close carries the `sessionId`, so the pair
+(`paneId` on the marker, `sessionId` on the route outcome) joins the proxy's
+session-keyed evidence to the dispatcher's `hostId`.
+
+**Reading a window per host.** The documented join query lives in
+[cross-host-slot-fairness.md → Attributing local slot-seconds per host](cross-host-slot-fairness.md#23-attributing-local-slot-seconds-per-host-wl-0mx3lr5je002z4ps):
+`scripts/cross-host-slot-fairness-report.ts --file <proxy.log> --dispatch-log
+<root>/.worklog/downtime-dispatches.log` prints a per-`hostId` slot-seconds
+column and counts unattributed sessions explicitly.
+
 ### Producer-hold sentinel (WL-0MV85WDOM007BKF8)
 
 The **scheduling-hold convention**: a non-empty `assignee` means the item is
@@ -6911,6 +6968,7 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/downtime-coordination.lock` | Coordination lock (machine dir, guards anchor provisioning + coordination writes) |
 | `~/.herdr/downtime/downtime-round-robin-by-root.json` | Global per-`worklogRoot` round-robin cursor `{ "<root>": "<ISO-8601>" }` — records each root's LAST DISPATCH; the least-recently-dispatched root starts the offer ordering and the registered-root sweep. Selection is a pure read; only a consumed offer charges the cursor (WL-0MTJDX4M4007YH5U, WL-0MWFIZ8H5005FVNN; fail-open) |
 | `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open) |
+| `~/.herdr/downtime/host-id` | Stable machine identity (WL-0MX3LR5JE002Z4PS): one token (a UUID), read/validated at dispatcher start and created once with an exclusive `O_EXCL` write. Written as `hostId` on every decision entry and dispatch marker/enrichment so per-host local slot-seconds are computable from the dispatcher's own logs. Absent/unwritable → the process falls back to `host:<hostname>`, then to no id. Fail-open; never a gate |
 | `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
 | `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (500 lines/file × 4 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.3` |
 | `~/.herdr/downtime/budget.json` | Optional per-kind caps as a map over kinds, e.g. `{ "implement": 2, "audit": 1, "plan": 3 }` (absent → the `implement: 2` / `audit: 1` defaults, every other kind uncapped; `0` disables a kind; `HERDR_HOST_MAX_<KIND>` overrides — the single env vocabulary). **Implement-tier only for admission**: `maxAudit` is **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local figure the divergence log compares against |

@@ -86,14 +86,61 @@ Two quantities are reported **separately** and never divided into one another:
 General local lease and dispatch events carry `session` but **not** `client_ip`;
 the proxy resolves and logs `client_ip` only on `status_request` and
 `audit_lease_*` events (LP-0MSKV3IEQ004ZV88). In Window A, **39 sessions** that
-held local slots had no host attribution at all. This is itself the
-mechanism-(d) finding below, and the reason LP-0MX3LRGWF008CTK0
-(per-host identity on local lease/status payloads) is a prerequisite for a
-complete table. The table below therefore reports **every column that is
-exactly attributable**, and marks the local-slot-seconds *per host* column as
-requiring the per-host dispatch logs plus the host-identity follow-up.
+held local slots had no host attribution at all. Without a proxy change, the
+dispatcher half of the fix (WL-0MX3LR5JE002Z4PS) closes that gap (§2.3): the
+dispatcher writes a stable `hostId` on its own decision and dispatch records,
+so a session the proxy cannot attribute is joined to the machine that
+dispatched it. LP-0MX3LRGWF008CTK0 remains the proxy-side prerequisite for
+attributing *poller* identity and lease payloads.
 
-### 2.3 Window A — primary (live, 2026-11-30)
+### 2.3 Attributing local slot-seconds per host (WL-0MX3LR5JE002Z4PS)
+
+The join is: **proxy session-keyed evidence → dispatcher `sessionId` / `paneId`
+→ dispatcher `hostId` → per-host slot-seconds**.
+
+1. The proxy's `status_request` timeline carries the global
+   `local_owner_session_id`; consecutive polls give each owner session's
+   slot-seconds (the reducer's `ownerSeconds` step function).
+2. Each dispatched pane's rolling-dispatch-log records supply the link:
+   the dispatch **marker / enrichment** carries `paneId` + `hostId`, and the
+   **route-outcome** entry written at pane close carries `sessionId` +
+   `paneId`. `buildSessionHostMap` resolves those into a
+   `sessionId → hostId` map (last entry wins).
+3. The reducer joins the owner-session timeline to that map and reports
+   `localSlotAttribution` — one row per `hostId` with `localSlotSeconds`,
+   `localSlotShare`, `ownerSessions`, and the host's `local_dispatch_outcome`
+   counts — plus `unattributedLocalSlotSeconds` and
+   `unattributedLocalSlotSessions` for any owned second whose session has no
+   `hostId`. The unattributed remainder is **counted explicitly, never
+   dropped**.
+
+**Reproduction command** (off-log; never in a dispatch tick):
+
+```bash
+# Per-host slot-seconds for a named window.
+npx tsx scripts/cross-host-slot-fairness-report.ts \
+  --file proxy.log.2026-11-30_14 \
+  --dispatch-log /path/to/worklog-root/.worklog/downtime-dispatches.log
+
+# Machine-readable (the localSlotAttribution / unattributed* fields).
+npx tsx scripts/cross-host-slot-fairness-report.ts --json \
+  --file proxy.log.2026-11-30_14 \
+  --dispatch-log /path/to/worklog-root/.worklog/downtime-dispatches.log \
+  | jq '{hosts: .localSlotAttribution, unattributed: .unattributedLocalSlotSeconds}'
+```
+
+Each host runs its own dispatcher, so a fleet-wide figure is one run per host
+(each with that host's own `downtime-dispatches.log`) over the same proxy
+window; the proxy log is shared. Without `--dispatch-log` the report still
+runs, reporting every owned second as unattributed — the honest proxy-only
+measurement.
+
+`hostId` derivation (persisted UUID at `~/.herdr/downtime/host-id`, else
+`host:<hostname>`, else absent) and the decision-log/dispatch-log field tables
+are documented in
+[`downtime-dispatcher.md` → Host identity](downtime-dispatcher.md#host-identity--which-machine-produced-this-decision-wl-0mx3lr5je002z4ps).
+
+### 2.4 Window A — primary (live, 2026-11-30)
 
 Captured from the shared proxy `192.168.0.199` (`sorra-agents-1`) with
 `GET /logs/tail?lines=200000&source=proxy` (the SSE `initial` payload). Window
@@ -124,7 +171,7 @@ other host attempted an audit.
 > The *pattern* (one host holds 100 %) is real and reproducible; the *workload*
 > is partly synthetic.
 
-### 2.4 Window B — corroboration (2026-11-18, retained log)
+### 2.5 Window B — corroboration (2026-11-18, retained log)
 
 From the retained proxy log `proxy.log.2026-11-18_16` on the proxy host,
 window **16:24:27Z → 22:24:25Z (21 598 s ≈ 6 h)**, 3 806 status polls:
@@ -139,7 +186,7 @@ Global local-slot occupancy: owned **54.5 %**, idle 45.5 %. The same pattern
 holds: one host dominates both polling and the audit slot; the shared GPU is
 idle nearly half the time.
 
-### 2.5 Historical scan — is this a fleet-wide pattern?
+### 2.6 Historical scan — is this a fleet-wide pattern?
 
 Scanning every retained proxy log from 2026-11-16 to 2026-11-22 for distinct
 `status_request` client IPs:
@@ -156,7 +203,7 @@ in the retained evidence. The fairness defect is therefore **latent** and would
 bite as soon as a second host dispatches heavily — which is exactly when the
 current session-keyed design would let the bigger host win.
 
-### 2.6 Exact reproduction commands
+### 2.7 Exact reproduction commands
 
 All commands are read-only. `<proxy>` is `http://192.168.0.199:8000`;
 `<worktree>` is the ContextHub repo root.
@@ -201,7 +248,7 @@ print(dict(c))
 PY
 ```
 
-Every figure in §2.3 and §2.4 is produced by command 2 or 4 over the named log;
+Every figure in §2.4 and §2.5 is produced by command 2 or 4 over the named log;
 the audit figures by command 5/6; the per-host dispatch counts by command 8 run
 on each host.
 
@@ -526,8 +573,14 @@ deployed and measured.
   `CrossHostFairnessReport` (per-host polls, free-slot observations, audit
   acquisitions/refusals/slot-seconds/share, attributed local dispatches; global
   local-slot owned/idle split and top owner-session shares; global dispatch
-  outcomes; unattributed sessions);
-- `formatCrossHostFairnessTable` — the human table.
+  outcomes; unattributed sessions; and — with `hostOfSession` — the per-`hostId`
+  `localSlotAttribution` plus `attributedLocalSlotSeconds` /
+  `unattributedLocalSlotSeconds` / `unattributedLocalSlotSessions`);
+- `buildSessionHostMap` — the pure `sessionId → hostId` join builder over
+  parsed rolling-dispatch-log records (`hostId` + `paneId` from the marker /
+  enrichment, `sessionId` + `paneId` from the route-outcome entry);
+- `formatCrossHostFairnessTable` — the human table (including the per-host
+  local slot-seconds section and the unattributed remainder).
 
 The reducer is **total and fail-open**: malformed lines and empty input yield
 zeroed figures, never a throw, and never a fabricated zero (an unknown free-slot

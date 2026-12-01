@@ -17,10 +17,18 @@
  * Options:
  *   --lines <n>        lines requested from `--url` (default 200000)
  *   --top <n>          owner-session shares to print (default 10)
+ *   --dispatch-log <path>
+ *                      the dispatcher's rolling dispatch log
+ *                      (`<worklog-root>/.worklog/downtime-dispatches.log`);
+ *                      supplies the `sessionId → hostId` join so local
+ *                      slot-seconds are reported PER HOST
+ *                      (WL-0MX3LR5JE002Z4PS AC4). Without it every owned
+ *                      second is reported as unattributed.
  *   --json             machine-readable report instead of the table
  *
  * Examples:
- *   npx tsx scripts/cross-host-slot-fairness-report.ts --file proxy.log.2026-11-30_14
+ *   npx tsx scripts/cross-host-slot-fairness-report.ts --file proxy.log.2026-11-30_14 \
+ *     --dispatch-log /home/me/projects/App/.worklog/downtime-dispatches.log
  *   npx tsx scripts/cross-host-slot-fairness-report.ts --url http://192.168.0.199:8000
  *   ssh proxy 'cat /var/log/llama-proxy/proxy.log' | npx tsx scripts/cross-host-slot-fairness-report.ts
  *
@@ -30,14 +38,17 @@
 
 import { readFileSync } from 'node:fs';
 import {
+  buildSessionHostMap,
   parseProxyLogText,
   reduceCrossHostSlotFairness,
   formatCrossHostFairnessTable,
+  type DispatchHostRecord,
 } from '../packages/herdr/src/cross-host-slot-fairness.js';
 
 interface Args {
   file?: string;
   url?: string;
+  dispatchLog?: string;
   lines: number;
   top: number;
   json: boolean;
@@ -50,6 +61,7 @@ function parseArgs(argv: readonly string[]): Args | { error: string } {
     if (arg === '--json') args.json = true;
     else if (arg === '--file') args.file = argv[++i];
     else if (arg === '--url') args.url = argv[++i];
+    else if (arg === '--dispatch-log') args.dispatchLog = argv[++i];
     else if (arg === '--lines') args.lines = Number(argv[++i]);
     else if (arg === '--top') args.top = Number(argv[++i]);
     else if (arg === '-' || arg === '--stdin') {
@@ -87,11 +99,32 @@ async function readSource(args: Args): Promise<string> {
   return readStdin();
 }
 
+/**
+ * Read the dispatcher's rolling dispatch log (`downtime-dispatches.log`) as
+ * JSONL. Fail-open per line: a blank or malformed line is skipped, and an
+ * unreadable file is a usage error (the caller asked for a join that cannot be
+ * built).
+ */
+function readDispatchLog(path: string): DispatchHostRecord[] {
+  const raw = readFileSync(path, 'utf8');
+  const out: DispatchHostRecord[] = [];
+  for (const line of raw.split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (typeof parsed === 'object' && parsed !== null) out.push(parsed as DispatchHostRecord);
+    } catch {
+      // malformed line → skip (fail-safe)
+    }
+  }
+  return out;
+}
+
 async function main(): Promise<number> {
   const parsed = parseArgs(process.argv.slice(2));
   if ('error' in parsed) {
     if (parsed.error === 'help') {
-      console.log('usage: cross-host-slot-fairness-report [--file <log> | --url <proxy> | -] [--lines n] [--top n] [--json]');
+      console.log('usage: cross-host-slot-fairness-report [--file <log> | --url <proxy> | -] [--dispatch-log <path>] [--lines n] [--top n] [--json]');
       return 0;
     }
     console.error(`cross-host-slot-fairness-report: ${parsed.error}`);
@@ -104,7 +137,21 @@ async function main(): Promise<number> {
     console.error(`cross-host-slot-fairness-report: cannot read source: ${(err as Error).message}`);
     return 2;
   }
-  const report = reduceCrossHostSlotFairness(parseProxyLogText(text), { topOwners: parsed.top });
+  let hostOfSession: Map<string, string> | undefined;
+  if (parsed.dispatchLog !== undefined) {
+    try {
+      hostOfSession = buildSessionHostMap(readDispatchLog(parsed.dispatchLog));
+    } catch (err) {
+      console.error(
+        `cross-host-slot-fairness-report: cannot read --dispatch-log: ${(err as Error).message}`,
+      );
+      return 2;
+    }
+  }
+  const report = reduceCrossHostSlotFairness(parseProxyLogText(text), {
+    topOwners: parsed.top,
+    ...(hostOfSession !== undefined ? { hostOfSession } : {}),
+  });
   console.log(parsed.json ? JSON.stringify(report, null, 2) : formatCrossHostFairnessTable(report));
   return 0;
 }
