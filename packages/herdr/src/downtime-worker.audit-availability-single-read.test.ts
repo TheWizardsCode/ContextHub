@@ -29,6 +29,8 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 import { createDowntimeDeps } from './index.js';
 import { DISPATCHER_ASSIGNEE } from './index.claim.js';
@@ -44,12 +46,24 @@ import {
 import { dispatchClaimedTier } from './downtime-worker.dispatch-claims.js';
 import { dispatchFromHerdrList } from './downtime-worker.dispatch-filter.js';
 import { makeDeps } from './downtime-worker.fixtures.js';
+import { useIsolatedCoordinationDir } from './index.fixtures.js';
+import { budgetLedgerPath } from './host-dispatch-budget.js';
+import { getMachineCoordinationDir } from './machine-coordination.js';
 import {
   dispatchDowntimeWork,
   type DowntimeCandidate,
   type DowntimeHerdrItem,
   type DowntimeWorkerDeps,
 } from './downtime-worker.js';
+
+// The real `createDowntimeDeps` seams below reserve a host audit slot through
+// `admitHostBudgetDispatch`, which writes the machine-wide ledger. Pin the
+// machine coordination dir at a per-test temp dir so this suite can never leak
+// a `WL-AUD-ONE` reservation into the developer's live
+// `~/.herdr/downtime/dispatch-budget.json` (the phantom `audit 1/1` incident
+// this file regressed with). The default `budget.json` (audit cap 1) matches
+// the live config these assertions were written against.
+useIsolatedCoordinationDir();
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
@@ -115,6 +129,9 @@ function realAuditSeams(read: ReturnType<typeof vi.fn>): {
   admitHostDispatch: NonNullable<DowntimeWorkerDeps['admitHostDispatch']>;
   acquire: ReturnType<typeof vi.fn>;
 } {
+  // `useIsolatedCoordinationDir()` (module top level) pins
+  // `HERDR_COORDINATION_DIR`, so the real admission below reserves into the
+  // temp ledger, never the machine-wide one.
   const lease = leaseClient();
   const deps = createDowntimeDeps(
     '/path/to/send-to-pi.sh',
@@ -133,6 +150,39 @@ function realAuditSeams(read: ReturnType<typeof vi.fn>): {
     acquire: lease.acquire,
   };
 }
+
+describe('machine-ledger isolation (WL-0MX4K8676004IRII)', () => {
+  it('reserves into the pinned temp coordination dir, never the live machine dir', async () => {
+    const read = vi.fn(async () => AVAILABLE);
+    const seams = realAuditSeams(read);
+
+    const admission = await seams.admitHostDispatch({
+      itemId: AUDIT_CANDIDATE.id,
+      kind: 'audit',
+      cwd: '/repo',
+    });
+    expect(admission).toMatchObject({ admitted: true });
+
+    // The machine coordination dir is the per-test temp dir
+    // `useIsolatedCoordinationDir()` pinned, NOT `~/.herdr/downtime`.
+    const dir = getMachineCoordinationDir();
+    expect(dir).not.toBeNull();
+    expect(dir!.startsWith(tmpdir())).toBe(true);
+
+    // The reservation is CONFINED to that temp ledger — the fix's contract:
+    // the fixture reserve can never reach the developer's live ledger.
+    const ledger = budgetLedgerPath(dir!);
+    expect(existsSync(ledger)).toBe(true);
+    const entries = (
+      JSON.parse(readFileSync(ledger, 'utf8')) as {
+        entries: Array<{ itemId: string; kind: string }>;
+      }
+    ).entries;
+    expect(entries).toEqual(
+      expect.arrayContaining([expect.objectContaining({ itemId: AUDIT_CANDIDATE.id, kind: 'audit' })]),
+    );
+  });
+});
 
 // ── AC1/AC2: the threaded seam is honoured by admission ───────────────
 
