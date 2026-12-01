@@ -238,8 +238,9 @@ rule (fresh entries with no live-pane requirement); every other kind frees its
 slot as soon as the pane leaves the machine-wide live pane list.
 
 Fail directions differ by path by design: dispatcher-fired work **fails
-closed** on an unreadable ledger (`host-budget-unknown`, then a self-healing
-rewrite from the live pane list), while a hand-fired `/skill:<kind>` shortcut
+closed** on an unreadable ledger (`host-budget-corrupt`, the ledger stays
+byte-identical; WL-0MWFJD8ZO000J1R8) and recovery is the explicit
+`--repair-budget-ledger` flag, while a hand-fired `/skill:<kind>` shortcut
 **fails open with a visible notice** (a human owns the decision). Hand-fired
 over-quota dispatches open the confirmation dialog — for any capped kind; an
 uncapped kind never prompts — and a proceed records `override: { "by": "user" }`

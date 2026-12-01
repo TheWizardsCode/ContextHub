@@ -638,8 +638,9 @@ dispatches; the other herdr instances coordinate instead of polling:
     authoritative. Dispatcher-fired work over quota is a neutral skip
     (`host-budget-<kind>`), never a prompt and never a `no-candidate`
     cooldown; an unreadable ledger **fails closed** there
-    (`host-budget-unknown`). The self-healing rewrite from the live pane list
-    runs only when the pane read **succeeded**; a failed/unparseable pane read
+    (`host-budget-corrupt`). A damaged ledger is never repaired by an admission
+    read: the ledger stays byte-identical (WL-0MWFJD8ZO000J1R8) and recovery
+    is the explicit `--repair-budget-ledger` flag. A failed/unparseable pane read
     makes liveness UNKNOWN and never rewrites, never reaps, never deletes
     (WL-0MW9VQX5T001GCUP). The pane read is **tri-state**
     (`{ok:true, panes}` authoritative vs `{ok:false}` unknown): on unknown both
