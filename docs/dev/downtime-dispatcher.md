@@ -6894,10 +6894,18 @@ threshold". **Accepted variance (2026-08-24): the code defaults are
 canonical — 10s dispatch poll, 75s continuous idle threshold, with the proxy
 status refresh unchanged at 30s.**
 
+**Shipped slot pool: `N = 2`, current since 2026-10-17** (llama-server
+`--parallel 2`, `proxy/config.yaml` `session_slot_pool_size: 2`, and the live
+`/llama/local/status` `total_slots=2` on 4,663/4,664 polls). The
+required-free-slots default therefore selects the **1-of-2 spare-capacity**
+branch — one slot stays free for interactive work and downtime dispatch uses
+the other (WL-0MX4TH1IZ002M5DU).
+
 | Setting | Default | Source |
 |---|---|---|
 | Dispatch poll interval | **10 s** (`downtimePollIntervalMs`) | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, floor 10 s (`downtime-worker.constants.ts`) |
 | LLM continuous idle threshold | **75 s** (`downtimeIdleThresholdMs`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
+| Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
 | Leader check-in | 4 min (`DEFAULT_LEADER_CHECK_IN_MS`) — leader re-offer + lease renew inside 5-min TTL | `downtime-worker.constants.ts`, `leader-election.ts` |
@@ -6927,7 +6935,11 @@ window (`downtimeMarkerStaleWindowMs`) is likewise configurable and clamped
 on load
 (`clampDowntimeMarkerStaleWindowMs`). The non-terminal pane-close cooldown
 (`downtimeNonTerminalCooldownMs`) is likewise configurable and clamped on load
-(`clampDowntimeNonTerminalCooldownMs`). The per-item/per-kind attempt cap
+(`clampDowntimeNonTerminalCooldownMs`). `downtimeRequiredFreeSlots` is
+configurable and clamped on load (`clampDowntimeRequiredFreeSlots`), but its
+value is a CEILING: the effective requirement is always re-resolved against
+the polled `total_slots` as `min(configured, total_slots − 1)`, so it can
+never demand the whole pool (WL-0MX4TH1IZ002M5DU). The per-item/per-kind attempt cap
 (`downtimeMaxAttempts`) is likewise configurable and clamped on load
 (`clampDowntimeMaxAttempts`). The depth-aware audit-batch cap
 (`downtimeAuditBatchMax`) is likewise configurable and clamped on load
