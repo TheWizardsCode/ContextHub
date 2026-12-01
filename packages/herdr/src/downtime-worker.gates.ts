@@ -318,7 +318,8 @@ export async function auditItemEligible(
 // ── Relaxed leaf-audit TICK admission (WL-0MVV1F0HK009JQAP C4) ────────
 //
 // The tick's idle-duration gate normally requires `downtimeRequiredFreeSlots`
-// (default 2 of 3) slots to be continuously free before ANY dispatch is
+// (resolved against the live pool as N−1: 1-of-2 at the shipped N=2, 2-of-3 at
+// N=3) slots to be continuously free before ANY dispatch is
 // considered. Relaxing only the per-item audit minimum (C3) therefore changed
 // nothing in production: the tick never reached the dispatch filters in the
 // single-free-slot band. This slice relaxes the TICK requirement for one
@@ -330,10 +331,10 @@ export async function auditItemEligible(
  *
  * Produced by {@link probeLeafAuditAdmission} when the per-slot idle tracker
  * reports the leaf band (`DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS <=
- * thresholdMetCount < downtimeRequiredFreeSlots`) and the peeked audit
- * candidate is a trusted `leaf`. The tick then admits the dispatch for THIS
- * item only: every non-audit tier is ineligible and the audit tier admits no
- * other candidate.
+ * thresholdMetCount < the resolved downtimeRequiredFreeSlots`) and the peeked
+ * audit candidate is a trusted `leaf`. The tick then admits the dispatch for
+ * THIS item only: every non-audit tier is ineligible and the audit tier
+ * admits no other candidate.
  */
 export interface LeafAuditAdmission {
   /** The audit candidate the relaxed slot is pinned to. */

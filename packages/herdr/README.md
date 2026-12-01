@@ -880,10 +880,14 @@ dispatch (default: `60000` = 60 seconds, floor 1s). When the proxy serves the
 authoritative `local_idle_seconds`, this threshold is compared against that
 idle age rather than the locally accumulated idle run (see
 *Proxy-authoritative idle age* below)
-- `downtimeRequiredFreeSlots` — Required free slots (default: `2` of 3 —
-**spare-capacity dispatch**, parent WL-0MT32F90V008UAD2: at least two
-slots must be free so one slot stays reserved for the operator session).
-`0` means **all** slots must be free. A positive integer N is accepted;
+- `downtimeRequiredFreeSlots` — Required free slots (default: `2`, a
+**ceiling** resolved against the live pool as
+`min(configured, total_slots - 1)` — **spare-capacity dispatch**, parent
+WL-0MT32F90V008UAD2, WL-0MX4TH1IZ002M5DU: one slot always stays reserved for
+the operator session. The shipped pool is `N=2`, so the default resolves to
+**1 of 2**; it is 2 of 3 if the pool returns to three slots, and all-slots-free
+on a one-slot pool. `0` means **all** slots must be free. A positive integer N
+is accepted (and capped at `total_slots - 1`);
 with per-slot identity data the worker requires the **same N slots**
 continuously free (see per-slot idle tracking below) for `0 < N < total`;
 without per-slot data it fails closed to all-slots-free for `0 < N < total`

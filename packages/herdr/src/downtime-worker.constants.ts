@@ -131,13 +131,48 @@ export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
  */
 export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 75_000;
 /**
- * Default required-free-slots count: 2 of 3 slots (spare-capacity dispatch,
- * parent WL-0MT32F90V008UAD2). At least two slots must be free before
- * downtime work is dispatched, so one operator session slot is always
- * reserved for interactive work. A value of 0 means ALL slots must be free
- * (the pre-spare-capacity default); any positive integer N is accepted.
+ * Number of pool slots kept FREE for interactive/operator work
+ * (spare-capacity dispatch, parent WL-0MT32F90V008UAD2). One slot is enough
+ * to keep the TUI usable while downtime work uses the rest of the pool.
+ */
+export const DOWNTIME_SPARE_CAPACITY_SLOTS = 1;
+/**
+ * Configured default for `downtimeRequiredFreeSlots`.
+ *
+ * This is a CEILING, not an assertion about the shipped pool size
+ * (WL-0MX4TH1IZ002M5DU). The EFFECTIVE requirement is resolved against the
+ * live pool by {@link resolveRequiredFreeSlots} as
+ * `min(configured, total_slots - DOWNTIME_SPARE_CAPACITY_SLOTS)`, so one slot
+ * always stays reserved for interactive work:
+ *
+ *  - shipped `N=2` (since 2026-10-17) → **1 of 2** free (spare capacity)
+ *  - `N=3` → 2 of 3 (the original parent intent)
+ *  - `N<=1` → all slots free (no slot can be reserved)
+ *
+ * An explicit `0` keeps the legacy "ALL slots must be free" meaning. The
+ * pre-fix literal default of 2 made spare-capacity dispatch INERT at N=2:
+ * `requiredFreeSlots < total_slots` was `2 < 2` = false, so the tick fell
+ * back to all-slots-free while its doc comment claimed "2 of 3".
  */
 export const DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS = 2;
+/**
+ * Resolve the EFFECTIVE required-free-slots count for a live pool
+ * (WL-0MX4TH1IZ002M5DU AC2).
+ *
+ * The configured value is a ceiling: it is capped at
+ * `total_slots - DOWNTIME_SPARE_CAPACITY_SLOTS`, so the dispatcher always
+ * keeps at least one slot free for interactive work whatever the engine
+ * serves. `0` (and any non-positive value) keeps the legacy all-slots-free
+ * meaning, and a pool of one slot or fewer cannot reserve anything, so it is
+ * all-slots-free too. An ambiguous/non-finite `total_slots` is treated as
+ * all-slots-free (the fail-closed reading: require everything).
+ */
+export function resolveRequiredFreeSlots(configured: number, totalSlots: number): number {
+  if (!(configured > 0)) return 0; // explicit all-free override (legacy meaning)
+  if (!Number.isFinite(totalSlots) || totalSlots <= 1) return 0;
+  const spareCapacity = Math.max(0, Math.floor(totalSlots) - DOWNTIME_SPARE_CAPACITY_SLOTS);
+  return Math.min(Math.round(configured), spareCapacity);
+}
 /**
  * Minimum free slots required for an AUDIT dispatch (parent
  * WL-0MT32F90V008UAD2 AC3, machine-wide budget WL-0MTF0KLO10043YAN AC4 /

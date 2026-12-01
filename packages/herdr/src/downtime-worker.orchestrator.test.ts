@@ -1959,10 +1959,11 @@ describe('downtime worker per-slot routing (createDowntimeWorker)', () => {
   // pre-fix literal default (2 required) `requiredFreeSlots < total_slots`
   // is `2 < 2` = false, so the tick falls back to all-slots-free and
   // spare-capacity dispatch is inert. This test therefore encodes the
-  // DECIDED behaviour (N-1 -> 1-of-2) and is committed as an EXPECTED
-  // FAILURE: it flips to a real pass when child WL-0MX4ZFUPI004W6OW resolves
-  // the default as `min(configured, total_slots - 1)`.
-  it.fails('regression (WL-0MX4TH1IZ002M5DU): the shipped 2-slot pool dispatches with 1 of 2 slots continuously free', async () => {
+  // DECIDED behaviour (N-1 -> 1-of-2); committed red (as `it.fails`) by
+  // WL-0MX4ZFPYV000OSGR and flipped to a real pass here, where the default is
+  // resolved as `min(configured, total_slots - 1)`
+  // (WL-0MX4ZFUPI004W6OW).
+  it('regression (WL-0MX4TH1IZ002M5DU): the shipped 2-slot pool dispatches with 1 of 2 slots continuously free', async () => {
     const oneOfTwo = {
       llama_server_running: true,
       local_active_query: true,

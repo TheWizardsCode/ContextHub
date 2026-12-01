@@ -40,6 +40,10 @@ import {
   type LlamaSlot,
 } from './downtime-worker.js';
 import {
+  DOWNTIME_SPARE_CAPACITY_SLOTS,
+  resolveRequiredFreeSlots,
+} from './downtime-worker.constants.js';
+import {
   createTempDirTracker,
   jsonResponseFixture,
   makeDeps,
@@ -361,8 +365,10 @@ describe('evaluateIdle per-slot mode (0 < N < total with slots present)', () => 
 // ── Spare-capacity dispatch (parent WL-0MT32F90V008UAD2, F1) ──────────
 // Tests for the spare-capacity dispatch feature: relaxed global gate in
 // per-slot mode (local_active_query / local_lease_active do NOT block),
-// the new DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS = 2, per-tier free-slot
-// minimums at dispatch selection, and unchanged pre-fix proxy degradation.
+// DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS as a ceiling resolved to N-1 against
+// the live pool (1-of-2 at the shipped N=2, 2-of-3 at N=3), per-tier
+// free-slot minimums at dispatch selection, and unchanged pre-fix proxy
+// degradation.
 
 /** Per-slot status: 3 of 4 slots free (slot-1 busy), with global query/lease
  * signals active — exactly the "operator session" pattern the spare-capacity
@@ -444,10 +450,55 @@ describe('spare-capacity dispatch: relaxed global idle gate (per-slot mode)', ()
   });
 });
 
-describe('spare-capacity dispatch: DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS = 2 (AC1)', () => {
-  it('DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS should be 2 for out-of-the-box spare-capacity', () => {
-    // The new default: 2 of 3 slots must be free for dispatch.
+describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002M5DU AC1/AC2)', () => {
+  it('keeps the configured default as a ceiling of 2 (the N=3-equivalent intent)', () => {
     expect(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS).toBe(2);
+    expect(DOWNTIME_SPARE_CAPACITY_SLOTS).toBe(1);
+  });
+
+  it('resolves the default to 1-of-2 at the shipped two-slot pool (spare capacity)', () => {
+    // The shipped pool has been N=2 since 2026-10-17; the pre-fix literal
+    // default made `requiredFreeSlots < total_slots` (`2 < 2`) false and
+    // silently fell back to all-slots-free.
+    expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 2)).toBe(1);
+  });
+
+  it('preserves 2-of-3 if the pool returns to three slots', () => {
+    expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 3)).toBe(2);
+  });
+
+  it('caps a larger configured value at N-1 so one slot always stays free', () => {
+    expect(resolveRequiredFreeSlots(3, 4)).toBe(3);
+    expect(resolveRequiredFreeSlots(4, 4)).toBe(3);
+  });
+
+  it('keeps the explicit all-slots-free override (0) and one-slot/ambiguous pools', () => {
+    expect(resolveRequiredFreeSlots(0, 2)).toBe(0);
+    expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 1)).toBe(0);
+    expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, Number.NaN)).toBe(0);
+  });
+
+  it('evaluateIdle admits the shipped 1-of-2 state once the default is resolved', () => {
+    const oneOfTwo: LlamaStatus = {
+      llama_server_running: true,
+      model_switch_in_progress: false,
+      local_active_query: false,
+      local_lease_active: false,
+      available_slots: 1,
+      total_slots: 2,
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: false },
+      ],
+    };
+    // Pre-fix (required 2) this is all-slots-free -> false.
+    expect(evaluateIdle(oneOfTwo, 2)).toBe(false);
+    expect(
+      evaluateIdle(
+        oneOfTwo,
+        resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 2),
+      ),
+    ).toBe(true);
   });
 });
 
