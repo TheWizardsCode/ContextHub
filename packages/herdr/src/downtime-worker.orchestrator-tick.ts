@@ -49,6 +49,7 @@ import {
 } from './downtime-worker.gates.js';
 import { paneCloseReaperDue } from './pane-close-scheduler.js';
 import { maybeRunBudgetReconcilePass } from './downtime-worker.budget-reconcile.js';
+import { capacityWithBranchEvidence } from './downtime-worker.branch-evidence.js';
 import {
   admitDispatch,
   batchMetadata,
@@ -516,7 +517,6 @@ export async function pollAndEvaluate(
     return { polled: true, dispatched: false, idle: false };
   }
 
-  // Configured ceiling capped at N-1: 1-of-2 at the shipped N=2 pool (WL-0MX4TH1IZ002M5DU AC2).
   const requiredFreeSlots = resolveRequiredFreeSlots(cfg.requiredFreeSlots, status.total_slots);
   // Per-slot routing (LP-0MSG5TA7Y002GN39): when the proxy serves
   // per-slot identity AND the config asks for 0 < N < total, idle
@@ -542,7 +542,7 @@ export async function pollAndEvaluate(
     typeof status.prefill_gate_waiters === 'number' ? status.prefill_gate_waiters : 0;
   // Truthful-capacity evidence for every decision entry on this poll
   // (LP-0MVGDUVGE0024YAI). Computed once; purely observational.
-  const capacity = capacityEvidence(status, perSlotSlots);
+  const capacity = capacityWithBranchEvidence(ctx, cfg, requiredFreeSlots, status, perSlotSlots);
   // Fail-closed precondition (WL-0MUXVPXAZ005RESW): unusable per-slot
   // detail — absent, empty (`slots: []`), or stale (`slots_stale: true`)
   // — means there is NO trustworthy availability signal. Refuse to

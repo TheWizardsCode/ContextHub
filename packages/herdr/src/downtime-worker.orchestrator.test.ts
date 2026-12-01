@@ -1989,6 +1989,53 @@ describe('downtime worker per-slot routing (createDowntimeWorker)', () => {
     expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
   });
 
+  it('records the RESOLVED branch on polled decision entries at the shipped N=2 pool (WL-0MX4TH1IZ002M5DU AC5)', async () => {
+    // Every polled decision entry names `requiredFreeSlots` (the resolved
+    // requirement, 1-of-2 at N=2), the live `totalSlots` and the per-slot
+    // `thresholdMetCount`, so the branch the tick took is answerable from
+    // `.worklog/downtime-*.log` alone.
+    const saturatedTwoSlots = {
+      llama_server_running: true,
+      local_active_query: true,
+      model_switch_in_progress: false,
+      local_lease_active: true,
+      available_slots: 0,
+      total_slots: 2,
+      capacity_hint: 'saturated',
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: true },
+      ],
+    };
+    const recorded: Array<Record<string, unknown>> = [];
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(jsonResponseFixture(saturatedTwoSlots));
+    const worker = createDowntimeWorker({
+      poller: createDowntimePoller('http://proxy:8000', fetcher),
+      deps: makeDeps({
+        recordDecision: vi.fn().mockImplementation(async (entry: Record<string, unknown>) => {
+          recorded.push(entry);
+        }),
+      }),
+      config: () => ({
+        enabled: true,
+        thresholdMs: DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS,
+        requiredFreeSlots: DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+        model: 'plan',
+        cwd: '/repo',
+        noCandidateCooldownMs: 3_600_000,
+      }),
+    });
+    await worker.tick();
+    const entry = recorded.find((e) => e.reason === 'capacity-saturated');
+    expect(entry).toMatchObject({
+      requiredFreeSlots: 1,
+      totalSlots: 2,
+      thresholdMetCount: 0,
+    });
+  });
+
   it('AC1 spare-capacity: 3 slots/1 busy with the operator session active (query+lease) still dispatches into the 2 free slots', async () => {
     // parent ACL1: 2 of 3 slots continuously free for the full threshold →
     // dispatch fires even though 1 slot is occupied by an active

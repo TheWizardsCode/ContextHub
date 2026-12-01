@@ -6899,7 +6899,11 @@ status refresh unchanged at 30s.**
 `/llama/local/status` `total_slots=2` on 4,663/4,664 polls). The
 required-free-slots default therefore selects the **1-of-2 spare-capacity**
 branch — one slot stays free for interactive work and downtime dispatch uses
-the other (WL-0MX4TH1IZ002M5DU).
+the other (WL-0MX4TH1IZ002M5DU). Every polled decision entry carries the
+RESOLVED `requiredFreeSlots` together with `thresholdMetCount` and
+`totalSlots`, so the branch a tick took is auditable from
+`.worklog/downtime-*.log` alone; `packages/herdr/scripts/live-dispatch-branch-evidence.ts`
+runs one live tick through the production path and prints the entry it wrote.
 
 | Setting | Default | Source |
 |---|---|---|

@@ -1522,7 +1522,15 @@ describe('scripted decision-log scenario — dispatch / budget-skip / stale slot
       blockReason: 'no-slots',
     });
     expect(captures[2].decisions).toEqual([
-      { reason: 'slots-unavailable', freeSlots: 0, totalSlots: 3 },
+      // The resolved branch is attached to every polled entry
+      // (WL-0MX4TH1IZ002M5DU AC5): 2-of-3 here (no slot continuously free yet).
+      {
+        reason: 'slots-unavailable',
+        freeSlots: 0,
+        totalSlots: 3,
+        thresholdMetCount: 0,
+        requiredFreeSlots: 2,
+      },
     ]);
   });
 
