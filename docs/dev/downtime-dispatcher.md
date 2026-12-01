@@ -15,6 +15,11 @@ package-level overview lives in
 [`packages/herdr/README.md`](../../packages/herdr/README.md) *Downtime worker
 (local-LLM idle dispatch)*.
 
+The Pi Durable migration evaluation (WL-0MWXBZEYH001GFBX) maps this dispatcher
+against `@earendil-works/pi-durable` and concludes the orchestration layer should
+stay here — see
+[pi-durable-migration-evaluation.md](./pi-durable-migration-evaluation.md).
+
 ## Module layout (WL-0MVF3F9A7000HKP7)
 
 `packages/herdr/src/downtime-worker.ts` is a **thin barrel** — a module-level
