@@ -516,6 +516,92 @@ flag, reassigns an item or changes a dispatch decision. Clearing flags and
 batching producer interviews are separate follow-ups; the audit only records
 what the evidence proves.
 
+### Provenance audit command (WL-0MWTWQSN8005FK5P, child of WL-0MWTAD1KM0081UUD)
+
+The rule above answers *why* one item's flag is set; this command applies it to
+every flagged prep item on every root — repeatably, from data instead of a
+one-off script. It is the packaged form of the read behind the recorded audit
+and the stale-flag clearing run: *Producer-review provenance* remains the single
+source of truth for the sources, the evidence and the fail-closed behaviour, and
+this section documents only the command contract.
+
+```bash
+# Every registered active root, frozen at the recorded window's instant,
+# machine payload only:
+npx tsx packages/herdr/src/downtime-worker.provenance-audit-cli.ts --json \
+  --now 2026-11-23T22:15:00Z
+
+# Explicit roots (repeatable) — the replay a recorded table must cite:
+npx tsx packages/herdr/src/downtime-worker.provenance-audit-cli.ts \
+  --root /home/rgardler/projects/ContextHub \
+  --root /home/rgardler/projects/SorraAgents \
+  --now 2026-11-23T22:15:00Z
+```
+
+`worklog-provenance-audit` is the built (`packages/herdr/package.json` `bin`)
+form of the same entry point.
+
+**Inputs — one read per root.** `wl list --json --needs-producer-review
+--include-not-started` is the flagged set, filtered to the prep stages (`idea`,
+`intake_complete`); `--include-not-started` is required, because the default
+search hides a future `startOn` item and a hidden flagged item is exactly the
+stale-flag case the audit exists to expose. Per flagged item the command reads
+`wl show <id> --json` (comments) and `wl audit-show <id> --json` (the stored
+record; `null` means none is stored, a fact the rule reasons about, never an
+error), plus the root's rolling dispatch log
+(`<root>/.worklog/downtime-dispatches.log`) for attempt markers and pane-close
+cooldowns. Dependency edges come from a batched in-process read over the flagged
+ids, falling back to one `wl dep list <id> --json` per item.
+
+**Output — one row per flagged item.** The human table prints a section per root
+followed by the JSON payload; `--json` emits the payload alone. Each row carries
+the item `id` and `title`, the `root`, the flag `source`, the deciding `evidence`
+reference (`audit:<iso>`, `comment:<id>`, `dispatch:<kind>@<iso>#<n>`, …) with
+its own timestamp, the `flagAgeMs` flag age, the `openQuestion` boolean (and
+which marker raised it), the derived `holds`, the `group` and a `reason`. Roots
+sort by path, rows by item id and holds in the published vocabulary order, so
+two runs at the same `--now` are byte-identical and a later `--now` changes only
+the ages. `-h` / `--help` prints the usage text (the same text is printed on a
+usage error).
+
+**Holds come from the dispatcher, outbound edges only.** The holds are the
+dispatcher's own predicates applied to the same item — `dependency` from the
+item's **outbound** `depends-on` edges to non-terminal blockers,
+`assignee-hold` and `startOn` from the dispatch classifier, and
+`attempt-budget`, `cooldown` and `dispatch-marker` from the rolling log — never
+a local restatement of the gates. Holds are additive: a row reports every hold
+that applies, because the audit answers "what holds this item", not "which
+bucket". The inbound `depended-on-by` direction is **never** a hold: those are
+items that depend on this one. This is the correction recorded above — the
+2026-11-23 audit's `AH-0MWLLPA1Q0006U2P` row treated six inbound edges as
+dependencies and was regraded `needs-producer-input`; the edge read filters the
+direction, so that misread cannot recur. An edge whose blocker status cannot be
+resolved reads as unmet (fail-closed → `dependency`).
+
+**Replay.** `--now <iso>` freezes the evaluation instant; omitted, it defaults
+to the wall clock. `--root <path>` is repeatable (duplicates collapse,
+first-seen order kept); omitted, the roots come from the `downtimeWorklogRoots`
+active-root registry in `~/.config/herdr/worklog-plugin.json`. The command
+resolves that path without `getDefaultSettingsPath()` (which would create the
+config directory), so even a missing config is a pure read.
+
+**Fail closed.** An unknown flag age (evidence with no timestamp, or none at
+all) renders `unknown` and the row is grouped `needs-producer-input` — a
+fabricated age is never printed. An unreadable root is that root's named error,
+not an empty healthy set: the other roots are still reported and the failure is
+repeated on stderr.
+
+**Exit codes.** `0` success; `1` one or more roots failed to read (the other
+roots are still reported, and the failure is named in the payload and on
+stderr); `2` usage error or no roots available.
+
+**Strictly read-only.** No `wl` write, no marker/flag/assignee mutation, no
+dispatch decision: the acquisition seam
+(`downtime-worker.provenance-audit-source.ts`) is the only reader and opens the
+database read-only, and the assembly (`downtime-worker.provenance-audit.ts`) is
+a pure join that never touches the filesystem. Clearing a flag stays a separate,
+decided action: the audit only records what the evidence proves.
+
 ### Recorded producer-review provenance audit (2026-11-23 22:15Z, WL-0MWTBJAV7002ZZQI)
 
 Child 4 of WL-0MWTAD1KM0081UUD applies the rule above to every prep item that
@@ -623,10 +709,11 @@ ids), the `needs-producer-input` set is unchanged and no dispatch marker was
 written. `AH-0MWLLPA1Q0006U2P` joins the 4b producer-interview batch
 (WL-0MWTVPK65009NTER) instead of being cleared.
 
-**Runner gap.** Unlike the prep-supply read, the provenance rule has no
-packaged read-only command, so this run used a one-off script; a follow-up
-(WL-0MWTWQSN8005FK5P) tracks a reproducible read that derives holds from the
-dispatcher predicates rather than hand-collected edges.
+**Runner gap (since closed).** Unlike the prep-supply read, the provenance rule
+had no packaged read-only command when this run was made, so it used a one-off
+script; the reproducible read that derives holds from the dispatcher predicates
+rather than hand-collected edges now ships as *Provenance audit command* (above,
+WL-0MWTWQSN8005FK5P).
 
 **Sanity check against documented history** (parent AC: at least three items,
 mismatches recorded as open questions):
