@@ -135,7 +135,10 @@ The plugin pane will then be available via the Herdr plugin system.
    - Press `Escape` to cancel an incomplete chord
 
 4. Workflow shortcuts (single-key):
-   - Press `c` — Create a new work item
+   - Create chords (press `c` then a key):
+     - Press `c`, `n` — Run the intake workflow to create a new work item
+     - Press `c`, `q` — Quick-create a new work item (title, description, priority) in the background, with no issue-type gating
+     - Press `c`, `c` — **Add a comment** to the selected work item. Opens the full-pane form showing the item's ID, title, status, stage, priority and assignee plus a short summary of its description; type the comment (multi-line via `Ctrl+Enter`) and press `Enter` to post it with `wl comment add … --author producer` in the background. An empty/whitespace-only comment is rejected with a message and the form stays open; `Esc` cancels without dispatching. See [Command input form](#command-input-form).
    - Press `d` — **Toggle downtime dispatch for the current pane** (per-pane only — sibling panes and other worklog roots are unaffected; the header shows `[Downtime Off]` while off and the live status when on. The disable persists across plugin restarts via a `.herdr-downtime-disabled` marker in the worklog root; press `d` again to return to following the global setting. The binding remains fully functional — only its inline footer advertisement was replaced (see Help screen below). See [Downtime worker](#downtime-worker-local-llm-idle-dispatch))
    - Press `?` — **Open the help screen**: a full-pane overlay listing every list-view shortcut (grouped by chord leader) plus an icon legend explaining every glyph rendered in a work-item row. `?`, `Esc` or `q` dismiss it back to the list with no state change. The help screen is display-only — it never dispatches commands, spawns panes, or mutates the worklog. The footer advertises it as `?: Help`. When `showHelpText` is `false` the footer hint and the `?` overlay are both hidden. See [Help screen](#help-screen).
    - Press `i` — Run the implement workflow on the selected item (intake_complete, plan_complete)
@@ -3025,6 +3028,8 @@ When a chord shortcut resolves to a command that contains **unknown identifiers*
 - **`Ctrl+Enter` inserts a newline** into the active field (for composing multi-line values) while plain `Enter` still submits the form.
 - **Bracketed-paste** sequences (`ESC [ 200 ~ … ESC [ 201 ~`) arriving via any paste path are unwrapped so the inner content is inserted cleanly — no control-sequence characters, no accidental submit or navigation. The form tracks the open/close markers across delivery even when the terminal sends them character-by-character.
 - Multi-line field values **wrap readably** within the full-pane page layout (wrapped display, page height honored, no layout breakage).
+- **Optional context header** — a form may render the selected item's context above its fields: metadata rows (ID, Title, Status, Stage, Priority, Assignee) plus a line-capped summary of the item's description. The `c c` comment form supplies this so you can write an informed comment without leaving the worklist; the capability is generic (a `FormContext`), so future forms can supply their own rows/summary and forms without it render exactly as before (WL-0MX4IN4ZY001B45I).
+- **Optional submit guard** — a form may reject an invalid submit (e.g. a whitespace-only comment): the form stays open, nothing is dispatched, and a clear validation message is rendered above the input hints.
 - The form renders as a **full-pane page layout** — no border box, no centering: content starts at the top-left corner of the pane and wraps at the full pane width.
 - The description and field values **wrap at the full pane width**; as a value wraps to more lines the form **expands downward**, bounded by the terminal height so it never overflows the pane.
 

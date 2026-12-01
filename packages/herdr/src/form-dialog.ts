@@ -216,6 +216,32 @@ export interface FormResult {
 }
 
 /**
+ * Optional context header shown above a form page's input fields
+ * (WL-0MX4IN4ZY001B45I).
+ *
+ * This is a generic, reusable capability of the shared form page — it is NOT
+ * specific to any one shortcut. A caller (e.g. the `c c` comment form) may
+ * supply the selected item's metadata rows and a description summary so the
+ * producer has the context in view while typing. Forms that pass no context
+ * render exactly as before.
+ */
+export interface FormContext {
+  /** Label/value metadata rows rendered above the fields (e.g. ID, Title). */
+  metadataRows?: ReadonlyArray<readonly [string, string]>;
+  /** Free-form summary text (e.g. a work item description) rendered above the fields. */
+  summary?: string;
+  /** Maximum summary lines rendered before a `… (N more lines)` marker (default 4). */
+  summaryMaxLines?: number;
+  /**
+   * Optional submit guard. Receives the raw field values (before identifier
+   * substitution) and returns an error message to keep the form open, or
+   * `null`/`undefined` to allow submission. Used for validation such as
+   * rejecting a whitespace-only comment (WL-0MX4IN4ZY001B45I).
+   */
+  validate?: (values: Record<string, string>) => string | null | undefined;
+}
+
+/**
  * Result of processing a single keypress in form mode.
  *
  * Broadened from the old `'submitted' | 'cancelled' | null` union so the
@@ -433,6 +459,19 @@ export class FormState {
   private onCancel: () => void;
 
   /**
+   * Optional context header (metadata rows + summary) shown above the fields
+   * (WL-0MX4IN4ZY001B45I). `undefined` keeps the original field-only layout.
+   */
+  private context?: FormContext;
+
+  /**
+   * Validation message from the last blocked submit (cleared on a successful
+   * submit). Rendered by {@link render} so an empty comment is visibly
+   * rejected instead of silently dispatching nothing (WL-0MX4IN4ZY001B45I).
+   */
+  private validationError?: string;
+
+  /**
    * Bracketed-paste accumulation state (WL-0MSW6KCTA0092DCV). While true,
    * every subsequent key is pushed verbatim (newlines stay data) until the
    * closing `\x1b[201~` arrives. Herdr may deliver the bracketed sequence
@@ -446,6 +485,7 @@ export class FormState {
     unknownIdentifiers: ExtractedIdentifier[],
     onSubmit: (result: string) => void,
     onCancel: () => void,
+    context?: FormContext,
   ) {
     this.commandTemplate = commandTemplate;
     this.description = description || commandTemplate;
@@ -457,6 +497,7 @@ export class FormState {
     this.activeFieldIndex = 0;
     this.onSubmit = onSubmit;
     this.onCancel = onCancel;
+    this.context = context;
   }
 
   /**
@@ -513,7 +554,15 @@ export class FormState {
     }
 
     if (key === '\r' || key === '\n') {
-      // Submit the form
+      // Submit the form — unless the optional context validation guard blocks
+      // it (e.g. a whitespace-only comment). A blocked submit keeps the form
+      // open and renders the validation message (WL-0MX4IN4ZY001B45I).
+      const error = this.context?.validate?.(this.getFieldValues());
+      if (error) {
+        this.validationError = error;
+        return { type: 'none' };
+      }
+      this.validationError = undefined;
       const result = this.getResult();
       this.onSubmit(result);
       return { type: 'submitted' };
@@ -621,14 +670,67 @@ export class FormState {
   }
 
   /**
-   * Get the fully substituted command with current field values.
+   * Get the raw field values keyed by identifier name.
    */
-  getResult(): string {
+  getFieldValues(): Record<string, string> {
     const values: Record<string, string> = {};
     for (const field of this.fields) {
       values[field.name] = field.value;
     }
-    return substituteIdentifiers(this.commandTemplate, values);
+    return values;
+  }
+
+  /**
+   * Get the fully substituted command with current field values.
+   */
+  getResult(): string {
+    return substituteIdentifiers(this.commandTemplate, this.getFieldValues());
+  }
+
+  /**
+   * Build the context header lines (metadata rows + description summary) for
+   * {@link render} (WL-0MX4IN4ZY001B45I).
+   *
+   * Metadata rows render as `Label: value` (wrapped at the pane width); the
+   * summary is wrapped and capped at `summaryMaxLines`, with a dim
+   * `… (N more lines)` marker when it overflows. A blank separator line is
+   * appended so the fields stay visually distinct from the context.
+   *
+   * @param maxCols - Terminal width for wrapping.
+   * @returns The context lines (empty when no context is configured).
+   */
+  private buildContextLines(maxCols: number): string[] {
+    const ctx = this.context;
+    if (!ctx) return [];
+    const lines: string[] = [];
+
+    for (const [label, value] of ctx.metadataRows ?? []) {
+      const text = `${ANSI.dim}${label}:${ANSI.reset} ${value}`;
+      for (const wl of wrapContent(text, maxCols)) lines.push(wl);
+    }
+
+    const summary = (ctx.summary ?? '').trim();
+    if (summary !== '') {
+      const maxLines = Math.max(1, ctx.summaryMaxLines ?? 4);
+      const wrapped = wrapContent(
+        `${ANSI.dim}Summary:${ANSI.reset} ${summary}`,
+        maxCols,
+      );
+      const shown = wrapped.slice(0, maxLines);
+      lines.push(...shown);
+      if (wrapped.length > maxLines) {
+        const more = wrapped.length - maxLines;
+        lines.push(
+          truncateToWidth(
+            `${ANSI.dim}… (${more} more ${more === 1 ? 'line' : 'lines'})${ANSI.reset}`,
+            maxCols,
+          ),
+        );
+      }
+    }
+
+    if (lines.length > 0) lines.push('');
+    return lines;
   }
 
   /**
@@ -671,6 +773,24 @@ export class FormState {
 
     // Blank line after description
     pushContent('');
+
+    // Optional context header (metadata rows + summary) above the fields
+    // (WL-0MX4IN4ZY001B45I). Bounded so it can never crowd out the input
+    // fields on a short pane.
+    if (this.context) {
+      const contextLines = this.buildContextLines(maxCols);
+      if (contextLines.length > 0) {
+        // Reserve rows for the fields + hint so a long context never hides
+        // the actual input area.
+        const fieldReserve = this.fields.length > 0
+          ? this.fields.length * 2 + (this.fields.length - 1) + 3
+          : 3;
+        const contextBudget = Math.max(0, availableRows - content.length - fieldReserve);
+        for (const line of contextLines.slice(0, contextBudget)) {
+          pushContent(line);
+        }
+      }
+    }
 
     // Fields
     for (let i = 0; i < this.fields.length; i++) {
@@ -726,6 +846,17 @@ export class FormState {
 
     // Blank line before hint
     pushContent('');
+
+    // Validation message from a blocked submit (e.g. empty comment). Rendered
+    // just above the hint so the reason is visible while the form stays open.
+    if (this.validationError) {
+      pushContent(
+        truncateToWidth(
+          `${ANSI.bold}${ANSI.fg(196)}✗ ${this.validationError}${ANSI.reset}`,
+          maxCols,
+        ),
+      );
+    }
 
     // Instructions
     const fullHint =

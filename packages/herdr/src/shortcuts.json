@@ -33,6 +33,17 @@
   },
   {
     "chord": [
+      "c",
+      "c"
+    ],
+    "command": "!!wl comment add <id> --comment <comment> --author producer",
+    "view": "both",
+    "label": "comment",
+    "description": "Add a comment to the selected work item (c c). The form shows the item's metadata and description summary above the comment field.",
+    "open_pane": false
+  },
+  {
+    "chord": [
       "n"
     ],
     "command": "/intake <id>",

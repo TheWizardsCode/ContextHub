@@ -85,6 +85,7 @@ import {
   hasUnknownIdentifiers,
   getUnknownIdentifiers,
   FormState,
+  type FormContext,
 } from './form-dialog.js';
 import { readFromClipboard, writeToClipboard } from './clipboard.js';
 import { ShipItDialogState, overlayShipItDialog } from './ship-it-dialog.js';
@@ -200,7 +201,11 @@ import {
   isInputActive,
 } from './worklist.state.js';
 import type { DisplayRow } from './worklist.state.js';
-import { buildMetadataPanelLines } from './worklist.meta.js';
+import {
+  buildMetadataPanelLines,
+  buildFormMetaRows,
+  buildFormContextSummary,
+} from './worklist.meta.js';
 import {
   DETAIL_HEADER_LINES,
   formatDetailContent,
@@ -2897,6 +2902,43 @@ function invokeOnCommand(
 }
 
 /**
+ * Build the optional context header for a form page (WL-0MX4IN4ZY001B45I).
+ *
+ * The context (selected item metadata rows + a description summary) is a
+ * reusable capability of the shared form page (`FormContext` in
+ * `form-dialog.ts`); the decision of WHICH forms supply it lives here, at the
+ * call sites in `worklist.ts`. Today only the `c c` comment form opts in —
+ * detected by its `wl comment add … <comment>` template — so the existing
+ * `c q`, `c n`, `r p a`/`r p r` and note-edit forms stay byte-for-byte
+ * unchanged. Future context-aware forms extend the predicate here.
+ *
+ * The comment form additionally installs a submit guard that rejects a
+ * whitespace-only comment, so an accidental Enter never dispatches an empty
+ * `wl comment add`.
+ *
+ * @param command - The resolved command template (with placeholders).
+ * @param item - The selected work item (context is omitted when null).
+ * @param noIcons - Skip icon rendering (mirrors the global `showIcons` gate).
+ * @returns The form context, or `undefined` for a context-free form.
+ */
+function buildFormContext(
+  command: string,
+  item: WorkItem | null | undefined,
+  noIcons: boolean,
+): FormContext | undefined {
+  if (!item) return undefined;
+  const isCommentForm = command.includes('<comment>') && /\bwl\s+comment\s+add\b/.test(command);
+  if (!isCommentForm) return undefined;
+  return {
+    metadataRows: buildFormMetaRows(item, noIcons),
+    summary: buildFormContextSummary(item.description),
+    summaryMaxLines: 4,
+    validate: (values) =>
+      (values.comment ?? '').trim() === '' ? 'Comment cannot be empty.' : null,
+  };
+}
+
+/**
  * Resolve `<id>` placeholders in a command and route it through the
  * output mechanism. Used by {@link dispatchChordCommand} for agent
  * workflow and audit command families.
@@ -5271,6 +5313,10 @@ export async function runWorklistTui(
                 formState = null;
                 state.mode = preFormMode;
               },
+              // Optional context header (WL-0MX4IN4ZY001B45I): supplied only
+              // for the `c c` comment form so the producer sees the item's
+              // metadata/summary while typing.
+              buildFormContext(command, state.getSelectedItem(), !opts.getShowIcons()),
             );
             render();
             return;
@@ -5439,6 +5485,10 @@ export async function runWorklistTui(
               formState = null;
               state.mode = preFormMode;
             },
+            // Optional context header (WL-0MX4IN4ZY001B45I): supplied only
+            // for the `c c` comment form. Single-key forms are context-free
+            // today, so this is `undefined` in practice.
+            buildFormContext(singleCmd, state.getSelectedItem(), !opts.getShowIcons()),
           );
           render();
           return;
