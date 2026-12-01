@@ -44,7 +44,10 @@ import {
 import { createRoundRobinRegistry } from './downtime-round-robin.js';
 import { LEASE_FILE, LEADER_LOCK_FILE, isLeaseValid } from './leader-election.js';
 import { writeCoordinationFile, getEntry, COORDINATION_FILE_VERSION } from './coordination.js';
-import { DEFAULT_COORDINATION_CHECK_IN_MS } from './downtime-worker.constants.js';
+import {
+  DEFAULT_COORDINATION_CHECK_IN_MS,
+  DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+} from './downtime-worker.constants.js';
 import { readCoordinationLogEntries } from './downtime-log.js';
 import { writeDisableMarker } from './downtime-disable-marker.js';
 import {
@@ -1944,6 +1947,41 @@ describe('downtime worker per-slot routing (createDowntimeWorker)', () => {
     expect(before.dispatched).toBe(false);
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
 
+    vi.setSystemTime(start + cfg.thresholdMs);
+    const at = await worker.tick();
+    expect(at.dispatched).toBe(true);
+    expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+  });
+
+  // ── Shipped-geometry regression (WL-0MX4TH1IZ002M5DU) ──────────────
+  // The shipped pool has been N=2 since 2026-10-17, so the documented
+  // spare-capacity dispatch must fire with ONE of two slots free. With the
+  // pre-fix literal default (2 required) `requiredFreeSlots < total_slots`
+  // is `2 < 2` = false, so the tick falls back to all-slots-free and
+  // spare-capacity dispatch is inert. This test therefore encodes the
+  // DECIDED behaviour (N-1 -> 1-of-2) and is committed as an EXPECTED
+  // FAILURE: it flips to a real pass when child WL-0MX4ZFUPI004W6OW resolves
+  // the default as `min(configured, total_slots - 1)`.
+  it.fails('regression (WL-0MX4TH1IZ002M5DU): the shipped 2-slot pool dispatches with 1 of 2 slots continuously free', async () => {
+    const oneOfTwo = {
+      llama_server_running: true,
+      local_active_query: true,
+      model_switch_in_progress: false,
+      local_lease_active: true,
+      available_slots: 1,
+      total_slots: 2,
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: false },
+      ],
+    };
+    const { worker, deps, cfg } = makePerSlotWorker({
+      requiredFreeSlots: DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+      status: oneOfTwo,
+    });
+    const start = 1_000_000;
+    vi.setSystemTime(start);
+    await worker.tick(); // slot-2 free -> per-slot idle run starts
     vi.setSystemTime(start + cfg.thresholdMs);
     const at = await worker.tick();
     expect(at.dispatched).toBe(true);
