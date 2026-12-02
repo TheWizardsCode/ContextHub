@@ -4452,6 +4452,24 @@ through `DowntimeWorkerConfig.config()` → both dispatch paths →
 > `local-preferred` and its marker records
 > `localPreferenceReason: operator-setting` (never `priority-low`/`default`).
 
+> **Per-turn deferral closes the second consequence
+> (WL-0MX6O1BP6005LK8K).** The launch reservation is TTL-bound and
+> **single-use**: it covers only the pane's FIRST provider request, so turns
+> 2..N arrive unreserved and are judged by the proxy's admission guard. With
+> the `local-preferred` opt-in that gap was visible — measured 2026-12-02,
+> 38 refusals in 7.5 h, every one from a `herdr-*` dispatch pane and none from
+> `remote-ok` interactive traffic — and it is not a dispatch failure: the
+> dispatcher gated on `evaluateIdle` and reserved before launching each of
+> those panes; they were refused minutes later, mid-session. The Worklog pi
+> extension now asks `POST /llama/local/reserve` with `dry_run: true` before
+> each request from a `local-preferred` pane and waits `retry_after_s` and
+> re-asks (bounded by `HERDR_LOCAL_ADMISSION_MAX_WAIT_S`, default 300 s), so
+> contention **defers** the turn instead of failing it. Do not read
+> `live_local_leases` as a capacity signal — it is a reporting leak tracked as
+> LP-0MX6NKOX0009YKU8 and admission never consults it; `available_slots`,
+> `total_slots`, `capacity_hint` and `GET /llama/local/audit/availability`
+> are the supported signals.
+
 Downtime-spawned panes take both pane-launch knobs (`HERDR_LOCAL_PREFERENCE`,
 `PI_LOCAL_RESERVATION_TICKET`) from the **resolved dispatch decision only**:
 `buildDowntimeSpawnOptions` strips them from the inherited environment before

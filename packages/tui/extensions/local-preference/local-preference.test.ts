@@ -530,3 +530,407 @@ describe('registerLocalPreference hooks', () => {
     ).not.toThrow();
   });
 });
+
+// ── Per-turn admission gate (WL-0MX6O1BP6005LK8K) ───────────────────────
+//
+// The dispatch-time reservation is single-use and covers only a pane's FIRST
+// provider request, so turns 2..N arrive unreserved and are refused by the
+// proxy's admission guard (measured: 38 refusals in 7.5 h on this host). The
+// gate below asks the proxy's OWN estimator (`POST /llama/local/reserve`
+// with `dry_run: true`) before each request and waits out a refusal instead
+// of letting the turn fail with a 429.
+//
+// Fail-open is mandatory: no knob, no baseUrl, an older proxy, a network
+// error or an unusable body must leave the request unmodified and un-delayed.
+
+describe('resolveAdmissionUrl (AC8)', () => {
+  it('derives the reserve endpoint from the model baseUrl origin', async () => {
+    const { resolveAdmissionUrl } = await loadModule();
+    expect(resolveAdmissionUrl('http://192.168.0.199:8000/v1')).toBe(
+      'http://192.168.0.199:8000/llama/local/reserve',
+    );
+    expect(resolveAdmissionUrl('http://proxy.local:8000')).toBe(
+      'http://proxy.local:8000/llama/local/reserve',
+    );
+    expect(resolveAdmissionUrl('http://proxy.local:8000/v1/')).toBe(
+      'http://proxy.local:8000/llama/local/reserve',
+    );
+  });
+
+  it('returns undefined for an absent or unparseable baseUrl (gate inert)', async () => {
+    const { resolveAdmissionUrl } = await loadModule();
+    expect(resolveAdmissionUrl(undefined)).toBeUndefined();
+    expect(resolveAdmissionUrl('')).toBeUndefined();
+    expect(resolveAdmissionUrl('not-a-url')).toBeUndefined();
+  });
+});
+
+describe('estimatePromptTokens (AC6)', () => {
+  it('estimates from the serialised payload, floored at 1', async () => {
+    const { estimatePromptTokens } = await loadModule();
+    const payload = { messages: [{ role: 'user', content: 'x'.repeat(400) }] };
+    const estimate = estimatePromptTokens(payload);
+    expect(Number.isFinite(estimate)).toBe(true);
+    expect(estimate).toBeGreaterThan(50);
+    expect(estimate).toBeLessThan(400);
+  });
+
+  it('floors at 1 for an empty or unserialisable payload', async () => {
+    const { estimatePromptTokens } = await loadModule();
+    expect(estimatePromptTokens({})).toBe(1);
+    expect(estimatePromptTokens(undefined)).toBe(1);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(estimatePromptTokens(circular)).toBe(1);
+  });
+});
+
+describe('resolveAdmissionMaxWaitMs (AC4)', () => {
+  it('defaults to 300 s and honours a valid override', async () => {
+    const m = await loadModule();
+    expect(m.ADMISSION_MAX_WAIT_ENV_VAR).toBe('HERDR_LOCAL_ADMISSION_MAX_WAIT_S');
+    expect(m.resolveAdmissionMaxWaitMs({})).toBe(300_000);
+    expect(m.resolveAdmissionMaxWaitMs({ [m.ADMISSION_MAX_WAIT_ENV_VAR]: '45' })).toBe(45_000);
+  });
+
+  it('falls open to the default on an invalid override', async () => {
+    const m = await loadModule();
+    for (const bad of ['', 'abc', '0', '-5', 'NaN']) {
+      expect(m.resolveAdmissionMaxWaitMs({ [m.ADMISSION_MAX_WAIT_ENV_VAR]: bad })).toBe(300_000);
+    }
+  });
+});
+
+describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
+  /** Build an injectable fetch returning the given bodies in order. */
+  function fetchSequence(
+    bodies: Array<{ status?: number; json: unknown } | 'network-error'>,
+  ): { fetchImpl: typeof fetch; calls: Array<{ url: string; body: unknown }> } {
+    const calls: Array<{ url: string; body: unknown }> = [];
+    let index = 0;
+    const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+      const spec = bodies[Math.min(index, bodies.length - 1)];
+      index += 1;
+      calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? '{}')) });
+      if (spec === 'network-error') throw new Error('ECONNREFUSED');
+      const status = spec.status ?? 200;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => spec.json,
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    return { fetchImpl, calls };
+  }
+
+  function deps(fetchImpl: typeof fetch) {
+    const sleeps: number[] = [];
+    let clock = 0;
+    return {
+      deps: {
+        fetchImpl,
+        now: () => clock,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+      },
+      sleeps,
+    };
+  }
+
+  it('proceeds immediately when the proxy admits (AC2)', async () => {
+    const { fetchImpl, calls } = fetchSequence([{ json: { admit: true, projected_wait_s: 2 } }]);
+    const d = deps(fetchImpl);
+    const outcome = await loadModule().then((m) =>
+      m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 120,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      }),
+    );
+    expect(outcome.deferred).toBe(false);
+    expect(outcome.exhausted).toBe(false);
+    expect(outcome.attempts).toBe(1);
+    expect(outcome.waitedMs).toBe(0);
+    expect(d.sleeps).toEqual([]);
+    expect(calls[0].body).toEqual({ estimated_tokens: 120, dry_run: true });
+  });
+
+  it('waits retry_after_s and re-checks until admitted (AC3)', async () => {
+    const { fetchImpl, calls } = fetchSequence([
+      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 7, projected_wait_s: 277 } },
+      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 3, projected_wait_s: 90 } },
+      { json: { admit: true } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 300_000,
+      deps: d.deps,
+    });
+    expect(calls).toHaveLength(3);
+    expect(d.sleeps).toEqual([7_000, 3_000]);
+    expect(outcome.attempts).toBe(3);
+    expect(outcome.waitedMs).toBe(10_000);
+    expect(outcome.deferred).toBe(true);
+    expect(outcome.exhausted).toBe(false);
+    expect(outcome.lastReason).toBe('prefill-eta');
+    // The LAST refusal's projection (the first reported 277 s).
+    expect(outcome.lastProjectedWaitS).toBe(90);
+  });
+
+  it('stops at the wait budget and reports exhaustion, without a huge sleep (AC4)', async () => {
+    const { fetchImpl, calls } = fetchSequence([
+      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 400 } },
+      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 400 } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 60_000,
+      deps: d.deps,
+    });
+    expect(outcome.exhausted).toBe(true);
+    expect(outcome.deferred).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(d.sleeps).toEqual([]);
+    expect(outcome.waitedMs).toBe(0);
+  });
+
+  it('does not spin when the verdict carries no usable retry_after_s (AC5)', async () => {
+    const { fetchImpl, calls } = fetchSequence([
+      { json: { admit: false, reason: 'prefill-eta' } },
+      { json: { admit: false, reason: 'prefill-eta' } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 300_000,
+      deps: d.deps,
+    });
+    expect(calls).toHaveLength(1);
+    expect(outcome.exhausted).toBe(false);
+    expect(outcome.failOpen).toBe(true);
+  });
+
+  it('fails open on an older proxy (404) and on a network error (AC5)', async () => {
+    const m = await loadModule();
+    for (const spec of [{ status: 404, json: { detail: 'Not Found' } }, 'network-error'] as const) {
+      const { fetchImpl, calls } = fetchSequence([spec]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 21,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      expect(calls).toHaveLength(1);
+      expect(outcome.failOpen).toBe(true);
+      expect(outcome.exhausted).toBe(false);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('fails open on a malformed body and never throws (AC5)', async () => {
+    const m = await loadModule();
+    for (const body of [{}, { admit: 'yes' }, null, { admit: false, retry_after_s: 'soon' }]) {
+      const { fetchImpl } = fetchSequence([{ json: body }]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 21,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      expect(outcome.failOpen).toBe(true);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+});
+
+describe('admission gate wiring (AC1/AC7)', () => {
+  interface GateModule extends LocalPreferenceModule {
+    ADMISSION_MAX_WAIT_ENV_VAR: string;
+    resolveAdmissionUrl(baseUrl?: string): string | undefined;
+    estimatePromptTokens(payload: unknown): number;
+    resolveAdmissionMaxWaitMs(env?: Record<string, string | undefined>): number;
+    buildDeferralLogEntry(opts: {
+      sessionId?: string;
+      preference?: LocalPreference;
+      model?: string;
+      at?: string;
+      attempts: number;
+      waitedMs: number;
+      projectedWaitS?: number;
+      reason?: string;
+    }): Record<string, unknown> | null;
+  }
+
+  const PROXY_MODEL = { id: 'code', baseUrl: 'http://proxy.test:8000/v1' };
+
+  async function registerWithDeps(fetchImpl: typeof fetch): Promise<{
+    handlers: Record<string, (event: Record<string, unknown>, ctx?: unknown) => unknown>;
+    sleeps: number[];
+  }> {
+    const m = (await loadModule()) as unknown as GateModule & {
+      registerLocalPreference(
+        pi: {
+          on(event: string, handler: (event: Record<string, unknown>, ctx?: unknown) => unknown): () => void;
+        },
+        deps?: Record<string, unknown>,
+      ): void;
+    };
+    const handlers: Record<string, (event: Record<string, unknown>, ctx?: unknown) => unknown> = {};
+    const sleeps: number[] = [];
+    let clock = 0;
+    m.registerLocalPreference(
+      {
+        on(event, handler) {
+          handlers[event] = handler;
+          return () => {
+            delete handlers[event];
+          };
+        },
+      },
+      {
+        fetchImpl,
+        now: () => clock,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+      },
+    );
+    return { handlers, sleeps };
+  }
+
+  function gateCtx(cwd: string, model: unknown = PROXY_MODEL): Record<string, unknown> {
+    return {
+      cwd,
+      model,
+      sessionManager: { getSessionId: () => 'herdr-gate' },
+    };
+  }
+
+  it('does not probe when the pane is not local-preferred (AC1)', async () => {
+    const { fetchImpl, calls } = { fetchImpl: vi.fn(), calls: [] as unknown[] };
+    void calls;
+    const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+
+    // Knob unset, then remote-ok, then the retired spelling.
+    for (const value of [undefined, 'remote-ok', 'local-only']) {
+      if (value === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = value;
+      await request({ payload: { messages: [] } }, gateCtx(makeTempCwd()));
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('does not probe when the model has no baseUrl (AC8)', async () => {
+    const fetchImpl = vi.fn();
+    const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await request({ payload: { messages: [] } }, gateCtx(makeTempCwd(), { id: 'code' }));
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('probes the derived reserve endpoint with a dry run (AC2/AC6)', async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ admit: true }),
+    }));
+    const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await request(
+      { payload: { messages: [{ role: 'user', content: 'hello there' }] } },
+      gateCtx(makeTempCwd()),
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://proxy.test:8000/llama/local/reserve');
+    const body = JSON.parse(String(init.body)) as { dry_run: boolean; estimated_tokens: number };
+    expect(body.dry_run).toBe(true);
+    expect(body.estimated_tokens).toBeGreaterThanOrEqual(1);
+  });
+
+  it('waits out a refusal and records one deferral line (AC3/AC7)', async () => {
+    const cwd = makeTempCwd();
+    let call = 0;
+    const fetchImpl = vi.fn(async () => {
+      call += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () =>
+          call === 1
+            ? { admit: false, reason: 'prefill-eta', retry_after_s: 5, projected_wait_s: 277 }
+            : { admit: true },
+      };
+    });
+    const { handlers, sleeps } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await request({ payload: { messages: [{ role: 'user', content: 'hi' }] } }, gateCtx(cwd));
+    // The evidence write is fire-and-forget; let it settle.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(sleeps).toEqual([5_000]);
+    const lines = readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8')
+      .split('\n')
+      .filter((line) => line.trim() !== '');
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]) as {
+      sessionId?: string;
+      preference?: string;
+      deferred?: { attempts?: number; waitedMs?: number; projectedWaitS?: number; reason?: string };
+    };
+    expect(entry.sessionId).toBe('herdr-gate');
+    expect(entry.preference).toBe('local-preferred');
+    expect(entry.deferred?.attempts).toBe(2);
+    expect(entry.deferred?.waitedMs).toBe(5_000);
+    expect(entry.deferred?.projectedWaitS).toBe(277);
+    expect(entry.deferred?.reason).toBe('prefill-eta');
+  });
+
+  it('never throws into the turn when the probe fails (AC5)', async () => {
+    const cwd = makeTempCwd();
+    const fetchImpl = vi.fn(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await expect(
+      request({ payload: { messages: [] } }, gateCtx(cwd)),
+    ).resolves.toBeUndefined();
+    // No evidence line: nothing was deferred.
+    expect(() => readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8')).toThrow();
+  });
+});

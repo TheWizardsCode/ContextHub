@@ -730,6 +730,34 @@ per-turn capacity claim against the llama-proxy:
   including the retired `local-only` — is treated exactly like an absent knob:
   no header, no route-log line.
 
+### Per-turn admission deferral (WL-0MX6O1BP6005LK8K)
+
+A dispatch-time reservation is **single-use** and covers only a pane's FIRST
+provider request, so turns 2..N arrive unreserved and are judged by the proxy's
+admission guard — where contention surfaces as
+`Error: 429 "Local admission refused"`. Before every request from a
+`local-preferred` pane the extension therefore asks the proxy's **own**
+estimator and waits out a refusal instead of failing the turn:
+
+- **Probe** — `POST <model baseUrl origin>/llama/local/reserve` with
+  `{ estimated_tokens, dry_run: true }`. `estimated_tokens` is the serialised
+  payload length / 4 (rounded up, floored at 1) — deliberately crude, and an
+  over-estimate is the safe direction. `dry_run` claims no ticket; the verdict
+  is the one admission itself uses.
+- **Wait** — `admit: false` waits `retry_after_s` and re-probes, repeating
+  until a verdict admits. The total wait is bounded by
+  `HERDR_LOCAL_ADMISSION_MAX_WAIT_S` (default `300` s); on exhaustion the
+  request is sent anyway and the proxy decides — a turn is never blocked
+  indefinitely behind a long local occupant.
+- **Evidence** — a deferred turn appends ONE line carrying
+  `{ at, sessionId, preference, model, deferred: { attempts, waitedMs,
+  projectedWaitS?, reason? } }` to the same `local-route.log`. An admitted
+  turn writes no deferral line.
+- **Fail-open** — a pane that is not `local-preferred`, a model whose `baseUrl`
+  does not resolve, an older proxy (404/405), a network error, an abort (Esc)
+  or an unusable body all leave the request unmodified and un-delayed, and
+  never throw.
+
 > **`local-only` is retired** (WL-0MVSI1S5P003UAMB, following herdr
 > WL-0MVSI1RX2005O9NE). It is **not** a deprecated alias and is **not**
 > normalised onto `local-preferred`: an older herdr that still forwards

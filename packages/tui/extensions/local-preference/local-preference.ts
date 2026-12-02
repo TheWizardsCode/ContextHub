@@ -43,6 +43,22 @@
  *   - a capture or write failure never throws into the turn.
  *
  * No new polling loop: the route log is written per response only.
+ *
+ * Per-turn admission deferral (WL-0MX6O1BP6005LK8K). A dispatch-time
+ * reservation is **single-use** and covers only a pane's FIRST provider
+ * request, so every later turn arrives unreserved and is judged by the
+ * proxy's admission guard — where a contended local slot surfaces as
+ * `Error: 429 "Local admission refused"` (measured: 38 such refusals in
+ * 7.5 h on this host after the `local-preferred` opt-in). Before each
+ * request from a `local-preferred` pane this module therefore asks the
+ * proxy's OWN estimator — `POST {origin}/llama/local/reserve` with
+ * `dry_run: true`, whose verdict is identical to the admission guard's —
+ * and WAITS `retry_after_s` and re-asks instead of letting the turn fail.
+ *
+ * The gate is fail-open in every direction: a pane that is not
+ * `local-preferred`, a model whose `baseUrl` does not resolve (so the gate
+ * cannot know the proxy), an older proxy (404), a network error or an
+ * unusable body all leave the request unmodified and un-delayed.
  */
 
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -78,6 +94,25 @@ export const LOCAL_ROUTE_LOG_FILE = 'local-route.log';
  * busy pane writes one line per provider response).
  */
 export const LOCAL_ROUTE_LOG_MAX_ENTRIES = 2000;
+
+/** Proxy endpoint answering the admission verdict (`dry_run` = no ticket). */
+export const ADMISSION_RESERVE_PATH = '/llama/local/reserve';
+
+/**
+ * Environment knob bounding the TOTAL per-turn deferral, in seconds.
+ * Beyond it the request is sent anyway and the proxy decides — a turn must
+ * never be blocked indefinitely behind a long local occupant.
+ */
+export const ADMISSION_MAX_WAIT_ENV_VAR = 'HERDR_LOCAL_ADMISSION_MAX_WAIT_S';
+
+/** Default total deferral budget (5 minutes) when the knob is absent/invalid. */
+export const DEFAULT_ADMISSION_MAX_WAIT_S = 300;
+
+/** Per-attempt HTTP timeout for the verdict probe; never blocks the turn. */
+export const ADMISSION_PROBE_TIMEOUT_MS = 5_000;
+
+/** Hard attempt ceiling, so a misbehaving proxy can never spin the turn. */
+export const ADMISSION_MAX_ATTEMPTS = 64;
 
 const VALID_PREFERENCES: readonly LocalPreference[] = ['local-preferred', 'remote-ok'];
 
@@ -152,6 +187,20 @@ export interface RouteLogEntry {
   model?: string;
   /** Reservation ticket forwarded to this pane, when one was (C4-AC4). */
   ticket?: string;
+  /** Present only on a turn the admission gate held back (WL-0MX6O1BP6005LK8K). */
+  deferred?: DeferralEvidence;
+}
+
+/** Evidence of one deferred turn: how long we waited and why. */
+export interface DeferralEvidence {
+  /** Verdict probes issued (1 refused + N re-checks). */
+  attempts: number;
+  /** Total milliseconds spent waiting between probes. */
+  waitedMs: number;
+  /** The proxy's last projected wait, when reported. */
+  projectedWaitS?: number;
+  /** The proxy's last refusal reason (e.g. `prefill-eta`). */
+  reason?: string;
 }
 
 /**
@@ -245,14 +294,292 @@ export async function recordRouteEntry(
   }
 }
 
+// ── Per-turn admission deferral (WL-0MX6O1BP6005LK8K) ───────────────
+
+/**
+ * Derive the reserve endpoint from the active model's `baseUrl`.
+ *
+ * The provider base URL points at the proxy with an API prefix
+ * (`http://host:8000/v1`), while the reserve endpoint hangs off the ORIGIN
+ * (`http://host:8000/llama/local/reserve`), so the prefix is dropped rather
+ * than concatenated.
+ *
+ * @returns The endpoint, or `undefined` when the base URL is absent or
+ *   unparseable — the caller then leaves the gate inert (AC8).
+ */
+export function resolveAdmissionUrl(baseUrl?: string): string | undefined {
+  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') return undefined;
+  try {
+    const origin = new URL(baseUrl).origin;
+    return origin === 'null' ? undefined : `${origin}${ADMISSION_RESERVE_PATH}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Estimate the prompt size the proxy's estimator needs, from the outgoing
+ * payload (AC6).
+ *
+ * Deliberately crude — serialised characters / 4, rounded up and floored at
+ * 1. An over-estimate is the SAFE direction (it makes the gate defer sooner),
+ * and the proxy's own `cached_ratio` accounts for the cached prefix. Never
+ * throws: an unserialisable payload estimates 1.
+ */
+export function estimatePromptTokens(payload: unknown): number {
+  try {
+    const serialised = JSON.stringify(payload);
+    if (typeof serialised !== 'string') return 1;
+    return Math.max(1, Math.ceil(serialised.length / 4));
+  } catch {
+    return 1;
+  }
+}
+
+/** Total per-turn deferral budget in milliseconds (AC4). */
+export function resolveAdmissionMaxWaitMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env[ADMISSION_MAX_WAIT_ENV_VAR];
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds * 1000);
+  }
+  return DEFAULT_ADMISSION_MAX_WAIT_S * 1000;
+}
+
+/** One parsed verdict from the reserve endpoint. */
+export interface AdmissionVerdict {
+  admit: boolean;
+  retryAfterS?: number;
+  projectedWaitS?: number;
+  reason?: string;
+}
+
+/** Read a finite, positive number, or `undefined`. */
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Parse a `POST /llama/local/reserve` body.
+ *
+ * Returns `undefined` for anything unusable — a non-object body, a missing or
+ * non-boolean `admit`, or a refusal without a usable `retry_after_s`. The
+ * caller treats `undefined` as fail-open (AC5), never as a refusal: guessing
+ * "refused" would delay a turn on the strength of a malformed answer.
+ */
+export function parseAdmissionVerdict(body: unknown): AdmissionVerdict | undefined {
+  if (body === null || typeof body !== 'object') return undefined;
+  const record = body as Record<string, unknown>;
+  if (typeof record.admit !== 'boolean') return undefined;
+  const projectedWaitS = positiveNumber(record.projected_wait_s);
+  const reason =
+    typeof record.reason === 'string' && record.reason !== '' ? record.reason : undefined;
+  const shared = {
+    ...(projectedWaitS !== undefined ? { projectedWaitS } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+  };
+  if (record.admit) return { admit: true, ...shared };
+  const retryAfterS = positiveNumber(record.retry_after_s);
+  if (retryAfterS === undefined) return undefined;
+  return { admit: false, retryAfterS, ...shared };
+}
+
+/** Injectable time/IO seams so the gate is unit-testable without network. */
+export interface AdmissionDeps {
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** What one call to the gate did, for evidence and for tests. */
+export interface AdmissionOutcome {
+  /** Verdict probes issued. */
+  attempts: number;
+  /** Total milliseconds waited between probes. */
+  waitedMs: number;
+  /** True when at least one verdict refused. */
+  deferred: boolean;
+  /** True when the wait budget ran out with the proxy still refusing. */
+  exhausted: boolean;
+  /** True when the gate stopped for a reason that is not a refusal. */
+  failOpen: boolean;
+  /** The proxy's last refusal reason. */
+  lastReason?: string;
+  /** The proxy's last projected wait, in seconds. */
+  lastProjectedWaitS?: number;
+}
+
+/** Abortable sleep; resolves early (never rejects) when the signal aborts. */
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted === true) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+/** Combine the caller's signal with a per-probe timeout, defensively. */
+function probeSignal(signal: AbortSignal | undefined): AbortSignal | undefined {
+  const timeoutFn = (AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }).timeout;
+  if (typeof timeoutFn !== 'function') return signal;
+  const timeout = timeoutFn(ADMISSION_PROBE_TIMEOUT_MS);
+  if (signal === undefined) return timeout;
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  return typeof anyFn === 'function' ? anyFn([signal, timeout]) : signal;
+}
+
+type ProbeResult =
+  | { kind: 'admit'; verdict: AdmissionVerdict }
+  | { kind: 'refuse'; verdict: AdmissionVerdict }
+  | { kind: 'fail' };
+
+/** One verdict probe; every error path is `fail` (never throws). */
+async function probeAdmission(
+  opts: { reserveUrl: string; estimatedTokens: number; signal?: AbortSignal },
+  deps: AdmissionDeps,
+): Promise<ProbeResult> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const signal = probeSignal(opts.signal);
+  try {
+    const response = await fetchImpl(opts.reserveUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ estimated_tokens: opts.estimatedTokens, dry_run: true }),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    // An older proxy answers 404/405 here: no verdict, no delay (fail-open).
+    if (!response.ok) return { kind: 'fail' };
+    const verdict = parseAdmissionVerdict(await response.json());
+    if (verdict === undefined) return { kind: 'fail' };
+    return verdict.admit ? { kind: 'admit', verdict } : { kind: 'refuse', verdict };
+  } catch {
+    return { kind: 'fail' };
+  }
+}
+
+/**
+ * Ask the proxy's own admission estimator whether a turn will be admitted,
+ * waiting out refusals within the budget.
+ *
+ * The gate never decides to drop a request: it either proceeds at once, or
+ * waits and proceeds. `exhausted`, `failOpen` and `deferred` describe WHY it
+ * proceeded, for the deferral evidence line.
+ */
+export async function awaitAdmission(opts: {
+  reserveUrl: string;
+  estimatedTokens: number;
+  maxWaitMs: number;
+  signal?: AbortSignal;
+  deps?: AdmissionDeps;
+}): Promise<AdmissionOutcome> {
+  const deps = opts.deps ?? {};
+  const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? sleepWithSignal;
+  const startedAt = now();
+
+  const outcome: AdmissionOutcome = {
+    attempts: 0,
+    waitedMs: 0,
+    deferred: false,
+    exhausted: false,
+    failOpen: false,
+  };
+
+  while (outcome.attempts < ADMISSION_MAX_ATTEMPTS) {
+    const probe = await probeAdmission(
+      {
+        reserveUrl: opts.reserveUrl,
+        estimatedTokens: opts.estimatedTokens,
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      },
+      deps,
+    );
+    outcome.attempts += 1;
+
+    if (probe.kind === 'fail') {
+      outcome.failOpen = true;
+      return outcome;
+    }
+    if (probe.kind === 'admit') return outcome;
+
+    outcome.deferred = true;
+    if (probe.verdict.reason !== undefined) outcome.lastReason = probe.verdict.reason;
+    if (probe.verdict.projectedWaitS !== undefined) {
+      outcome.lastProjectedWaitS = probe.verdict.projectedWaitS;
+    }
+
+    const waitMs = (probe.verdict.retryAfterS ?? 0) * 1000;
+    // A refusal without a usable retry_after_s cannot make progress: stop
+    // rather than spin (parseAdmissionVerdict already rejects most of these).
+    if (!Number.isFinite(waitMs) || waitMs <= 0) {
+      outcome.failOpen = true;
+      return outcome;
+    }
+    // Sleeping past the budget is pointless — proceed and let admission decide.
+    if (now() - startedAt + waitMs > opts.maxWaitMs) {
+      outcome.exhausted = true;
+      return outcome;
+    }
+
+    await sleep(waitMs, opts.signal);
+    outcome.waitedMs += waitMs;
+    if (opts.signal?.aborted === true) return outcome;
+  }
+
+  outcome.exhausted = true;
+  return outcome;
+}
+
+/**
+ * Build the evidence line for a deferred turn (AC7).
+ *
+ * Only called when the gate actually waited: an admitted turn keeps exactly
+ * the one per-response route line it always had.
+ */
+export function buildDeferralLogEntry(opts: {
+  sessionId?: string;
+  preference?: LocalPreference;
+  model?: string;
+  at?: string;
+  attempts: number;
+  waitedMs: number;
+  projectedWaitS?: number;
+  reason?: string;
+}): RouteLogEntry | null {
+  if (!Number.isFinite(opts.attempts) || opts.attempts < 1) return null;
+  const deferred: DeferralEvidence = {
+    attempts: opts.attempts,
+    waitedMs: Math.max(0, opts.waitedMs),
+    ...(opts.projectedWaitS !== undefined ? { projectedWaitS: opts.projectedWaitS } : {}),
+    ...(opts.reason !== undefined && opts.reason !== '' ? { reason: opts.reason } : {}),
+  };
+  return {
+    at: opts.at ?? new Date().toISOString(),
+    ...(opts.sessionId !== undefined && opts.sessionId !== ''
+      ? { sessionId: opts.sessionId }
+      : {}),
+    ...(opts.preference !== undefined ? { preference: opts.preference } : {}),
+    ...(opts.model !== undefined && opts.model !== '' ? { model: opts.model } : {}),
+    deferred,
+  };
+}
+
 /** Minimal shape of the header map mutated by the `before_provider_headers` hook. */
 type MutableHeaders = Record<string, string | null | undefined>;
 
 /** The extension context fields this module reads (kept loose for tests). */
 interface RouteContext {
   cwd?: string;
-  model?: { id?: string };
+  model?: { id?: string; baseUrl?: string };
   sessionManager?: { getSessionId?: () => string };
+  signal?: AbortSignal;
 }
 
 /** Read the pi session id from a context, never throwing. */
@@ -275,9 +602,13 @@ function safeSessionId(ctx: RouteContext | undefined): string | undefined {
  *   carrying the session id, model and forwarded reservation ticket.
  *
  * Both hooks are no-ops when the knob is unset (byte-identical requests, no
- * log) and never throw. @param pi - The pi extension API.
+ * log) and never throw. @param pi - The pi extension API. @param admissionDeps -
+ * Injectable time/IO seams for the admission gate (tests only).
  */
-export function registerLocalPreference(pi: ExtensionAPI): void {
+export function registerLocalPreference(
+  pi: ExtensionAPI,
+  admissionDeps?: AdmissionDeps,
+): void {
   pi.on('before_provider_headers', (event) => {
     try {
       const preference = resolveLocalPreference();
@@ -285,6 +616,46 @@ export function registerLocalPreference(pi: ExtensionAPI): void {
       (event.headers as MutableHeaders)[LOCAL_PREFERENCE_HEADER] = preference;
     } catch {
       // fail-open: a broken header hook must never break a request (C4-AC3)
+    }
+  });
+
+  // Per-turn admission deferral (WL-0MX6O1BP6005LK8K): a `local-preferred`
+  // pane asks the proxy's own estimator before each request and waits out a
+  // refusal, so contention DEFERS the turn instead of failing it with a 429.
+  // Fail-open: anything unusable returns without touching the request.
+  pi.on('before_provider_request', async (event, ctx) => {
+    try {
+      if (resolveLocalPreference() !== 'local-preferred') return;
+      const routeCtx = ctx as unknown as RouteContext | undefined;
+      const reserveUrl = resolveAdmissionUrl(routeCtx?.model?.baseUrl);
+      if (reserveUrl === undefined) return;
+
+      const payload = (event as { payload?: unknown }).payload;
+      const outcome = await awaitAdmission({
+        reserveUrl,
+        estimatedTokens: estimatePromptTokens(payload),
+        maxWaitMs: resolveAdmissionMaxWaitMs(),
+        ...(routeCtx?.signal !== undefined ? { signal: routeCtx.signal } : {}),
+        ...(admissionDeps !== undefined ? { deps: admissionDeps } : {}),
+      });
+      if (!outcome.deferred) return;
+
+      const cwd = routeCtx?.cwd;
+      if (cwd === undefined || cwd === '') return;
+      const entry = buildDeferralLogEntry({
+        sessionId: safeSessionId(routeCtx),
+        preference: 'local-preferred',
+        model: routeCtx?.model?.id,
+        attempts: outcome.attempts,
+        waitedMs: outcome.waitedMs,
+        ...(outcome.lastProjectedWaitS !== undefined
+          ? { projectedWaitS: outcome.lastProjectedWaitS }
+          : {}),
+        ...(outcome.lastReason !== undefined ? { reason: outcome.lastReason } : {}),
+      });
+      if (entry !== null) void recordRouteEntry(cwd, entry);
+    } catch {
+      // fail-open: the deferral gate must never break a turn
     }
   });
 
