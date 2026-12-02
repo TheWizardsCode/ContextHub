@@ -124,12 +124,28 @@ export const DOWNTIME_POLL_INTERVAL_FLOOR_MS = 10_000;
 export const DOWNTIME_IDLE_THRESHOLD_FLOOR_MS = 1_000;
 export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
 /**
- * Default LLM idle threshold: 75 seconds. Chosen so that the slot-exhaustion
- * cooldown (1 min) has elapsed before the Dispatcher considers a slot fresh
- * enough for a new work item — this gives currently-active sessions the
- * opportunity to reclaim the slot first.
+ * Default LLM idle threshold: 60 s — the top of the measured 45–60 s knee
+ * (48 h local-Qwen study: 5,022 turns / 451 sessions, session
+ * `herdr-1796134878-626685-23472`). Returning sessions still quiet / owner
+ * still mid-task per threshold (a collision = a return reclaiming a just-taken
+ * slot):
+ * | threshold | still quiet | mid-task |
+ * | --------- | ----------- | -------- |
+ * | 30 s | 4.1 % | 61 % |
+ * | 45 s | 3.3 % | 59 % |
+ * | 60 s | 3.1 % | 59 % |
+ * | 75 s (superseded default) | 2.1 % | 63 % |
+ * | 180 s | 1.5 % | 64 % |
+ *
+ * Mid-task share is flat 30 s→600 s, so 75 s's extra 15 s bought only ~1 pp (3.1 % → 2.1 %)
+ * while discarding ~half the quiet windows (pool ≥ 75 s 8.5 %, ≥ 60 s 10.1 %, ≥ 30 s 17.3 %);
+ * a collision costs cold-prefill 8 % → 31 % on 16–32 k prompts and first byte 3.2 s → 14.6 s.
+ *
+ * Superseded "1-minute slot-exhaustion cooldown + margin" rationale
+ * (WL-0MUV0VEFW007ZBB7): refuted — the boundary is not a cliff; returns are
+ * only marginally quieter at 75 s than 60 s, owner mid-task equally often.
  */
-export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 75_000;
+export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 60_000;
 /**
  * Number of pool slots kept FREE for interactive/operator work
  * (spare-capacity dispatch, parent WL-0MT32F90V008UAD2). One slot is enough

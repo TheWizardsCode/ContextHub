@@ -61,10 +61,10 @@ describe('defaultSettings', () => {
     expect(defaultSettings.downtimeEnabled).toBe(true);
   });
 
-  it('has a 75s idle threshold by default', () => {
-    // Default raised 60 → 75 s in WL-0MUV0VEFW007ZBB7 so active sessions
-    // (1-minute slot-exhaustion cooldown) can reclaim a freed slot first.
-    expect(defaultSettings.downtimeIdleThresholdMs).toBe(75000);
+  it('has a 60s idle threshold by default', () => {
+    // Re-timed 75 → 60 s in WL-0MX5MQO9V008D6UH (top of the measured
+    // 45–60 s knee; see the constant's comment for the hazard table).
+    expect(defaultSettings.downtimeIdleThresholdMs).toBe(60000);
   });
 
   it('has downtimeRequiredFreeSlots 2 (spare-capacity ceiling) by default', () => {
@@ -138,9 +138,17 @@ describe('loadSettings', () => {
     }), 'utf-8');
     const settings = loadSettings(settingsPath);
     expect(settings.downtimePollIntervalMs).toBe(10000);
-    expect(settings.downtimeIdleThresholdMs).toBe(75000);
+    expect(settings.downtimeIdleThresholdMs).toBe(60000);
     expect(settings.downtimeRequiredFreeSlots).toBe(2);
     expect(settings.downtimeModel).toBe('plan');
+  });
+
+  it('lets an explicit downtimeIdleThresholdMs override the new default', () => {
+    // An operator's persisted 45 s must still win over the 60 s default.
+    writeFileSync(settingsPath, JSON.stringify({
+      downtimeIdleThresholdMs: 45000,
+    }), 'utf-8');
+    expect(loadSettings(settingsPath).downtimeIdleThresholdMs).toBe(45000);
   });
 
   it('accepts both local-preference values and clamps anything else to remote-ok', () => {
@@ -173,7 +181,7 @@ describe('loadSettings', () => {
     const settings = loadSettings(settingsPath);
     expect(settings.downtimeEnabled).toBe(false);
     expect(settings.downtimeProxyUrl).toBe('http://10.0.0.5:8000');
-    expect(settings.downtimeIdleThresholdMs).toBe(75000); // from defaults
+    expect(settings.downtimeIdleThresholdMs).toBe(60000); // from defaults
     expect(settings.downtimePollIntervalMs).toBe(10000); // from defaults
     expect(settings.downtimeRequiredFreeSlots).toBe(2); // default N=2 (spare-capacity)
   });
