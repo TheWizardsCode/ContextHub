@@ -244,6 +244,45 @@ and
   (`packages/shared/src/…`), never through the farm. Same live statement:
   [§1 Implementation worktrees](#1-implementation-worktrees-agent-side).
 
+### Vendored package `node_modules` are not provisioned
+
+A **fresh `git worktree`** has no dependency tree anywhere: `node_modules` is
+gitignored at every level, including a **vendored package's** own tree under
+`.pi/packages/<name>/node_modules`. Two provisioning paths differ:
+
+| Worktree origin | Root `node_modules` | Nested `.pi/packages/*/node_modules` |
+|---|---|---|
+| `implement.py start` | link farm from the main checkout | symlinked when present in the main checkout |
+| audit runner execution worktree (`_create_execution_worktree`) | repo-root `node_modules` symlink only | **not provisioned** |
+
+So a **bare audit worktree** can carry the *tracked* files of a vendored
+package (its `.js` sources are committed) while its *npm dependencies* are
+absent. Node-dependent code that transitively imports a vendored npm package
+then fails to load — e.g. ContentCreator's `scripts/rebuild_wiki_meta.mjs`
+imports the vendored `metadata.js`, which imports
+`mdast-util-from-markdown`; that package lives only in
+`.pi/packages/pi-llm-wiki-manual/node_modules`, so the import throws in a bare
+worktree even though every tracked `.js` file is present.
+
+**Gate node-dependent tests on the dependency, not on file presence.** A
+`skipif` that checks only for a `node` binary and tracked `.js` files will not
+skip when the dependencies are missing — it will run and fail, and the audit
+runner then mints a phantom `test-failure` item. Probe the exact transitive
+dependency instead, relative to the vendored package base the code uses. The
+canonical example is ContentCreator's `tests/test_rebuild_wiki_meta.py`
+(WL-0MWZIF2W40092R5V): its `requires_node` gate walks `node_modules` up from
+the vendored `.../llm-wiki/lib` base looking for `mdast-util-from-markdown`, so
+the tests **skip** in a bare worktree and still **run** in a provisioned
+checkout — a broad "any `node_modules`" probe would over-skip and mask a real
+vendored regression.
+
+**Remedy without `npm install`.** Do not install inside a worktree (see
+[Constraints](#constraints)). Install in the **main checkout** so the nested
+`.pi/packages/*/node_modules` exists; `implement.py start` then symlinks it
+into the worktree. Audit execution worktrees never provision it, which is why
+the dependency-aware skip gate — not provisioning — is the durable fix for
+tests.
+
 ## Guards that depend on isolation
 
 Both hooks below no-op inside an isolated tree, because syncing from a tree

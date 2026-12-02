@@ -44,7 +44,10 @@ import {
 import { createRoundRobinRegistry } from './downtime-round-robin.js';
 import { LEASE_FILE, LEADER_LOCK_FILE, isLeaseValid } from './leader-election.js';
 import { writeCoordinationFile, getEntry, COORDINATION_FILE_VERSION } from './coordination.js';
-import { DEFAULT_COORDINATION_CHECK_IN_MS } from './downtime-worker.constants.js';
+import {
+  DEFAULT_COORDINATION_CHECK_IN_MS,
+  DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+} from './downtime-worker.constants.js';
 import { readCoordinationLogEntries } from './downtime-log.js';
 import { writeDisableMarker } from './downtime-disable-marker.js';
 import {
@@ -1948,6 +1951,89 @@ describe('downtime worker per-slot routing (createDowntimeWorker)', () => {
     const at = await worker.tick();
     expect(at.dispatched).toBe(true);
     expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+  });
+
+  // ── Shipped-geometry regression (WL-0MX4TH1IZ002M5DU) ──────────────
+  // The shipped pool has been N=2 since 2026-10-17, so the documented
+  // spare-capacity dispatch must fire with ONE of two slots free. With the
+  // pre-fix literal default (2 required) `requiredFreeSlots < total_slots`
+  // is `2 < 2` = false, so the tick falls back to all-slots-free and
+  // spare-capacity dispatch is inert. This test therefore encodes the
+  // DECIDED behaviour (N-1 -> 1-of-2); committed red (as `it.fails`) by
+  // WL-0MX4ZFPYV000OSGR and flipped to a real pass here, where the default is
+  // resolved as `min(configured, total_slots - 1)`
+  // (WL-0MX4ZFUPI004W6OW).
+  it('regression (WL-0MX4TH1IZ002M5DU): the shipped 2-slot pool dispatches with 1 of 2 slots continuously free', async () => {
+    const oneOfTwo = {
+      llama_server_running: true,
+      local_active_query: true,
+      model_switch_in_progress: false,
+      local_lease_active: true,
+      available_slots: 1,
+      total_slots: 2,
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: false },
+      ],
+    };
+    const { worker, deps, cfg } = makePerSlotWorker({
+      requiredFreeSlots: DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+      status: oneOfTwo,
+    });
+    const start = 1_000_000;
+    vi.setSystemTime(start);
+    await worker.tick(); // slot-2 free -> per-slot idle run starts
+    vi.setSystemTime(start + cfg.thresholdMs);
+    const at = await worker.tick();
+    expect(at.dispatched).toBe(true);
+    expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+  });
+
+  it('records the RESOLVED branch on polled decision entries at the shipped N=2 pool (WL-0MX4TH1IZ002M5DU AC5)', async () => {
+    // Every polled decision entry names `requiredFreeSlots` (the resolved
+    // requirement, 1-of-2 at N=2), the live `totalSlots` and the per-slot
+    // `thresholdMetCount`, so the branch the tick took is answerable from
+    // `.worklog/downtime-*.log` alone.
+    const saturatedTwoSlots = {
+      llama_server_running: true,
+      local_active_query: true,
+      model_switch_in_progress: false,
+      local_lease_active: true,
+      available_slots: 0,
+      total_slots: 2,
+      capacity_hint: 'saturated',
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: true },
+      ],
+    };
+    const recorded: Array<Record<string, unknown>> = [];
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(jsonResponseFixture(saturatedTwoSlots));
+    const worker = createDowntimeWorker({
+      poller: createDowntimePoller('http://proxy:8000', fetcher),
+      deps: makeDeps({
+        recordDecision: vi.fn().mockImplementation(async (entry: Record<string, unknown>) => {
+          recorded.push(entry);
+        }),
+      }),
+      config: () => ({
+        enabled: true,
+        thresholdMs: DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS,
+        requiredFreeSlots: DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+        model: 'plan',
+        cwd: '/repo',
+        noCandidateCooldownMs: 3_600_000,
+      }),
+    });
+    await worker.tick();
+    const entry = recorded.find((e) => e.reason === 'capacity-saturated');
+    expect(entry).toMatchObject({
+      requiredFreeSlots: 1,
+      totalSlots: 2,
+      thresholdMetCount: 0,
+    });
   });
 
   it('AC1 spare-capacity: 3 slots/1 busy with the operator session active (query+lease) still dispatches into the 2 free slots', async () => {

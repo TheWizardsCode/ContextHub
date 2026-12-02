@@ -30,8 +30,15 @@
  * cross-machine mechanism for the one resource that actually needs it — the
  * audit budget — is the PROXY's audit budget and live audit-lease registry,
  * queried by herdr over HTTP (`GET {proxyUrl}/llama/local/audit/availability`). See
- * `docs/dev/downtime-dispatcher.md` → "Proxy-derived audit admission". This
- * supersedes the older "multi-machine is out of scope" note.
+ * `docs/dev/downtime-dispatcher.md` → "Proxy-derived audit admission".
+ *
+ * "Single-machine" describes the RESOLVER and its ledger, not the GPU: the
+ * proxy's local slots are shared by every ContextHub host that dispatches, and
+ * general local-slot admission is session-keyed with no host identity, so a
+ * host's share can scale with the number of panes it runs. That cross-host
+ * fairness defect, its measurement and options are recorded in
+ * `docs/dev/cross-host-slot-fairness.md` (WL-0MWNYIL3Y0093GY0); this resolver
+ * is unchanged by that analysis.
  */
 
 import * as fs from 'node:fs';

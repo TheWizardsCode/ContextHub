@@ -14,6 +14,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 
 import { fetchChildrenForItem, fetchChildrenForItems, fetchActionableCount, fetchReviewQueueState, fetchItemsByStage, fetchItemsByPriority, fetchItemDetails, fetchBlockersForItem, getWorklogDir, getExecFileAsync, createInProcessRefreshScope, buildWlArgs, buildWlArgsForRoot, DEFAULT_WL_TIMEOUT_MS, type WorkItem, type ReviewQueueState, type BlockerRef } from './fetcher.js';
+import { fetchItemsByFuture } from './fetcher.api.js';
 import { isPaneVisible, PollGate, DEFAULT_POLL_GATE_TTL_MS } from './visibility.js';
 import { resolveHerdrBin } from './herdr-bin.js';
 import { isAgentCommand } from './pane-title.js';
@@ -84,6 +85,7 @@ import {
   hasUnknownIdentifiers,
   getUnknownIdentifiers,
   FormState,
+  type FormContext,
 } from './form-dialog.js';
 import { readFromClipboard, writeToClipboard } from './clipboard.js';
 import { ShipItDialogState, overlayShipItDialog } from './ship-it-dialog.js';
@@ -199,7 +201,11 @@ import {
   isInputActive,
 } from './worklist.state.js';
 import type { DisplayRow } from './worklist.state.js';
-import { buildMetadataPanelLines } from './worklist.meta.js';
+import {
+  buildMetadataPanelLines,
+  buildFormMetaRows,
+  buildFormContextSummary,
+} from './worklist.meta.js';
 import {
   DETAIL_HEADER_LINES,
   formatDetailContent,
@@ -2896,6 +2902,43 @@ function invokeOnCommand(
 }
 
 /**
+ * Build the optional context header for a form page (WL-0MX4IN4ZY001B45I).
+ *
+ * The context (selected item metadata rows + a description summary) is a
+ * reusable capability of the shared form page (`FormContext` in
+ * `form-dialog.ts`); the decision of WHICH forms supply it lives here, at the
+ * call sites in `worklist.ts`. Today only the `c c` comment form opts in —
+ * detected by its `wl comment add … <comment>` template — so the existing
+ * `c q`, `c n`, `r p a`/`r p r` and note-edit forms stay byte-for-byte
+ * unchanged. Future context-aware forms extend the predicate here.
+ *
+ * The comment form additionally installs a submit guard that rejects a
+ * whitespace-only comment, so an accidental Enter never dispatches an empty
+ * `wl comment add`.
+ *
+ * @param command - The resolved command template (with placeholders).
+ * @param item - The selected work item (context is omitted when null).
+ * @param noIcons - Skip icon rendering (mirrors the global `showIcons` gate).
+ * @returns The form context, or `undefined` for a context-free form.
+ */
+function buildFormContext(
+  command: string,
+  item: WorkItem | null | undefined,
+  noIcons: boolean,
+): FormContext | undefined {
+  if (!item) return undefined;
+  const isCommentForm = command.includes('<comment>') && /\bwl\s+comment\s+add\b/.test(command);
+  if (!isCommentForm) return undefined;
+  return {
+    metadataRows: buildFormMetaRows(item, noIcons),
+    summary: buildFormContextSummary(item.description),
+    summaryMaxLines: 4,
+    validate: (values) =>
+      (values.comment ?? '').trim() === '' ? 'Comment cannot be empty.' : null,
+  };
+}
+
+/**
  * Resolve `<id>` placeholders in a command and route it through the
  * output mechanism. Used by {@link dispatchChordCommand} for agent
  * workflow and audit command families.
@@ -3251,6 +3294,7 @@ export function fetchItemsForView(
   defaultFetcher: () => Promise<WorkItem[]>,
   activeDispatchFilter = false,
   cwd: string = process.cwd(),
+  activeFutureFilter = false,
 ): Promise<WorkItem[]> {
   if (activeDispatchFilter) {
     // Recent-dispatches view (WL-0MUL2IZLF002S9X5): the log decides WHICH items
@@ -3296,6 +3340,15 @@ export function fetchItemsForView(
     // Fail-open: same fallback as the stage path.
     return fetchItemsByPriority(activePriorityFilter).catch(() => defaultFetcher());
   }
+  if (activeFutureFilter) {
+    // Future view (WL-0MX1T2Q3B008070E): a dedicated read that MUST pass
+    // `--include-not-started` (the CLI drops future items by default, so
+    // omitting it would leave the view permanently empty), filtered to
+    // not-yet-started items client-side. Uncapped, like the other filtered
+    // views. Fail-open: a `wl` error must never blank the list — fall back to
+    // the default fetcher (which itself fails open in index.ts).
+    return fetchItemsByFuture().catch(() => defaultFetcher());
+  }
   // Unfiltered: delegate straight to the default fetcher so the refresh
   // cadence is byte-for-byte unchanged (single-flight timing preserved).
   return defaultFetcher();
@@ -3319,6 +3372,7 @@ export function fetchItemsForView(
 export function isWlViewCommand(cmd: string): boolean {
   if (/^\/wl\s*$/.test(cmd)) return true;
   if (/^\/wl\s+dispatches$/.test(cmd)) return true;
+  if (/^\/wl\s+--future$/.test(cmd)) return true;
   const stageMatch = cmd.match(/^\/wl\s+(\S+)$/);
   if (stageMatch !== null && STAGE_MAP[stageMatch[1]] !== undefined) return true;
   const priorityMatch = cmd.match(/^\/wl\s+--priority\s+(\S+)$/);
@@ -3415,6 +3469,15 @@ export function dispatchChordCommand(
   // write, no <id> substitution. Bound to the `f d` chord via shortcuts.json.
   if (/^\/wl\s+dispatches$/.test(command.trim())) {
     state.applyDispatchFilter();
+    return true;
+  }
+
+  // ── /wl --future (internal action, WL-0MX1T2Q3B008070E) ─────
+  // Future view: shows only not-yet-started root items, toggling off on a
+  // second press. Fully internal — no pane spawned, no stdout write, no <id>
+  // substitution. Bound to the `f f` chord via shortcuts.json.
+  if (/^\/wl\s+--future$/.test(command.trim())) {
+    state.applyFutureFilter();
     return true;
   }
 
@@ -4095,11 +4158,19 @@ export async function runWorklistTui(
       state.activeFilter !== null ||
       state.activePriorityFilter !== null ||
       state.activeDispatchFilter;
-    notStartedSummary = filtered
-      ? null
-      : summariseDispatchWindowStart(items, {
-          windowSize: resolveSprintViewWindow(loadSettings().browseItemCount ?? opts.browseItemCount),
-        });
+    if (filtered) {
+      notStartedSummary = null;
+      return;
+    }
+    // The future view is itself a scheduled window (WL-0MX1T2Q3B008070E):
+    // count over the whole uncapped view so the header still reports
+    // `[Future items: N]`. The all-not-started banner is suppressed at render
+    // time (it would describe the view itself as un-dispatchable).
+    notStartedSummary = summariseDispatchWindowStart(items, {
+      windowSize: state.activeFutureFilter
+        ? items.length
+        : resolveSprintViewWindow(loadSettings().browseItemCount ?? opts.browseItemCount),
+    });
   };
 
   /**
@@ -4111,7 +4182,8 @@ export async function runWorklistTui(
     const filtered =
       state.activeFilter !== null ||
       state.activePriorityFilter !== null ||
-      state.activeDispatchFilter;
+      state.activeDispatchFilter ||
+      state.activeFutureFilter;
     assigneeHoldSummary = filtered
       ? null
       : summariseDispatchWindowHold(items, {
@@ -4521,12 +4593,15 @@ export async function runWorklistTui(
           fetcher,
           state.activeDispatchFilter,
           opts.cwd,
+          state.activeFutureFilter,
         );
         // The banner state read: derived from the consolidated bundle on the
         // default view (no extra spawn); filtered/dispatch views keep their
         // own reads and fall back to the standalone review query.
         const reviewStatePromise = fetchReviewQueueState();
-        const childrenPromise = fetchChildrenForItems(expanded, depthByParent, refreshScope)
+        const childrenPromise = fetchChildrenForItems(expanded, depthByParent, refreshScope, {
+          startOnView: state.activeFutureFilter ? 'future' : 'started',
+        })
           .then((childrenByParent) => {
             for (const [parentId, children] of childrenByParent) {
               freshChildren.set(parentId, children);
@@ -4575,7 +4650,7 @@ export async function runWorklistTui(
         applyAssigneeHoldState(newItems);
         // Refresh the not-yet-started account from the SAME window
         // (WL-0MWMGEWH7004VUFI): read-only marker/banner, no mutation.
-        applyNotStartedState(newItems);
+        applyNotStartedState(state.items);
         // Blocked-by rows survive refreshes (WL-0MV8Q5X8U004KKAP): the
         // blocker cache is keyed by item ID and invalidated per item only
         // when its payload signature changes (status/stage/updatedAt — see
@@ -5238,6 +5313,10 @@ export async function runWorklistTui(
                 formState = null;
                 state.mode = preFormMode;
               },
+              // Optional context header (WL-0MX4IN4ZY001B45I): supplied only
+              // for the `c c` comment form so the producer sees the item's
+              // metadata/summary while typing.
+              buildFormContext(command, state.getSelectedItem(), !opts.getShowIcons()),
             );
             render();
             return;
@@ -5406,6 +5485,10 @@ export async function runWorklistTui(
               formState = null;
               state.mode = preFormMode;
             },
+            // Optional context header (WL-0MX4IN4ZY001B45I): supplied only
+            // for the `c c` comment form. Single-key forms are context-free
+            // today, so this is `undefined` in practice.
+            buildFormContext(singleCmd, state.getSelectedItem(), !opts.getShowIcons()),
           );
           render();
           return;
@@ -5508,7 +5591,12 @@ export async function runWorklistTui(
           // Depth derived from the selected item's hierarchy position so
           // grandchildren of a nested item fetch at depth N+1, not 1
           // (WL-0MSQ3FH1K000MMJW).
-          const children = await fetchChildrenForItem(selected.id, (selected.depth ?? 0) + 1);
+          const children = await fetchChildrenForItem(
+            selected.id,
+            (selected.depth ?? 0) + 1,
+            undefined,
+            { startOnView: state.activeFutureFilter ? 'future' : 'started' },
+          );
           // Attach to the live tree object so the fetched grandchildren
           // survive the flatten (which may hold a copy with a corrected
           // depth) — see WorkItemListState.attachChildren.
@@ -5847,7 +5935,11 @@ export async function runWorklistTui(
       // count + all-not-started banner, derived from the already-fetched
       // window. Never clears/alters a `startOn`.
       notStartedStatusText(notStartedSummary),
-      notStartedBannerText(notStartedSummary),
+      // The all-not-started banner describes an all-scheduled *dispatch
+      // window*; in the future view every row is scheduled by definition, so
+      // it would fire on every render (WL-0MX1T2Q3B008070E). The per-row
+      // marker and the header count keep their existing copy.
+      state.activeFutureFilter ? null : notStartedBannerText(notStartedSummary),
       // Uninitialised-worklog notice (WL-0MVTDEOOA003PLIV / WL-0MW4P52LB009J0DX):
       // read through the getter on every render so the banner clears on the
       // first refresh after a `wl init` resolves the root. Rendered only while

@@ -14,7 +14,7 @@
  * `./merge*.js` and `../jsonl.js`) so the layering stays acyclic.
  */
 
-import { WorkItem, Comment, DependencyEdge, AuditResult } from '../types.js';
+import { WorkItem, Comment, DependencyEdge, AuditResult, AcceptanceCriterion } from '../types.js';
 import { importFromJsonlContent } from '../jsonl.js';
 import { execAsync, execGitCaptureStdout, escapeShellArg } from './git-exec.js';
 import { fetchTargetRef } from './refs.js';
@@ -24,7 +24,7 @@ import type {
   DeltaReplayResult,
 } from './types.js';
 import { mergeWorkItems } from './merge.js';
-import { mergeComments, mergeAuditResults, mergeDependencyEdges } from './merge-collateral.js';
+import { mergeComments, mergeAuditResults, mergeDependencyEdges, mergeAcceptanceCriteria } from './merge-collateral.js';
 
 /**
  * Fetch the remote worklog ref and return both its content and the remote
@@ -121,6 +121,7 @@ export async function replayRemoteDeltaChain(
   let accComments: Comment[] = [];
   let accEdges: DependencyEdge[] = [];
   let accAudits: AuditResult[] = [];
+  let accCriteria: AcceptanceCriterion[] = [];
   let foundFull = false;
 
   for (const rev of revs) {
@@ -139,7 +140,9 @@ export async function replayRemoteDeltaChain(
     }
     if (parsed.kind === 'delta') {
       // Delta: merge onto accumulated state by-ID.
-      accItems = mergeWorkItems(accItems, parsed.items).merged;
+      const mergedItems = mergeWorkItems(accItems, parsed.items).merged;
+      accCriteria = mergeAcceptanceCriteria(accCriteria, parsed.acceptanceCriteria, accItems, parsed.items).merged;
+      accItems = mergedItems;
       accComments = mergeComments(accComments, parsed.comments).merged;
       accEdges = mergeDependencyEdges(accEdges, parsed.dependencyEdges || []).merged;
       accAudits = mergeAuditResults(accAudits, parsed.auditResults || []).merged;
@@ -149,9 +152,10 @@ export async function replayRemoteDeltaChain(
       accComments = parsed.comments;
       accEdges = parsed.dependencyEdges || [];
       accAudits = parsed.auditResults || [];
+      accCriteria = parsed.acceptanceCriteria;
       foundFull = true;
     }
   }
 
-  return foundFull ? { items: accItems, comments: accComments, dependencyEdges: accEdges, auditResults: accAudits } : null;
+  return foundFull ? { items: accItems, comments: accComments, dependencyEdges: accEdges, auditResults: accAudits, acceptanceCriteria: accCriteria } : null;
 }

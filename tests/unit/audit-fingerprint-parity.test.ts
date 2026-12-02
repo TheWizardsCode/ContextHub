@@ -2,21 +2,26 @@
  * Byte-for-byte parity between the TypeScript canonical content fingerprint
  * and the audit skill's Python implementation
  * (`audit_runner._compute_content_fingerprint`) — WL-0MUN7QWFP0010EQC,
- * schema 2 in WL-0MVK5SWZE00254Y7.
+ * schema 2 in WL-0MVK5SWZE00254Y7, schema 3 (ordered AC rows) in
+ * WL-0MWXJH6GF004A7KF.
  *
  * The TS port exists so `wl list` can emit `currentFingerprint` without a
  * runtime Python dependency; this test guards against drift by computing
- * the same fingerprint both ways for the same work item. Since schema 2 hashes
- * only the item's own title/description, no git repository is needed.
+ * the same fingerprint both ways for the same work item and AC rows. The
+ * payload is the item's own title/description plus (schema 3) its ordered
+ * acceptance-criteria rows, so no git repository is needed.
  *
- * **Fail-on-skew contract:** a schema version mismatch between the installed
- * audit skill and this repository is a **hard failure** (not a skip) because a
- * stale or ahead fingerprint algorithm cannot be trusted.  An undeclared
- * schema (pre-v2 install) is also a failure — the algorithm cannot be proven
- * compatible (fail-safe) — and a helper whose signature cannot accept
- * `work_item=` fails too.  Genuine environment unavailability (no scripts
+ * **Fail-on-skew contract (accepted-schema set, WL-0MWXJH6GF004A7KF):** the
+ * schema-2 → schema-3 bump is a lockstep release with the installed audit
+ * skill, so the probe validates the installed declaration against the accepted
+ * **set** `{2, 3}` rather than a single literal: a schema-2 peer and a schema-3
+ * peer both pass, and only a declaration outside the set (or undeclared) is a
+ * **hard failure**.  A schema-3 helper must also accept `acceptance_criteria=`,
+ * and a helper whose signature cannot accept `work_item=` fails. Paths outside
+ * the set are a hard failure (not a skip) because a stale or ahead fingerprint
+ * algorithm cannot be trusted. Genuine environment unavailability (no scripts
  * dir, no python3, or unimportable module) remains a **skip** so CI images
- * stay green.  At the same schema, any digest mismatch still fails.
+ * stay green. At a common schema, any digest mismatch still fails.
  *
  * The probe lives in `src/audit-fingerprint-installed.ts` and is shared with
  * `wl doctor`'s `audit-fingerprint.schema-skew` warning, so the two cannot
@@ -42,6 +47,7 @@ import {
 } from '../../src/audit-fingerprint.js';
 import {
   AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+  AUDIT_CONTENT_FINGERPRINT_SCHEMAS,
   findAuditScripts,
   pythonAvailable,
   probeInstalledContract,
@@ -57,9 +63,26 @@ const CONTRACT = AUDIT_SCRIPTS && PYTHON ? probeInstalledContract(AUDIT_SCRIPTS)
 const OUTCOME = evaluateInstalledContract(
   CONTRACT,
   AUDIT_SCRIPTS,
-  AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+  AUDIT_CONTENT_FINGERPRINT_SCHEMAS,
   PYTHON,
 );
+
+/** Parameters a current (schema-3) installed helper must expose. */
+const SCHEMA3_PARAMS = [
+  'runner',
+  'issue_id',
+  'worklog_dir',
+  'work_item',
+  'schema',
+  'acceptance_criteria',
+];
+
+/** Parameters a schema-2 peer exposes (it predates the AC-row payload). */
+const SCHEMA2_PARAMS = ['runner', 'issue_id', 'worklog_dir', 'work_item'];
+
+/** Installed schema the live helper declares (schema 3 when it is current). */
+const INSTALLED_SCHEMA =
+  OUTCOME.kind === 'ok' ? (OUTCOME.contract.schema ?? AUDIT_CONTENT_FINGERPRINT_SCHEMA) : null;
 
 /**
  * Decision of the live-host gate: `null` means the suite may proceed, a string
@@ -75,144 +98,159 @@ function liveHostSkewFailure(
   return outcome.kind === 'fail' ? outcome.reason : null;
 }
 
-describe('installed-audit-skill skew policy', () => {
-  const expected = AUDIT_CONTENT_FINGERPRINT_SCHEMA;
+describe('installed-audit-skill accepted-schema policy', () => {
+  const accepted = AUDIT_CONTENT_FINGERPRINT_SCHEMAS;
 
-  it('returns ok when the installed helper matches the contract', () => {
+  it('accepts a schema-2 peer (the pre-bump install) as comparable', () => {
     const result = evaluateInstalledContract(
-      { schema: expected, params: ['runner', 'issue_id', 'worklog_dir', 'work_item'] },
+      { schema: 2, params: SCHEMA2_PARAMS, schemas: [2] },
       '/tmp/audit/scripts',
-      expected,
+      accepted,
     );
     expect(result.kind).toBe('ok');
   });
 
-  it('fails when the helper is ahead of the expected schema', () => {
-    const ahead = expected + 1;
-    const outcome = evaluateInstalledContract(
-      { schema: ahead, params: ['runner', 'issue_id', 'worklog_dir', 'work_item'] },
+  it('accepts a schema-3 peer and declares schema 3 as current', () => {
+    const result = evaluateInstalledContract(
+      { schema: 3, params: SCHEMA3_PARAMS, schemas: [2, 3] },
       '/tmp/audit/scripts',
-      expected,
+      accepted,
     );
-    expect(outcome.kind).toBe('fail');
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      `schema ${ahead}`,
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      `schema ${expected}`,
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      '/tmp/audit/scripts',
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      'install_pi.sh',
-    );
+    expect(result.kind).toBe('ok');
+    expect(AUDIT_CONTENT_FINGERPRINT_SCHEMA).toBe(3);
+    expect(accepted).toEqual([2, 3]);
   });
 
-  it('fails when the helper is behind the expected schema', () => {
-    const behind = expected - 1;
-    const outcome = evaluateInstalledContract(
-      { schema: behind, params: ['runner', 'issue_id', 'worklog_dir', 'work_item'] },
-      '/tmp/audit/scripts',
-      expected,
-    );
-    expect(outcome.kind).toBe('fail');
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      `schema ${behind}`,
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      `schema ${expected}`,
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      '/tmp/audit/scripts',
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      'install_pi.sh',
-    );
+  it('fails an out-of-set peer (ahead or behind), naming both sets', () => {
+    for (const schema of [1, 4]) {
+      const outcome = evaluateInstalledContract(
+        { schema, params: SCHEMA3_PARAMS, schemas: [schema] },
+        '/tmp/audit/scripts',
+        accepted,
+      );
+      expect(outcome.kind, `schema ${schema} must fail`).toBe('fail');
+      const fail = outcome as { kind: 'fail'; reason: string; code: string };
+      expect(fail.code).toBe('schema');
+      expect(fail.reason).toContain(`schema ${schema}`);
+      expect(fail.reason).toContain('schema 2 or schema 3');
+      expect(fail.reason).toContain('/tmp/audit/scripts');
+      expect(fail.reason).toContain('install_pi.sh');
+    }
   });
 
   it('fails when the schema is undeclared (pre-v2 install)', () => {
     const outcome = evaluateInstalledContract(
-      { schema: null, params: ['runner', 'issue_id', 'worklog_dir', 'work_item'] },
+      { schema: null, params: SCHEMA3_PARAMS },
       '/tmp/audit/scripts',
-      expected,
+      accepted,
     );
     expect(outcome.kind).toBe('fail');
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain('<none>');
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      `schema ${expected}`,
+    const fail = outcome as { kind: 'fail'; reason: string; code: string };
+    expect(fail.code).toBe('schema');
+    expect(fail.reason).toContain('<none>');
+    expect(fail.reason).toContain('schema 2 or schema 3');
+  });
+
+  it('fails a schema-3 helper whose signature cannot accept acceptance_criteria=', () => {
+    const outcome = evaluateInstalledContract(
+      { schema: 3, params: SCHEMA2_PARAMS, schemas: [2, 3] },
+      '/tmp/audit/scripts',
+      accepted,
     );
+    expect(outcome.kind).toBe('fail');
+    const fail = outcome as { kind: 'fail'; reason: string; code: string };
+    expect(fail.code).toBe('signature');
+    expect(fail.reason).toContain('cannot accept acceptance_criteria=');
+  });
+
+  it('fails when the two declared sets share no fingerprint formula', () => {
+    const outcome = evaluateInstalledContract(
+      { schema: 2, params: SCHEMA2_PARAMS, schemas: [4, 5] },
+      '/tmp/audit/scripts',
+      accepted,
+    );
+    expect(outcome.kind).toBe('fail');
+    const fail = outcome as { kind: 'fail'; reason: string; code: string };
+    expect(fail.code).toBe('schema-set');
+    expect(fail.reason).toContain('no common fingerprint formula');
+    expect(fail.reason).toContain('{4, 5}');
   });
 
   it('fails with the installed signature when it cannot accept work_item=', () => {
     const outcome = evaluateInstalledContract(
-      { schema: expected, params: ['runner', 'issue_id'] },
+      { schema: 3, params: ['runner', 'issue_id'] },
       '/tmp/audit/scripts',
-      expected,
+      accepted,
     );
     expect(outcome.kind).toBe('fail');
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      'cannot accept work_item=',
-    );
-    expect((outcome as { kind: 'fail'; reason: string }).reason).toContain(
-      'runner, issue_id',
-    );
+    const fail = outcome as { kind: 'fail'; reason: string; code: string };
+    expect(fail.code).toBe('signature');
+    expect(fail.reason).toContain('cannot accept work_item=');
+    expect(fail.reason).toContain('runner, issue_id');
   });
 
-  it('fails the live-host gate on every skew, and only on a skew', () => {
-    const params = ['runner', 'issue_id', 'worklog_dir', 'work_item'];
-
+  it('fails the live-host gate on every out-of-set declaration, and only those', () => {
     // Environment unavailability: unverifiable, so the gate stays quiet (CI
     // images without the agent framework keep passing).
     expect(
-      liveHostSkewFailure(evaluateInstalledContract(null, null, expected)),
+      liveHostSkewFailure(evaluateInstalledContract(null, null, accepted)),
     ).toBeNull();
     expect(
       liveHostSkewFailure(
-        evaluateInstalledContract(null, '/tmp/audit/scripts', expected, false),
+        evaluateInstalledContract(null, '/tmp/audit/scripts', accepted, false),
       ),
     ).toBeNull();
 
-    // A matching helper passes.
+    // Both accepted schemas pass the gate: the transition cannot go red on a
+    // peer that has not shipped the same side of the bump yet.
     expect(
       liveHostSkewFailure(
         evaluateInstalledContract(
-          { schema: expected, params },
+          { schema: 2, params: SCHEMA2_PARAMS, schemas: [2] },
           '/tmp/audit/scripts',
-          expected,
+          accepted,
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      liveHostSkewFailure(
+        evaluateInstalledContract(
+          { schema: 3, params: SCHEMA3_PARAMS, schemas: [2, 3] },
+          '/tmp/audit/scripts',
+          accepted,
         ),
       ),
     ).toBeNull();
 
-    // Ahead, behind and undeclared schemas all fail the gate with the
-    // actionable probe message (installed schema, expected schema, scripts
-    // dir, remediation) — never a silent skip.
-    for (const schema of [expected + 1, expected - 1, null]) {
+    // Out-of-set and undeclared schemas fail the gate with the actionable
+    // probe message (installed schema, accepted set, scripts dir, remediation)
+    // — never a silent skip.
+    for (const schema of [1, 4, null]) {
       const reason = liveHostSkewFailure(
         evaluateInstalledContract(
-          { schema, params },
+          { schema, params: SCHEMA3_PARAMS },
           '/tmp/audit/scripts',
-          expected,
+          accepted,
         ),
       );
       expect(reason, `schema ${String(schema)} must fail the gate`).toContain(
         '/tmp/audit/scripts',
       );
-      expect(reason).toContain(`schema ${expected}`);
+      expect(reason).toContain('schema 2 or schema 3');
       expect(reason).toContain('install_pi.sh');
     }
   });
 
   it('skips (never fails) when the skill or python is missing', () => {
-    const r1 = evaluateInstalledContract(null, null, expected);
+    const r1 = evaluateInstalledContract(null, null, accepted);
     expect(r1.kind).toBe('skip');
     expect((r1 as { kind: 'skip'; reason: string }).reason).toContain('not found');
 
-    const r2 = evaluateInstalledContract(null, '/tmp/audit/scripts', expected, false);
+    const r2 = evaluateInstalledContract(null, '/tmp/audit/scripts', accepted, false);
     expect(r2.kind).toBe('skip');
     expect((r2 as { kind: 'skip'; reason: string }).reason).toContain('python3');
 
-    const r3 = evaluateInstalledContract(null, '/tmp/audit/scripts', expected);
+    const r3 = evaluateInstalledContract(null, '/tmp/audit/scripts', accepted);
     expect(r3.kind).toBe('skip');
     expect((r3 as { kind: 'skip'; reason: string }).reason).toContain('could not import');
   });
@@ -243,7 +281,7 @@ describe('live installed audit skill (fail-on-skew)', () => {
 });
 
 describe('canonical fingerprint parity (TS vs audit skill Python)', () => {
-  it('documents that a schema-1 report fingerprint can never match schema-2', () => {
+  it('documents that a schema-1 report fingerprint can never match the current schema', () => {
     // A pre-v2 (schema 1) audit stored its digest under the OLD payload:
     //   sha256( json.dumps({
     //     "path_states":      { <touched path>: {"head","worktree"} },
@@ -274,13 +312,13 @@ describe('canonical fingerprint parity (TS vs audit skill Python)', () => {
     });
     const schema1Digest = sha256Hex(schema1Payload);
 
-    const schema2Digest = computeContentFingerprint({ title, description });
+    const currentDigest = computeContentFingerprint({ title, description });
 
-    expect(schema2Digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(currentDigest).toMatch(/^[0-9a-f]{64}$/);
     // Same title/description, different schema: the stored digest NEVER
     // matches the current one — the incompatibility is structural, not a
     // content change.
-    expect(schema1Digest).not.toBe(schema2Digest);
+    expect(schema1Digest).not.toBe(currentDigest);
   });
 
   it.skipIf(OUTCOME.kind !== 'ok')(
@@ -293,11 +331,23 @@ describe('canonical fingerprint parity (TS vs audit skill Python)', () => {
         '- `implementation.ts`',
       ].join('\n');
       const workItem = { id: 'CFP-PARITY001', title: 'Parity fixture title', description };
+      // AC rows the schema-3 payload hashes. Fields deliberately cover the
+      // whole status vocabulary and a non-zero position so a dropped or
+      // re-ordered row changes the digest.
+      const acRows = [
+        { id: 'CFP-A000000000001', position: 0, text: 'First criterion (met)', status: 'met' },
+        { id: 'CFP-A000000000002', position: 1, text: 'Second criterion (unmet)', status: 'unmet' },
+        { id: 'CFP-A000000000003', position: 2, text: 'Third criterion (modified)', status: 'modified' },
+      ];
+      const schema = INSTALLED_SCHEMA as number;
 
       const dir = createTempDir();
       try {
-        const workItemFile = path.join(dir, 'work-item.json');
-        fs.writeFileSync(workItemFile, JSON.stringify(workItem));
+        const fixtureFile = path.join(dir, 'parity.json');
+        fs.writeFileSync(
+          fixtureFile,
+          JSON.stringify({ work_item: workItem, acceptance_criteria: acRows, schema }),
+        );
 
         const script = path.join(dir, 'parity.py');
         fs.writeFileSync(
@@ -306,23 +356,32 @@ describe('canonical fingerprint parity (TS vs audit skill Python)', () => {
             'import json, sys',
             'sys.path.insert(0, sys.argv[2])',
             'import audit_runner as ar',
-            'work_item = json.loads(open(sys.argv[1]).read())',
+            'fixture = json.loads(open(sys.argv[1]).read())',
             'print(json.dumps({',
             '    "fingerprint": ar._compute_content_fingerprint(',
-            '        None, work_item["id"], work_item=work_item),',
+            '        None, fixture["work_item"]["id"],',
+            '        work_item=fixture["work_item"],',
+            '        schema=fixture["schema"],',
+            '        acceptance_criteria=fixture["acceptance_criteria"]),',
             '}))',
           ].join('\n'),
         );
 
         const pythonOut = JSON.parse(
-          execFileSync('python3', [script, workItemFile, AUDIT_SCRIPTS as string], {
+          execFileSync('python3', [script, fixtureFile, AUDIT_SCRIPTS as string], {
             encoding: 'utf8',
           }).trim(),
         ) as { fingerprint: string | null };
 
+        // Compare at the *installed* declared schema: a schema-2 peer computes
+        // the description-only payload, a schema-3 peer the AC-aware one. This
+        // is what keeps the lockstep transition from failing on a peer that
+        // has not shipped the same side of the bump yet.
         const tsOut = computeContentFingerprint({
           title: workItem.title,
           description: workItem.description,
+          acceptanceCriteria: acRows,
+          schema,
         });
 
         expect(pythonOut.fingerprint).toMatch(/^[0-9a-f]{64}$/);
@@ -332,6 +391,27 @@ describe('canonical fingerprint parity (TS vs audit skill Python)', () => {
       }
     },
   );
+
+  it('a schema-2 peer digest differs from the schema-3 digest (the bump is structural)', () => {
+    const title = 'Parity fixture title';
+    const description = '## Summary\nParity fixture.';
+    const acRows = [
+      { id: 'CFP-A000000000001', position: 0, text: 'First criterion', status: 'met' },
+    ];
+    const schema2 = computeContentFingerprint({ title, description, acceptanceCriteria: acRows, schema: 2 });
+    const schema3 = computeContentFingerprint({ title, description, acceptanceCriteria: acRows, schema: 3 });
+    expect(schema2).toMatch(/^[0-9a-f]{64}$/);
+    expect(schema3).toMatch(/^[0-9a-f]{64}$/);
+    expect(schema2).not.toBe(schema3);
+  });
+
+  it('returns null for a fingerprint schema outside the accepted set (fail open)', () => {
+    const title = 'Parity fixture title';
+    const description = '## Summary';
+    const acRows = [{ id: 'CFP-A1', position: 0, text: 'x', status: 'met' }];
+    expect(computeContentFingerprint({ title, description, acceptanceCriteria: acRows, schema: 1 })).toBeNull();
+    expect(computeContentFingerprint({ title, description, acceptanceCriteria: acRows, schema: 4 })).toBeNull();
+  });
 });
 
 /**
@@ -380,40 +460,46 @@ describe('fingerprint schema skew is never fresh (WL-0MVS2PQ7C005IFA2)', () => {
     );
   }
 
-  it('reads an identical schema-2 fingerprint as fresh', () => {
-    const storedSchema2 = computeContentFingerprint({ title, description });
-    const currentSchema2 = computeContentFingerprint({ title, description });
+  it('reads an identical current-schema fingerprint as fresh', () => {
+    const stored = computeContentFingerprint({ title, description });
+    const current = computeContentFingerprint({ title, description });
 
-    expect(storedSchema2).toMatch(/^[0-9a-f]{64}$/);
-    expect(isAuditFresh(auditedAt, updatedAt, storedSchema2, currentSchema2)).toBe(true);
+    expect(stored).toMatch(/^[0-9a-f]{64}$/);
+    expect(AUDIT_CONTENT_FINGERPRINT_SCHEMA).toBe(3);
+    expect(isAuditFresh(auditedAt, updatedAt, stored, current)).toBe(true);
   });
 
-  it('reads a stored schema-1 fingerprint as stale, so a schema skew is never fresh', () => {
+  it('reads a stored schema-1 (or schema-2) fingerprint as stale, so a schema skew is never fresh', () => {
     const storedSchema1 = schema1Fingerprint();
-    const currentSchema2 = computeContentFingerprint({ title, description });
+    const storedSchema2 = computeContentFingerprint({ title, description, schema: 2 });
+    const currentSchema3 = computeContentFingerprint({ title, description });
 
     // Same content, different schema: the digests differ structurally, not
-    // because anything about the item changed.
+    // because anything about the item changed. A schema-2 digest stored before
+    // the bump is stale for exactly the same reason — the re-audit wave.
     expect(storedSchema1).toMatch(/^[0-9a-f]{64}$/);
-    expect(storedSchema1).not.toBe(currentSchema2);
-    expect(isAuditFresh(auditedAt, updatedAt, storedSchema1, currentSchema2)).toBe(false);
+    expect(storedSchema1).not.toBe(currentSchema3);
+    expect(storedSchema2).toMatch(/^[0-9a-f]{64}$/);
+    expect(storedSchema2).not.toBe(currentSchema3);
+    expect(isAuditFresh(auditedAt, updatedAt, storedSchema1, currentSchema3)).toBe(false);
+    expect(isAuditFresh(auditedAt, updatedAt, storedSchema2, currentSchema3)).toBe(false);
   });
 
   it('is a bare string compare, so the 60 s time gate cannot rescue a skew', () => {
     const storedSchema1 = schema1Fingerprint();
-    const currentSchema2 = computeContentFingerprint({ title, description });
+    const current = computeContentFingerprint({ title, description });
 
     // Without fingerprints the same timestamps read as fresh (time gate).
     expect(isAuditFresh(auditedAt, updatedAt)).toBe(true);
     // With both fingerprints present the string compare decides: no
     // tolerance and no time-gate fallback, so the skew stays stale.
-    expect(isAuditFresh(auditedAt, updatedAt, storedSchema1, currentSchema2)).toBe(false);
+    expect(isAuditFresh(auditedAt, updatedAt, storedSchema1, current)).toBe(false);
 
     // A matching fingerprint is fresh even when `updatedAt` post-dates the
     // audit by far more than the tolerance, proving the comparison ignores
     // the clock rather than merely narrowing it.
     const muchLater = '2026-10-20T13:00:00.000Z';
     expect(isAuditFresh(auditedAt, muchLater)).toBe(false);
-    expect(isAuditFresh(auditedAt, muchLater, currentSchema2, currentSchema2)).toBe(true);
+    expect(isAuditFresh(auditedAt, muchLater, current, current)).toBe(true);
   });
 });

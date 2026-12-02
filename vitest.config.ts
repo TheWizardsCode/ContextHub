@@ -109,10 +109,6 @@ export default defineConfig({
     // vitest reuses workers and cached mock state from one file can break
     // another (flaky failures in github-*.test.ts).
     isolate: true,
-    // singleFork is ignored by vitest 4 (no such top-level option); per-file
-    // isolation is enforced by isolate: true above. Key removal is tracked in
-    // WL-0MVHVZDPT005KDQK.
-    singleFork: true,
     maxWorkers: 6,
     // Exclude worktree test files from discovery — worktrees share the
     // same git objects but have separate working directories, so vitest

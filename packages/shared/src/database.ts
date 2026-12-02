@@ -13,7 +13,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { WorkItem, WorkItemPriority, CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, Comment, CreateCommentInput, UpdateCommentInput, NextWorkItemResult, DependencyEdge, ForeignDependencyView, AuditResult, AuditWaiver, DemotedParent, RevertedItem } from './types.js';
+import { WorkItem, WorkItemPriority, CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, Comment, CreateCommentInput, UpdateCommentInput, NextWorkItemResult, DependencyEdge, ForeignDependencyView, AuditResult, AuditWaiver, DemotedParent, RevertedItem, AcceptanceCriterion, CreateAcceptanceCriterionInput, UpdateAcceptanceCriterionInput } from './types.js';
 import { SqlitePersistentStore, FtsSearchResult, PersistentStoreServices, PersistentStoreCacheOptions, LastExportTimestamps } from './persistent-store.js';
 // Self-referencing package export (WL-0MSJ4BT4Z002HH9B grep guard forbids a
 // relative `icons.js` import; `@worklog/shared/icons` is the canonical path
@@ -67,6 +67,7 @@ import * as hierarchyModule from './database/hierarchy.js';
 // below delegate with their ORIGINAL signatures.
 import * as dependenciesModule from './database/dependencies.js';
 import * as commentsModule from './database/comments.js';
+import * as acceptanceCriteriaModule from './database/acceptance-criteria.js';
 // Search, sync and import/export modules — thin-delegate targets
 // (WL-0MVOBP8MC0093Y7T). Method implementations moved here; the class members
 // below delegate with their ORIGINAL signatures.
@@ -180,7 +181,7 @@ export class WorklogDatabase {
         reconcileDependentsForTarget: (targetId) => this.reconcileDependentsForTarget(targetId),
       },
     };
-    
+    Object.assign(this, acceptanceCriteriaModule.createAcceptanceCriteriaFacade(this.ctx, this.ctx.writeHooks));
     // Refresh from JSONL only if SQLite is empty (ephemeral JSONL pattern)
     // In the ephemeral pattern, SQLite is the sole runtime source of truth.
     // JSONL only exists transiently during sync operations.
@@ -995,3 +996,5 @@ export class WorklogDatabase {
     commentsModule.touchWorkItemActivityAt(this.ctx, workItemId);
   }
 }
+
+export interface WorklogDatabase extends acceptanceCriteriaModule.AcceptanceCriteriaFacade {}

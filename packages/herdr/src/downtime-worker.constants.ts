@@ -12,19 +12,9 @@
 
 import type { HostCpuSource } from './host-cpu.js';
 import type { LlamaSlot, LlamaStatus } from './downtime-worker.types.js';
-import {
-  HOST_BUDGET_AUDIT_REASON,
-  HOST_BUDGET_IMPLEMENT_REASON,
-  HOST_BUDGET_CORRUPT_REASON,
-  HOST_BUDGET_UNKNOWN_REASON,
-  type HostBudgetEvidence,
-} from './downtime-log.js';
-import {
-  HOST_BUDGET_INTAKE_REASON,
-  HOST_BUDGET_PLAN_REASON,
-  HOST_BUDGET_RISK_EFFORT_REASON,
-} from './downtime-log-budget.js';
+import type { HostBudgetEvidence } from './downtime-log.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
+import type { AuditBudgetClarityEvidence } from './downtime-worker.audit-budget-clarity.types.js';
 
 // ── Constants ─────────────────────────────────────────────────────────
 
@@ -141,13 +131,48 @@ export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
  */
 export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 75_000;
 /**
- * Default required-free-slots count: 2 of 3 slots (spare-capacity dispatch,
- * parent WL-0MT32F90V008UAD2). At least two slots must be free before
- * downtime work is dispatched, so one operator session slot is always
- * reserved for interactive work. A value of 0 means ALL slots must be free
- * (the pre-spare-capacity default); any positive integer N is accepted.
+ * Number of pool slots kept FREE for interactive/operator work
+ * (spare-capacity dispatch, parent WL-0MT32F90V008UAD2). One slot is enough
+ * to keep the TUI usable while downtime work uses the rest of the pool.
+ */
+export const DOWNTIME_SPARE_CAPACITY_SLOTS = 1;
+/**
+ * Configured default for `downtimeRequiredFreeSlots`.
+ *
+ * This is a CEILING, not an assertion about the shipped pool size
+ * (WL-0MX4TH1IZ002M5DU). The EFFECTIVE requirement is resolved against the
+ * live pool by {@link resolveRequiredFreeSlots} as
+ * `min(configured, total_slots - DOWNTIME_SPARE_CAPACITY_SLOTS)`, so one slot
+ * always stays reserved for interactive work:
+ *
+ *  - shipped `N=2` (since 2026-10-17) → **1 of 2** free (spare capacity)
+ *  - `N=3` → 2 of 3 (the original parent intent)
+ *  - `N<=1` → all slots free (no slot can be reserved)
+ *
+ * An explicit `0` keeps the legacy "ALL slots must be free" meaning. The
+ * pre-fix literal default of 2 made spare-capacity dispatch INERT at N=2:
+ * `requiredFreeSlots < total_slots` was `2 < 2` = false, so the tick fell
+ * back to all-slots-free while its doc comment claimed "2 of 3".
  */
 export const DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS = 2;
+/**
+ * Resolve the EFFECTIVE required-free-slots count for a live pool
+ * (WL-0MX4TH1IZ002M5DU AC2).
+ *
+ * The configured value is a ceiling: it is capped at
+ * `total_slots - DOWNTIME_SPARE_CAPACITY_SLOTS`, so the dispatcher always
+ * keeps at least one slot free for interactive work whatever the engine
+ * serves. `0` (and any non-positive value) keeps the legacy all-slots-free
+ * meaning, and a pool of one slot or fewer cannot reserve anything, so it is
+ * all-slots-free too. An ambiguous/non-finite `total_slots` is treated as
+ * all-slots-free (the fail-closed reading: require everything).
+ */
+export function resolveRequiredFreeSlots(configured: number, totalSlots: number): number {
+  if (!(configured > 0)) return 0; // explicit all-free override (legacy meaning)
+  if (!Number.isFinite(totalSlots) || totalSlots <= 1) return 0;
+  const spareCapacity = Math.max(0, Math.floor(totalSlots) - DOWNTIME_SPARE_CAPACITY_SLOTS);
+  return Math.min(Math.round(configured), spareCapacity);
+}
 /**
  * Minimum free slots required for an AUDIT dispatch (parent
  * WL-0MT32F90V008UAD2 AC3, machine-wide budget WL-0MTF0KLO10043YAN AC4 /
@@ -209,110 +234,10 @@ export const DOWNTIME_PANE_MIN_FREE_SLOTS = 1;
  * logged immediately. 10 minutes → at most 6 identical lines per hour.
  */
 export const DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS = 10 * 60_000;
-/**
- * Short, stable header token for a no-dispatch reason (WL-0MU8808ZY0091JIA
- * AC4). Distinct from the plain idle/busy labels so "idle slots but no
- * dispatches" is visible in the herdr header. The RAW reason is what gets
- * logged; only the header label is abbreviated.
- */
-export function decisionHeaderToken(reason: string): string {
-  switch (reason) {
-    case 'slot-owned':
-      return 'slot-owner';
-    case 'proxy-contention':
-      return 'contention';
-    case 'review-queue-hold':
-      return 'review-queue';
-    case 'slots-unavailable':
-      // ONE token for every unusable per-slot detail, deliberately
-      // (WL-0MW1VITA8009RLHQ AC4, recorded in follow-up WL-0MW2F2B5W004V57W).
-      // A stale-detail snapshot (`slots_detail_stale` / `slot_counts_stale`)
-      // is NOT split into its own header token, because:
-      //  - the header blocking token answers one question — "can this worker
-      //    dispatch right now?" — and the answer, and the operator's action
-      //    (fix or wait out the proxy's `/slots` path), are identical whether
-      //    the detail is stale or plainly unusable;
-      //  - the *why* is per-tick, multi-valued evidence (three independent
-      //    staleness flags plus the proxy's abandoned-slot count) that a short,
-      //    stable header segment cannot carry without overflowing the
-      //    worklist's `[downtime held: …]` label or drifting from the decision
-      //    log's vocabulary of record.
-      // The distinction that AC4 asks for IS recorded, on the very same
-      // `slots-unavailable` decision entry, as `slotsStale`,
-      // `slotsDetailStale`, `slotCountsStale` and `localAbandonedSlots`
-      // (see `capacityEvidence` below), so a refusal caused by a frozen
-      // snapshot is attributable from the decision log alone. Documented in
-      // docs/dev/downtime-dispatcher.md → "Why the header keeps a single
-      // `no-slots` token" and pinned by downtime-worker.stale-detail.test.ts.
-      return 'no-slots';
-    case 'capacity-saturated':
-      return 'saturated';
-    // Host-wide dispatch-budget refusals (WL-0MVXY0ZYW009NEJD F5 AC2): each
-    // token gets its own header segment so the operator can tell an
-    // OPERATOR-IMPOSED machine budget stop (`budget-implement` /
-    // `budget-audit` / `budget-unknown`) from a capacity-shaped stop
-    // (`contention` / `slot-owner` / `saturated`). The tokens themselves come
-    // from the decision log's vocabulary of record, never a local copy.
-    case HOST_BUDGET_IMPLEMENT_REASON:
-      return 'budget-implement';
-    case HOST_BUDGET_AUDIT_REASON:
-      // The AUDIT tier's proxy-derived token `audit-budget-saturated` quotes
-      // the same header segment `budget-audit` as the ledger's
-      // `host-budget-audit` (the documented decision-reason table,
-      // WL-0MWDDHVF2004PTYX AC8).
-    case 'audit-budget-saturated':
-      return 'budget-audit';
-    // Every other capped kind has its own `budget-<kind>` segment
-    // (WL-0MWF34932000SNTX F2): the operator can tell WHICH kind's host cap
-    // stopped the tick.
-    case HOST_BUDGET_PLAN_REASON:
-      return 'budget-plan';
-    case HOST_BUDGET_INTAKE_REASON:
-      return 'budget-intake';
-    case HOST_BUDGET_RISK_EFFORT_REASON:
-      return 'budget-risk-effort';
-    case HOST_BUDGET_UNKNOWN_REASON:
-    // A corrupt/unreadable ledger is a ledger-trust failure like the lock/I-O
-    // arm, so it quotes the same header segment (WL-0MWFJD8ZO000J1R8).
-    case HOST_BUDGET_CORRUPT_REASON:
-    case 'audit-budget-unknown':
-      // `audit-budget-unknown` (a fail-closed proxy read) is a budget stop
-      // like `host-budget-unknown`, so both quote `budget-unknown`.
-      return 'budget-unknown';
-    case 'prefill-gate':
-    case 'prefill-cap':
-    case 'prefill-eta':
-      // Prefill pacing refusals (WL-0MVHSZRZQ00482QX): each keeps its own
-      // distinct header token so a paced stop is distinguishable from
-      // `contention`, `slot-owner` and `no-slots` in the herdr header.
-      return reason;
-    case 'reserved-fallback':
-    case 'queue-full':
-      // Reserve-handshake refusals (parent WL-0MVIKRFP0005JDL8, slice C2):
-      // each reason keeps its own distinct token, so a reservation deferral
-      // is never collapsed into `no-slots` / `contention` and the operator
-      // can tell WHY no ticket was granted from the herdr header alone.
-      return reason;
-    case 'idle-window-spent':
-      // Idle-window launch fence (parent AC3, slice C3): this instance
-      // already launched from this idle window and the proxy has not yet
-      // reported that launch, so its headroom cannot be trusted yet. Distinct
-      // from every paced stop (`prefill-gate` / `prefill-cap` / `prefill-eta`)
-      // and from `reservation-lost` below.
-      return 'window-spent';
-    case 'reservation-refused':
-      // Reserve-handshake refusal observed on the DISPATCH path (slice C3):
-      // the proxy declined the admission ticket. The proxy's own vocabulary
-      // (`prefill-gate` / `queue-full` / …) is carried as `reservationReason`
-      // evidence, but the header token must NOT collapse into the paced-stop
-      // tokens — an operator has to be able to tell a lost reservation race
-      // (`reservation-lost`) from herdr's own pacing (`prefill-gate` /
-      // `prefill-cap`).
-      return 'reservation-lost';
-    default:
-      return reason;
-  }
-}
+// The header-token mapper now lives in its own module so this registry stays
+// under the split family's 1,000-line ceiling (WL-0MX1V0KT00086GWB); re-exported
+// here so every existing `./downtime-worker.constants.js` consumer is unchanged.
+export { decisionHeaderToken } from './downtime-worker.decision-token.js';
 /**
  * Neutral outcome reason for a relaxed leaf-audit tick whose pinned candidate
  * could not be dispatched (WL-0MVV1F0HK009JQAP C4): the slot was reserved for
@@ -522,6 +447,15 @@ export interface DecisionEntryFields extends CapacityEvidence {
    * `live`/`max` figures and can never disagree.
    */
   budget?: HostBudgetEvidence;
+  /**
+   * Audit-budget clarity evidence (WL-0MX1UYPAH006C0BU): on an
+   * `audit-budget-saturated` / `audit-budget-unknown` no-dispatch entry, the
+   * head read's advertised buckets plus the non-audit holds recorded outside
+   * `offerRejections` (the silent `host-budget-implement` hold with its
+   * `live`/`max`). It states WHY no non-audit offer dispatched without
+   * changing the terminal reason or the per-offer attribution.
+   */
+  auditBudgetClarity?: AuditBudgetClarityEvidence;
 }
 export function capacityEvidence(
   status: LlamaStatus,
@@ -725,6 +659,55 @@ export const DOWNTIME_AUDIT_RECENCY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  * time during downtime dispatch.
  */
 export const DOWNTIME_AUDIT_STALE_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
+/**
+ * Leaked-audit-slot grace window (WL-0MX1V0KT00086GWB AC1, parent
+ * WL-0MX1QOWNX003CO98): how long a proxy/local audit disagreement must PERSIST
+ * before the dispatcher treats it as a leaked proxy lease rather than a
+ * genuinely busy proxy. Default 10 minutes.
+ *
+ * Rationale for the default: the window must be longer than any plausible
+ * dispatch/release race (a claim, spawn and abort all settle in seconds — an
+ * enriched entry while a release is still in flight would be noise) and
+ * shorter than {@link DOWNTIME_AUDIT_STALE_WINDOW_MS} (2 h), the local
+ * ledger's own staleness bound. Ten minutes sits comfortably between the two:
+ * short enough that a stuck slot costs a coffee break, not half a shift, and
+ * long enough that no normal acquire→abort→release cycle can trip it.
+ *
+ * The window is a RECOVERY BUDGET, never an admission override: the proxy
+ * stays authoritative, so a window that elapses only makes the divergence
+ * EVIDENCE richer — it never admits a dispatch the proxy refused and never
+ * releases a lease a genuinely live heartbeat/expiry still covers (AC4).
+ *
+ * Overridable with {@link AUDIT_LEAK_GRACE_WINDOW_ENV}, so an operator can
+ * tune the sensitivity without a code edit.
+ */
+export const DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+/**
+ * Environment variable overriding
+ * {@link DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS} (a plain env knob, not a
+ * persisted setting, so it reverts with the environment). A set, non-empty
+ * value that parses as a positive integer number of milliseconds wins;
+ * absent/blank/invalid values keep the default.
+ */
+export const AUDIT_LEAK_GRACE_WINDOW_ENV = 'HERDR_AUDIT_LEAK_GRACE_WINDOW_MS';
+/**
+ * Resolve the leaked-audit-slot grace window: the
+ * {@link AUDIT_LEAK_GRACE_WINDOW_ENV} override when it parses as a positive
+ * finite number of milliseconds, otherwise
+ * {@link DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS}. Read per call beside the
+ * constant so a tuning change needs no rebuild.
+ */
+export function resolveAuditLeakGraceWindowMs(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const raw = env[AUDIT_LEAK_GRACE_WINDOW_ENV];
+  if (raw === undefined) return DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS;
+  }
+  return parsed;
+}
 /**
  * Default dispatched success-marker staleness window (WL-0MU6UL0RJ008IHGT):
  * a SUCCESS dispatch marker whose item is STILL at the marker's dispatched-at

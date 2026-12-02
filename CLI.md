@@ -683,7 +683,7 @@ What a restore does:
 - Clears `assignee` (a stale claim is a scheduling hold) unless `--assignee` is given.
 - Restores **cascade-deleted descendants** by default: a descendant whose `deleteReason` starts with `cascade from <id>` was swept with the parent and comes back with it. A descendant retired in its own right keeps its tombstone and is reported as skipped. `wl delete` no longer re-attributes an already-retired descendant, which is what makes this distinction reliable.
 - Records an **audit comment** on the item naming the restoring identity, the previous `status`, `deletedBy` and `deleteReason`, so the delete/restore history survives log rotation.
-- Runs the automatic post-batch sync exactly once (`--no-sync` opts out), the same contract `wl delete` uses, so the restore propagates to peers instead of being undone by the next pull. Sync/merge treats a restore as the newer write: an older attributed tombstone no longer re-tombstones a restored item, while a later delete still wins.
+- Runs the automatic post-batch sync exactly once (`--no-sync` opts out), the same contract `wl delete` uses, so the restore propagates to peers instead of being undone by the next pull. Sync/merge treats a restore as the newer write: an older attributed tombstone no longer re-tombstones a restored item, while a later delete still wins. A cleared attribution is **authoritative**: once the reconciled winner is live, a stale snapshot (even one that agrees on a live `status` or is newer) can never reinstate `deletedBy`/`deleteReason`, so the restored item stays updatable across full and delta syncs and repeated peer cycles (WL-0MWUSJTZN000MXTF).
 
 Options:
 
@@ -742,6 +742,51 @@ wl comment list WL-ABC123
 wl comment show CMT-0001
 wl comment update CMT-0001 -c "Updated content" -a alice
 wl comment delete CMT-0001
+```
+
+### `ac` (subcommands)
+
+Manage first-class acceptance criteria stored in the `acceptance_criteria`
+table. `wl ac show` returns ordered rows instead of prose, and `wl ac search`
+returns matching criteria with their owning work item. Use
+`wl ac <subcommand>`.
+
+Subcommands:
+
+- `add <workItemId> [text]` — Add a criterion, appended at the next free
+  `position` by default. Options: `-t, --text <text>` (alternative to the
+  positional argument), `-s, --status <status>` (`met|unmet|partial|modified`,
+  default `unmet`), `-p, --position <position>` (insert at a 0-based position,
+  shifting the following criteria).
+- `update <criterionId>` — Update a criterion. Options: `-t, --text`,
+  `-s, --status`, `-p, --position`, `--original-text <text>` and
+  `--justification <text>`. `--status modified` requires both the original
+  criterion text and the justification; the invocation exits non-zero when
+  either is missing.
+- `delete <criterionId>` — Delete a criterion; the remaining positions stay
+  compact. Accepts `--prefix <prefix>`.
+- `show <workItemId>` — List the item's criteria in document order with their
+  status. Accepts `--prefix <prefix>`.
+- `search <text>` — Return matching criteria (current or original wording)
+  with their owning work-item id and title. Accepts `--prefix <prefix>`.
+
+All five support `--json` and exit non-zero for an unknown id or an invalid
+argument. The JSON read shape is
+`{ success, criteria: [{ id, workItemId, position, text, status, originalText, modificationJustification }] }`;
+`search` adds `workItemTitle` to each hit. Acceptance-criterion status is
+advisory: the CLI never warns or gates on it — see the
+[acceptance-criteria contract](docs/dev/acceptance-criteria.md#interim-compatibility-rule).
+
+Examples:
+
+```sh
+wl ac add WL-ABC123 "Full suite is green" --status met
+wl ac add WL-ABC123 "Docs updated" --position 0
+wl ac show WL-ABC123 --json
+wl ac update WL-A0001 --text "Full suite is green on dev"
+wl ac update WL-A0002 --status modified --original-text "Docs updated" --justification "Scope narrowed to CLI.md"
+wl ac search "full suite" --json
+wl ac delete WL-A0003
 ```
 
 ### `close` [options] <ids...>
@@ -953,6 +998,18 @@ When `--json` is used the error output is always valid JSON:
 - **Not found** — `{"success": false, "error": "Work item not found: <id>"}`
 
 The output always includes `Risk` and `Effort` fields. When a field has no value a placeholder `—` is shown so the field is consistently visible for triage and prioritization.
+
+#### Acceptance criteria
+
+`wl show` renders the item's acceptance criteria from the `acceptance_criteria`
+table — in position order, each with its status and, for a `modified` row, its
+original wording and justification. In `--json` mode the item carries an
+`acceptanceCriteria` array, and `--children` adds an
+`acceptanceCriteriaByItemId` map for the displayed descendants, so a consumer
+needs no second query (WL-0MWXJH2DA007IGC2). For an item with no table rows — an
+unmigrated store, or an item created before the back-fill reached it — `wl show`
+falls back to the `## Acceptance Criteria` prose section; see the
+[acceptance-criteria contract](docs/dev/acceptance-criteria.md#interim-compatibility-rule).
 
 Examples:
 

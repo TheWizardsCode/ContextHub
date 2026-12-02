@@ -26,6 +26,7 @@ import {
   isEmptyMeaningfulField,
   isTerminalStage,
   isAttributedDelete,
+  liveWinnerClearsAttribution,
 } from './merge-predicates.js';
 
 export function indexItemsById(items: WorkItem[]): Map<string, WorkItem> {
@@ -116,6 +117,24 @@ function mergeSameTimestampItems(
 
     const localIsDefault = !isEmptyMeaningfulField(field as string) && isDefaultValue(localValue, field, options);
     const remoteIsDefault = !isEmptyMeaningfulField(field as string) && isDefaultValue(remoteValue, field, options);
+
+    // AUTHORITATIVE CLEAR (WL-0MWUSJTZN000MXTF): the same rule as the
+    // different-timestamp path — at equal timestamps a live reconciled winner
+    // still owns the cleared attribution. Only a `deleted` winner (the
+    // deliberate tie-break below) keeps its tombstone.
+    if ((field === 'deletedBy' || field === 'deleteReason') && liveWinnerClearsAttribution(merged.status)) {
+      (merged as any)[field] = '';
+      mergedFields.push(`${field} (cleared: live winner is authoritative)`);
+      fieldDetails.push({
+        field,
+        localValue,
+        remoteValue,
+        chosenValue: '',
+        chosenSource: 'merged',
+        reason: 'reconciled winner is live — a tombstone attribution can never override a restored item',
+      });
+      continue;
+    }
 
     // Special handling for close state (status=completed + terminal stage):
     // When one version has a close and the other has a different non-close status/stage,
@@ -397,6 +416,25 @@ function mergeDifferentTimestampItems(
           chosenValue: mergedTags,
           chosenSource: 'merged',
           reason: 'union of both tag sets'
+        });
+        continue;
+      }
+
+      if ((field === 'deletedBy' || field === 'deleteReason') && liveWinnerClearsAttribution(merged.status)) {
+        // AUTHORITATIVE CLEAR (WL-0MWUSJTZN000MXTF): a live reconciled winner
+        // owns the (cleared) attribution. Without this a stale non-empty
+        // attribution beats the cleared restore via the default-vs-value rule
+        // (local '' is a default, remote 'Map' is not) *regardless of recency*,
+        // producing the incident's hybrid — live status + leftover deletedBy.
+        (merged as any)[field] = '';
+        mergedFields.push(`${field} (cleared: live winner is authoritative)`);
+        fieldDetails.push({
+          field,
+          localValue,
+          remoteValue,
+          chosenValue: '',
+          chosenSource: 'merged',
+          reason: 'reconciled winner is live — a tombstone attribution can never override a restored item',
         });
         continue;
       }

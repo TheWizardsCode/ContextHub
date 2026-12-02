@@ -21,6 +21,7 @@ packages/shared/
       audit.ts             audit result CRUD + freshness classification
       dependencies.ts      dependency edges + blocked/open reconciliation
       comments.ts          comment CRUD + activity timestamps
+      acceptance-criteria.ts AC CRUD, ordering, search and bulk sync persist
       search.ts            FTS5 + semantic search
       sync.ts              Git/JSONL sync, watermarks, dirty counts, auto-sync
       import-export.ts     whole-store import/export (clear/getAll/import/upsert)

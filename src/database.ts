@@ -16,7 +16,9 @@ import {
 } from '@worklog/shared';
 import { importFromJsonl, importFromJsonlContent, exportToJsonlAsync, getDefaultDataPath } from './jsonl.js';
 import { mergeWorkItems, mergeComments, mergeAuditResults, getRemoteDataFileContent } from './sync.js';
+import { mergeAcceptanceCriteria } from './sync/merge-collateral.js';
 import { withFileLock, getLockPathForJsonl } from './file-lock.js';
+import { invalidateCacheForWrite } from './read-cache-cli.js';
 import * as searchMetrics from './search-metrics.js';
 import { normalizeStatusValue } from './status-stage-rules.js';
 import { getRuntime } from './lib/runtime.js';
@@ -43,6 +45,7 @@ function createDefaultServices(): WorklogDatabaseServices {
       mergeWorkItems,
       mergeComments,
       mergeAuditResults,
+      mergeAcceptanceCriteria,
       getRemoteDataFileContent,
     },
     fileLock: {
@@ -68,6 +71,10 @@ function createDefaultServices(): WorklogDatabaseServices {
     foreign: {
       resolve: (id: string) => resolveForeignItem(id),
     },
+    // Bump the CLI read-cache state counter on database-layer writes
+    // (WL-0MWXJGXSM009QA25), so `wl show --json` never serves a stale cached
+    // payload from before an acceptance-criterion write.
+    invalidateReadCache: () => invalidateCacheForWrite(),
   };
 }
 

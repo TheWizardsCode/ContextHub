@@ -106,6 +106,7 @@ export type ProjectWorkspaceFallbackReason =
  */
 export type AnchorFailureReport = (detail: PlacementFailureDetail) => void;
 import type { CoordinationOfferRejection } from './downtime-worker.offer-attribution.js';
+import type { AuditBudgetClarityEvidence } from './downtime-worker.audit-budget-clarity.types.js';
 import type { CriticalCandidate } from './downtime-worker.parsers.js';
 import type {
   DowntimeActiveAuditResult,
@@ -520,6 +521,18 @@ export interface DowntimeDispatchEvent {
    * near-miss.
    */
   projectWorkspaceMismatch?: ProjectWorkspaceMismatch;
+  /**
+   * Stable machine identity of the dispatching host (WL-0MX3LR5JE002Z4PS AC3):
+   * the same `hostId` written on every decision entry, stamped on the dispatch
+   * MARKER and its post-spawn ENRICHMENT so the local dispatch record — the
+   * record naming the pane/session that holds a local slot — is attributable
+   * to a host. It joins to the proxy's session-keyed lease evidence through
+   * the pane/session id. Additive and optional: absent when the host cannot be
+   * resolved (never `unknown`) and on legacy entries; readers ignore it.
+   */
+  hostId?: string;
+  /** OS hostname recorded alongside `hostId` for auditor mapping to `client_ip`. */
+  hostName?: string;
 }
 
 /**
@@ -827,6 +840,16 @@ export interface DowntimeDispatchOutcome {
    * and optional.
    */
   selectedRoot?: string | null;
+
+  /**
+   * Audit-budget clarity evidence (WL-0MX1UYPAH006C0BU): present ONLY on the
+   * AUDIT-budget terminal rung, naming the head read's advertised buckets and
+   * the non-audit holds recorded outside `offerRejections` (the silent
+   * `host-budget-implement` hold). It answers "why did nothing else
+   * dispatch?" from the decision log alone; absent on every other outcome, so
+   * existing outcome shapes are unchanged.
+   */
+  auditBudgetClarity?: AuditBudgetClarityEvidence;
 }
 
 // ── Continuable holds (WL-0MWBT76WY00298AY AC1) ────────────────────────

@@ -63,6 +63,12 @@ export function refusalDecisionFields(
     ...(reservationRefused ? { reservationReason: outcome.reason } : {}),
     ...(outcome.offerRejections !== undefined ? { offerRejections: outcome.offerRejections } : {}),
     ...(outcome.budget !== undefined ? { budget: outcome.budget } : {}),
+    // Audit-budget clarity (WL-0MX1UYPAH006C0BU): the silent implement-cap hold
+    // and the advertised buckets ride with the audit rung so the no-dispatch
+    // line states why no non-audit offer dispatched. Evidence only.
+    ...(outcome.auditBudgetClarity !== undefined
+      ? { auditBudgetClarity: outcome.auditBudgetClarity }
+      : {}),
     ...(outcome.budgetRelief !== undefined ? { budgetRelief: outcome.budgetRelief } : {}),
     ...(outcome.detail !== undefined ? { detail: outcome.detail } : {}),
     ...(outcome.projectWorkspaceMismatch !== undefined

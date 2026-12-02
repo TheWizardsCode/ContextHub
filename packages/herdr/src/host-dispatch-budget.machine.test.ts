@@ -15,8 +15,9 @@
  *    dispatch from EITHER instance.
  *  - AC8: a seeded crash-leader entry (stale heartbeat, pane gone) is reaped
  *    and dispatch resumes.
- *  - AC6: an unreadable ledger fails closed with `host-budget-unknown`, is
- *    rewritten from the live pane list, and a later tick dispatches.
+ *  - AC6: an unreadable ledger fails closed, is NEVER rewritten by a read
+ *    (`host-budget-corrupt`, WL-0MWFJD8ZO000J1R8), and the explicit operator
+ *    repair is what restores dispatch.
  *  - AC4: `maxImplement: 0` disables the tier host-wide (refused `0/0`).
  *  - Parent AC11: an unresolvable coordination dir degrades to no ledger.
  *
@@ -33,7 +34,7 @@
  * covered by `host-dispatch-budget.test.ts` (F1) and is not re-tested here.
  */
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -60,7 +61,10 @@ import {
   AUDIT_BUDGET_UNAVAILABLE_REASON,
 } from './downtime-worker.audit-availability.contract.js';
 import type { AuditAvailabilityOutcome } from './downtime-worker.audit-availability.js';
+import type { AuditAvailability } from './downtime-worker.audit-availability.contract.js';
 import type { AuditLeaseAcquireOutcome } from './downtime-worker.audit-lease.js';
+import { AUDIT_LEAK_MARKER_FILE } from './host-dispatch-budget.audit-leak.js';
+import { DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS } from './downtime-worker.constants.js';
 import { AUDIT_BUDGET_DIVERGENCE_REASON, AUDIT_BUDGET_LEGACY_REASON } from './downtime-log-budget.js';
 import { HOST_BUDGET_CONFIG_FILE, isLegacyAuditBudgetEnabled } from './host-dispatch-budget.js';
 import {
@@ -935,5 +939,148 @@ describe('audit-lease admission (WL-0MWFJH3NW006F5GN)', () => {
         max: 1,
         lease: { sessionId: 'herdr-audit-WL-BOTH' },
       });
+    }));
+});
+
+// ── Leaked audit-slot regression (WL-0MX1V0E1Q00369GE, parent ─────────
+//    WL-0MX1QOWNX003CO98) ─────────────────────────────────────────────
+//
+// The observed incident: the proxy kept reporting ONE live audit while the
+// local ledger held ZERO, so EVERY audit offer was refused at the audit-budget
+// gate for hours. This is the MACHINE-scoped regression: two instances share
+// ONE machine coordination dir, so the persisted grace clock (never a
+// per-process memory) decides. Before the window the tier stays fail-closed
+// and logs a plain divergence; once the disagreement outlives the window it
+// escalates with ONE enriched `audit-budget-divergence` entry naming the stuck
+// lease — it must never stay SILENT, and the existing entry shape must be
+// preserved. A genuinely live lease (a future expiry) is never a leak and
+// never admitted (AC4). Evidence only: the proxy remains authoritative.
+
+/** The documented grace window the episode clock is measured against. */
+const LEAK_WINDOW = DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS;
+/** A fixed anchor so the grace-window arithmetic is exact. */
+const LEAK_T0 = 1_800_000_000_000;
+
+/**
+ * The proxy's leaked-slot verdict: one live audit, nothing available. A stale
+ * lease (`expiresAt` in the past) is the incident shape; omitting the array
+ * exercises the proxy that serves no lease detail at all.
+ */
+function leakedProxy(leases?: AuditAvailability['leases']): AuditAvailabilityOutcome {
+  return {
+    status: 'ok',
+    availability: { cap: 1, live: 1, available: false, ...(leases !== undefined ? { leases } : {}) },
+  };
+}
+
+/** One audit asking the proxy path for a slot at an injected `now`. */
+function leakAdmit(
+  dir: string,
+  now: number,
+  availability: AuditAvailabilityOutcome,
+  events: AuditBudgetLogEvent[],
+  instanceId: string = INSTANCE_A,
+): HostBudgetAdmission {
+  return admitHostDispatch(
+    { kind: 'audit', itemId: 'WL-LEAK-REGRESSION', instanceId, root: '/repo/test' },
+    {
+      dir,
+      now,
+      livePanes: [],
+      env: {},
+      auditAvailability: availability,
+      onAuditBudgetEvent: (event) => events.push(event),
+    },
+  );
+}
+
+describe('leaked audit-slot regression (WL-0MX1V0E1Q00369GE)', () => {
+  it('AC3: a persisted leak escalates ONCE across two instances and never stays silent', () =>
+    withMachineDir((dir) => {
+      writeBudgetConfig(dir, { maxImplement: 2, maxAudit: 1 });
+      const events: AuditBudgetLogEvent[] = [];
+
+      // Instance A sees the disagreement first — a plain divergence, no leak
+      // claim yet (a release may still be in flight).
+      expect(leakAdmit(dir, LEAK_T0, leakedProxy(), events).admitted).toBe(false);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ event: 'divergence' });
+      expect(events[0]).not.toHaveProperty('divergence.leak');
+
+      // The PERSISTED clock, not instance A's memory, decides: instance B sees
+      // the same episode at the window and escalates with ONE enriched entry
+      // naming the stuck lease and its derived work item.
+      events.length = 0;
+      expect(
+        leakAdmit(
+          dir,
+          LEAK_T0 + LEAK_WINDOW,
+          leakedProxy([{ id: 'herdr-audit-WL-STUCK', expiresAt: LEAK_T0 }]),
+          events,
+          INSTANCE_B,
+        ).admitted,
+      ).toBe(false);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        event: 'divergence',
+        reason: AUDIT_BUDGET_DIVERGENCE_REASON,
+        divergence: {
+          // The existing shape is preserved byte-for-byte...
+          proxy: { live: 1, cap: 1, available: false },
+          local: { live: 0, maxAudit: 1 },
+          // ...and the leak evidence is purely additive.
+          leak: { proxyLive: 1, leaseIds: ['herdr-audit-WL-STUCK'], itemIds: ['WL-STUCK'] },
+        },
+      });
+
+      // Still leaking: neither instance re-announces (one entry per episode).
+      events.length = 0;
+      expect(leakAdmit(dir, LEAK_T0 + LEAK_WINDOW + 60_000, leakedProxy(), events, INSTANCE_A).admitted).toBe(
+        false,
+      );
+      expect(events).toEqual([]);
+
+      // The episode clock lives on the machine dir, not in a process.
+      expect(existsSync(join(dir, AUDIT_LEAK_MARKER_FILE))).toBe(true);
+    }));
+
+  it('AC3: the entry is plain one millisecond before the window and escalates exactly at it', () =>
+    withMachineDir((dir) => {
+      writeBudgetConfig(dir, { maxImplement: 2, maxAudit: 1 });
+      const events: AuditBudgetLogEvent[] = [];
+      leakAdmit(dir, LEAK_T0, leakedProxy(), events); // arm the clock
+
+      events.length = 0;
+      expect(leakAdmit(dir, LEAK_T0 + LEAK_WINDOW - 1, leakedProxy(), events).admitted).toBe(false);
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty('divergence.leak');
+
+      events.length = 0;
+      expect(leakAdmit(dir, LEAK_T0 + LEAK_WINDOW, leakedProxy(), events).admitted).toBe(false);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toHaveProperty('divergence.leak');
+    }));
+
+  it('AC4: a genuinely live lease across the window never escalates, never admits and clears the episode', () =>
+    withMachineDir((dir) => {
+      writeBudgetConfig(dir, { maxImplement: 2, maxAudit: 1 });
+      const events: AuditBudgetLogEvent[] = [];
+      const genuinelyLive = (now: number): AuditAvailabilityOutcome =>
+        leakedProxy([{ id: 'herdr-audit-WL-LIVE', expiresAt: now + LEAK_WINDOW }]);
+
+      for (const now of [LEAK_T0, LEAK_T0 + LEAK_WINDOW, LEAK_T0 + 2 * LEAK_WINDOW]) {
+        events.length = 0;
+        const admission = leakAdmit(dir, now, genuinelyLive(now), events);
+        // Fail-closed: the proxy is authoritative and refuses throughout.
+        expect(admission).toMatchObject({
+          admitted: false,
+          reason: AUDIT_BUDGET_SATURATED_REASON,
+        });
+        for (const event of events) {
+          expect(event).not.toHaveProperty('divergence.leak');
+        }
+      }
+      // No episode was ever opened by a genuinely held lease.
+      expect(existsSync(join(dir, AUDIT_LEAK_MARKER_FILE))).toBe(false);
     }));
 });

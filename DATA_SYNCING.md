@@ -171,6 +171,15 @@ The merge rule mirrors the delete-side protection above:
 - **Delete stays terminal at equal timestamps.** When both sides carry the same
   timestamp, the tombstone wins — a restore never resurrects an item on a
   same-millisecond tie.
+- **A cleared tombstone is authoritative.** Once the reconciled winner is
+  live (any `status` other than `deleted`), `deletedBy` and `deleteReason`
+  must be empty: a live copy can never carry a tombstone, and a stale
+  snapshot can never reinstate one — even when the two copies agree on a
+  live `status` or the stale copy is newer (WL-0MWUSJTZN000MXTF). The
+  persist no-op guard tracks both attribution fields, so the clear survives
+  full **and** delta sync and repeated multi-peer cycles; without it the
+  hybrid "live status + leftover attribution" stuck forever and made the
+  item un-updatable again days later.
 - **A later delete still wins.** A tombstone newer than the restore re-applies
   normally; a restore never makes deletion impossible.
 - **Unattributed deletes are still ignored.** `deletedBy`/`deleteReason` that
@@ -179,7 +188,10 @@ The merge rule mirrors the delete-side protection above:
 
 The restore is represented by the cleared attribution plus the newer
 `updatedAt` — no schema or JSONL field is added. Regression coverage:
-`tests/sync/undelete-merge.test.ts`.
+`tests/sync/undelete-merge.test.ts`, the authoritative-clear and persist
+cases in `tests/sync/undelete-tombstone-resurrection.test.ts`, and the
+end-to-end peer round-trip in `tests/cli/undelete-tombstone-stays-live.test.ts`
+(WL-0MWUSJTZN000MXTF).
 
 ### One Store Per Repository (Worktrees)
 
@@ -265,6 +277,14 @@ identity can silently overwrite work items and invalidate audits (see
 last-known sync point is persisted in `.worklog/last-synced-ref` after each
 successful non-dry-run sync; when the file is absent, the whole remote ref
 history is scanned.
+
+`wl delete` and `wl undelete` run an implicit sync after a successful mutation,
+and that auto-sync runs the same gate with the same `syncAllowedAuthors` /
+`allowForeignAuthor` settings as an explicit `wl sync` (WL-0MWRQYK3X007RQ1T).
+An allow-listed author therefore merges without refusal; a genuine refusal (an
+empty author, or a foreign author outside the allow-list) only warns — the
+mutation is already committed locally and propagates on the next `wl sync`.
+`--no-sync` skips the auto-sync entirely.
 
 ### Troubleshooting
 

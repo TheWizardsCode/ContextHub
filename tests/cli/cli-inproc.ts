@@ -38,6 +38,7 @@ import inProgressCommand from '../../src/commands/in-progress.js';
 import syncCommand from '../../src/commands/sync.js';
 import githubCommand from '../../src/commands/github.js';
 import commentCommand from '../../src/commands/comment.js';
+import acCommand from '../../src/commands/ac.js';
 import closeCommand from '../../src/commands/close.js';
 import recentCommand from '../../src/commands/recent.js';
 import pluginsCommand from '../../src/commands/plugins.js';
@@ -70,6 +71,7 @@ const builtInCommands = [
   syncCommand,
   githubCommand,
   commentCommand,
+  acCommand,
   closeCommand,
   recentCommand,
   pluginsCommand,

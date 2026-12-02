@@ -189,6 +189,7 @@ proxy-owned budget* below.
 | `budget.json` → `maxAudit` (legacy alias) | `1` | clamp `0`–`32`; **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local observability/divergence figure. `0` disables the legacy audit kind host-wide |
 | `HERDR_HOST_MAX_<KIND>` (`HERDR_HOST_MAX_IMPLEMENT`, `HERDR_HOST_MAX_AUDIT`, `HERDR_HOST_MAX_PLAN`, `HERDR_HOST_MAX_INTAKE`, `HERDR_HOST_MAX_RISK_EFFORT`) | unset | Overrides that kind's `budget.json` cap; clamped `0`–`32`; empty/invalid values keep the file/default figure (with a warning). `HERDR_HOST_MAX_AUDIT` is implement-tier-only for audit admission — the proxy owns the default audit cap |
 | `HERDR_AUDIT_LOCAL_BUDGET` | unset | **One-release** flag (`=1`) restoring the pre-proxy audit decision (`maxAudit` + local ledger, never consulting the proxy); removed in the release after the proxy side (`LP-0MW95FYMH006XYNK`) ships |
+| `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` | `600000` (10 min) | How long a "proxy reports a live audit / local ledger has 0" disagreement must persist before it is recorded as leaked-slot EVIDENCE on the `audit-budget-divergence` entry. A positive millisecond value wins; absent/blank/invalid keeps the default. A recovery budget only — the proxy stays authoritative, so it never admits a dispatch or releases a genuinely live lease |
 | `HERDR_COORDINATION_DIR` | `~/.herdr/downtime` | Machine coordination directory holding the ledger and `budget.json` |
 
 `budget.json` shape (a map over kinds; every key optional, an absent kind is
@@ -237,8 +238,11 @@ rule (fresh entries with no live-pane requirement); every other kind frees its
 slot as soon as the pane leaves the machine-wide live pane list.
 
 Fail directions differ by path by design: dispatcher-fired work **fails
-closed** on an unreadable ledger (`host-budget-unknown`, then a self-healing
-rewrite from the live pane list), while a hand-fired `/skill:<kind>` shortcut
+closed** on a damaged ledger — corrupt or unreadable bytes refuse with
+`host-budget-corrupt`, a lock or I/O failure while reserving with
+`host-budget-unknown`, and in both cases the ledger stays byte-identical
+(WL-0MWFJD8ZO000J1R8) — with recovery only via the explicit
+`--repair-budget-ledger` flag, while a hand-fired `/skill:<kind>` shortcut
 **fails open with a visible notice** (a human owns the decision). Hand-fired
 over-quota dispatches open the confirmation dialog — for any capped kind; an
 uncapped kind never prompts — and a proceed records `override: { "by": "user" }`
@@ -262,6 +266,15 @@ contending for the one local `llama-server` GPU.
   **`audit-budget-saturated`**; an unreachable / `404` / unparsable read
   **fails closed** as **`audit-budget-unknown`**. A proxy/local disagreement is
   logged with both sides' evidence as `audit-budget-divergence`.
+- A leaked proxy lease (the proxy keeps reporting a live audit while the local
+  ledger holds 0) is detected once the disagreement persists past the
+  `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` grace window (default 10 minutes) and gets
+  one bounded, idempotent self-heal: the SAME still-served stale lease is
+  released via the shared `DELETE /llama/local/audit/lease/{session_id}` verb,
+  recording `audit-budget-leak-healed`; a heal that cannot proceed fails closed
+  and records the distinct `audit-budget-leak-escalated` token. Both are
+  additive evidence emitted at most once per episode — the proxy refusal and
+  the shared `audit-budget-saturated` token are unchanged.
 - The local `dispatch-budget.json` audit entries and `budget.json` `maxAudit`
   are **observability only** for admission (header/dialog/sweep) and can never
   refuse an audit. **To raise the audit cap, change the proxy's audit-budget

@@ -37,7 +37,7 @@ const entryInvocation = buildStartupInvocation(resolveStartupTarget('auto', repo
 
 /** The grouped layout this suite pins (F5 AC2), in display order. */
 const EXPECTED_GROUPS: Record<string, string[]> = {
-  'Issue Management': ['create', 'update', 'delete', 'comment', 'close', 'dep', 'reviewed', 'audit'],
+  'Issue Management': ['create', 'update', 'delete', 'comment', 'ac', 'close', 'dep', 'reviewed', 'audit'],
   Status: ['list', 'show', 'next', 'worklist', 'in-progress', 'recent', 'search'],
   Team: ['export', 'import', 'sync', 'github', 'project'],
   Maintenance: ['migrate', 're-sort', 'doctor', 'unlock'],

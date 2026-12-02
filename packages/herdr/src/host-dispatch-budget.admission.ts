@@ -156,11 +156,19 @@ import type { AuditAvailability } from './downtime-worker.audit-availability.con
 import type { AuditLeaseAcquireOutcome } from './downtime-worker.audit-lease.js';
 import {
   AUDIT_BUDGET_DIVERGENCE_REASON,
+  AUDIT_BUDGET_LEAK_ESCALATED_REASON,
+  AUDIT_BUDGET_LEAK_HEALED_REASON,
   AUDIT_BUDGET_LEGACY_REASON,
   HOST_BUDGET_KIND_REASONS,
   type AuditBudgetDivergence,
   type AuditBudgetLocalEvidence,
 } from './downtime-log-budget.js';
+import {
+  observeAuditLeak,
+  shouldEmitAuditLeakEntry,
+  withAuditLeakEvidence,
+} from './host-dispatch-budget.audit-leak.js';
+import { resolveAuditLeakGraceWindowMs } from './downtime-worker.constants.js';
 
 export type { HostBudgetLivePane, HostBudgetLivePanesResult } from './host-dispatch-budget.js';
 
@@ -302,6 +310,10 @@ export interface HostBudgetAdmissionOptions extends HostBudgetOptions {
  *    disagree; carries both sides' evidence. The proxy always wins.
  *  - `legacy` — the one-release `HERDR_AUDIT_LOCAL_BUDGET=1` path decided the
  *    audit tier locally and the proxy was NOT consulted.
+ *  - `leak-healed` — the bounded self-heal released a leaked stale lease
+ *    (WL-0MX1V0QWV001ZOMY AC2); emitted at most once per episode.
+ *  - `leak-escalated` — the bounded self-heal could not release the stale
+ *    lease and the tier escalates with a distinct token (fail closed).
  */
 export type AuditBudgetLogEvent =
   | {
@@ -313,6 +325,20 @@ export type AuditBudgetLogEvent =
       event: 'legacy';
       reason: typeof AUDIT_BUDGET_LEGACY_REASON;
       message: string;
+    }
+  | {
+      event: 'leak-healed';
+      reason: typeof AUDIT_BUDGET_LEAK_HEALED_REASON;
+      /** The work-item ids whose stale lease(s) were released. */
+      itemIds: string[];
+    }
+  | {
+      event: 'leak-escalated';
+      reason: typeof AUDIT_BUDGET_LEAK_ESCALATED_REASON;
+      /** Machine-readable reason the heal could not proceed. */
+      detail: string;
+      /** The work-item ids the blocked lease(s) belong to (may be empty). */
+      itemIds: string[];
     };
 
 /** The admission verdict. `live`/`max` are the evidence the caller reports. */
@@ -898,16 +924,26 @@ function admitAuditDispatch(
   // AC2: log a divergence ONLY when both sides are observable and disagree.
   // A failed-closed proxy read has no proxy evidence to compare, and an
   // unreadable local ledger has no local evidence — neither is a divergence.
-  const divergence = detectAuditDivergence(
-    opts.auditAvailability,
-    readAuditLocalEvidence(ledgerOptions),
-    decision,
+  const localEvidence = readAuditLocalEvidence(ledgerOptions);
+  const divergence = detectAuditDivergence(opts.auditAvailability, localEvidence, decision);
+  // Leaked-slot detector (WL-0MX1V0KT00086GWB AC1): the divergence shape only
+  // becomes a LEAK claim once it has persisted for the documented grace
+  // window. Evidence only — the proxy verdict above already decided, so this
+  // can never admit a dispatch or release a lease (AC4).
+  const leak = observeAuditLeak(
+    ledgerOptions.dir,
+    opts.auditAvailability !== undefined && opts.auditAvailability.status === 'ok'
+      ? opts.auditAvailability.availability
+      : undefined,
+    localEvidence,
+    ledgerOptions.now ?? Date.now(),
+    resolveAuditLeakGraceWindowMs(ledgerOptions.env ?? process.env),
   );
-  if (divergence !== null) {
+  if (divergence !== null && shouldEmitAuditLeakEntry(leak)) {
     emitAuditBudgetEvent(opts, {
       event: 'divergence',
       reason: AUDIT_BUDGET_DIVERGENCE_REASON,
-      divergence,
+      divergence: withAuditLeakEvidence(divergence, leak),
     });
   }
 

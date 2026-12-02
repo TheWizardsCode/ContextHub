@@ -129,7 +129,8 @@ You can get a lot of value from using Worklog as a memory for your agents. But y
 
 | Document | Description |
 |----------|-------------|
-| [DATA_FORMAT.md](DATA_FORMAT.md) | JSONL data format, storage architecture, and field reference |
+| [DATA_FORMAT.md](DATA_FORMAT.md) | JSONL data format, storage architecture, and field reference (including the `acceptance_criterion` record type) |
+| [docs/dev/acceptance-criteria.md](docs/dev/acceptance-criteria.md) | Acceptance criteria as first-class records: table shape and status vocabulary, the `wl ac` CLI contract, the back-fill and strip migrations, and the audit-fingerprint schema-3 change |
 | [DATA_SYNCING.md](DATA_SYNCING.md) | Git-backed syncing and GitHub Issue mirroring |
 | [docs/design/incremental-sync.md](docs/design/incremental-sync.md) | Incremental (delta) sync architecture: delta format, full-snapshot cadence, fallback, backward compatibility (WL-0MSAKUBKW006FN8Q) |
 | [GIT_WORKFLOW.md](GIT_WORKFLOW.md) | Team collaboration patterns and Git hooks |
@@ -172,6 +173,7 @@ You can get a lot of value from using Worklog as a memory for your agents. But y
 | [docs/dev/audit-debug-log-retention.md](docs/dev/audit-debug-log-retention.md) | Audit debug log retention policy + runbook: sweep locations/thresholds, dry-run/`--apply`/`--check`, cron install/removal, safety guarantees |
 | [docs/dev/downtime-dispatcher.md](docs/dev/downtime-dispatcher.md) | Leader-election + shared-coordination downtime dispatcher architecture (herdr); critical-first dispatch tier + freeze split-by-skill; **single pane-creation architecture map + workspace/tab/pane naming contract** (one workspace per project, item-ID tabs, create-or-reuse) |
 | [docs/dev/test-suite-baseline.md](docs/dev/test-suite-baseline.md) | **Test gates** reference (which suites each gate runs, canonical full suite, and the separate opt-in `herdr` profile: `run_tests.py --type herdr` / `--group herdr`), plus test file-count and suite runtime baselines (reproducible commands + metrics) |
+| [docs/dev/pi-durable-migration-evaluation.md](docs/dev/pi-durable-migration-evaluation.md) | Evaluation of porting ContextHub to `@earendil-works/pi-durable`: a feature-by-feature mapping, the features that do not map well, and the **do-not-port** recommendation with top risks and unknowns |
 | [docs/pane-triage-skill.md](docs/pane-triage-skill.md) | Approval-gated pane-triage skill and the cross-language pane-close bridge that exposes the shared classifier to Python skills |
 
 ## Tutorials

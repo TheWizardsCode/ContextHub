@@ -22,6 +22,14 @@ layering and the "where to find X" pointer are in
   surface and are imported from the module path.
 - **Internal modules:** `src/sync/*.ts` — do not import the barrel from inside
   `src/sync/`; import `./types.js`, `./git-exec.js`, etc. directly.
+- **Restore vs tombstone merge rule:** once the reconciled winner of a merge
+  is live, its cleared attribution (`deletedBy`/`deleteReason`) is
+  authoritative — a stale snapshot can never reinstate a tombstone. The rule
+  lives in `src/sync/field-merge.ts` (`liveWinnerClearsAttribution` in
+  `src/sync/merge-predicates.ts`) and is mirrored by the persist no-op guard
+  (`hasWorkItemChanged` tracks both attribution fields). Rationale and the
+  merge matrix: [DATA_SYNCING.md § Restoring a Soft-Deleted Item](../../DATA_SYNCING.md#restoring-a-soft-deleted-item)
+  (WL-0MWUSJTZN000MXTF).
 - **Structural gates:** `tests/sync/split-guard.test.ts` enforces the public
   surface, the ≤ 1,000-line ceiling (no exemptions) and an acyclic import
   graph.

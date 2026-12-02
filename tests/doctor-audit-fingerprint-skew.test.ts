@@ -12,6 +12,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+  AUDIT_CONTENT_FINGERPRINT_SCHEMAS,
   evaluateInstalledContract,
   type InstalledContract,
   type InstalledContractOutcome,
@@ -34,30 +35,36 @@ import {
 } from './cli/cli-helpers.js';
 
 const EXPECTED = AUDIT_CONTENT_FINGERPRINT_SCHEMA;
+const ACCEPTED = AUDIT_CONTENT_FINGERPRINT_SCHEMAS;
 const SCRIPTS_DIR = '/tmp/audit-skill/scripts';
 
 /** An installed contract whose signature satisfies the shared probe. */
 const compatibleContract = (schema: number | null): InstalledContract => ({
   schema,
-  params: ['runner', 'issue_id', 'worklog_dir', 'work_item'],
+  params: ['runner', 'issue_id', 'worklog_dir', 'work_item', 'schema', 'acceptance_criteria'],
+  schemas: schema === null ? [] : [schema],
 });
 
 /** Outcome the shared probe produces for an installed contract. */
 function outcomeFor(
   contract: InstalledContract | null,
-  opts: { scriptsDir?: string | null; pythonOk?: boolean; expected?: number } = {},
+  opts: {
+    scriptsDir?: string | null;
+    pythonOk?: boolean;
+    accepted?: readonly number[];
+  } = {},
 ): InstalledContractOutcome {
   return evaluateInstalledContract(
     contract,
     opts.scriptsDir === undefined ? SCRIPTS_DIR : opts.scriptsDir,
-    opts.expected ?? EXPECTED,
+    opts.accepted ?? ACCEPTED,
     opts.pythonOk ?? true,
   );
 }
 
 describe('audit-fingerprint.schema-skew finding', () => {
-  it('warns when the installed schema is behind the expected schema', () => {
-    const behind = EXPECTED - 1;
+  it('warns when the installed schema is outside the accepted set (behind)', () => {
+    const behind = 1;
     const contract = compatibleContract(behind);
     const finding = buildAuditFingerprintSkewFinding(outcomeFor(contract), {
       contract,
@@ -76,20 +83,21 @@ describe('audit-fingerprint.schema-skew finding', () => {
 
     // Message names the installed schema, the expected schema, and remediation.
     expect(finding!.message).toContain(`schema ${behind}`);
-    expect(finding!.message).toContain(`schema ${EXPECTED}`);
+    expect(finding!.message).toContain('schema 2 or schema 3');
     expect(finding!.message).toContain(SCRIPTS_DIR);
     expect(finding!.message).toContain(FINGERPRINT_SKEW_REMEDIATION);
 
     expect(finding!.context).toMatchObject({
       installedSchema: behind,
       expectedSchema: EXPECTED,
+      acceptedSchemas: [...ACCEPTED],
       scriptsDir: SCRIPTS_DIR,
       remediation: FINGERPRINT_SKEW_REMEDIATION,
     });
     expect(typeof finding!.context.reason).toBe('string');
   });
 
-  it('warns when the installed schema is ahead of the expected schema', () => {
+  it('warns when the installed schema is outside the accepted set (ahead)', () => {
     const ahead = EXPECTED + 1;
     const contract = compatibleContract(ahead);
     const finding = buildAuditFingerprintSkewFinding(outcomeFor(contract), {
@@ -153,7 +161,11 @@ describe('audit-fingerprint.schema-skew finding', () => {
   });
 
   it('emits nothing for a signature-only failure (not a schema skew)', () => {
-    const contract: InstalledContract = { schema: EXPECTED, params: ['runner', 'issue_id'] };
+    const contract: InstalledContract = {
+      schema: EXPECTED,
+      params: ['runner', 'issue_id'],
+      schemas: [2, 3],
+    };
     const outcome = outcomeFor(contract);
     expect(outcome.kind).toBe('fail');
     expect(
@@ -161,25 +173,56 @@ describe('audit-fingerprint.schema-skew finding', () => {
     ).toBeNull();
   });
 
-  it('compares against the injected expected schema', () => {
-    // With an injected expectation of 7, a schema-7 install is clean...
+  it('compares against the injected accepted set', () => {
+    // With an injected accepted set of {7}, a schema-7 install is clean...
     const matching = compatibleContract(7);
     expect(
       buildAuditFingerprintSkewFinding(
-        outcomeFor(matching, { expected: 7 }),
-        { contract: matching, scriptsDir: SCRIPTS_DIR, expectedSchema: 7 },
+        outcomeFor(matching, { accepted: [7] }),
+        { contract: matching, scriptsDir: SCRIPTS_DIR, expectedSchema: 7, acceptedSchemas: [7] },
       ),
     ).toBeNull();
 
-    // ...and a schema-EXPECTED install now skews, reporting the injected value.
+    // ...and a schema-EXPECTED install now skews, reporting the injected set.
     const current = compatibleContract(EXPECTED);
     const finding = buildAuditFingerprintSkewFinding(
-      outcomeFor(current, { expected: 7 }),
-      { contract: current, scriptsDir: SCRIPTS_DIR, expectedSchema: 7 },
+      outcomeFor(current, { accepted: [7] }),
+      { contract: current, scriptsDir: SCRIPTS_DIR, expectedSchema: 7, acceptedSchemas: [7] },
     );
     expect(finding).not.toBeNull();
     expect(finding!.context.expectedSchema).toBe(7);
+    expect(finding!.context.acceptedSchemas).toEqual([7]);
     expect(finding!.context.installedSchema).toBe(EXPECTED);
+  });
+
+  it('emits nothing for a schema-2 peer (the accepted transition window)', () => {
+    const peer = {
+      schema: 2,
+      params: ['runner', 'issue_id', 'worklog_dir', 'work_item'],
+      schemas: [2, 3],
+    };
+    expect(outcomeFor(peer).kind).toBe('ok');
+    expect(
+      buildAuditFingerprintSkewFinding(outcomeFor(peer), {
+        contract: peer,
+        scriptsDir: SCRIPTS_DIR,
+      }),
+    ).toBeNull();
+  });
+
+  it('warns when the declared sets share no formula', () => {
+    const contract: InstalledContract = {
+      schema: 2,
+      params: ['runner', 'issue_id', 'worklog_dir', 'work_item'],
+      schemas: [4, 5],
+    };
+    const finding = buildAuditFingerprintSkewFinding(outcomeFor(contract), {
+      contract,
+      scriptsDir: SCRIPTS_DIR,
+    });
+    expect(finding).not.toBeNull();
+    expect(finding!.message).toContain('no common fingerprint formula');
+    expect(finding!.context.reason).toContain('{4, 5}');
   });
 
   it('describes an undeclared schema explicitly', () => {
@@ -188,7 +231,7 @@ describe('audit-fingerprint.schema-skew finding', () => {
   });
 });
 
-describe('wl doctor audit-fingerprint skew (CLI, schema-2 host)', () => {
+describe('wl doctor audit-fingerprint skew (CLI, accepted-schema host)', () => {
   let tempState: { tempDir: string; originalCwd: string };
 
   beforeEach(() => {
@@ -207,8 +250,8 @@ describe('wl doctor audit-fingerprint skew (CLI, schema-2 host)', () => {
   });
 
   it('emits no skew finding in --json or human output', async () => {
-    // AC3/AC4 on this host: the installed skill declares schema 2 (or is
-    // unavailable, which is a skip) — either way `wl doctor` stays quiet.
+    // AC3/AC4 on this host: the installed skill declares an accepted schema
+    // (2 or 3) or is unavailable (a skip) — either way `wl doctor` stays quiet.
     const json = await execAsync(`tsx ${cliPath} --json doctor`);
     const findings = JSON.parse(json.stdout) as Array<Record<string, unknown>>;
     expect(Array.isArray(findings)).toBe(true);

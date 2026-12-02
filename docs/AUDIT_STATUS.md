@@ -187,13 +187,16 @@ the TUI icon path (`stageDisplayIcon`), the `in_review` ordering predicate
    freshness content-based: a metadata-only write that moves `updatedAt` — a
    post-audit comment, a sync-merge re-timestamp, or a `sortIndex` re-sort —
    leaves a fingerprinted audit fresh. A change to the auditable content
-   (title/description, and therefore its acceptance criteria and Key Files)
-   changes the fingerprint and marks the audit stale. The fingerprint is the
-   audit skill's canonical **schema 2** algorithm
-   (`sha256` over `{schema: 2, title_hash, description_hash}`): the work item's
+   (title, description, Key Files, or any of its ordered acceptance-criteria
+   rows) changes the fingerprint and marks the audit stale. The fingerprint is
+   the audit skill's canonical **schema 3** algorithm
+   (`sha256` over `{schema: 3, title_hash, description_hash,
+   acceptance_criteria: [{id, position, text, status}, ...]}`): the work item's
    OWN data only, with no git state (`SA-0MVIDI8E00063OOP`,
-   `WL-0MVK5SWZE00254Y7`). Unrelated commits and working-tree changes therefore
-   never invalidate an audit.
+   `WL-0MVK5SWZE00254Y7`, `WL-0MWXJH6GF004A7KF`). A stored schema-2 digest
+   (description-only) can never match, so those audits read stale once and are
+   re-audited; `wl doctor` reports that wave. Unrelated commits and
+   working-tree changes therefore never invalidate an audit.
 2. **Time gate (legacy fallback).** When no stored fingerprint is present
    (legacy audits) or the caller cannot supply a current fingerprint (e.g. a TUI
    render), the audit is fresh iff `auditedAt > updatedAt -
@@ -242,9 +245,10 @@ line. An explicit `--fingerprint`/`--audit-fingerprint` flag wins over an
 embedded line.
 
 **Current fingerprint at read time.** `wl list --json` emits
-`currentFingerprint` for every item: the schema-2 canonical fingerprint
-recomputed from the item's own `title` + `description` via a TypeScript port of
-the audit skill's algorithm (`src/audit-fingerprint.ts`). The computation does
+`currentFingerprint` for every item: the schema-3 canonical fingerprint
+recomputed from the item's own `title` + `description` + ordered
+acceptance-criteria rows via a TypeScript port of the audit skill's algorithm
+(`src/audit-fingerprint.ts`). The computation does
 **no git work and no I/O**, so it is safe to run for every listed item on a
 large worklog. It is computed for items that carry a stored `fingerprint` and
 is `null` otherwise. Consumers that only have `wl list` output — the herdr

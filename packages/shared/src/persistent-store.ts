@@ -5,7 +5,15 @@
 import Database from 'better-sqlite3';
 import * as fs from 'fs';
 import * as path from 'path';
-import { WorkItem, Comment, DependencyEdge, AuditResult, AuditWaiver } from './types.js';
+import {
+  WorkItem,
+  Comment,
+  DependencyEdge,
+  AuditResult,
+  AuditWaiver,
+  AcceptanceCriterion,
+  ACCEPTANCE_CRITERION_STATUSES,
+} from './types.js';
 import { normalizeStatusValue } from './status-stage-rules.js';
 import { normalizeStartOn } from './start-on.js';
 import { assessAuditInvalidate, type AuditInvalidationVerdict } from '@worklog/shared/icons';
@@ -99,7 +107,11 @@ export interface LastExportTimestamps {
 // Version 10 adds `workitems.startOn` (WL-0MWMGEPY2004EDZ8) and MUST stay in
 // step with `CURRENT_SCHEMA_VERSION` in `src/migrations/index.ts`; the two are
 // asserted equal by the `startOn` migration tests.
-const SCHEMA_VERSION = 10;
+//
+// Version 11 adds the `acceptance_criteria` table (WL-0MWXJGVOQ0068QWK): first-
+// class acceptance-criteria rows with a stable id, status and ordering, instead
+// of criteria living only as prose in `workitems.description`.
+const SCHEMA_VERSION = 11;
 
 /**
  * Tables the current code queries without a guard. A store whose `schemaVersion`
@@ -114,7 +126,41 @@ const REQUIRED_TABLES = Object.freeze([
   'dependency_edges',
   'audit_results',
   'last_export_timestamps',
+  'acceptance_criteria',
 ] as const);
+
+/**
+ * DDL for the `acceptance_criteria` table (WL-0MWXJGVOQ0068QWK).
+ *
+ * Exported so the `wl doctor upgrade` migration entry
+ * (`20261128-add-acceptance-criteria` in `src/migrations/index.ts`) creates
+ * exactly the table a fresh `wl init` gets — the store and the migration
+ * cannot drift. `position` is `NOT NULL` and the status CHECK is generated
+ * from {@link ACCEPTANCE_CRITERION_STATUSES}, so the vocabulary is declared
+ * once.
+ */
+export const ACCEPTANCE_CRITERIA_DDL = `
+  CREATE TABLE IF NOT EXISTS acceptance_criteria (
+    id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unmet'
+      CHECK (status IN (${ACCEPTANCE_CRITERION_STATUSES.map((s) => `'${s}'`).join(', ')})),
+    original_text TEXT,
+    modification_justification TEXT,
+    FOREIGN KEY (work_item_id) REFERENCES workitems(id) ON DELETE CASCADE
+  )
+`;
+
+/**
+ * Indexes for `acceptance_criteria` — a criterion's stated order is unique
+ * within its owning item, and `(work_item_id, position)` is the read order.
+ */
+export const ACCEPTANCE_CRITERIA_INDEXES_DDL = `
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_acceptance_criteria_work_item_position
+    ON acceptance_criteria(work_item_id, position)
+`;
 
 /**
  * A column required by the current code that may be absent from databases
@@ -649,6 +695,16 @@ export class SqlitePersistentStore {
         FOREIGN KEY (work_item_id) REFERENCES workitems(id) ON DELETE CASCADE
       )
     `);
+
+    // Create acceptance_criteria table: one row per acceptance criterion, with
+    // its own stable id, status, stated order and (for `modified` rows) the
+    // original wording plus the justification for the change
+    // (WL-0MWXJGVOQ0068QWK). `ON DELETE CASCADE` ties a criterion's lifetime to
+    // its owning work item; `(work_item_id, position)` is unique so the stated
+    // order can never hold duplicates. DDL lives in
+    // {@link ACCEPTANCE_CRITERIA_DDL} so the doctor migration reuses it.
+    this.db.exec(ACCEPTANCE_CRITERIA_DDL);
+    this.db.exec(ACCEPTANCE_CRITERIA_INDEXES_DDL);
 
     // Create last_export_timestamps table for tracking per-record-type
     // last-export watermarks used by delta (incremental) sync
@@ -1476,6 +1532,147 @@ export class SqlitePersistentStore {
     // (e.g. importComments) re-upserts FTS entries after this.
     this.db.prepare('DELETE FROM worklog_fts').run();
     this.invalidateCommentCaches();
+  }
+
+  // ── Acceptance criteria (WL-0MWXJGXSM009QA25) ────────────────────────
+
+  /**
+   * Save one acceptance criterion.
+   *
+   * `INSERT OR REPLACE` by id, so an existing row converges to the new value.
+   * The unique `(work_item_id, position)` index means callers that insert or
+   * reorder criteria must rewrite the owning item's rows together (see
+   * `replaceAcceptanceCriteriaForWorkItem`), never mutate one position in
+   * isolation.
+   */
+  saveAcceptanceCriterion(criterion: AcceptanceCriterion): void {
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO acceptance_criteria
+        (id, work_item_id, position, text, status, original_text, modification_justification)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      criterion.id,
+      criterion.workItemId,
+      criterion.position,
+      criterion.text,
+      criterion.status,
+      criterion.originalText ?? null,
+      criterion.modificationJustification ?? null,
+    );
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
+  /** Write many acceptance criteria in one transaction. */
+  saveAcceptanceCriteria(criteria: AcceptanceCriterion[]): void {
+    const tx = this.db.transaction((rows: AcceptanceCriterion[]) => {
+      for (const criterion of rows) {
+        this.saveAcceptanceCriterion(criterion);
+      }
+    });
+    tx(criteria);
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
+  /** Get an acceptance criterion by ID. */
+  getAcceptanceCriterion(id: string): AcceptanceCriterion | null {
+    const row = this.db
+      .prepare('SELECT * FROM acceptance_criteria WHERE id = ?')
+      .get(id) as any;
+    return row ? this.rowToAcceptanceCriterion(row) : null;
+  }
+
+  /**
+   * Get every acceptance criterion owned by a work item, in stated `position`
+   * order (ties broken by id for determinism).
+   */
+  getAcceptanceCriteriaForWorkItem(workItemId: string): AcceptanceCriterion[] {
+    const cacheKey = `acceptanceCriteriaForItem_${workItemId}`;
+    const cached = this.cacheGet<AcceptanceCriterion[]>(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const rows = this.db
+      .prepare('SELECT * FROM acceptance_criteria WHERE work_item_id = ? ORDER BY position ASC, id ASC')
+      .all(workItemId) as any[];
+    const result = rows.map(row => this.rowToAcceptanceCriterion(row));
+    this.cacheSet(cacheKey, result);
+    return result;
+  }
+
+  /** Get every acceptance criterion, ordered by owning item then position. */
+  getAllAcceptanceCriteria(): AcceptanceCriterion[] {
+    const cached = this.cacheGet<AcceptanceCriterion[]>('allAcceptanceCriteria');
+    if (cached !== undefined) return cached;
+
+    const rows = this.db
+      .prepare('SELECT * FROM acceptance_criteria ORDER BY work_item_id ASC, position ASC, id ASC')
+      .all() as any[];
+    const result = rows.map(row => this.rowToAcceptanceCriterion(row));
+    this.cacheSet('allAcceptanceCriteria', result);
+    return result;
+  }
+
+  /** Search acceptance criteria text (substring, case-insensitive). */
+  searchAcceptanceCriteria(query: string): AcceptanceCriterion[] {
+    const needle = query.trim();
+    if (needle === '') return [];
+    const like = `%${needle.replace(/[%_]/g, (c) => `\\${c}`)}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM acceptance_criteria
+         WHERE text LIKE ? ESCAPE '\\' OR COALESCE(original_text, '') LIKE ? ESCAPE '\\'
+         ORDER BY work_item_id ASC, position ASC, id ASC`,
+      )
+      .all(like, like) as any[];
+    return rows.map(row => this.rowToAcceptanceCriterion(row));
+  }
+
+  /** Delete one acceptance criterion by ID. */
+  deleteAcceptanceCriterion(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM acceptance_criteria WHERE id = ?').run(id);
+    if (result.changes > 0) {
+      this.invalidateAcceptanceCriterionCaches();
+    }
+    return result.changes > 0;
+  }
+
+  /** Delete every acceptance criterion owned by a work item. */
+  deleteAcceptanceCriteriaForWorkItem(workItemId: string): number {
+    const result = this.db
+      .prepare('DELETE FROM acceptance_criteria WHERE work_item_id = ?')
+      .run(workItemId);
+    if (result.changes > 0) {
+      this.invalidateAcceptanceCriterionCaches();
+    }
+    return result.changes;
+  }
+
+  /**
+   * Rewrite an owning item's complete acceptance-criterion set in one
+   * transaction.
+   *
+   * Deleting first and re-inserting avoids the unique
+   * `(work_item_id, position)` constraint rejecting an insert/reorder that
+   * temporarily reuses a position.
+   */
+  replaceAcceptanceCriteriaForWorkItem(
+    workItemId: string,
+    criteria: AcceptanceCriterion[],
+  ): void {
+    const tx = this.db.transaction((rows: AcceptanceCriterion[]) => {
+      this.db.prepare('DELETE FROM acceptance_criteria WHERE work_item_id = ?').run(workItemId);
+      for (const criterion of rows) {
+        this.saveAcceptanceCriterion(criterion);
+      }
+    });
+    tx(criteria);
+    this.invalidateAcceptanceCriterionCaches();
+  }
+
+  /** Clear all acceptance criteria. */
+  clearAcceptanceCriteria(): void {
+    this.db.prepare('DELETE FROM acceptance_criteria').run();
+    this.invalidateAcceptanceCriterionCaches();
   }
 
   /**
@@ -2394,6 +2591,10 @@ export class SqlitePersistentStore {
     this.cacheInvalidate('allChildren');
     this.cacheInvalidate('allComments');
     this.cacheInvalidate('allDependencyEdges');
+    // Deleting a work item cascades its acceptance criteria (FK), so drop the
+    // AC caches too (WL-0MWXJGXSM009QA25).
+    this.cacheInvalidatePrefix('acceptanceCriteriaForItem_');
+    this.cacheInvalidate('allAcceptanceCriteria');
   }
 
   /**
@@ -2402,6 +2603,14 @@ export class SqlitePersistentStore {
   private invalidateCommentCaches(): void {
     this.cacheInvalidatePrefix('commentsForItem_');
     this.cacheInvalidate('allComments');
+  }
+
+  /**
+   * Invalidate all caches that are affected by acceptance-criterion mutations.
+   */
+  private invalidateAcceptanceCriterionCaches(): void {
+    this.cacheInvalidatePrefix('acceptanceCriteriaForItem_');
+    this.cacheInvalidate('allAcceptanceCriteria');
   }
 
   /**
@@ -2523,6 +2732,21 @@ export class SqlitePersistentStore {
         references: [],
       };
     }
+  }
+
+  /**
+   * Convert database row to AcceptanceCriterion
+   */
+  private rowToAcceptanceCriterion(row: any): AcceptanceCriterion {
+    return {
+      id: row.id,
+      workItemId: row.work_item_id,
+      position: row.position,
+      text: row.text,
+      status: row.status,
+      originalText: row.original_text ?? null,
+      modificationJustification: row.modification_justification ?? null,
+    };
   }
 
   /**

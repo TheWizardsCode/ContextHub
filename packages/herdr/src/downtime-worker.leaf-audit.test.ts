@@ -497,7 +497,8 @@ describe('per-item audit minimum — the selection paths agree (AC3)', () => {
 
 // ── Relaxed leaf-audit TICK admission (C4, WL-0MVV1F0HK009JQAP) ────────
 //
-// The tick normally requires `downtimeRequiredFreeSlots` (default 2 of 3)
+// The tick normally requires `downtimeRequiredFreeSlots` (resolved as N-1
+// against the live pool: 1-of-2 at the shipped N=2, 2-of-3 at N=3)
 // continuously-free slots before ANY dispatch. C4 relaxes that requirement for
 // ONE positively classified LEAF audit candidate and pins the relaxed slot to
 // that item. The suite below pins: the admission itself (AC1), the single-tier
@@ -1521,7 +1522,15 @@ describe('scripted decision-log scenario — dispatch / budget-skip / stale slot
       blockReason: 'no-slots',
     });
     expect(captures[2].decisions).toEqual([
-      { reason: 'slots-unavailable', freeSlots: 0, totalSlots: 3 },
+      // The resolved branch is attached to every polled entry
+      // (WL-0MX4TH1IZ002M5DU AC5): 2-of-3 here (no slot continuously free yet).
+      {
+        reason: 'slots-unavailable',
+        freeSlots: 0,
+        totalSlots: 3,
+        thresholdMetCount: 0,
+        requiredFreeSlots: 2,
+      },
     ]);
   });
 

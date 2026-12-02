@@ -18,13 +18,15 @@
  * of every in_review item. Rather than fork the logic, both commands share the
  * enricher below.
  *
- * Cost note: `currentFingerprint` is computed with a few read-only `git` calls
- * and ONLY for items that already carry a stored audit fingerprint (the
- * predicate needs both sides). Items without an audit pay nothing, and the
- * per-item result is memoised for the lifetime of one command invocation.
+ * Cost note: `currentFingerprint` is a pure hash of the item's
+ * title/description plus its ordered acceptance-criteria rows (schema 3,
+ * WL-0MWXJH6GF004A7KF) — no `git` invocation — and is computed ONLY for items
+ * that already carry a stored audit fingerprint (the predicate needs both
+ * sides). Items without an audit pay nothing, and the per-item result is
+ * memoised for the lifetime of one command invocation.
  */
 
-import type { WorkItem } from './types.js';
+import type { AcceptanceCriterion, WorkItem } from './types.js';
 import { computeContentFingerprint } from './audit-fingerprint.js';
 
 /** Audit/fingerprint fields `wl list --json` adds to every item. */
@@ -51,13 +53,19 @@ export interface ListEnrichmentDb {
     fingerprint?: string | null;
   }[];
   getChildCounts(): Map<string, number>;
+  /**
+   * The item's acceptance criteria in `position` order (schema-3 payload
+   * input). Optional so a structural fake with no AC store still works; an
+   * absent reader hashes as "no criteria", exactly like an item with none.
+   */
+  getAcceptanceCriteria?(workItemId: string): AcceptanceCriterion[];
 }
 
 /** Options for {@link createListEnricher}. */
 export interface ListEnricherOptions {
   /**
-   * @deprecated No longer used: the schema-2 content fingerprint hashes only
-   * the item's own title/description and needs no git access
+   * @deprecated No longer used: the content fingerprint hashes only the item's
+   * own title/description and ordered AC rows and needs no git access
    * (WL-0MVK5SWZE00254Y7). Retained so existing callers keep compiling.
    */
   gitRepoRoot?: string;
@@ -101,11 +109,15 @@ export function createListEnricher(
     if (fingerprintCache.has(item.id)) {
       return fingerprintCache.get(item.id) ?? null;
     }
-    // Schema 2: the item's own title/description only — no git invocations,
-    // so this is cheap enough to run for every listed item.
+    // Schema 3: the item's own title/description plus its ordered AC rows —
+    // no git invocations, so this is cheap enough to run for every listed
+    // item. The rows come from the same table `wl ac show` reads, so a
+    // criterion edit moves `currentFingerprint` exactly as a description edit
+    // does (WL-0MWXJH6GF004A7KF).
     const computed = computeContentFingerprint({
       title: item.title ?? '',
       description: item.description ?? '',
+      acceptanceCriteria: db.getAcceptanceCriteria?.(item.id) ?? [],
     });
     fingerprintCache.set(item.id, computed);
     return computed;

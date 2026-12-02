@@ -30,6 +30,7 @@
 
 import { STAGES } from './worklist.constants.js';
 import type { Stage } from './worklist.constants.js';
+import { isNotStarted } from '@worklog/shared/predicates';
 import { regroupWorkItems } from './grouping.js';
 import { getExecFileAsync } from './fetcher.args.js';
 import { extractItems, extractJson } from './fetcher.json.js';
@@ -173,9 +174,11 @@ export async function fetchNextItems(
   dirOverride?: string,
   /**
    * Include not-yet-started items (`--include-not-started`, WL-0MWMGEWH7004VUFI).
-   * The WORKLIST display opts in so a scheduled item is visible read-only with
-   * its marker; the DISPATCH head (`getHerdrListHead`) never does, so a future
-   * item is never dispatched or claimed (the dispatch gate is the backstop).
+   * The DEFAULT worklist no longer opts in (WL-0MX1T2Q3B008070E): scheduled
+   * items are hidden there and shown by the dedicated future view, which has
+   * its own read ({@link fetchItemsByFuture}). The DISPATCH head
+   * (`getHerdrListHead`) never opts in either, so a future item is never
+   * dispatched or claimed (the dispatch gate is the backstop).
    */
   opts: { includeNotStarted?: boolean } = {},
 ): Promise<WorkItem[]> {
@@ -340,6 +343,64 @@ export async function fetchItemsByPriority(priority: string): Promise<WorkItem[]
   const output = await runWl(['list', '--status', 'open', '--priority', priority, '--root-only']);
   const payload = extractJson(output);
   return regroupWorkItems(extractItems(payload));
+}
+
+/**
+ * Fetch the FUTURE view's root items (WL-0MX1T2Q3B008070E): every
+ * not-yet-started open/in-progress/blocked root item.
+ *
+ * The CLI hides not-yet-started items by default, so this read MUST opt in
+ * (`--include-not-started`); without that flag the CLI drops the future items
+ * and the view is permanently empty. `--starts-before` is an *upper* bound and
+ * cannot express "future only", so the not-yet-started filter is applied here
+ * client-side with the shared `isNotStarted` predicate — the single definition
+ * the per-row marker and the dispatch gate also use — and an injectable `now`
+ * keeps it deterministic under a frozen clock.
+ *
+ * Uncapped (no `browseItemCount`), mirroring the stage/priority filtered views
+ * (WL-0MSDT8X1V003206G): the future view shows every matching root item in the
+ * standard list order, regrouped priority-first (WL-0MSOPHLD1000EWNN).
+ */
+export async function fetchItemsByFuture(now: number = Date.now()): Promise<WorkItem[]> {
+  const output = await runWl([
+    'list',
+    '--status',
+    'open,in-progress,blocked',
+    '--include-not-started',
+    '--root-only',
+  ]);
+  const payload = extractJson(output);
+  return regroupWorkItems(extractItems(payload).filter((item) => isNotStarted(item, now)));
+}
+
+/**
+ * Options for a `startOn`-aware child read (WL-0MX1T2Q3B008070E).
+ *
+ * Child rows under an expanded parent obey the same temporal visibility rule
+ * as the top level of the active view. Omitted ⇒ no `startOn` filtering, so
+ * non-worklist callers keep their pre-existing behaviour.
+ */
+export interface ChildStartOnOptions {
+  /**
+   * `started` (default view) hides not-yet-started children; `future` (future
+   * view) keeps ONLY not-yet-started children and opts the CLI fallback into
+   * `--include-not-started` (without it the CLI drops future children and the
+   * future view's expanded parent loses them).
+   */
+  startOnView?: 'started' | 'future';
+  /** Comparison instant in epoch milliseconds; defaults to `Date.now()`. */
+  now?: number;
+}
+
+/**
+ * Build the child-row predicate for {@link ChildStartOnOptions}. Evaluates
+ * `now` once so a single read can never straddle a scheduling boundary.
+ */
+function childStartOnFilter(opts: ChildStartOnOptions): (item: WorkItem) => boolean {
+  if (opts.startOnView === undefined) return () => true;
+  const now = opts.now ?? Date.now();
+  const wantFuture = opts.startOnView === 'future';
+  return (item) => isNotStarted(item, now) === wantFuture;
 }
 
 /**
@@ -590,19 +651,30 @@ export async function fetchChildrenForItem(
   parentId: string,
   depth = 1,
   scope?: InProcessRefreshScope,
+  opts: ChildStartOnOptions = {},
 ): Promise<WorkItem[]> {
+  const filter = childStartOnFilter(opts);
   const inProcess = scope
     ? await scope.read((db) => readChildrenInProcess(db, [parentId]))
     : await withInProcessDb((db) => readChildrenInProcess(db, [parentId]));
   if (inProcess && !inProcess.needsCli) {
-    const children = (inProcess.byParent.get(parentId) ?? []).map((item) => ({ ...item, depth }));
+    const children = (inProcess.byParent.get(parentId) ?? [])
+      .filter(filter)
+      .map((item) => ({ ...item, depth }));
     return regroupWorkItems(children);
   }
 
-  const output = await runWl(['list', '--parent', parentId]);
+  const args = ['list', '--parent', parentId];
+  if (opts.startOnView === 'future') {
+    // The CLI drops not-yet-started children by default; the future view needs
+    // them on this fallback path or they vanish whenever an audited child
+    // forces the CLI read (WL-0MX1T2Q3B008070E).
+    args.push('--include-not-started');
+  }
+  const output = await runWl(args);
   const payload = extractJson(output);
   const items = extractItems(payload);
-  return regroupWorkItems(items.map((item) => ({ ...item, depth })));
+  return regroupWorkItems(items.filter(filter).map((item) => ({ ...item, depth })));
 }
 
 /**
@@ -635,11 +707,14 @@ export async function fetchChildrenForItems(
   parentIds: string[],
   depthByParent?: Map<string, number>,
   scope?: InProcessRefreshScope,
+  opts: ChildStartOnOptions = {},
 ): Promise<Map<string, WorkItem[]>> {
   const uniqueParents = [...new Set(parentIds)];
   const result = new Map<string, WorkItem[]>();
   for (const id of uniqueParents) result.set(id, []);
   if (uniqueParents.length === 0) return result;
+
+  const filter = childStartOnFilter(opts);
 
   // A refresh scope shares ONE in-process connection with the refresh's other
   // in-process readers (WL-0MV6C6SLB005HX7B); scope-less callers open a fresh
@@ -651,7 +726,9 @@ export async function fetchChildrenForItems(
   if (inProcess && !inProcess.needsCli) {
     for (const id of uniqueParents) {
       const depth = depthByParent?.get(id) ?? 1;
-      const children = (inProcess.byParent.get(id) ?? []).map((item) => ({ ...item, depth }));
+      const children = (inProcess.byParent.get(id) ?? [])
+        .filter(filter)
+        .map((item) => ({ ...item, depth }));
       result.set(id, regroupWorkItems(children));
     }
     return result;
@@ -662,7 +739,7 @@ export async function fetchChildrenForItems(
   const fetched = await Promise.all(
     uniqueParents.map(async (id) => {
       try {
-        const children = await fetchChildrenForItem(id, depthByParent?.get(id) ?? 1);
+        const children = await fetchChildrenForItem(id, depthByParent?.get(id) ?? 1, undefined, opts);
         return [id, children] as const;
       } catch {
         // Fail-open: a failed child fetch leaves the previously rendered

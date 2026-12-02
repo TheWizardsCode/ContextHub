@@ -569,7 +569,8 @@ export function createAPI(db: WorklogDatabase) {
       const items = db.getAll();
       const comments = db.getAllComments();
       const dependencyEdges = db.getAllDependencyEdges();
-      await exportToJsonlAsync(items, comments, filepath, dependencyEdges);
+      const acceptanceCriteria = db.getAllAcceptanceCriteria();
+      await exportToJsonlAsync(items, comments, filepath, dependencyEdges, [], { acceptanceCriteria });
       res.json({ message: 'Export successful', filepath, count: items.length, commentCount: comments.length });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
@@ -581,12 +582,13 @@ export function createAPI(db: WorklogDatabase) {
     try {
       db.setPrefix(defaultPrefix);
       const filepath = req.body.filepath || getDefaultDataPath();
-      const { items, comments, dependencyEdges, auditResults } = importFromJsonl(filepath);
+      const { items, comments, dependencyEdges, auditResults, acceptanceCriteria } = importFromJsonl(filepath);
       // SAFETY: db.import() is destructive (clears all items before inserting).
       // This is intentional here — the API import endpoint replaces the entire
       // database with the contents of the JSONL file.
       db.import(items, dependencyEdges, auditResults);
       db.importComments(comments);
+      db.importAcceptanceCriteria(acceptanceCriteria);
       res.json({ message: 'Import successful', count: items.length, commentCount: comments.length, auditCount: auditResults.length });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });

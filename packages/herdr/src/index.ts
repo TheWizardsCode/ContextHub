@@ -92,7 +92,26 @@ import {
   createAuditLeaseClient,
   type AuditLeaseAcquireOutcome,
 } from './downtime-worker.audit-lease.js';
-import { AUDIT_BUDGET_DIVERGENCE_REASON } from './downtime-log-budget.js';
+import {
+  AUDIT_BUDGET_DIVERGENCE_REASON,
+  AUDIT_BUDGET_LEAK_ESCALATED_REASON,
+  AUDIT_BUDGET_LEAK_HEALED_REASON,
+} from './downtime-log-budget.js';
+// Leaked-audit-slot detector (WL-0MX1V0KT00086GWB, parent WL-0MX1QOWNX003CO98):
+// the persisted grace-window evidence the pre-check adds to its divergence
+// entry. Evidence only — it never admits an audit or releases a lease.
+import {
+  markAuditLeakHealAttempt,
+  observeAuditLeak,
+  shouldEmitAuditLeakEntry,
+  withAuditLeakEvidence,
+} from './host-dispatch-budget.audit-leak.js';
+// Bounded self-heal for a leaked audit lease (WL-0MX1V0QWV001ZOMY): once the
+// persisted episode clock is past the grace window, release the SAME still-
+// served stale lease via the shared DELETE verb, or escalate with a distinct
+// token. Fail closed — it never admits a dispatch.
+import { performAuditLeakHeal } from './host-dispatch-budget.audit-leak-heal.js';
+import { resolveAuditLeakGraceWindowMs } from './downtime-worker.constants.js';
 // User-fired (interactive) host-budget gate (WL-0MVXY0Z93002HKCZ F4): the
 // counterpart of the dispatcher's admission. At/over cap it asks first — with
 // the bottom-anchored dialog the worklist renders — and only a deliberate
@@ -178,12 +197,17 @@ import {
   dispatchedItemStages,
   readDowntimeLogEntries,
   recentAuditDispatchedItemIds,
+  type CoordinationLogEntry,
 } from './downtime-log.js';
 import { logDispatcherStart } from './dispatcher-start-log.js';
 import {
   configureDispatcherSourceIdentity,
   resolveSourceIdentity,
 } from './source-identity.js';
+import {
+  configureDispatcherHostIdentity,
+  resolveHostIdentity,
+} from './host-identity.js';
 import {
   resumeStalledPane,
   scanStalledPanes,
@@ -454,22 +478,50 @@ async function hostBudgetLivePanes(
  */
 function appendAuditBudgetLogEntry(cwd: string, event: AuditBudgetLogEvent): void {
   const at = new Date().toISOString();
-  const entry =
-    event.event === 'divergence'
-      ? {
-          kind: 'decision',
-          operation: 'audit-budget-divergence',
-          reason: event.reason,
-          auditBudget: event.divergence,
-          at,
-        }
-      : {
-          kind: 'decision',
-          operation: 'audit-budget-legacy',
-          reason: event.reason,
-          error: event.message,
-          at,
-        };
+  let entry: CoordinationLogEntry;
+  switch (event.event) {
+    case 'divergence':
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-divergence',
+        reason: event.reason,
+        auditBudget: event.divergence,
+        at,
+      };
+      break;
+    case 'legacy':
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-legacy',
+        reason: event.reason,
+        error: event.message,
+        at,
+      };
+      break;
+    case 'leak-healed':
+      // Recovery evidence (WL-0MX1V0QWV001ZOMY AC2): the distinct healed token,
+      // once per episode, naming the released lease's work-item ids.
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-leak-healed',
+        reason: event.reason,
+        auditLeakHeal: { itemIds: [...event.itemIds] },
+        at,
+      };
+      break;
+    case 'leak-escalated':
+      // Fail-closed escalation (AC3): a DISTINCT token so an operator can tell
+      // a leaked slot herdr could not clear from a genuinely busy proxy.
+      entry = {
+        kind: 'decision',
+        operation: 'audit-budget-leak-escalated',
+        reason: event.reason,
+        detail: event.detail,
+        auditLeakHeal: { itemIds: [...event.itemIds], detail: event.detail },
+        at,
+      };
+      break;
+  }
   void appendCoordinationLogEntry(cwd, entry);
 }
 
@@ -840,6 +892,24 @@ export function createDowntimeDeps(
           // second proxy GET that could race this one.
           proxyAvailability = outcome;
           const decision = decideAuditAvailability(outcome);
+          // Leaked-slot detector (WL-0MX1V0KT00086GWB AC1): observed on EVERY
+          // gate evaluation, so a recovery (the proxy stops reporting a live
+          // audit, or serves a genuinely live lease) clears the persisted
+          // episode clock even when the tier then waits for a candidate. The
+          // local ledger is read only when the proxy refuses — the only case
+          // in which the leak shape can exist — so an admitting pre-check pays
+          // no ledger read for evidence it cannot use.
+          const availability =
+            outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined;
+          const localEvidence = decision.active ? readAuditLocalEvidence() : null;
+          const coordinationDir = getMachineCoordinationDir();
+          const leak = observeAuditLeak(
+            coordinationDir,
+            availability,
+            localEvidence,
+            Date.now(),
+            resolveAuditLeakGraceWindowMs(),
+          );
           if (decision.active) {
             // AC2 inverse divergence: the proxy REFUSES while the local ledger
             // is below its cap. Admission will not run (the tier is skipped
@@ -847,17 +917,56 @@ export function createDowntimeDeps(
             // The forward case (proxy admits / local at cap) is logged by
             // admission when the candidate is actually dispatched, so the
             // two cannot double-log.
-            const divergence = detectAuditDivergence(
-              outcome,
-              readAuditLocalEvidence(),
-              decision,
-            );
-            if (divergence !== null) {
+            const divergence = detectAuditDivergence(outcome, localEvidence, decision);
+            // A proxy/live-local-empty disagreement only counts as a leak
+            // after the documented grace window, and the enriched entry is
+            // written ONCE per episode (no per-admission flooding). A
+            // genuinely live lease (expiry in the future) keeps it silent.
+            if (divergence !== null && shouldEmitAuditLeakEntry(leak)) {
               appendAuditBudgetLogEntry(cwd, {
                 event: 'divergence',
                 reason: AUDIT_BUDGET_DIVERGENCE_REASON,
-                divergence,
+                divergence: withAuditLeakEvidence(divergence, leak),
               });
+            }
+            // Bounded, idempotent self-heal (WL-0MX1V0QWV001ZOMY AC2/AC3):
+            // once the persisted episode clock is past the grace window and no
+            // heal/escalation has been attempted yet, release the SAME still-
+            // served stale lease via the shared DELETE verb. It NEVER admits a
+            // dispatch — the refusal below is unchanged — and a genuinely live
+            // lease (future expiry) is skipped (AC4). The tick's own pre-check
+            // read IS the fresh proxy audit-count observation that confirms the
+            // stale lease is still served, so no second GET is paid (the
+            // single-read contract for one audit attempt).
+            if (leak !== null && leak.leaking && !leak.healAttempted) {
+              const heal = await performAuditLeakHeal(leak, {
+                reQuery: async () => outcome,
+                ...(this.auditLeaseClient !== undefined
+                  ? {
+                      release: (sessionId: string) =>
+                        this.auditLeaseClient!.release(sessionId),
+                    }
+                  : {}),
+              });
+              if (heal.outcome === 'healed' || heal.outcome === 'escalated') {
+                // Persist the attempt BEFORE emitting, so a crash between the
+                // release and the marker write cannot release twice.
+                markAuditLeakHealAttempt(coordinationDir, leak);
+                if (heal.outcome === 'healed') {
+                  appendAuditBudgetLogEntry(cwd, {
+                    event: 'leak-healed',
+                    reason: AUDIT_BUDGET_LEAK_HEALED_REASON,
+                    itemIds: heal.itemIds,
+                  });
+                } else {
+                  appendAuditBudgetLogEntry(cwd, {
+                    event: 'leak-escalated',
+                    reason: AUDIT_BUDGET_LEAK_ESCALATED_REASON,
+                    detail: heal.reason,
+                    itemIds: heal.itemIds,
+                  });
+                }
+              }
             }
             // The pre-check refusal names its cooldown (WL-0MWJE9N7L001V6XI):
             // derived from the held lease's `expiresAt` in the SAME availability
@@ -865,9 +974,7 @@ export function createDowntimeDeps(
             // still never acquires a lease, so nothing is churned; a payload
             // without a usable lease leaves the field absent rather than
             // inventing a deferral.
-            const retryAfterS = deriveAuditRetryAfterS(
-              outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined,
-            );
+            const retryAfterS = deriveAuditRetryAfterS(availability);
             return {
               ok: true,
               active: true,
@@ -1958,11 +2065,13 @@ export async function main(): Promise<void> {
     try {
       const currentSettings = loadSettings();
       const count = clampBrowseItemCount(currentSettings.browseItemCount ?? defaultSettings.browseItemCount);
-      // The WORKLIST is a read-only VIEW: it opts in to not-yet-started items
-      // so a scheduled item is visible with its `[not started until <date>]`
-      // marker (WL-0MWMGEWH7004VUFI). The DISPATCH head below deliberately
-      // does NOT opt in, so a future item is never dispatched or claimed.
-      const items = await fetchNextItems(count, undefined, { includeNotStarted: true });
+      // The WORKLIST default view shows only work that can start today
+      // (WL-0MX1T2Q3B008070E): the fetch deliberately does NOT opt in to
+      // not-yet-started items, so a scheduled item is hidden here and appears
+      // in the dedicated future view (`f-f` → `/wl --future`) instead. The
+      // DISPATCH head below also does not opt in, so a future item is never
+      // dispatched or claimed.
+      const items = await fetchNextItems(count);
       // The pane-existence marker (in-progress status + green-circle icon)
       // is applied by the worklist's `applyPaneMarkers` seam on the initial
       // load and every refresh (WL-0MV1BWETT005GSUJ); no separate
@@ -2139,6 +2248,14 @@ export async function main(): Promise<void> {
   const sourceIdentity = resolveSourceIdentity();
   configureDispatcherSourceIdentity(sourceIdentity);
   await logDispatcherStart(downtimeWorker.instanceId, targetCwd, sourceIdentity);
+
+  // Stable host identity (WL-0MX3LR5JE002Z4PS): resolve ONCE per process — the
+  // persisted UUID under `~/.herdr/downtime/host-id`, else a hostname-derived
+  // id, else absent — and attach it to every decision entry and dispatch marker
+  // written by this pane. Fail-open: a resolution failure leaves the fields
+  // absent and never blocks a dispatch. Resolving here (not per tick) keeps the
+  // dispatch hot path free of filesystem work.
+  configureDispatcherHostIdentity(resolveHostIdentity());
 
   const selectedItem = await runWorklistTui(
     fetcher,

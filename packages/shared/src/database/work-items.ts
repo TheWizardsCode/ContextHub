@@ -568,8 +568,8 @@ export function list(ctx: WorklogDatabaseContext, query?: WorkItemQuery): WorkIt
  *  - arrays (tags) are compared by value; all other fields use strict
  *    equality.
  *
- * Shared by {@link hasWorkItemChanged} (17-field tracked set, used by
- * import()/upsertItems()) and the no-op guard in {@link update} (15-field
+ * Shared by {@link hasWorkItemChanged} (19-field tracked set, used by
+ * import()/upsertItems()) and the no-op guard in {@link update} (18-field
  * set, excluding the GitHub metadata fields).
  */
 export function compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, fields: (keyof WorkItem)[]): boolean {
@@ -622,6 +622,13 @@ export function hasWorkItemChanged(oldItem: WorkItem, newItem: WorkItem): boolea
     'tags', 'assignee', 'stage', 'issueType', 'risk', 'effort',
     'needsProducerReview', 'githubIssueNumber', 'githubIssueId',
     'githubIssueUpdatedAt',
+    // Attribution is a semantic field (WL-0MWUSJTZN000MXTF): a cleared
+    // tombstone (`deletedBy`/`deleteReason` → '') after `wl undelete` must be
+    // persisted even when it is the only difference, and a stale non-empty
+    // attribution must count as a change so the merge's authoritative clear is
+    // never discarded by the no-op guard. Without this the hybrid
+    // (live status + leftover attribution) stuck forever.
+    'deletedBy', 'deleteReason',
     // Keeps a scheduling change part of the sync/import delta
     // (WL-0MWMGEPY2004EDZ8): without it a `startOn`-only edit is invisible to
     // `import()`/`upsertItems()` and never propagates.

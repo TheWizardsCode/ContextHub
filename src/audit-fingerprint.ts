@@ -1,5 +1,5 @@
 /**
- * Canonical audit content fingerprint — TypeScript port (schema 2).
+ * Canonical audit content fingerprint — TypeScript port (schema 3).
  *
  * Mirrors the audit skill's `audit_runner._compute_content_fingerprint`
  * (SorraAgents) so a stored audit `fingerprint` can be compared against the
@@ -8,18 +8,33 @@
  * `currentFingerprint` and freshness always degrades to the fragile 60 s time
  * gate (WL-0MUN7QWFP0010EQC).
  *
- * The canonical fingerprint is **schema 2** — the work item's OWN data only:
+ * The canonical fingerprint is **schema 3** — the work item's OWN data only:
  *
  * ```text
  * sha256( json.dumps({
- *   "schema":           2,
- *   "title_hash":       sha256(title),
- *   "description_hash": sha256(description),
+ *   "schema":             3,
+ *   "title_hash":         sha256(title),
+ *   "description_hash":   sha256(description),
+ *   "acceptance_criteria": [
+ *     {"id": <ac id>, "position": <0-based order>,
+ *      "text": <criterion text>, "status": <met|unmet|partial|modified>},
+ *     ...in the item's stated order
+ *   ],
  * }, sort_keys=True) )
  * ```
  *
- * The description carries the acceptance criteria AND the Key Files section,
- * so both are already covered by `description_hash`. No comment-derived input
+ * Schema 3 (WL-0MWXJH6GF004A7KF) hashes the item's ordered
+ * `acceptance_criteria` rows in addition to schema 2's `title_hash` +
+ * `description_hash`, so re-wording, re-ordering or re-statusing a criterion
+ * invalidates a stored audit exactly as a description edit does. Schema 2 —
+ * the description-only payload — is still computed for a peer that declares it
+ * during the lockstep transition (`AUDIT_CONTENT_FINGERPRINT_SCHEMAS`); an
+ * already-stored schema-2 digest can never match a schema-3 digest, so those
+ * audits are stale until re-run.
+ *
+ * The description carries the Key Files section (and, until the strip
+ * migration lands, may still carry the criteria prose), so that content is
+ * covered by `description_hash`. No comment-derived input
  * and no repository state are hashed: the computation performs **zero git
  * invocations** (SA-0MVIDI8E00063OOP), so only a change to this work item's
  * own title/description invalidates a stored audit — unrelated commits,
@@ -37,13 +52,16 @@
  * **Fail-on-skew contract.** A digest is only meaningful against an installed
  * audit skill built to the same schema. The parity test
  * (`tests/unit/audit-fingerprint-parity.test.ts`) probes the installed helper's
- * `inspect.signature` and `_AUDIT_CONTENT_FINGERPRINT_SCHEMA` through the
- * shared probe in `audit-fingerprint-installed.ts` and **fails** on any
- * declared schema other than 2, on an undeclared schema, and on a signature
- * that cannot accept `work_item=`. A skew must never be a silent skip: a
- * schema-1 digest can never match this one, so the failure is the signal to
- * fix the host. Only missing host tooling (no scripts directory, no
- * `python3`, or an unimportable helper) is skipped, keeping CI images green.
+ * `inspect.signature`, `_AUDIT_CONTENT_FINGERPRINT_SCHEMA` and
+ * `_AUDIT_CONTENT_FINGERPRINT_SCHEMAS` through the shared probe in
+ * `audit-fingerprint-installed.ts` and **fails** on any declared schema outside
+ * the accepted set (`{2, 3}` during the lockstep transition), on an undeclared
+ * schema, on an installed accepted set that shares no formula with this
+ * repository, and on a signature that cannot accept `work_item=` or
+ * `acceptance_criteria=`. A skew must never be a silent skip: a schema-1
+ * digest can never match the current one, so the failure is the signal to fix
+ * the host. Only missing host tooling (no scripts directory, no `python3`, or
+ * an unimportable helper) is skipped, keeping CI images green.
  * `wl doctor` surfaces the same skew as the warning-level
  * `audit-fingerprint.schema-skew` check; remediation is in
  * `docs/dev/audit-fingerprint.md` § "Parity check and host tooling skew".
@@ -363,7 +381,43 @@ export function computePathFingerprints(
 
 /** Schema version of the canonical content fingerprint (mirrors
  * `audit_runner._AUDIT_CONTENT_FINGERPRINT_SCHEMA`). */
-export const AUDIT_CONTENT_FINGERPRINT_SCHEMA = 2;
+export const AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3;
+
+/**
+ * Content-fingerprint schemas this repository accepts, oldest first
+ * (mirrors `audit_runner._AUDIT_CONTENT_FINGERPRINT_SCHEMAS`).
+ *
+ * The schema-2 → schema-3 transition (WL-0MWXJH6GF004A7KF) is a lockstep
+ * release with `../SorraAgents`' audit skill: schema 2 hashes
+ * `title` + `description` only, schema 3 additionally hashes the item's
+ * ordered acceptance-criteria rows. Until both repositories have shipped the
+ * bump, a peer declaring **either** schema is comparable — the parity probe
+ * validates the installed declaration against this set rather than a single
+ * literal, so a one-sided release cannot turn `dev` red. Any declaration
+ * outside the set is still a hard skew.
+ */
+export const AUDIT_CONTENT_FINGERPRINT_SCHEMAS: readonly number[] = [2, 3];
+
+/**
+ * Acceptance-criterion fields hashed by the schema-3 payload.
+ *
+ * Structural, so both a full `AcceptanceCriterion` row and a parsed
+ * `wl ac show` row can be passed. Only these four fields participate: the
+ * `original*`/`justification` columns describe *how* a criterion changed, not
+ * the criterion being audited, and `workItemId` is redundant with the item
+ * being hashed.
+ */
+export interface FingerprintAcceptanceCriterion {
+  id?: string | null;
+  position?: number | null;
+  text?: string | null;
+  status?: string | null;
+}
+
+/** Whether this repository can validate a fingerprint declaring `schema`. */
+export function isAcceptedFingerprintSchema(schema: number | null | undefined): boolean {
+  return typeof schema === 'number' && AUDIT_CONTENT_FINGERPRINT_SCHEMAS.includes(schema);
+}
 
 /**
  * Coerce a work-item field to the deterministic string the Python side hashes.
@@ -389,27 +443,68 @@ function fingerprintText(value: unknown): string {
 }
 
 /**
- * Compute the canonical (schema 2) content fingerprint for a work item.
+ * Ordered `{id, position, text, status}` rows for the schema-3 payload.
  *
- * Hashes only the item's own `title` and `description` — never git state,
- * comments or lifecycle fields — and performs no I/O, so it is safe to call
- * for every item in a list read.
+ * Mirrors `audit_runner._fingerprint_ac_rows` exactly: only `text` goes
+ * through the deterministic string coercion, while `id`/`position`/`status`
+ * are hashed as-is (`null` when absent) so the two implementations agree on
+ * every row. Order is the caller's (position order), never re-sorted here —
+ * reordering criteria must move the digest.
+ */
+function fingerprintAcceptanceCriteriaRows(
+  rows: readonly FingerprintAcceptanceCriterion[] | null | undefined,
+): Record<string, unknown>[] {
+  return (rows ?? []).map(row => ({
+    id: row.id ?? null,
+    position: row.position ?? null,
+    text: fingerprintText(row.text),
+    status: row.status ?? null,
+  }));
+}
+
+/**
+ * Compute the canonical content fingerprint for a work item.
+ *
+ * Hashes only the item's own content — never git state, comments or lifecycle
+ * fields — and performs no I/O, so it is safe to call for every item in a list
+ * read.
+ *
+ * * schema 3 (default): `title_hash` + `description_hash` + the item's ordered
+ *   `acceptance_criteria` rows, so re-wording, re-ordering or re-statusing a
+ *   criterion invalidates a stored audit exactly as a `description` edit does
+ *   (WL-0MWXJH6GF004A7KF).
+ * * schema 2 (transition only): the legacy item-data-only payload, byte for
+ *   byte, so a peer still declaring schema 2 can be compared against it.
+ *
+ * *schema* selects the formula and defaults to
+ * {@link AUDIT_CONTENT_FINGERPRINT_SCHEMA}. A value outside
+ * {@link AUDIT_CONTENT_FINGERPRINT_SCHEMAS} returns `null` (fail open) — an
+ * unknown formula must never be trusted.
  *
  * Returns the SHA-256 hex digest, or `null` only when the payload cannot be
- * built (non-JSON-able field value); callers treat `null` as "cannot prove
- * freshness" and fall back to the time gate (fail-safe).
+ * built (unknown schema, non-JSON-able field value); callers treat `null` as
+ * "cannot prove freshness" and fall back to the time gate (fail-safe).
  */
 export function computeContentFingerprint(input: {
   title?: string | null;
   description?: string | null;
+  acceptanceCriteria?: readonly FingerprintAcceptanceCriterion[] | null;
+  schema?: number;
 }): string | null {
+  const schema = input.schema ?? AUDIT_CONTENT_FINGERPRINT_SCHEMA;
+  if (!isAcceptedFingerprintSchema(schema)) return null;
   try {
-    const payload = canonicalJson({
-      schema: AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+    const payload: Record<string, unknown> = {
+      schema,
       title_hash: sha256Hex(fingerprintText(input.title)),
       description_hash: sha256Hex(fingerprintText(input.description)),
-    });
-    return sha256Hex(payload);
+    };
+    // Schema 2 is byte-for-byte the legacy payload: the AC rows are
+    // deliberately absent from it.
+    if (schema === 3) {
+      payload.acceptance_criteria = fingerprintAcceptanceCriteriaRows(input.acceptanceCriteria);
+    }
+    return sha256Hex(canonicalJson(payload));
   } catch {
     return null;
   }

@@ -182,6 +182,62 @@ export function buildMetaRows(item: WorkItem, noIcons = false): Array<[string, s
   return metaRows;
 }
 
+/**
+ * Labels the form-page context header shows (WL-0MX4IN4ZY001B45I). Ordered
+ * as they appear in {@link buildMetaRows}: ID, Title, Status, Stage, Priority,
+ * Assignee. Kept deliberately small so the optional form context — rendered
+ * above an input field — never overflows with incidental fields such as
+ * Created/Updated/Parent/Tags.
+ */
+const FORM_CONTEXT_LABELS = new Set(['ID', 'Title', 'Status', 'Stage', 'Priority', 'Assignee']);
+
+/**
+ * Build the metadata rows for a form-page context header
+ * (WL-0MX4IN4ZY001B45I).
+ *
+ * Reuses {@link buildMetaRows} (so icons, the `[assignee]` title prefix and
+ * formatting stay a single source of truth) and keeps only the
+ * scheduling/dispatch-relevant fields a producer needs when writing a comment
+ * or filling a future context-aware form: ID, Title, Status, Stage, Priority
+ * and Assignee — in that order. Fields that are unset are omitted by
+ * `buildMetaRows`, so a sparse item yields a shorter header automatically.
+ *
+ * @param item - The work item whose context is shown.
+ * @param noIcons - Skip icon rendering (mirrors the global `showIcons` gate).
+ */
+export function buildFormMetaRows(item: WorkItem, noIcons = false): Array<[string, string]> {
+  return buildMetaRows(item, noIcons).filter(([label]) => FORM_CONTEXT_LABELS.has(label));
+}
+
+/**
+ * Condense a work item's description into a single readable summary line for
+ * a form-page context header (WL-0MX4IN4ZY001B45I).
+ *
+ * Markdown heading markers are stripped and runs of whitespace collapsed so a
+ * multi-line intake brief reads as one paragraph; the result is capped at
+ * `maxChars` (with a trailing `…`) so a very long description cannot dominate
+ * the form. The form page wraps and line-caps the returned text again, so this
+ * is a best-effort preview, not a full render.
+ *
+ * @param description - The item's raw `description` (markdown).
+ * @param maxChars - Maximum characters retained (default 300).
+ * @returns The summary, or `undefined` when the description is empty.
+ */
+export function buildFormContextSummary(
+  description: string | undefined,
+  maxChars = 300,
+): string | undefined {
+  const text = (description ?? '').trim();
+  if (text === '') return undefined;
+  const collapsed = text
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (collapsed === '') return undefined;
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars).trimEnd()}…`;
+}
+
 // ── Compound metadata rows (WL-0MSNIX4V60012266) ──────────────────────────
 // The four field pairs that should be rendered on a single compressed row.
 

@@ -4,13 +4,15 @@
 
 import type { PluginContext } from '../plugin-types.js';
 import type { SyncOptions, SyncDebugOptions } from '../cli-types.js';
-import type { WorkItem, Comment, DependencyEdge } from '../types.js';
+import type { WorkItem, Comment, DependencyEdge, AcceptanceCriterion } from '../types.js';
 import type { GitTarget, SyncResult } from '../sync.js';
 import { getRemoteDataFileContent, getRemoteDataFileContentWithRef, gitPushDataFileToBranch, mergeWorkItems, mergeComments, mergeDependencyEdges, assertDataFileInCwdRepo, filterRemoteDataByPrefix, enforceAuthorIdentityGate, getConfiguredUserEmail, getRemoteTrackingRefSha, writeLastSyncedRef, replayRemoteDeltaChain } from '../sync.js';
 import { enforcePushAuthorIdentity } from '../sync/author-identity.js';
 import { DEFAULT_GIT_REMOTE, DEFAULT_GIT_BRANCH } from '../sync-defaults.js';
 import { importFromJsonlContent } from '../jsonl.js';
 import { mergeAuditResults } from '../sync.js';
+import { mergeAcceptanceCriteria } from '../sync/merge-collateral.js';
+import { isOwnProjectItemId } from '../sync/prefix-filter.js';
 import { createSyncPhaseTimer, formatSyncPhaseTimings } from '../sync-phase-timings.js';
 import { loadConfig } from '../config.js';
 import { applyClaimHold, resolveClaimHoldTtlHours, type ClaimHoldDecision } from '../claim-hold.js';
@@ -144,6 +146,7 @@ export async function performSync(
   const localItems = db.getAll();
   const localComments = db.getAllComments();
   const localEdges = db.getAllDependencyEdges();
+  const localCriteria = db.getAllAcceptanceCriteria();
   logLine(`Local state: ${localItems.length} work items, ${localComments.length} comments`);
   
   if (!isJsonMode && !isSilent) {
@@ -165,6 +168,7 @@ export async function performSync(
   let remoteItems: WorkItem[] = [];
   let remoteComments: Comment[] = [];
   let remoteEdges: DependencyEdge[] = [];
+  let remoteCriteria: AcceptanceCriterion[] = [];
 
   // Incremental-sync pull header detection (WL-0MT2KYCNB000CYWV, §6.1): the
   // remote JSONL's first line may carry the sync header describing whether
@@ -228,6 +232,7 @@ export async function performSync(
           comments: replay.comments,
           dependencyEdges: replay.dependencyEdges,
           auditResults: replay.auditResults,
+          acceptanceCriteria: replay.acceptanceCriteria,
           kind: 'full' as const,
         };
         remoteSyncKind = 'full';
@@ -281,6 +286,12 @@ export async function performSync(
       remoteComments = filtered.comments;
       remoteEdges = filtered.edges;
       remoteAudits = filtered.audits;
+      // Acceptance criteria belong to own-prefix items, so they are filtered
+      // exactly like comments (never carry a foreign owner's rows; the table's
+      // work_item_id FK would otherwise reject them on insert).
+      remoteCriteria = (remoteData.acceptanceCriteria ?? []).filter(
+        criterion => isOwnProjectItemId(criterion.workItemId, projectPrefix),
+      );
     } else {
       // Fail-closed (AC5): do not merge the partial delta into local state —
       // a delta alone does not represent the remote store, so importing it
@@ -289,6 +300,7 @@ export async function performSync(
       remoteComments = [];
       remoteEdges = [];
       remoteAudits = [];
+      remoteCriteria = [];
     }
   }
 
@@ -308,6 +320,12 @@ export async function performSync(
   }
   const commentMergeResult = mergeComments(localComments, remoteComments);
   const edgeMergeResult = mergeDependencyEdges(localEdges, remoteEdges || []);
+  const criteriaMergeResult = mergeAcceptanceCriteria(
+    localCriteria,
+    remoteCriteria,
+    localItems,
+    remoteItems,
+  );
   
   if (!isJsonMode && !isSilent) {
     console.log('Merging audit results...');
@@ -454,14 +472,16 @@ export async function performSync(
   // discarded (WL-0MWXIT6H3006TY2I AC5).
   let persistDroppedEdges: string[] = [];
   if (remoteSyncKind === 'delta') {
-    // Delta persist: items + edges, comments, audits. The audit window folds
-    // into persist-items (item-derived records) so the phase set stays the
-    // documented five; the timer accumulates both item windows.
+    // Delta persist: items + edges, comments, acceptance criteria, audits. The
+    // audit window folds into persist-items (item-derived records) so the
+    // phase set stays the documented five; the timer accumulates both item
+    // windows.
     phaseTimer.start('persist-items');
     persistDroppedEdges = db.upsertItems(itemsToPersist, edgeMergeResult.merged).droppedEdges;
     phaseTimer.end('persist-items');
     phaseTimer.start('persist-comments');
     db.upsertComments(commentMergeResult.merged);
+    db.upsertAcceptanceCriteria(criteriaMergeResult.merged);
     phaseTimer.end('persist-comments');
     phaseTimer.start('persist-items');
     db.importAuditResults(auditMergeResult.merged);
@@ -472,6 +492,7 @@ export async function performSync(
     phaseTimer.end('persist-items');
     phaseTimer.start('persist-comments');
     db.importComments(commentMergeResult.merged);
+    db.importAcceptanceCriteria(criteriaMergeResult.merged);
     phaseTimer.end('persist-comments');
   }
   result.droppedEdges = persistDroppedEdges;

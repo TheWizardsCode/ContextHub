@@ -44,6 +44,7 @@
 
 import * as fs from 'fs';
 import { LastExportTimestamps } from '../persistent-store.js';
+import { AcceptanceCriterion } from '../types.js';
 import { GitTarget, WorklogDatabaseContext } from './context.js';
 
 /**
@@ -110,18 +111,22 @@ export async function refreshFromGit(
     }
 
     // Parse remote data
-    const { items: remoteItems, comments: remoteComments, dependencyEdges, auditResults: remoteAudits } = jsonlSvc.importFromJsonlContent(remoteContent);
+    const { items: remoteItems, comments: remoteComments, dependencyEdges, auditResults: remoteAudits, acceptanceCriteria: remoteCriteria } = jsonlSvc.importFromJsonlContent(remoteContent);
 
     // Get local state
     const localItems = ctx.store.getAllWorkItems();
     const localComments = ctx.store.getAllComments();
     const localEdges = ctx.store.getAllDependencyEdges();
     const localAudits = ctx.store.getAllAuditResults();
+    const localCriteria = ctx.store.getAllAcceptanceCriteria();
 
     // Merge data
     const itemMergeResult = syncSvc.mergeWorkItems(localItems, remoteItems);
     const commentMergeResult = syncSvc.mergeComments(localComments, remoteComments);
     const auditMergeResult = syncSvc.mergeAuditResults(localAudits, remoteAudits);
+    const criteriaMergeResult = syncSvc.mergeAcceptanceCriteria
+      ? syncSvc.mergeAcceptanceCriteria(localCriteria, remoteCriteria, localItems, remoteItems)
+      : { merged: [...localCriteria, ...remoteCriteria] };
 
     // Calculate changes
     const itemsAdded = Math.max(0, itemMergeResult.merged.length - localItems.length);
@@ -130,6 +135,16 @@ export async function refreshFromGit(
 
     // Import merged data to SQLite
     ctx.store.importData(itemMergeResult.merged, commentMergeResult.merged);
+
+    // Import acceptance criteria (after items, whose ids the rows reference)
+    for (const workItemId of new Set(criteriaMergeResult.merged.map((criterion: AcceptanceCriterion) => criterion.workItemId))) {
+      ctx.store.replaceAcceptanceCriteriaForWorkItem(
+        workItemId,
+        criteriaMergeResult.merged.filter(
+          (criterion: AcceptanceCriterion) => criterion.workItemId === workItemId,
+        ),
+      );
+    }
 
     // Import dependency edges
     for (const edge of dependencyEdges) {
@@ -264,10 +279,19 @@ export async function exportForSync(ctx: WorklogDatabaseContext, options?: any):
     ? ctx.store.getAllAuditResults().filter(a => a.auditedAt && new Date(a.auditedAt).getTime() > new Date(wAudits).getTime())
     : ctx.store.getAllAuditResults();
 
+  // Acceptance criteria travel with their owning item: a full export carries
+  // every row, a delta export carries the complete criterion set of every
+  // exported (dirty) item. An AC write advances its item's updatedAt
+  // (WL-0MWXJGXSM009QA25), so an AC-only change is never omitted from a delta.
+  const exportedItemIds = new Set(items.map(item => item.id));
+  const acceptanceCriteria = ctx.store
+    .getAllAcceptanceCriteria()
+    .filter(criterion => exportedItemIds.has(criterion.workItemId));
+
   // Export to JSONL — the `kind` is surfaced to the JSONL writer so the
   // output carries a sync header distinguishing full vs delta
   // (WL-0MT2KXPOQ009G026).
-  await jsonlSvc.exportToJsonlAsync(items, comments, ctx.jsonlPath, dependencyEdges, auditResults, { onProgress: options?.onProgress, kind: mode });
+  await jsonlSvc.exportToJsonlAsync(items, comments, ctx.jsonlPath, dependencyEdges, auditResults, { onProgress: options?.onProgress, kind: mode, acceptanceCriteria });
 
   // Watermark advancement is deliberately NOT performed here in any mode:
   // the push path advances them only AFTER a successful push
