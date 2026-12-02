@@ -4437,6 +4437,21 @@ through `DowntimeWorkerConfig.config()` → both dispatch paths →
 - **Interactive panes** carry no preference unless the operator exports
   `HERDR_LOCAL_PREFERENCE` — requests stay byte-identical to today.
 
+> **This deployment's decision (WL-0MX5MQQ9P00220TS).** The host settings file
+> `~/.config/herdr/worklog-plugin.json` persists
+> `"downtimeLocalPreference": "local-preferred"`; the shipped `remote-ok`
+> default and the priority rule above are unchanged in code (the value is an
+> explicit per-deployment opt-in, hot-read every tick — no restart). The reason:
+> unattended downtime backlog should use this box's local capacity
+> deliberately rather than occupy remote capacity by default. Two consequences
+> are accepted with the choice. First, a contended local slot now **defers**
+> the pane's turns (a retryable 429 + `Retry-After`) instead of silently going
+> remote, so dispatch can stall behind interactive work — revert the key to
+> `remote-ok` (or remove it) if deferrals dominate. Second, an explicit setting
+> bypasses the priority rule, so **every** dispatch on this host now resolves
+> `local-preferred` and its marker records
+> `localPreferenceReason: operator-setting` (never `priority-low`/`default`).
+
 Downtime-spawned panes take both pane-launch knobs (`HERDR_LOCAL_PREFERENCE`,
 `PI_LOCAL_RESERVATION_TICKET`) from the **resolved dispatch decision only**:
 `buildDowntimeSpawnOptions` strips them from the inherited environment before
