@@ -17,7 +17,7 @@ describe('Help grouping', () => {
 
     const groups = ['Issue Management:', 'Status:', 'Team:', 'Maintenance:', 'Plugins:'];
     const expected: Record<string, string[]> = {
-      'Issue Management:': ['create', 'update', 'delete', 'comment', 'close'],
+      'Issue Management:': ['create', 'update', 'delete', 'comment', 'ac', 'close'],
       'Status:': ['list', 'show', 'next', 'in-progress', 'recent'],
       'Team:': ['export', 'import', 'sync', 'github'],
       'Maintenance:': ['migrate'],

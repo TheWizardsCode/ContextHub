@@ -213,6 +213,12 @@ export interface SyncDebugOptions {
   gitBranch?: string;
 }
 
+export interface AcAddOptions { text?: string; status?: string; position?: string; prefix?: string }
+export interface AcUpdateOptions { text?: string; status?: string; position?: string; originalText?: string; justification?: string; prefix?: string }
+export interface AcDeleteOptions { prefix?: string }
+export interface AcShowOptions { prefix?: string }
+export interface AcSearchOptions { prefix?: string }
+
 export interface CommentCreateOptions { author: string; comment?: string; body?: string; commentFile?: string; references?: string; prefix?: string }
 export interface CommentListOptions { prefix?: string }
 export interface CommentShowOptions { prefix?: string }

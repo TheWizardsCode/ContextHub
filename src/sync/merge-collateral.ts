@@ -12,7 +12,7 @@
  * edited, no signature changed, no symbol renamed.
  */
 
-import type { Comment, DependencyEdge, AuditResult } from '../types.js';
+import type { Comment, DependencyEdge, AuditResult, AcceptanceCriterion, WorkItem } from '../types.js';
 
 /**
  * Merge two sets of comments
@@ -110,4 +110,108 @@ export function mergeDependencyEdges(
     }
   }
   return { merged: Array.from(merged.values()) };
+}
+
+/**
+ * Merge acceptance criteria per owning work item (WL-0MWXJGXSM009QA25).
+ *
+ * Criteria carry no per-row timestamp, so recency is decided per owning item
+ * from that item's `updatedAt` on each side:
+ *
+ * - a side whose item is strictly newer wins the item's complete criterion set
+ *   (so a deletion is carried: the winning set is authoritative);
+ * - ties and items without item metadata keep the local set — a stub from an
+ *   older peer can never resurrect a criterion the newer local store deleted;
+ * - a remote snapshot that carries NO criterion records at all is treated as
+ *   AC-unaware, so an older peer/file never wipes local rows.
+ */
+export function mergeAcceptanceCriteria(
+  localCriteria: AcceptanceCriterion[],
+  remoteCriteria: AcceptanceCriterion[],
+  localItems: WorkItem[] = [],
+  remoteItems: WorkItem[] = []
+): { merged: AcceptanceCriterion[]; conflicts: string[] } {
+  // An empty remote set means "this peer predates AC sync" — never let it
+  // erase local criteria.
+  if (remoteCriteria.length === 0) {
+    return { merged: sortCriteria(localCriteria), conflicts: [] };
+  }
+
+  const localByItem = groupCriteriaByItem(localCriteria);
+  const remoteByItem = groupCriteriaByItem(remoteCriteria);
+  const localItemAt = itemUpdatedAtMap(localItems);
+  const remoteItemAt = itemUpdatedAtMap(remoteItems);
+
+  const owningItemIds = new Set<string>([
+    ...localByItem.keys(),
+    ...remoteByItem.keys(),
+  ]);
+
+  const merged: AcceptanceCriterion[] = [];
+  for (const workItemId of owningItemIds) {
+    const remoteSet = remoteByItem.get(workItemId) ?? [];
+    const localSet = localByItem.get(workItemId) ?? [];
+    const localAt = localItemAt.get(workItemId);
+    const remoteAt = remoteItemAt.get(workItemId);
+    const remoteHasItem = remoteAt !== undefined;
+    const localHasItem = localAt !== undefined;
+
+    let winner = localSet;
+    if (remoteHasItem && localHasItem) {
+      // Both peers know the item: the newer side's complete set wins, even an
+      // empty set for this item (a peer that deleted all of this item's rows).
+      // A globally empty remote set is handled by the AC-unaware guard above.
+      if (remoteAt! > localAt!) {
+        winner = remoteSet;
+      }
+    } else if (remoteHasItem && !localHasItem) {
+      // Only the remote knows this item — its set is authoritative.
+      winner = remoteSet;
+    } else if (!remoteHasItem && localHasItem) {
+      // The remote snapshot omitted the item entirely (unchanged, or a delta
+      // that did not touch it): keep the local rows.
+      winner = localSet;
+    } else if (remoteSet.length > 0 && localSet.length === 0) {
+      // Neither side carries item metadata to compare — take the remote's rows
+      // rather than dropping them.
+      winner = remoteSet;
+    }
+    // Otherwise (no metadata, local rows present): local wins, so a stub from
+    // an older peer can never resurrect a local deletion.
+    merged.push(...winner);
+  }
+
+  return { merged: sortCriteria(merged), conflicts: [] };
+}
+
+/** Group criteria by owning item. */
+function groupCriteriaByItem(criteria: AcceptanceCriterion[]): Map<string, AcceptanceCriterion[]> {
+  const byItem = new Map<string, AcceptanceCriterion[]>();
+  for (const criterion of criteria) {
+    const rows = byItem.get(criterion.workItemId) ?? [];
+    rows.push(criterion);
+    byItem.set(criterion.workItemId, rows);
+  }
+  return byItem;
+}
+
+/** Owning-item `updatedAt` values keyed by item id. */
+function itemUpdatedAtMap(items: WorkItem[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const item of items) {
+    if (item.updatedAt) {
+      map.set(item.id, item.updatedAt);
+    }
+  }
+  return map;
+}
+
+/** Deterministic output order: owning item, position, id. */
+function sortCriteria(criteria: AcceptanceCriterion[]): AcceptanceCriterion[] {
+  return [...criteria].sort((a, b) => {
+    const byItem = a.workItemId.localeCompare(b.workItemId);
+    if (byItem !== 0) return byItem;
+    if (a.position !== b.position) return a.position - b.position;
+    return a.id.localeCompare(b.id);
+  });
 }

@@ -96,10 +96,15 @@ describe('downtime-dispatcher deep-dive documents the host-wide budget', () => {
     expect(dispatcherDoc).toContain('`budget-unknown`');
   });
 
-  it('records the deliberate per-path fail directions and the self-healing rewrite', () => {
+  it('records the deliberate per-path fail directions and the no-repair-on-read rule', () => {
     expect(dispatcherDoc).toContain('**fail closed**');
     expect(dispatcherDoc).toContain('**fail open with a visible notice**');
-    expect(dispatcherDoc).toContain('self-healing rewrite from the live pane list');
+    // An admission read never repairs the ledger (WL-0MWFJD8ZO000J1R8): the
+    // retired automatic rewrite must not reappear as current behaviour.
+    expect(dispatcherDoc).toContain(
+      'the ledger is **never** rewritten by the read',
+    );
+    expect(dispatcherDoc).not.toContain('self-healing rewrite from the live pane list');
     expect(dispatcherDoc).toContain(
       'Host dispatch budget ledger unreadable — proceeding without the quota check.',
     );
@@ -269,5 +274,39 @@ describe('proxy-derived audit admission is documented (WL-0MW95GBEG005ERHS)', ()
     expect(configDoc).toContain('audit-budget-saturated');
     expect(configDoc).toContain('audit-budget-unknown');
     expect(configDoc).toContain('proxy-owned budget');
+  });
+});
+
+describe('a damaged dispatch-budget ledger is never repaired by an admission read (WL-0MWFJD8ZO000J1R8)', () => {
+  /** The CONFIG.md fail-directions paragraph, isolated so an unrelated legacy
+   * note elsewhere in the file cannot satisfy (or fail) these assertions. */
+  const configFailDirections = (() => {
+    const start = configDoc.indexOf('Fail directions differ by path by design');
+    if (start === -1) return '';
+    const end = configDoc.indexOf('\n\n', start);
+    return configDoc.slice(start, end === -1 ? undefined : end);
+  })();
+
+  it('CONFIG.md maps corrupt bytes and lock/I-O failure to distinct refusal tokens', () => {
+    expect(configFailDirections).not.toBe('');
+    // Corrupt/unreadable bytes refuse with host-budget-corrupt; a lock or I/O
+    // failure is host-budget-unknown (host-dispatch-budget.admission.ts).
+    expect(configFailDirections).toContain('host-budget-corrupt');
+    expect(configFailDirections).toMatch(/lock|I\/O/);
+    expect(configFailDirections).toContain('host-budget-unknown');
+  });
+
+  it('CONFIG.md states the ledger is left byte-identical and names the explicit repair', () => {
+    expect(configFailDirections).toContain('byte-identical');
+    expect(configFailDirections).toContain('--repair-budget-ledger');
+    expect(configFailDirections).not.toMatch(/self-healing rewrite/);
+  });
+
+  it('packages/herdr/README.md names the corrupt refusal and never attributes a rewrite to the read', () => {
+    expect(readme).toContain('host-budget-corrupt');
+    expect(readme).toContain('byte-identical');
+    expect(readme).toContain('--repair-budget-ledger');
+    expect(readme).toContain('never repaired by an admission');
+    expect(readme).not.toMatch(/self-healing rewrite/);
   });
 });

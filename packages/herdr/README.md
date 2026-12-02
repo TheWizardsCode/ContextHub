@@ -5,7 +5,7 @@ A Herdr plugin that provides a keyboard-navigable work item selection list for b
 ## Features
 
 - **Browse work items** — Lists work items from `wl next` in a scrollable, keyboard-navigable list. The top-level list is root-only: child work items are hidden — **critical items included**; a critical child is represented at the top level by its root ancestor ([Selection List Behaviour](#selection-list-behaviour)) — and appear only under their parent via expand — **at any depth** (epic → feature → task and deeper): any item with children (its `childCount > 0`) can be expanded with Tab/Enter, its children fetched on demand via `wl list --parent` and shown indented at their hierarchy depth (WL-0MSQ3FH1K000MMJW). Expanded parents **stay expanded across refreshes**: each auto/manual refresh re-fetches their children in parallel with the top-level list and swaps both in atomically, so the hierarchy never momentarily collapses or flickers (WL-0MSBVBNGH002RDP5).
-- **Filter by stage, priority, or recent dispatches** — Press `f` then an axis key (`s`=stage, `p`=priority, `d`=dispatches), then a value key, or type `/wl <stage>` / `/wl --priority <priority>` / `/wl dispatches`. Stage axis: `f s i`=idea, `f s n`=intake, `f s p`=plan, `f s r`=review, `f s s`=sprint back to the default view. Priority axis: `f p l`=low, `f p m`=medium, `f p h`=high, `f p c`=critical, `f p s`=clear the priority filter. Dispatches axis: `f d` shows the downtime dispatches from the local rolling log grouped into 4-hour time blocks (see [Recent dispatches view](#recent-dispatches-view)). Stage, priority, and dispatches filters are **mutually exclusive** (replace semantics — applying one clears the others); sprint (`f s s`, `f p s`, or bare `/wl`) clears all three. Filtered views show every root item matching the filter's rule (open items for most stages; `completed`/`in-progress`/`open` for the in_review stage; log-derived rows for the dispatches view) — no `browseItemCount` cap and no `wl next` selection omission (WL-0MSDT8X1V003206G, WL-0MSKCRX730052IIW, WL-0MSKC8T46006999S, WL-0MUGLL9SS002E1D2)
+- **Filter by stage, priority, recent dispatches, or future-dated items** — Press `f` then an axis key (`s`=stage, `p`=priority, `d`=dispatches, `f`=future), then a value key, or type `/wl <stage>` / `/wl --priority <priority>` / `/wl dispatches` / `/wl --future`. Stage axis: `f s i`=idea, `f s n`=intake, `f s p`=plan, `f s r`=review, `f s s`=sprint back to the default view. Priority axis: `f p l`=low, `f p m`=medium, `f p h`=high, `f p c`=critical, `f p s`=clear the priority filter. Dispatches axis: `f d` shows the downtime dispatches from the local rolling log grouped into 4-hour time blocks (see [Recent dispatches view](#recent-dispatches-view)). Future axis: `f f` shows only work items scheduled to start in the future (`startOn` ahead), each with its `[not started until <date>]` marker; the default list hides them (WL-0MX1T2Q3B008070E). Stage, priority, dispatches, and future filters are **mutually exclusive** (replace semantics — applying one clears the others); sprint (`f s s`, `f p s`, or bare `/wl`) clears all four, and pressing `f f` again clears the future view. Filtered views show every root item matching the filter's rule (open items for most stages; `completed`/`in-progress`/`open` for the in_review stage; log-derived rows for the dispatches view; not-yet-started open/in-progress/blocked roots for the future view) — no `browseItemCount` cap and no `wl next` selection omission (WL-0MSDT8X1V003206G, WL-0MSKCRX730052IIW, WL-0MSKC8T46006999S, WL-0MUGLL9SS002E1D2, WL-0MX1T2Q3B008070E)
 - **View details** — Press Enter on any item to see its full details (description, acceptance criteria, metadata, tags, priority, GitHub issue number, and audit status information such as audit result, review status, and last audit timestamp)
 - **Audit indicators** — The list view shows audit icons next to `in_review` items (✅ audited, ❌ failed, ❓ unaudited). The metadata section (list-mode panel and detail view) mirrors the list's icons with text labels — the selected item's Stage row uses the same audit-aware `in_review` icon (✅/❌/❓ fresh, ⏳ stale-passed, 🔍 otherwise), and the Audit/Reviewed rows pair their icons with text (e.g. `✅ ready to close`, `❌ needs review`). The detail view additionally shows the last audit timestamp. **Child coverage (WL-0MUBVH8QG0020H9L):** a `completed`/`in_review` child whose direct parent has a fresh audit is *covered* — its list row and metadata Stage row show the parent's audit-result symbol in a dimmed/grey style (visually distinct from a bright own-audit icon) and the metadata panel adds a `Covered by <parent-id>` row. Coverage is **derived at read time** (`isCoveredByParent` over the parent's audit freshness inputs via the shared `isAuditFresh` predicate) — nothing is persisted and there is no schema migration. A child with its own audit always shows its own verdict; an uncovered child (no own audit, parent demoted/stale) keeps the plain `🔍` stage icon and is never dispatched (see [audit-tier selection](#audit-tier-dispatch)). In text-only (`noIcons`) mode the covered indicator renders as `[COVERED]`.
 - **Chord shortcuts** — Multi-key chord sequences provide quick actions like updating priorities, stage/status, title, closing/deleting items, running workflows, and toggling review status (configurable via `shortcuts.json`)
@@ -110,7 +110,7 @@ The plugin pane will then be available via the Herdr plugin system.
    - `Tab` — Toggle expand/collapse a parent item with children (at any depth)
    - `Escape` — Go back (from detail or filter mode); in a child list, return to the parent level at the previous scroll position. When inside a child list the footer shows a `[esc] back` hint (with `(N levels)` when nested deeper than one level).
 
-3. Filter by stage, priority, or recent dispatches using chord shortcuts (or type `/wl <stage>` / `/wl --priority <priority>` / `/wl dispatches`):
+3. Filter by stage, priority, recent dispatches, or future-dated items using chord shortcuts (or type `/wl <stage>` / `/wl --priority <priority>` / `/wl dispatches` / `/wl --future`):
    - Press `f`, `s`, then a stage key — Filter to a stage:
      - `f`, `s`, `i` — idea-stage items
      - `f`, `s`, `n` — intake_complete items
@@ -124,16 +124,21 @@ The plugin pane will then be available via the Herdr plugin system.
      - `f`, `p`, `c` — critical priority items
      - `f`, `p`, `s` — Clear the priority filter (return to the unfiltered browse list)
    - Press `f`, `d` — Show the downtime dispatches grouped into 4-hour time blocks (see [Recent dispatches view](#recent-dispatches-view))
-   - Stage, priority, and dispatches filters are **mutually exclusive**: applying one replaces whichever other axis was active (single filter slot, replace semantics). Sprint (`f s s`, `f p s`, or `/wl` with no arguments) clears **all** of them.
+   - Press `f`, `f` — Show only work items scheduled to start in the future (`startOn` ahead), each with its `[not started until <date>]` marker (equivalent to `/wl --future`); the default list hides them. Press `f f` again, `f s s`, or bare `/wl` to return to the default view (WL-0MX1T2Q3B008070E)
+   - Stage, priority, dispatches, and future filters are **mutually exclusive**: applying one replaces whichever other axis was active (single filter slot, replace semantics). Sprint (`f s s`, `f p s`, or `/wl` with no arguments) clears **all** of them.
    - Type `/wl dispatches` directly to activate the dispatches view (equivalent to `f d`).
+   - Type `/wl --future` directly to activate the future view (equivalent to `f f`).
    - `/wl <stage>` accepts the five CLI stage names (`idea`, `intake_complete`, `plan_complete`, `in_review`, `done`) plus the shorthand aliases `idea`, `intake`, `plan`, and `review`. The removed `progress` alias and the legacy `completed` value no longer apply a filter — they fail soft (no crash, no filter change) exactly like `/wl <bogus>`
    - `/wl --priority <priority>` accepts the canonical priority names `critical`, `high`, `medium`, `low`; unknown values fall back gracefully (no crash, no filter change)
-   - `/wl` with no stage/priority argument returns to the default unfiltered browse list
+   - `/wl` with no stage/priority argument returns to the default unfiltered browse list (also clearing an active future view)
    - Filtered views show every root item matching the filter's rule (see [Selection List Behaviour](#selection-list-behaviour))
    - Press `Escape` to cancel an incomplete chord
 
 4. Workflow shortcuts (single-key):
-   - Press `c` — Create a new work item
+   - Create chords (press `c` then a key):
+     - Press `c`, `n` — Run the intake workflow to create a new work item
+     - Press `c`, `q` — Quick-create a new work item (title, description, priority) in the background, with no issue-type gating
+     - Press `c`, `c` — **Add a comment** to the selected work item. Opens the full-pane form showing the item's ID, title, status, stage, priority and assignee plus a short summary of its description; type the comment (multi-line via `Ctrl+Enter`) and press `Enter` to post it with `wl comment add … --author producer` in the background. An empty/whitespace-only comment is rejected with a message and the form stays open; `Esc` cancels without dispatching. See [Command input form](#command-input-form).
    - Press `d` — **Toggle downtime dispatch for the current pane** (per-pane only — sibling panes and other worklog roots are unaffected; the header shows `[Downtime Off]` while off and the live status when on. The disable persists across plugin restarts via a `.herdr-downtime-disabled` marker in the worklog root; press `d` again to return to following the global setting. The binding remains fully functional — only its inline footer advertisement was replaced (see Help screen below). See [Downtime worker](#downtime-worker-local-llm-idle-dispatch))
    - Press `?` — **Open the help screen**: a full-pane overlay listing every list-view shortcut (grouped by chord leader) plus an icon legend explaining every glyph rendered in a work-item row. `?`, `Esc` or `q` dismiss it back to the list with no state change. The help screen is display-only — it never dispatches commands, spawns panes, or mutates the worklog. The footer advertises it as `?: Help`. When `showHelpText` is `false` the footer hint and the `?` overlay are both hidden. See [Help screen](#help-screen).
    - Press `i` — Run the implement workflow on the selected item (intake_complete, plan_complete)
@@ -299,6 +304,7 @@ The plugin respects the following environment variables:
 - `HERDR_COORDINATION_DIR` — Machine coordination directory override (default `~/.herdr/downtime`); the host dispatch-budget ledger and its `budget.json` live here.
 - `HERDR_HOST_MAX_<KIND>` — Per-kind machine-wide dispatch caps, overriding `~/.herdr/downtime/budget.json`. One key per dispatch kind: `HERDR_HOST_MAX_IMPLEMENT`, `HERDR_HOST_MAX_AUDIT`, `HERDR_HOST_MAX_PLAN`, `HERDR_HOST_MAX_INTAKE`, `HERDR_HOST_MAX_RISK_EFFORT`. Values clamp to `0`–`32`; `0` disables that kind host-wide (a per-kind kill switch). Unset/empty/invalid values keep the file/default figure (defaults: implement `2`, audit `1`; every other kind is uncapped unless configured). `HERDR_HOST_MAX_IMPLEMENT` governs the implement tier; **`audit` / `HERDR_HOST_MAX_AUDIT` are implement-tier-only for audit admission** — the audit budget is owned by the proxy (below), and `audit` is only the one-release legacy cap and the local observability figure. See *Host-wide dispatch budget* under the downtime worker.
 - `HERDR_AUDIT_LOCAL_BUDGET` — **one-release** escape hatch (`=1`) restoring the pre-proxy audit decision (`budget.json` `maxAudit` + the local ledger, never consulting the proxy). It is removed in the release after the proxy side (`LP-0MW95FYMH006XYNK`) ships. Unset → the proxy-owned audit budget is authoritative. The proxy URL is `downtimeProxyUrl` in `~/.config/herdr/worklog-plugin.json` (default `http://192.168.0.199:8000`), the same URL the status poller and reserve client use.
+- `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` — Grace window for leaked-slot detection (default `600000` = 10 minutes). How long a "proxy reports a live audit while the local ledger has 0" disagreement must persist before it is recorded as leaked-slot evidence on the `audit-budget-divergence` entry and one bounded self-heal may release the SAME still-served stale lease. A positive millisecond value wins; absent/blank/invalid keeps the default. A recovery budget only — the proxy stays authoritative, so it never admits a dispatch or releases a genuinely live lease.
 - **Budget relief while a pane waits for a model** (WL-0MWTAD9NV000IVK5) — while a capped kind has a pane parked in a machine-wide model cooldown (`~/.herdr/downtime/model-cooldowns.json`), admission raises that kind's cap to **exactly 2x** the configured cap; the blocked panes stay counted (total live cap), relief is per kind, and it ends the moment the last matching cooldown expires or is cleared. The multiplier is a fixed constant. `downtimeBudgetReliefEnabled` (default `true`) in `~/.config/herdr/worklog-plugin.json` is the relay kill switch, and an unreadable/corrupt cooldown file grants no relief (fail closed). Audit relief is scoped to `HERDR_AUDIT_LOCAL_BUDGET=1`; the proxy lease remains authoritative. The worklist counter shows `n/effectiveCap` while relief is active. See [docs/dev/downtime-dispatcher.md → Budget relief](../../docs/dev/downtime-dispatcher.md#host-budget-relief-while-a-pane-waits-for-a-model-wl-0mwtad9nv000ivk5).
 
 #### Plugin Settings (config file)
@@ -400,6 +406,23 @@ See [`docs/dev/herdr-hydrator.md`](../../docs/dev/herdr-hydrator.md) for the
 design and test map.
 
 ### Downtime worker (local-LLM idle dispatch)
+
+**Cross-host slot fairness (WL-0MWNYIL3Y0093GY0):** the machine-scoped
+coordination dir, leader election and dispatch-budget ledger are deliberately
+**single-machine**, but the proxy's **local GPU slots are shared** by every
+ContextHub host that dispatches. General local-slot admission is **session-keyed
+and carries no host identity**, so a host's share grows with the number of
+panes/instances it runs — a machine running several dispatchers can take a
+disproportionate share while a machine running one starves, even with the GPU
+frequently idle. The **invariant** is that a host's share must not scale with
+its instance count (with `N` hosts holding demand each is bounded by
+`ceil(1/N)`), and it must stay **work-conserving** (a host with no work gets no
+reservation). Measurement, root cause and the recommended proxy-side fix
+(`LP-0MX3LRE4I0097UJY`, with no-proxy-change interim `WL-0MX3LR4LS004ZBMY`) are
+in
+[`docs/dev/cross-host-slot-fairness.md`](../../docs/dev/cross-host-slot-fairness.md);
+the off-log measurement helper is
+`scripts/cross-host-slot-fairness-report.ts` (never imported by the dispatcher).
 
 **Module layout:** the downtime worker is decomposed into a thin re-export
 barrel (`packages/herdr/src/downtime-worker.ts`, the public surface every
@@ -618,8 +641,9 @@ dispatches; the other herdr instances coordinate instead of polling:
     authoritative. Dispatcher-fired work over quota is a neutral skip
     (`host-budget-<kind>`), never a prompt and never a `no-candidate`
     cooldown; an unreadable ledger **fails closed** there
-    (`host-budget-unknown`). The self-healing rewrite from the live pane list
-    runs only when the pane read **succeeded**; a failed/unparseable pane read
+    (`host-budget-corrupt`). A damaged ledger is never repaired by an admission
+    read: the ledger stays byte-identical (WL-0MWFJD8ZO000J1R8) and recovery
+    is the explicit `--repair-budget-ledger` flag. A failed/unparseable pane read
     makes liveness UNKNOWN and never rewrites, never reaps, never deletes
     (WL-0MW9VQX5T001GCUP). The pane read is **tri-state**
     (`{ok:true, panes}` authoritative vs `{ok:false}` unknown): on unknown both
@@ -640,9 +664,21 @@ dispatches; the other herdr instances coordinate instead of polling:
     `GET {proxyUrl}/llama/local/audit/availability` (URL from `downtimeProxyUrl`),
     mapping the verdict to a refusal with the proxy's own tokens
     (`audit-budget-saturated`; or `audit-budget-unknown` when the read fails
-    closed). A proxy/local disagreement is logged with both sides' evidence
-    (`audit-budget-divergence`). The local ledger's audit entries are
-    **observability only** (header/dialog/sweep) and can never refuse an
+    closed). A tick that ends on that rung while an implement nominee was held
+    by the machine-wide implement cap records `auditBudgetClarity` on the
+    decision entry (the advertised buckets plus the silent
+    `host-budget-implement` hold with its `live`/`max`), so `audit-budget-saturated`
+    is distinguishable from an empty backlog without reading the dispatcher.
+    A proxy/local disagreement is logged with both sides' evidence
+    (`audit-budget-divergence`); when that disagreement persists past the
+    `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` grace window (default 10
+    minutes, `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` override) with the proxy serving
+    a live audit the local ledger has already finished, the entry gains additive
+    leaked-slot evidence and one bounded, idempotent self-heal releases the SAME
+    stale lease via the shared `DELETE` verb, recording
+    `audit-budget-leak-healed` (or the distinct `audit-budget-leak-escalated`
+    token when the lease cannot be released — fail closed). The local ledger's
+    audit entries are **observability only** (header/dialog/sweep) and can never refuse an
     audit; `budget.json` `maxAudit` / `HERDR_HOST_MAX_AUDIT` are
     implement-tier-only for admission. The one-release
     `HERDR_AUDIT_LOCAL_BUDGET=1` flag restores the pre-proxy local audit
@@ -698,6 +734,21 @@ dispatches; the other herdr instances coordinate instead of polling:
     neutral refusal (never `no-candidate`, never a strike, never a cooldown).
     See *Continuable vs terminal outcomes* in
     [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#continuable-vs-terminal-outcomes-wl-0mwbt76wy00298ay).
+  - **An `audit-budget` refusal is a per-offer refusal, never a whole-tick
+    stop.** The leader consumes the next offer of its drain-aware ordering
+    (`audit → prep → implement` when the root's review queue is deep, else
+    `prep → implement → audit`, then the next entry) and only ends the tick on
+    the audit rung when nothing else is admissible — `audit-budget-saturated`
+    (or `audit-budget-unknown`), never `no-candidate`. Neither the leaf-audit
+    pin nor the review-queue hold is relaxed to manufacture that dispatch, and
+    the audit refusal stays an attributable `offerRejections` entry with the
+    `audit-budget` token. Because an implement nominee refused by the silent
+    machine-wide implement cap writes no `offerRejections` token, the audit
+    rung also carries `auditBudgetClarity` (`advertisedOffers` + `silentHolds`),
+    so the decision line distinguishes "no non-audit nominee was advertised"
+    from "one was held, by which gate". See *Audit-budget fall-through ordering*
+    and *Audit-budget clarity evidence on the audit rung* in
+    [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-budget-fall-through-ordering-wl-0mx1uysmt00946cs).
   - User-fired `/skill:implement` / `/skill:audit` shortcuts (pane **and**
     headless `open_pane: false`) instead open a bottom-anchored dialog when the
     tier is at cap — `Enter`/`y` proceeds, `Esc`/`n` cancels;
@@ -829,10 +880,14 @@ dispatch (default: `60000` = 60 seconds, floor 1s). When the proxy serves the
 authoritative `local_idle_seconds`, this threshold is compared against that
 idle age rather than the locally accumulated idle run (see
 *Proxy-authoritative idle age* below)
-- `downtimeRequiredFreeSlots` — Required free slots (default: `2` of 3 —
-**spare-capacity dispatch**, parent WL-0MT32F90V008UAD2: at least two
-slots must be free so one slot stays reserved for the operator session).
-`0` means **all** slots must be free. A positive integer N is accepted;
+- `downtimeRequiredFreeSlots` — Required free slots (default: `2`, a
+**ceiling** resolved against the live pool as
+`min(configured, total_slots - 1)` — **spare-capacity dispatch**, parent
+WL-0MT32F90V008UAD2, WL-0MX4TH1IZ002M5DU: one slot always stays reserved for
+the operator session. The shipped pool is `N=2`, so the default resolves to
+**1 of 2**; it is 2 of 3 if the pool returns to three slots, and all-slots-free
+on a one-slot pool. `0` means **all** slots must be free. A positive integer N
+is accepted (and capped at `total_slots - 1`);
 with per-slot identity data the worker requires the **same N slots**
 continuously free (see per-slot idle tracking below) for `0 < N < total`;
 without per-slot data it fails closed to all-slots-free for `0 < N < total`
@@ -1293,8 +1348,11 @@ makes the item dispatchable again on the next idle poll.
 > audit-lease registry, and herdr reads its verdict from
 > `GET {proxyUrl}/llama/local/audit/availability`, refusing with
 > `audit-budget-saturated` (or `audit-budget-unknown` when the read fails
-> closed). The local ledger's audit entries are **observability only** — they
-> can never refuse an audit; `budget.json` `maxAudit` is only the one-release
+> closed). A leaked proxy lease that keeps a slot busy while the local ledger
+> is empty is detected past a bounded grace window and self-healed (or
+> escalated as `audit-budget-leak-escalated`), so the tier cannot starve
+> indefinitely on a stuck lease. The local ledger's audit entries are
+> **observability only** — they can never refuse an audit; `budget.json` `maxAudit` is only the one-release
 > legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`). Beneath the proxy gate, before the
 > audit tier selects a candidate, the worker runs the host-wide audit-budget
 > check (`getActiveAudit`, which reads the proxy availability first and the
@@ -2453,9 +2511,27 @@ mutually exclusive with the stage and priority filters (the header shows
 `(filtered: dispatches)`), and a missing/malformed log renders an empty list
 rather than an error. See [Recent dispatches view](#recent-dispatches-view).
 
+The **future** view (press `f` + `f`, or `/wl --future`) is the fourth
+filter axis (WL-0MX1T2Q3B008070E). The default list never renders a
+not-yet-started item — its fetch omits `--include-not-started` and the
+client-side `isNotStarted` predicate is the backstop — while `f f` shows
+**only** items whose effective start instant (`startOn ?? createdAt`) is
+still ahead. Its read is `wl list --status open,in-progress,blocked
+--include-not-started --root-only` (the CLI drops future items without that
+flag, so omitting it would leave the view permanently empty), filtered
+client-side and uncapped like the other filtered views. Every row keeps its
+`[not started until <date>]` marker and the header keeps `[Future items: N]`;
+the all-not-started banner is suppressed here (it describes an all-scheduled
+dispatch window, which this view is by definition). It is mutually exclusive
+with the other axes (header shows `(filtered: future)`), pressing `f f` again
+or sprint / bare `/wl` returns to the default view, and child rows under an
+expanded parent follow the same rule (future children hidden in the default
+view, shown here).
+
 The default (unfiltered) worklist is unaffected — `/wl` with no
 stage/priority argument keeps the smart-selection behaviour described
-above.
+above. It also hides not-yet-started items by default (see the future view
+above).
 
 The "top N of M" header reflects the **actual displayed count** (N), which
 may exceed `browseItemCount` when the mandatory set is large.
@@ -2956,6 +3032,8 @@ When a chord shortcut resolves to a command that contains **unknown identifiers*
 - **`Ctrl+Enter` inserts a newline** into the active field (for composing multi-line values) while plain `Enter` still submits the form.
 - **Bracketed-paste** sequences (`ESC [ 200 ~ … ESC [ 201 ~`) arriving via any paste path are unwrapped so the inner content is inserted cleanly — no control-sequence characters, no accidental submit or navigation. The form tracks the open/close markers across delivery even when the terminal sends them character-by-character.
 - Multi-line field values **wrap readably** within the full-pane page layout (wrapped display, page height honored, no layout breakage).
+- **Optional context header** — a form may render the selected item's context above its fields: metadata rows (ID, Title, Status, Stage, Priority, Assignee) plus a line-capped summary of the item's description. The `c c` comment form supplies this so you can write an informed comment without leaving the worklist; the capability is generic (a `FormContext`), so future forms can supply their own rows/summary and forms without it render exactly as before (WL-0MX4IN4ZY001B45I).
+- **Optional submit guard** — a form may reject an invalid submit (e.g. a whitespace-only comment): the form stays open, nothing is dispatched, and a clear validation message is rendered above the input hints.
 - The form renders as a **full-pane page layout** — no border box, no centering: content starts at the top-left corner of the pane and wraps at the full pane width.
 - The description and field values **wrap at the full pane width**; as a value wraps to more lines the form **expands downward**, bounded by the terminal height so it never overflows the pane.
 
@@ -3242,7 +3320,9 @@ This plugin only **reads** the marker; writing/clearing it is the ship release p
 ```bash
 # Run the plugin directly (outside Herdr)
 # src/start.ts is the resilient pane entry (the manifest command); it wraps
-# src/index.ts so a stale @worklog/shared fails with an actionable message.
+# src/index.ts so a module-load failure fails with an actionable message. The
+# diagnostic names the real cause: a stale @worklog/shared build, a stale
+# packages/herdr build, or — when the error text does not say — both.
 npx tsx packages/herdr/src/start.ts
 
 # Run tests
@@ -3285,21 +3365,45 @@ The pane intentionally never dies silently. The entry launcher
 (`src/start.ts`) prints an actionable diagnostic and — when it is attached
 to a real terminal — stays open until you press Enter.
 
-If it reports **"The plugin loaded a STALE copy of the shared Worklog code"**
-(or an ESM error like `does not provide an export named ...`), the compiled
-`packages/shared/dist` predates the current source. Rebuild from the
-repository root and reopen the tab:
+If it reports an ESM `does not provide an export named ...` error, the
+launcher reads the failing specifier from the error text and names the build
+that drifted, with the command that actually repairs it:
 
-```bash
-npm run build
-```
+- **"The plugin loaded a STALE copy of the shared Worklog code"** — the
+  specifier is `@worklog/shared…`, so `packages/shared/dist` predates the
+  current source. Rebuild from the repository root and reopen the tab:
 
-`npm run build` rebuilds `packages/shared/dist` and re-links
-`packages/herdr/node_modules/@worklog/shared` to the live workspace package
-(via `scripts/install-herdr.sh` step 0b / `link-shared.mjs`). If you only
-want to refresh the plugin dependency without a full build, run
+  ```bash
+  npm run build
+  ```
+
+  `npm run build` rebuilds `packages/shared/dist` and re-links
+  `packages/herdr/node_modules/@worklog/shared` to the live workspace package
+  (via `scripts/install-herdr.sh` step 0b / `link-shared.mjs`).
+
+- **"The plugin's own module and its build output disagree"** — the specifier
+  is relative (for example `./downtime-worker.constants.js`), so the compiled
+  `packages/herdr` output predates the current source (typically after a merge
+  or an interrupted build). Rebuild the plugin:
+
+  ```bash
+  npm run build --prefix packages/herdr
+  ```
+
+  A repository-root `npm run build` also compiles `packages/herdr`, so it
+  works as a fallback if you would rather do a full build.
+
+- **"A module the plugin loads is missing an expected export"** — the error
+  text does not identify the drifted build (it names another bare package, or
+  no specifier at all), so the launcher claims no single cause and offers both
+  rebuilds above.
+
+If you only want to refresh the plugin dependency without a full build, run
 `npm install --prefix packages/herdr` (its `postinstall` re-links the
 symlink).
+
+`npm run typecheck` reports type errors but does not emit output, so it cannot
+repair a stale `dist/` — use a build command above.
 
 ### Plugin actions fail with `herdr CLI not found ('…/herdr (deleted)')`
 

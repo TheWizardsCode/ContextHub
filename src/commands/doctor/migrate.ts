@@ -19,6 +19,7 @@ import * as path from 'path';
 import type { WorklogDatabase } from '../../database.js';
 import { importFromJsonl } from '../../jsonl.js';
 import { mergeWorkItems, mergeComments, mergeAuditResults } from '../../sync.js';
+import { mergeAcceptanceCriteria } from '../../sync/merge-collateral.js';
 import { withStoreMutationLock } from '../../mutation-lock.js';
 
 /**
@@ -73,7 +74,7 @@ export function registerMigrateCommand(doctor: Command, ctx: MigrateCommandConte
         const commentsBefore = db.getAllComments().length;
         
         // Import JSONL data
-        const { items, comments, dependencyEdges, auditResults } = importFromJsonl(filePath);
+        const { items, comments, dependencyEdges, auditResults, acceptanceCriteria } = importFromJsonl(filePath);
         
         // Check if SQLite already has data
         if (itemsBefore > 0 || commentsBefore > 0) {
@@ -81,14 +82,22 @@ export function registerMigrateCommand(doctor: Command, ctx: MigrateCommandConte
           const localItems = db.getAll();
           const localComments = db.getAllComments();
           const localAudits = db.getAllAuditResults();
+          const localCriteria = db.getAllAcceptanceCriteria();
           
           const itemMergeResult = mergeWorkItems(localItems, items);
           const commentMergeResult = mergeComments(localComments, comments);
           const auditMergeResult = mergeAuditResults(localAudits, auditResults);
+          const criteriaMergeResult = mergeAcceptanceCriteria(
+            localCriteria,
+            acceptanceCriteria,
+            localItems,
+            items,
+          );
           
           withStoreMutationLock(dataPath, () => {
             db.import(itemMergeResult.merged, dependencyEdges, auditMergeResult.merged);
             db.importComments(commentMergeResult.merged);
+            db.importAcceptanceCriteria(criteriaMergeResult.merged);
           });
           
           if (utils.isJsonMode()) {
@@ -118,6 +127,7 @@ export function registerMigrateCommand(doctor: Command, ctx: MigrateCommandConte
           withStoreMutationLock(dataPath, () => {
             db.import(items, dependencyEdges, auditResults);
             db.importComments(comments);
+            db.importAcceptanceCriteria(acceptanceCriteria);
           });
           
           if (utils.isJsonMode()) {

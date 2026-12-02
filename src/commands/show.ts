@@ -4,7 +4,7 @@
 
 import type { PluginContext } from '../plugin-types.js';
 import type { ShowOptions } from '../cli-types.js';
-import type { WorkItem, Comment, ShowJsonOutput } from '../types.js';
+import type { WorkItem, Comment, ShowJsonOutput, AcceptanceCriterion } from '../types.js';
 import { displayItemTree, displayItemTreeWithFormat, displayItemTreeWithFormatToString, humanFormatComment, resolveFormat, humanFormatWorkItem } from './helpers.js';
 import pageOutput from '../pager.js';
 import { createCliOutputFromCommand } from '../cli-output.js';
@@ -88,6 +88,10 @@ export default function register(ctx: PluginContext): void {
         const auditResult = db.getAuditResult(item.id);
 
         const result: ShowJsonOutput = { success: true, workItem: item };
+        // Acceptance criteria live in their own table (WL-0MWXJH2DA007IGC2):
+        // expose the item's position-ordered rows so a consumer needs no
+        // second query. Always present (empty when the item has none).
+        result.acceptanceCriteria = db.getAcceptanceCriteria(item.id);
         // Include structured audit result from the dedicated table
         (result as any).auditResult = auditResult;
         // Surface the explicit audit-gap waiver (WL-0MUBVH9FV0027COG) both on
@@ -123,6 +127,19 @@ export default function register(ctx: PluginContext): void {
 
       const chosenFormat = resolveFormat(program);
 
+      // Attach the table-backed acceptance criteria for every displayed item so
+      // `wl show` renders them without a second query (WL-0MWXJH2DA007IGC2).
+      const buildAcceptanceCriteriaMap = (
+        items: WorkItem[]
+      ): Map<string, AcceptanceCriterion[]> => {
+        const map = new Map<string, AcceptanceCriterion[]>();
+        for (const displayItem of items) {
+          const criteria = db.getAcceptanceCriteria(displayItem.id);
+          if (criteria.length > 0) map.set(displayItem.id, criteria);
+        }
+        return map;
+      };
+
       // Build the full human output into a string so we can decide whether to
       // pipe it through a pager (TTY) or write straight to stdout (non-TTY).
       let finalOutput = '';
@@ -132,7 +149,9 @@ export default function register(ctx: PluginContext): void {
 
         // Render the tree into a string (keeps same formatting as before)
         finalOutput += '\n';
-        finalOutput += displayItemTreeWithFormatToString(itemsToDisplay, db, chosenFormat);
+        finalOutput += displayItemTreeWithFormatToString(itemsToDisplay, db, chosenFormat, false, {
+          acceptanceCriteriaByItemId: buildAcceptanceCriteriaMap(itemsToDisplay),
+        });
         finalOutput += '\n\n';
 
         // For non-full formats, also show comments for the root item (legacy behavior)
@@ -152,7 +171,9 @@ export default function register(ctx: PluginContext): void {
       }
 
       finalOutput += '\n';
-      finalOutput += displayItemTreeWithFormatToString([item], db, chosenFormat);
+      finalOutput += displayItemTreeWithFormatToString([item], db, chosenFormat, false, {
+        acceptanceCriteriaByItemId: buildAcceptanceCriteriaMap([item]),
+      });
 
       const noPagerFlag = Boolean((options as any).noPager === true || (options as any).pager === false);
       pageOutput(finalOutput, { noPager: noPagerFlag });

@@ -5,7 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { WorkItem, Comment, DependencyEdge, WorkItemDependency, AuditResult } from './types.js';
+import { WorkItem, Comment, DependencyEdge, WorkItemDependency, AuditResult, AcceptanceCriterion } from './types.js';
 import { stripWorklogMarkers } from './github.js';
 import { resolveWorklogDir } from './worklog-paths.js';
 import { normalizeStatusValue } from './status-stage-rules.js';
@@ -28,8 +28,8 @@ function stableStringify(value: any): string {
 }
 
 interface JsonlRecord {
-  type: 'workitem' | 'comment' | 'audit_result';
-  data: WorkItem | Comment | AuditResult;
+  type: 'workitem' | 'comment' | 'audit_result' | 'acceptance_criterion';
+  data: WorkItem | Comment | AuditResult | AcceptanceCriterion;
 }
 
 function normalizeDependencies(input: WorkItemDependency[] | undefined): WorkItemDependency[] {
@@ -107,7 +107,8 @@ function buildJsonlContent(
   comments: Comment[],
   dependencyEdges: DependencyEdge[] = [],
   auditResults: AuditResult[] = [],
-  kind?: 'full' | 'delta'
+  kind?: 'full' | 'delta',
+  acceptanceCriteria: AcceptanceCriterion[] = []
 ): string {
   const lines: string[] = [];
 
@@ -124,6 +125,12 @@ function buildJsonlContent(
     return a.id.localeCompare(b.id);
   });
   const sortedAudits = [...auditResults].sort((a, b) => a.workItemId.localeCompare(b.workItemId));
+  const sortedCriteria = [...acceptanceCriteria].sort((a, b) => {
+    const wi = a.workItemId.localeCompare(b.workItemId);
+    if (wi !== 0) return wi;
+    if (a.position !== b.position) return a.position - b.position;
+    return a.id.localeCompare(b.id);
+  });
 
   // Add work items
   sortedItems.forEach(item => {
@@ -144,6 +151,11 @@ function buildJsonlContent(
     lines.push(stableStringify({ type: 'comment', data: outComment }));
   });
 
+  // Add acceptance criteria (owning item, then stated position; WL-0MWXJGXSM009QA25)
+  sortedCriteria.forEach(criterion => {
+    lines.push(stableStringify({ type: 'acceptance_criterion', data: criterion }));
+  });
+
   // Add audit results
   sortedAudits.forEach(audit => {
     lines.push(stableStringify({ type: 'audit_result', data: audit }));
@@ -162,9 +174,10 @@ export function exportToJsonl(
   filepath: string,
   dependencyEdges: DependencyEdge[] = [],
   auditResults: AuditResult[] = [],
-  kind?: 'full' | 'delta'
+  kind?: 'full' | 'delta',
+  acceptanceCriteria: AcceptanceCriterion[] = []
 ): number {
-  const content = buildJsonlContent(items, comments, dependencyEdges, auditResults, kind);
+  const content = buildJsonlContent(items, comments, dependencyEdges, auditResults, kind, acceptanceCriteria);
 
   // Ensure directory exists
   const dir = path.dirname(filepath);
@@ -204,6 +217,7 @@ export async function exportToJsonlAsync(
   // fails, fall back to the previous in-process async implementation.
   const onProgress = options?.onProgress;
   const kind: 'full' | 'delta' | undefined = options?.kind;
+  const acceptanceCriteria: AcceptanceCriterion[] = options?.acceptanceCriteria ?? [];
   // Build the header string ONCE (both for the worker path and the fallback).
   const headerLine = buildSyncHeader(kind);
 
@@ -239,7 +253,7 @@ export async function exportToJsonlAsync(
       "function mergeDependencyEdges(edges) { const merged = new Map(); for (const edge of edges || []) { merged.set(edge.fromId + '::' + edge.toId, edge); } return Array.from(merged.values()); }",
       "function dependenciesFromEdges(edges, itemId) { return (edges || []).filter(function(e){ return e.fromId === itemId; }).map(function(e){ return { from: e.fromId, to: e.toId }; }).sort(function(a,b){ const d = a.from.localeCompare(b.from); return d !== 0 ? d : a.to.localeCompare(b.to); }); }",
       "try {",
-      "  const { items, comments, dependencyEdges, auditResults, filepath, headerLine } = workerData;",
+      "  const { items, comments, dependencyEdges, auditResults, acceptanceCriteria, filepath, headerLine } = workerData;",
       "  const dir = path.dirname(filepath); if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });",
       "  const tempName = path.basename(filepath) + '.tmp-' + Math.random().toString(36).slice(2,10);",
       "  const tempPath = path.join(dir, tempName);",
@@ -248,18 +262,20 @@ export async function exportToJsonlAsync(
       "  const sortedItems = (items || []).slice().sort(function(a,b){ return a.id.localeCompare(b.id); });",
       "  const normalizedEdges = mergeDependencyEdges(dependencyEdges || []);",
       "  const sortedComments = (comments || []).slice().sort(function(a,b){ const wi = a.workItemId.localeCompare(b.workItemId); if (wi !== 0) return wi; const ca = a.createdAt.localeCompare(b.createdAt); if (ca !== 0) return ca; return a.id.localeCompare(b.id); });",
+      "  const sortedCriteria = (acceptanceCriteria || []).slice().sort(function(a,b){ const wi = a.workItemId.localeCompare(b.workItemId); if (wi !== 0) return wi; if (a.position !== b.position) return a.position - b.position; return a.id.localeCompare(b.id); });",
       "  const sortedAudits = (auditResults || []).slice().sort(function(a,b){ return a.workItemId.localeCompare(b.workItemId); });",
-      "  const total = sortedItems.length + sortedComments.length + sortedAudits.length;",
+      "  const total = sortedItems.length + sortedComments.length + sortedCriteria.length + sortedAudits.length;",
       "  let processed = 0;",
       "  for (let i = 0; i < sortedItems.length; i++) { const item = sortedItems[i]; const deps = dependenciesFromEdges(normalizedEdges, item.id); const itemWithDeps = Object.assign({}, item, { dependencies: deps.length > 0 ? deps : [] }); out.write(stableStringify({ type: 'workitem', data: itemWithDeps }) + '\\n'); processed += 1; if (processed % 100 === 0 || processed === total) { const percent = total > 0 ? Math.floor((processed / total) * 100) : 100; parentPort.postMessage({ type: 'progress', percent: percent, itemsProcessed: processed }); } }",
       "  for (let i = 0; i < sortedComments.length; i++) { const comment = sortedComments[i]; const outComment = Object.assign({}, comment); if (outComment.githubCommentId === undefined) delete outComment.githubCommentId; if (outComment.githubCommentUpdatedAt === undefined) delete outComment.githubCommentUpdatedAt; out.write(stableStringify({ type: 'comment', data: outComment }) + '\\n'); processed += 1; if (processed % 100 === 0 || processed === total) { const percent = total > 0 ? Math.floor((processed / total) * 100) : 100; parentPort.postMessage({ type: 'progress', percent: percent, itemsProcessed: processed }); } }",
+      "  for (let i = 0; i < sortedCriteria.length; i++) { out.write(stableStringify({ type: 'acceptance_criterion', data: sortedCriteria[i] }) + '\\n'); processed += 1; if (processed % 100 === 0 || processed === total) { const percent = total > 0 ? Math.floor((processed / total) * 100) : 100; parentPort.postMessage({ type: 'progress', percent: percent, itemsProcessed: processed }); } }",
       "  for (let i = 0; i < sortedAudits.length; i++) { out.write(stableStringify({ type: 'audit_result', data: sortedAudits[i] }) + '\\n'); processed += 1; if (processed % 100 === 0 || processed === total) { const percent = total > 0 ? Math.floor((processed / total) * 100) : 100; parentPort.postMessage({ type: 'progress', percent: percent, itemsProcessed: processed }); } }",
       "  out.end(function() { try { fs.renameSync(tempPath, filepath); const stats = fs.statSync(filepath); parentPort.postMessage({ type: 'done', mtimeMs: stats.mtimeMs }); } catch (err) { try { fs.unlinkSync(tempPath); } catch (_) {} parentPort.postMessage({ type: 'error', error: String(err) }); } });",
       "} catch (err) { parentPort.postMessage({ type: 'error', error: String(err) }); }"
     ].join('\n');
 
     return new Promise<number>((resolve, reject) => {
-      const worker = new Worker(workerCode, { eval: true, workerData: { items, comments, dependencyEdges, auditResults, filepath, headerLine } });
+      const worker = new Worker(workerCode, { eval: true, workerData: { items, comments, dependencyEdges, auditResults, acceptanceCriteria, filepath, headerLine } });
 
       worker.on('message', (msg: any) => {
         if (!msg || typeof msg !== 'object') return;
@@ -294,7 +310,7 @@ export async function exportToJsonlAsync(
   } catch (err) {
     // Worker-based export failed; fall back to previous in-process path.
     try {
-      const content = buildJsonlContent(items, comments, dependencyEdges, auditResults, kind);
+      const content = buildJsonlContent(items, comments, dependencyEdges, auditResults, kind, acceptanceCriteria);
       const dir = path.dirname(filepath);
       const tempName = `${path.basename(filepath)}.tmp-${Math.random().toString(36).slice(2, 10)}`;
       const tempPath = path.join(dir, tempName);
@@ -324,7 +340,7 @@ export async function exportToJsonlAsync(
 /**
  * Import work items, comments, and audit results from a JSONL file
  */
-export function importFromJsonl(filepath: string): { items: WorkItem[], comments: Comment[], dependencyEdges: DependencyEdge[], auditResults: AuditResult[] } {
+export function importFromJsonl(filepath: string): { items: WorkItem[], comments: Comment[], dependencyEdges: DependencyEdge[], auditResults: AuditResult[], acceptanceCriteria: AcceptanceCriterion[] } {
   if (!fs.existsSync(filepath)) {
     throw new Error(`File not found: ${filepath}`);
   }
@@ -333,13 +349,14 @@ export function importFromJsonl(filepath: string): { items: WorkItem[], comments
   return importFromJsonlContent(content);
 }
 
-export function importFromJsonlContent(content: string): { items: WorkItem[], comments: Comment[], dependencyEdges: DependencyEdge[], auditResults: AuditResult[], kind?: 'full' | 'delta' } {
+export function importFromJsonlContent(content: string): { items: WorkItem[], comments: Comment[], dependencyEdges: DependencyEdge[], auditResults: AuditResult[], acceptanceCriteria: AcceptanceCriterion[], kind?: 'full' | 'delta' } {
   const lines = content.split('\n').filter(line => line.trim() !== '');
   
   const items: WorkItem[] = [];
   const comments: Comment[] = [];
   const dependencyEdges: DependencyEdge[] = [];
   const auditResults: AuditResult[] = [];
+  const acceptanceCriteria: AcceptanceCriterion[] = [];
 
   // Detect + consume a sync header on the FIRST line (incremental sync,
   // WL-0MSAKUBKW006FN8Q). The header is emitted by exportToJsonlAsync with
@@ -435,6 +452,17 @@ export function importFromJsonlContent(content: string): { items: WorkItem[], co
         if (normalized.githubCommentId === undefined) normalized.githubCommentId = undefined;
         if (normalized.githubCommentUpdatedAt === undefined) normalized.githubCommentUpdatedAt = undefined;
         comments.push(normalized as Comment);
+      } else if (parsed.type === 'acceptance_criterion' && parsed.data) {
+        const criterion = parsed.data as AcceptanceCriterion;
+        acceptanceCriteria.push({
+          id: criterion.id,
+          workItemId: criterion.workItemId,
+          position: Number(criterion.position),
+          text: criterion.text,
+          status: criterion.status,
+          originalText: criterion.originalText ?? null,
+          modificationJustification: criterion.modificationJustification ?? null,
+        });
       } else if (parsed.type === 'audit_result' && parsed.data) {
         const audit = parsed.data as AuditResult;
         auditResults.push(audit);
@@ -506,7 +534,7 @@ export function importFromJsonlContent(content: string): { items: WorkItem[], co
     }
   }
   
-  return { items, comments, dependencyEdges, auditResults, kind };
+  return { items, comments, dependencyEdges, auditResults, acceptanceCriteria, kind };
 }
 
 /**

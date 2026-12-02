@@ -75,16 +75,24 @@ import { DEFAULT_DOWNTIME_POLL_TIMEOUT_MS } from './downtime-worker.poller.js';
 // ── Session id discipline ─────────────────────────────────────────────
 
 /**
+ * Session-id prefix for a herdr-held audit lease
+ * (WL-0MX1V0KT00086GWB): the inverse of {@link auditLeaseSessionId}, so the
+ * leaked-slot detector can derive the work-item id from a lease the proxy
+ * serves without duplicating the spelling.
+ */
+export const AUDIT_LEASE_SESSION_PREFIX = 'herdr-audit-';
+
+/**
  * Derive the audit-lease session id from the dispatched pane/item.
  *
  * Stable for one dispatch attempt (and across retries of the same item): a
  * re-dispatch ACQUIRES-AND-RENEWS the prior session instead of competing with
  * it, and every release path — claim-pipeline abort and pane-close — can
- * re-derive the id from the item id without threading state
+ * re-derive the session id from the item id without threading state
  * (WL-0MWFJH3NW006F5GN AC1).
  */
 export function auditLeaseSessionId(itemId: string): string {
-  return `herdr-audit-${itemId}`;
+  return `${AUDIT_LEASE_SESSION_PREFIX}${itemId}`;
 }
 
 // ── Wire types ────────────────────────────────────────────────────────

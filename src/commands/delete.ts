@@ -296,6 +296,9 @@ export default function register(ctx: PluginContext): void {
         try {
           const config = utils.getConfig();
           const defaults = getSyncDefaults(config || undefined);
+          // Forward the project's author allow-list so the internal identity
+          // gate honours the same identities an explicit `wl sync` does
+          // (WL-0MWRQYK3X007RQ1T); a missing/empty list stays strict.
           await performSync(
             dataPath,
             utils.getDatabase,
@@ -304,6 +307,8 @@ export default function register(ctx: PluginContext): void {
               prefix: options.prefix,
               gitRemote: defaults.gitRemote,
               gitBranch: defaults.gitBranch,
+              allowForeignAuthor: defaults.allowForeignAuthor,
+              allowedAuthors: defaults.allowedAuthors,
               push: true,
               dryRun: false,
               silent: true,

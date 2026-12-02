@@ -33,6 +33,17 @@
   },
   {
     "chord": [
+      "c",
+      "c"
+    ],
+    "command": "!!wl comment add <id> --comment <comment> --author producer",
+    "view": "both",
+    "label": "comment",
+    "description": "Add a comment to the selected work item (c c). The form shows the item's metadata and description summary above the comment field.",
+    "open_pane": false
+  },
+  {
+    "chord": [
       "n"
     ],
     "command": "/intake <id>",
@@ -444,6 +455,13 @@
     "view": "both",
     "label": "filter dispatches",
     "description": "Show the most recent downtime dispatches from the local rolling log, newest first (WL-0MUL2J15W00277XH). Replaces any active stage/priority filter."
+  },
+  {
+    "chord": ["f", "f"],
+    "command": "/wl --future",
+    "view": "both",
+    "label": "filter future",
+    "description": "Show only work items scheduled to start in the future, each with its [not started until <date>] marker (WL-0MX1T2Q3B008070E). Replaces any active stage/priority/dispatches filter; press f f again, f s s or bare /wl to return to the default dispatchable list."
   },
   {
     "chord": ["n", "e"],

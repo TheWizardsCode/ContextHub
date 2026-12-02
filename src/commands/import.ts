@@ -21,12 +21,13 @@ export default function register(ctx: PluginContext): void {
       const lockPath = getLockPathForJsonl(filePath);
       withFileLock(lockPath, () => {
         const db = utils.getDatabase(options.prefix);
-        const { items, comments, dependencyEdges, auditResults } = importFromJsonl(filePath);
+        const { items, comments, dependencyEdges, auditResults, acceptanceCriteria } = importFromJsonl(filePath);
         // SAFETY: db.import() is destructive (clears all items before inserting).
         // This is intentional here — the import command replaces the entire
         // database with the contents of the JSONL file.
         db.import(items, dependencyEdges, auditResults);
         db.importComments(comments);
+        db.importAcceptanceCriteria(acceptanceCriteria);
         
         if (utils.isJsonMode()) {
           output.json({ 

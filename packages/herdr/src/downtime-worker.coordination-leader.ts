@@ -973,12 +973,10 @@ async function dispatchFromCoordinationGated(
   // TERMINAL-REASON PRECEDENCE (module contract; WL-0MWBT76WY00298AY AC5,
   // extended by WL-0MWDDHVF2004PTYX AC2): `code-freeze` → CPU →
   // review-queue → non-terminal cooldown → attempt budget → in-flight →
-  // leaf-audit pin → AUDIT budget → host budget → `no-candidate`. The full
-  // ordering — and why the audit rung sits above the host rung — lives in
-  // `resolveTerminalOutcome` (`downtime-worker.terminal-reason.ts`), a pure
-  // sibling; this call site only hands it the holds the tick recorded. The
-  // offer path's `hostBudgetHold` / `auditBudgetHold` are reported first when
-  // both a path hold and an own-head hold recorded one for the same rung.
+  // leaf-audit pin → AUDIT budget → host budget → `no-candidate` (the full
+  // ordering, and why the audit rung sits above the host rung, lives in
+  // `resolveTerminalOutcome`). This call site only hands it the holds the tick
+  // recorded; the offer path's holds are reported first for the same rung.
   const terminal = resolveTerminalOutcome({
     frozen,
     cpuHold,
@@ -995,6 +993,8 @@ async function dispatchFromCoordinationGated(
     leaseCapabilityHold: offerRejections.some((r) => r.gate === 'lease-capability-absent'),
     auditBudgetHold,
     hostBudgetHold,
+    // WL-0MX1UYPAH006C0BU: the head read the audit rung's clarity evidence names.
+    advertisedEntries: orderedEntries,
   });
   return withOfferRejections(terminal, offerRejections);
 }

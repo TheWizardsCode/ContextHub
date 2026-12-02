@@ -24,6 +24,7 @@ export default function register(ctx: PluginContext): void {
         const items = db.getAll();
         const comments = db.getAllComments();
         const dependencyEdges = db.getAllDependencyEdges();
+        const acceptanceCriteria = db.getAllAcceptanceCriteria();
 
         const progressHandler = (evt: { type: 'progress' | 'done' | 'error'; percent?: number; itemsProcessed?: number; mtimeMs?: number; error?: string }) => {
           if (utils.isJsonMode()) return;
@@ -40,7 +41,7 @@ export default function register(ctx: PluginContext): void {
           } catch {}
         };
 
-        await exportToJsonlAsync(items, comments, filePath, dependencyEdges, [], { onProgress: progressHandler });
+        await exportToJsonlAsync(items, comments, filePath, dependencyEdges, [], { onProgress: progressHandler, acceptanceCriteria });
         
         if (utils.isJsonMode()) {
           output.json({ 

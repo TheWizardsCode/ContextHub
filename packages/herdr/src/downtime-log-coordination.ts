@@ -20,8 +20,13 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { AuditBudgetDivergence, HostBudgetEvidence } from './downtime-log-budget.js';
+import type {
+  AuditBudgetDivergence,
+  AuditLeakHealEvidence,
+  HostBudgetEvidence,
+} from './downtime-log-budget.js';
 import { dispatchSourceFields } from './source-identity.js';
+import { dispatchHostFields } from './host-identity.js';
 import {
   COORDINATION_LOG_FILE,
   appendRollingJsonl,
@@ -194,6 +199,15 @@ export interface CoordinationLogEntry {
    * shape is unchanged.
    */
   auditBudget?: AuditBudgetDivergence;
+  /**
+   * Leaked-audit-lease self-heal evidence (WL-0MX1V0QWV001ZOMY AC2/AC3):
+   * recorded on a `kind: 'decision'` entry whose `reason` is
+   * `audit-budget-leak-healed` or `audit-budget-leak-escalated`, naming the
+   * work-item ids of the released/blocked lease(s) and, on an escalation, why
+   * the bounded heal could not proceed. Additive and optional — every earlier
+   * entry shape is unchanged.
+   */
+  auditLeakHeal?: AuditLeakHealEvidence;
   /** The wl/CLI error that caused an entry-kept check-in (`reason: 'wl-error'`). */
   error?: string;
   /**
@@ -208,6 +222,18 @@ export interface CoordinationLogEntry {
   sourceCommit?: string;
   sourceStartedAt?: string;
   sourceStale?: boolean;
+  /**
+   * Stable machine identity (WL-0MX3LR5JE002Z4PS): the `hostId` resolved once
+   * per process by `host-identity.ts`, plus the OS hostname when it resolves.
+   * Attached to EVERY entry while the dispatcher host identity is configured
+   * (`index.ts`), matching the `sourceCommit` precedent, so a decision made on
+   * this machine is joinable to the proxy's session-keyed lease evidence
+   * (`cross-host-slot-fairness.ts`). Absent when the host cannot be resolved —
+   * never `unknown` — and absent for tests/unwired callers, so every earlier
+   * entry shape is unchanged (additive/optional schema).
+   */
+  hostId?: string;
+  hostName?: string;
   /**
    * Per-bucket widening signal (WL-0MWFJ8R1P005G1H1): recorded on a
    * successful `operation: 'checkin'` entry whose computation filled at
@@ -298,9 +324,9 @@ export async function appendCoordinationLogEntry(
     await appendRollingJsonl(
       cwd,
       COORDINATION_LOG_FILE,
-      // Freshness fields go FIRST so an explicit entry value (the
+      // Freshness/host fields go FIRST so an explicit entry value (the
       // `dispatcher-start` record) wins over the ambient identity.
-      JSON.stringify({ ...dispatchSourceFields(), ...entry }),
+      JSON.stringify({ ...dispatchSourceFields(), ...dispatchHostFields(), ...entry }),
       resolveCoordinationLogPolicy(policy),
     );
   } catch {

@@ -26,6 +26,8 @@
 
 import { LEAF_AUDIT_PIN_HOLD_REASON } from './downtime-worker.constants.js';
 import { LEASE_CAPABILITY_ABSENT_REASON } from './downtime-worker.offer-attribution.js';
+import { collectAuditBudgetClarity } from './downtime-worker.audit-budget-clarity.js';
+import type { CoordinationEntry } from './coordination.js';
 import type { DowntimeDispatchOutcome } from './downtime-worker.dispatch-contract.js';
 import { CPU_SATURATED_REASON } from './downtime-worker.dispatch-cpu-gate.js';
 import { REVIEW_QUEUE_HOLD_REASON } from './downtime-worker.gates.js';
@@ -57,6 +59,32 @@ export interface TerminalReasonInput {
   auditBudgetHold: DowntimeDispatchOutcome | undefined;
   /** First host-budget refusal recorded by this tick's offer path. */
   hostBudgetHold: DowntimeDispatchOutcome | undefined;
+  /**
+   * The tick's head read (WL-0MX1UYPAH006C0BU): projected into the audit rung's
+   * clarity evidence so the log distinguishes "no non-audit nominee was
+   * advertised" from "one was refused by gate X". Absent for callers with no
+   * offer snapshot (the evidence then names no advertised offers).
+   */
+  advertisedEntries?: readonly CoordinationEntry[];
+}
+
+/**
+ * Attach the audit-rung clarity evidence (WL-0MX1UYPAH006C0BU). Applied ONLY to
+ * the audit-budget rung — the silent `host-budget-implement` hold is invisible
+ * there because the audit rung outranks it, and that is exactly the tick the
+ * evidence must explain. Verdicts are untouched.
+ */
+function withAuditBudgetClarity(
+  outcome: DowntimeDispatchOutcome,
+  input: TerminalReasonInput,
+): DowntimeDispatchOutcome {
+  return {
+    ...outcome,
+    auditBudgetClarity: collectAuditBudgetClarity(input.advertisedEntries ?? [], {
+      ownHeadHolds: input.ownHeadHolds,
+      hostBudgetHold: input.hostBudgetHold,
+    }),
+  };
 }
 
 /**
@@ -93,15 +121,18 @@ export function resolveTerminalOutcome(input: TerminalReasonInput): DowntimeDisp
   // idle tick re-checks. Reported BEFORE any implement/host-budget hold so a
   // broken proxy contract (`audit-budget-unknown` + `detail: 'http-404'`) is
   // never masked by `host-budget-implement`.
-  if (input.auditBudgetHold !== undefined) return input.auditBudgetHold;
+  if (input.auditBudgetHold !== undefined) return withAuditBudgetClarity(input.auditBudgetHold, input);
   const ownAudit = ownHeadHolds.auditBudget;
   if (ownAudit !== undefined) {
-    return {
-      dispatched: false,
-      reason: ownAudit.reason,
-      ...(ownAudit.budget !== undefined ? { budget: ownAudit.budget } : {}),
-      ...(ownAudit.detail !== undefined ? { detail: ownAudit.detail } : {}),
-    };
+    return withAuditBudgetClarity(
+      {
+        dispatched: false,
+        reason: ownAudit.reason,
+        ...(ownAudit.budget !== undefined ? { budget: ownAudit.budget } : {}),
+        ...(ownAudit.detail !== undefined ? { detail: ownAudit.detail } : {}),
+      },
+      input,
+    );
   }
   // Host-budget refusal (F3 AC5): a machine-wide cap, not an empty backlog,
   // stopped the budgeted tier. Neutral — no cooldown, no strike; the next idle

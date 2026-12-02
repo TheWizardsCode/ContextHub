@@ -171,17 +171,23 @@ export default function register(ctx: PluginContext): void {
       //
       // Pure fallback (WL-0MVK01BBD005V7KK): a manual/synthetic write — the
       // herdr `a-y` chord, or any other `wl audit-set` without a fingerprint —
-      // stores the item's CURRENT schema-2 content fingerprint. Without it the
-      // audit has no stored fingerprint, `isAuditFresh` degrades to the fragile
-      // 60 s time gate, and non-content `updatedAt` churn (e.g. a worklog sync
+      // stores the item's CURRENT content fingerprint. Without it the audit has
+      // no stored fingerprint, `isAuditFresh` degrades to the fragile 60 s time
+      // gate, and non-content `updatedAt` churn (e.g. a worklog sync
       // re-timestamp) wrongly marks an unchanged manual approval stale. The
       // explicit inputs above always win; this never overrides them and never
-      // backfills an existing audit.
+      // backfills an existing audit. Schema 3 hashes the item's ordered AC rows
+      // too, so they are read here for the same reason the `wl list` read path
+      // reads them (WL-0MWXJH6GF004A7KF).
       const fingerprint =
         options.fingerprint ??
         extractAuditFingerprint(rawOutput) ??
         extractAuditFingerprint(summary) ??
-        computeContentFingerprint({ title: item.title, description: item.description });
+        computeContentFingerprint({
+          title: item.title,
+          description: item.description,
+          acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+        });
 
       try {
         db.saveAuditResult({

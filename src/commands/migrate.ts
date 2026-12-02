@@ -6,6 +6,7 @@ import type { PluginContext } from '../plugin-types.js';
 import type { MigrateOptions } from '../cli-types.js';
 import { importFromJsonl } from '../jsonl.js';
 import { mergeWorkItems, mergeComments, mergeAuditResults } from '../sync.js';
+import { mergeAcceptanceCriteria } from '../sync/merge-collateral.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
 import * as fs from 'fs';
 
@@ -86,22 +87,30 @@ export default function register(ctx: PluginContext): void {
       const db = utils.getDatabase(options.prefix);
       
       try {
-        const { items, comments, dependencyEdges, auditResults } = importFromJsonl(filePath);
+        const { items, comments, dependencyEdges, auditResults, acceptanceCriteria } = importFromJsonl(filePath);
         
         // Check if SQLite already has data
         const existingItems = db.getAll();
         const existingComments = db.getAllComments();
         const existingAudits = db.getAllAuditResults();
+        const existingCriteria = db.getAllAcceptanceCriteria();
         
         if (existingItems.length > 0 || existingComments.length > 0) {
           // Merge instead of replace to preserve existing data
           const itemMergeResult = mergeWorkItems(existingItems, items);
           const commentMergeResult = mergeComments(existingComments, comments);
           const auditMergeResult = mergeAuditResults(existingAudits, auditResults);
+          const criteriaMergeResult = mergeAcceptanceCriteria(
+            existingCriteria,
+            acceptanceCriteria,
+            existingItems,
+            items,
+          );
           
           withStoreMutationLock(ctx.dataPath, () => {
             db.import(itemMergeResult.merged, dependencyEdges, auditMergeResult.merged);
             db.importComments(commentMergeResult.merged);
+            db.importAcceptanceCriteria(criteriaMergeResult.merged);
           });
           
           if (utils.isJsonMode()) {
@@ -126,6 +135,7 @@ export default function register(ctx: PluginContext): void {
           withStoreMutationLock(ctx.dataPath, () => {
             db.import(items, dependencyEdges, auditResults);
             db.importComments(comments);
+            db.importAcceptanceCriteria(acceptanceCriteria);
           });
           
           if (utils.isJsonMode()) {

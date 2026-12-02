@@ -67,9 +67,11 @@ describe('defaultSettings', () => {
     expect(defaultSettings.downtimeIdleThresholdMs).toBe(75000);
   });
 
-  it('has downtimeRequiredFreeSlots 2 (spare-capacity default) by default', () => {
-    // Default N=2 of 3 slots (parent WL-0MT32F90V008UAD2): spare-capacity
-    // dispatch works out-of-the-box with one slot reserved for the operator.
+  it('has downtimeRequiredFreeSlots 2 (spare-capacity ceiling) by default', () => {
+    // The default is a CEILING, resolved against the live pool as N-1 (parent
+    // WL-0MT32F90V008UAD2, WL-0MX4TH1IZ002M5DU): 1-of-2 at the shipped two-slot
+    // pool, 2-of-3 if the pool returns to three slots. One slot stays reserved
+    // for the operator either way.
     expect(defaultSettings.downtimeRequiredFreeSlots).toBe(2);
   });
 

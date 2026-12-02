@@ -112,3 +112,27 @@ export function isTerminalStage(stage: string | undefined): boolean {
 export function isAttributedDelete(item: WorkItem): boolean {
   return Boolean(item.deletedBy) || Boolean(item.deleteReason);
 }
+
+/**
+ * AUTHORITATIVE CLEAR (WL-0MWUSJTZN000MXTF): once the _reconciled winner_ of a
+ * merge is live (any `status` other than `deleted`), the tombstone attribution
+ * (`deletedBy` / `deleteReason`) must be empty.
+ *
+ * A live item can never legitimately carry a tombstone: `isSoftDeleted()`
+ * treats a non-empty `deletedBy` as deleted regardless of `status`, so the
+ * hybrid "live status + leftover attribution" is both invisible (looks live)
+ * and immutable (refused by `wl update`). This is exactly the incident shape
+ * (`WL-0MWUSJTZN000MXTF`): a restore that cleared the attribution met a stale
+ * copy that still carried it, and the default-vs-value rule copied it back
+ * *regardless of recency*.
+ *
+ * The rule is intentionally one-way: a reconciled `deleted` winner keeps its
+ * attribution (a genuinely newer / equal-timestamp attributed delete still
+ * wins), so this never resurrects an item against a real delete.
+ *
+ * Exported for `./field-merge.js` only — like `isAttributedDelete`, it is NOT
+ * added to the `src/sync.ts` public surface.
+ */
+export function liveWinnerClearsAttribution(reconciledStatus: string | undefined): boolean {
+  return reconciledStatus !== 'deleted';
+}

@@ -36,8 +36,8 @@ import {
   isDowntimePaneLabel,
   paneItemIdFromLabel,
 } from './pane-label.js';
-import { resolveScheduledPromptPriority } from './scheduled-prompts.js';
-import type { ScheduledPrompt } from './scheduled-prompts.js';
+import { resolveScheduledPromptPriority, type ScheduledPrompt } from './scheduled-prompts.js';
+import { withHostIdentity } from './host-identity.js';
 import type { DispatcherAnchor } from './dispatcher-anchor.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
 import {
@@ -499,7 +499,7 @@ export async function dispatchClaimedTier(
   // (last-entry-wins) see an unchanged `dispatchedAt`.
   const dispatchedAt = new Date().toISOString();
   try {
-    marked = await deps.recordDispatch({
+    marked = await deps.recordDispatch(withHostIdentity({
       itemId: candidate.id,
       kind,
       dispatchedAt,
@@ -549,7 +549,7 @@ export async function dispatchClaimedTier(
       // WL-0MWHCV3PR002WSQM AC4 near-miss): a successful Dispatcher fallback
       // names why the primary path was not used, never hiding a mismatch.
       ...placementAttribution(placement),
-    });
+    }));
   } catch {
     // Fail-closed: a throwing recordDispatch (stub or regression) is a marker
     // write failure — abort before spawn.
@@ -694,7 +694,7 @@ export async function dispatchClaimedTier(
     // trace is swallowed (the stderr line in spawnDowntimePane is the
     // transient trail; the marker already stands).
     try {
-      await deps.recordDispatchFailure({
+      await deps.recordDispatchFailure(withHostIdentity({
         itemId: candidate.id,
         kind,
         dispatchedAt: new Date().toISOString(),
@@ -703,7 +703,7 @@ export async function dispatchClaimedTier(
         stage: expected.stage,
         error: spawn.error,
         exitCode: spawn.exitCode,
-      });
+      }));
     } catch {
       // fail-closed: audit logging must never crash the worker
     }
@@ -741,7 +741,7 @@ export async function dispatchClaimedTier(
   // resolve the spawned pane's id and append a second entry copying the marker
   // fields. Fail-open: any failure never blocks the dispatch; an unresolved
   // pane is recorded as `paneId: null`.
-  await recordDispatchEnrichmentBestEffort(deps, {
+  await recordDispatchEnrichmentBestEffort(deps, withHostIdentity({
     itemId: candidate.id,
     kind,
     dispatchedAt,
@@ -761,7 +761,7 @@ export async function dispatchClaimedTier(
           localPreferenceReason: resolvedLocalPreference.reason,
         }
       : {}),
-  });
+  }));
 
   return { dispatched: true, candidate, kind, ...(budgetReliefEvidence !== undefined ? { budgetRelief: budgetReliefEvidence } : {}) };
 }
@@ -919,7 +919,7 @@ export async function dispatchScheduledPrompt(
   // work item to comment). A marker failure aborts BEFORE the spawn.
   let marked = false;
   try {
-    marked = await deps.recordDispatch({
+    marked = await deps.recordDispatch(withHostIdentity({
       itemId: prompt.id,
       kind: 'scheduled',
       dispatchedAt: at,
@@ -937,7 +937,7 @@ export async function dispatchScheduledPrompt(
             localPreferenceReason: resolvedLocalPreference.reason,
           }
         : {}),
-    });
+    }));
   } catch {
     // Fail-closed: a throwing recordDispatch (stub or regression) is a
     // marker write failure — abort before spawn.

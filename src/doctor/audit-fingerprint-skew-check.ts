@@ -1,7 +1,9 @@
 /**
  * `audit-fingerprint.schema-skew` — a **warning-level** `wl doctor` check
- * reporting a mismatch between the installed audit skill's fingerprint schema
- * and this repository's expectation (WL-0MVS2RAR5007CBD5).
+ * reporting an installed audit skill whose fingerprint schema this repository
+ * cannot validate (WL-0MVS2RAR5007CBD5). During the schema-2 → schema-3
+ * lockstep transition (WL-0MWXJH6GF004A7KF) **both** schemas are accepted, so
+ * a peer that has not yet shipped the bump is not a skew.
  *
  * Why a doctor warning: a schema-1 (or undeclared) installed
  * `_compute_content_fingerprint` produces digests that can never match this
@@ -21,6 +23,7 @@
 
 import {
   AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+  AUDIT_CONTENT_FINGERPRINT_SCHEMAS,
   evaluateInstalledContract,
   findAuditScripts,
   probeInstalledContract,
@@ -56,7 +59,10 @@ export interface AuditFingerprintSkewFinding {
   safe: false;
   context: {
     installedSchema: number | null;
+    /** Newest accepted schema (the one a fresh audit declares). */
     expectedSchema: number;
+    /** Every schema this repository can validate during the transition. */
+    acceptedSchemas: number[];
     scriptsDir: string | null;
     remediation: string;
     reason: string;
@@ -69,8 +75,10 @@ export interface AuditFingerprintSkewContext {
   contract: InstalledContract | null;
   /** Directory the contract was read from, or `null` when not found. */
   scriptsDir: string | null;
-  /** Expected schema; defaults to this repository's constant. */
+  /** Newest accepted schema; defaults to this repository's constant. */
   expectedSchema?: number;
+  /** Accepted-schema set; defaults to this repository's transition set. */
+  acceptedSchemas?: readonly number[];
 }
 
 /** Human label for the installed schema, `<none>` when undeclared. */
@@ -95,28 +103,38 @@ export function buildAuditFingerprintSkewFinding(
   ctx: AuditFingerprintSkewContext,
 ): AuditFingerprintSkewFinding | null {
   const expectedSchema = ctx.expectedSchema ?? AUDIT_CONTENT_FINGERPRINT_SCHEMA;
+  const acceptedSchemas = [...(ctx.acceptedSchemas ?? AUDIT_CONTENT_FINGERPRINT_SCHEMAS)];
   if (outcome.kind !== 'fail') return null;
+  // Signature drift is the parity test's business, not a schema skew.
+  if (outcome.code === 'signature') return null;
 
   // The outcome carries the verdict; the contract carries the installed
   // version. Without a contract there is nothing version-shaped to report.
   const installedSchema = ctx.contract ? ctx.contract.schema : null;
-  if (!ctx.contract || installedSchema === expectedSchema) return null;
+  if (!ctx.contract) return null;
+  const acceptedLabel = acceptedSchemas.map(n => `schema ${n}`).join(' or ');
+  // Both sides are schema-aware but share no formula: the version-shaped
+  // message would be misleading, so report the probe's own explanation.
+  const message =
+    outcome.code === 'schema-set'
+      ? `${outcome.reason}. Remediation: ${FINGERPRINT_SKEW_REMEDIATION}.`
+      : `Installed audit skill at ${ctx.scriptsDir ?? '<unknown>'} declares ` +
+        `${describeInstalledSchema(installedSchema)} but this repository accepts ` +
+        `${acceptedLabel}: stored audit fingerprints will never ` +
+        `match and audits will appear stale. Remediation: ${FINGERPRINT_SKEW_REMEDIATION}.`;
 
   return {
     checkId: AUDIT_FINGERPRINT_SKEW_CHECK_ID,
     type: AUDIT_FINGERPRINT_SKEW_TYPE,
     severity: 'warning',
     itemId: null,
-    message:
-      `Installed audit skill at ${ctx.scriptsDir ?? '<unknown>'} declares ` +
-      `${describeInstalledSchema(installedSchema)} but this repository expects ` +
-      `fingerprint schema ${expectedSchema}: stored audit fingerprints will never ` +
-      `match and audits will appear stale. Remediation: ${FINGERPRINT_SKEW_REMEDIATION}.`,
+    message,
     proposedFix: null,
     safe: false,
     context: {
       installedSchema,
       expectedSchema,
+      acceptedSchemas,
       scriptsDir: ctx.scriptsDir,
       remediation: FINGERPRINT_SKEW_REMEDIATION,
       reason: outcome.reason,
@@ -134,11 +152,12 @@ export function buildAuditFingerprintSkewFinding(
 export function probeAuditFingerprintSkewFinding(): AuditFingerprintSkewFinding | null {
   try {
     const expectedSchema = AUDIT_CONTENT_FINGERPRINT_SCHEMA;
+    const acceptedSchemas = AUDIT_CONTENT_FINGERPRINT_SCHEMAS;
     const scriptsDir = findAuditScripts();
     if (!scriptsDir) {
       return buildAuditFingerprintSkewFinding(
-        evaluateInstalledContract(null, null, expectedSchema),
-        { contract: null, scriptsDir: null, expectedSchema },
+        evaluateInstalledContract(null, null, acceptedSchemas),
+        { contract: null, scriptsDir: null, expectedSchema, acceptedSchemas },
       );
     }
 
@@ -146,8 +165,13 @@ export function probeAuditFingerprintSkewFinding(): AuditFingerprintSkewFinding 
     // A `null` contract means either python3 or the module is unavailable;
     // probe python3 only in that case to keep the happy path at one subprocess.
     const pythonOk = contract !== null || pythonAvailable();
-    const outcome = evaluateInstalledContract(contract, scriptsDir, expectedSchema, pythonOk);
-    return buildAuditFingerprintSkewFinding(outcome, { contract, scriptsDir, expectedSchema });
+    const outcome = evaluateInstalledContract(contract, scriptsDir, acceptedSchemas, pythonOk);
+    return buildAuditFingerprintSkewFinding(outcome, {
+      contract,
+      scriptsDir,
+      expectedSchema,
+      acceptedSchemas,
+    });
   } catch {
     return null;
   }

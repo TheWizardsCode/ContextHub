@@ -35,7 +35,7 @@ import {
   DOWNTIME_PANE_LIFECYCLE_INTERVAL_MS,
   PANE_LIFECYCLE_MONITOR_ENABLED,
   capacityEvidence,
-  reportedIdleSeconds,
+  reportedIdleSeconds, resolveRequiredFreeSlots,
 } from './downtime-worker.constants.js';
 import {
   monitorDispatchedPanes,
@@ -49,6 +49,7 @@ import {
 } from './downtime-worker.gates.js';
 import { paneCloseReaperDue } from './pane-close-scheduler.js';
 import { maybeRunBudgetReconcilePass } from './downtime-worker.budget-reconcile.js';
+import { capacityWithBranchEvidence } from './downtime-worker.branch-evidence.js';
 import {
   admitDispatch,
   batchMetadata,
@@ -516,6 +517,7 @@ export async function pollAndEvaluate(
     return { polled: true, dispatched: false, idle: false };
   }
 
+  const requiredFreeSlots = resolveRequiredFreeSlots(cfg.requiredFreeSlots, status.total_slots);
   // Per-slot routing (LP-0MSG5TA7Y002GN39): when the proxy serves
   // per-slot identity AND the config asks for 0 < N < total, idle
   // duration is tracked PER SLOT so dispatch requires the SAME N slots
@@ -540,7 +542,7 @@ export async function pollAndEvaluate(
     typeof status.prefill_gate_waiters === 'number' ? status.prefill_gate_waiters : 0;
   // Truthful-capacity evidence for every decision entry on this poll
   // (LP-0MVGDUVGE0024YAI). Computed once; purely observational.
-  const capacity = capacityEvidence(status, perSlotSlots);
+  const capacity = capacityWithBranchEvidence(ctx, cfg, requiredFreeSlots, status, perSlotSlots);
   // Fail-closed precondition (WL-0MUXVPXAZ005RESW): unusable per-slot
   // detail — absent, empty (`slots: []`), or stale (`slots_stale: true`)
   // — means there is NO trustworthy availability signal. Refuse to
@@ -613,9 +615,7 @@ export async function pollAndEvaluate(
   const idleAgeAuthority = idleAgeSeconds !== null && !activityOnPoll;
   const idleAgeQualifies = idleAgeAuthority && idleAgeSeconds * 1000 >= cfg.thresholdMs;
 
-  const perSlotMode =
-    cfg.requiredFreeSlots > 0 &&
-    cfg.requiredFreeSlots < status.total_slots;
+  const perSlotMode = requiredFreeSlots > 0 && requiredFreeSlots < status.total_slots;
 
   let idle: boolean;
   let ready: boolean;
@@ -655,17 +655,17 @@ export async function pollAndEvaluate(
         // The proxy's idle age satisfies the duration requirement, so the
         // CURRENT free/unowned-slot budget is the only remaining check —
         // `requiredFreeSlots` (capacity) is deliberately NOT relaxed.
-        ready = idleAgeQualifies && freeSlots >= cfg.requiredFreeSlots;
+        ready = idleAgeQualifies && freeSlots >= requiredFreeSlots;
         if (!ready && cfg.leafAuditImmediate === true) {
           // Opt-in race-accepting variant (WL-0MVV1F1P1005PO5M): the toggle
           // bypasses the DURATION wait, so the leaf admission is consulted
           // even when the proxy's authoritative idle age is short. Every
           // fail-closed check inside the admission still applies.
-          ctx.leafAuditAdmission = await admitLeafAuditBand(ctx, cfg, bandEvidence);
+          ctx.leafAuditAdmission = await admitLeafAuditBand(ctx, { ...cfg, requiredFreeSlots }, bandEvidence);
           if (ctx.leafAuditAdmission !== null) ready = true;
         }
       } else {
-        ready = thresholdMetCount >= cfg.requiredFreeSlots;
+        ready = thresholdMetCount >= requiredFreeSlots;
         if (!ready) {
           // Relaxed leaf-audit band (WL-0MVV1F0HK009JQAP C4): with only the
           // leaf minimum continuously free, admit THIS tick for one positively
@@ -674,7 +674,7 @@ export async function pollAndEvaluate(
           // Only the threshold-tracker branch relaxes on the C4 path: the
           // idle-age-authority branch above deliberately keeps the configured
           // capacity (the opt-in toggle is the documented exception).
-          ctx.leafAuditAdmission = await admitLeafAuditBand(ctx, cfg, bandEvidence);
+          ctx.leafAuditAdmission = await admitLeafAuditBand(ctx, { ...cfg, requiredFreeSlots }, bandEvidence);
           if (ctx.leafAuditAdmission !== null) ready = true;
         }
       }
@@ -686,7 +686,7 @@ export async function pollAndEvaluate(
   } else {
     // Single global tracker (no per-slot data, or N ≤ 0 / N ≥ total):
     // unchanged all-slots-free behaviour (parent AC2 parity).
-    idle = evaluateIdle(status, cfg.requiredFreeSlots);
+    idle = evaluateIdle(status, requiredFreeSlots);
     ctx.tracker.record(idle);
     ready = idle && (idleAgeAuthority
       ? idleAgeQualifies
@@ -797,7 +797,7 @@ interface LeafAuditBandEvidence {
  * Relaxed leaf-audit admission for the single-free-slot band
  * (WL-0MVV1F0HK009JQAP C4).
  *
- * Today's tick requires `downtimeRequiredFreeSlots` (default 2 of 3)
+ * Today's tick requires `downtimeRequiredFreeSlots` resolved as N−1 (1-of-2 at N=2, 2-of-3 at N=3)
  * continuously-free slots before ANY dispatch is considered; that gate is what
  * kept the per-item leaf-aware audit minimum (C3) unreachable in production.
  * When the band is `DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS <= thresholdMetCount <

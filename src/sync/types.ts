@@ -14,7 +14,7 @@
  * can import it without a barrel round-trip.
  */
 
-import type { WorkItem, Comment, ConflictDetail, DependencyEdge, AuditResult } from '../types.js';
+import type { WorkItem, Comment, ConflictDetail, DependencyEdge, AuditResult, AcceptanceCriterion } from '../types.js';
 import type { ClaimHoldDecision } from '../claim-hold.js';
 import type { SyncPhaseTimings } from '../sync-phase-timings.js';
 
@@ -132,4 +132,6 @@ export interface DeltaReplayResult {
   comments: Comment[];
   dependencyEdges: DependencyEdge[];
   auditResults: AuditResult[];
+  /** Acceptance criteria reconstructed from the replayed history (WL-0MWXJGXSM009QA25). */
+  acceptanceCriteria: AcceptanceCriterion[];
 }
