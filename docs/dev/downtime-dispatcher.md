@@ -6899,7 +6899,7 @@ as fallback — they are orphaned and ignored. Guarantees:
 
 The original spec (parent AC8) said "30s proxy poll + 4 min continuous idle
 threshold". **Accepted variance (2026-08-24): the code defaults are
-canonical — 10s dispatch poll, 75s continuous idle threshold, with the proxy
+canonical — 10s dispatch poll, 60s continuous idle threshold, with the proxy
 status refresh unchanged at 30s.**
 
 **Shipped slot pool: `N = 2`, current since 2026-10-17** (llama-server
@@ -6916,7 +6916,7 @@ runs one live tick through the production path and prints the entry it wrote.
 | Setting | Default | Source |
 |---|---|---|
 | Dispatch poll interval | **10 s** (`downtimePollIntervalMs`) | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, floor 10 s (`downtime-worker.constants.ts`) |
-| LLM continuous idle threshold | **75 s** (`downtimeIdleThresholdMs`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
+| LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee; the per-threshold collision numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
 | Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
@@ -6940,9 +6940,15 @@ Both dispatch-poll and idle-threshold are configurable in the herdr plugin
 settings file (`~/.config/herdr/worklog-plugin.json`,
 `downtimePollIntervalMs` / `downtimeIdleThresholdMs`) and are clamped on
 load (see `clampDowntimePollInterval` / `clampDowntimeIdleThresholdMs` in
-`downtime-worker.clamps.ts`). The 75 s idle threshold exceeds the 1-minute
-slot-exhaustion cooldown so that existing sessions have a chance to reclaim
-the slot before a new work item is dispatched. The success-marker staleness
+`downtime-worker.clamps.ts`). The **superseded** rationale for the old 75 s
+threshold — that it exceeded the 1-minute slot-exhaustion cooldown so existing
+sessions could reclaim the slot before a new work item was dispatched — was
+refuted by the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7): the 45–60 s knee is
+flat, so 75 s's extra 15 s bought only ~1 pp of collision reduction while
+discarding ~half the quiet windows. The shipped 60 s threshold sits at the top
+of that measured knee; the per-threshold numbers are the hazard table in
+`DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`).
+The success-marker staleness
 window (`downtimeMarkerStaleWindowMs`) is likewise configurable and clamped
 on load
 (`clampDowntimeMarkerStaleWindowMs`). The non-terminal pane-close cooldown
@@ -7019,7 +7025,7 @@ likewise re-read live every tick and clamped on load
   reconstruction — close or rename any listed pane whose label carries no
   work-item id, then re-run).
 - **No dispatches happening:** confirm a leader is elected (lease file
-  present + recent `lastUpdated` refresh), the proxy reports idle for ≥ 75 s
+  present + recent `lastUpdated` refresh), the proxy reports idle for ≥ 60 s
   continuously, and the coordination list has offers. Check
   `downtime-coordination.log` for check-ins and the dispatches log for the
   last dispatch.
