@@ -26,6 +26,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 import { contextExec } from '../process-lifecycle.js';
+import { escapeShellArg } from '../sync/git-exec.js';
 import { invalidateCacheForWrite } from '../read-cache-cli.js';
 
 const execAsync = contextExec;
@@ -788,7 +789,7 @@ async function getGitInfo(remote: string): Promise<{ repoRoot?: string; currentB
     const { stdout: currentBranch } = await execAsync('git rev-parse --abbrev-ref HEAD');
     let remoteUrl: string | undefined;
     try {
-      const { stdout } = await execAsync(`git remote get-url ${remote}`);
+      const { stdout } = await execAsync(`git remote get-url ${escapeShellArg(remote)}`);
       remoteUrl = stdout.trim();
     } catch {
       remoteUrl = undefined;
@@ -802,6 +803,11 @@ async function getGitInfo(remote: string): Promise<{ repoRoot?: string; currentB
     return { error: (error as Error).message };
   }
 }
+
+// Test-only alias so the shell-escaping regression can drive getGitInfo()
+// directly (the `sync debug --git-remote` CLI path is shadowed by the parent
+// command's identically named option). Not part of the public command surface.
+export const _testOnly_getGitInfo = getGitInfo;
 
 function getLocalDataInfo(filePath: string): { exists: boolean; items: number; comments: number; bytes: number } {
   if (!fs.existsSync(filePath)) {
