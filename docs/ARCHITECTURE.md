@@ -319,7 +319,7 @@ push code and a newcomer can read one concern in one sitting
 | `src/sync/repo-context.ts` | Repo-root resolution and the data-file cross-project assertion. | `assertDataFileInCwdRepo` |
 | `src/sync/worktree.ts` | Temporary-worktree lifecycle helpers. | none (internal) |
 | `src/sync/remote.ts` | Remote-ref reading and delta-chain replay. | `getRemoteDataFileContentWithRef`, `getRemoteDataFileContent`, `replayRemoteDeltaChain` |
-| `src/sync/push.ts` | Data-file push and rewrite-and-force-push paths. | `gitPushDataFileToBranch`, `rewriteAndForcePushDataFile` |
+| `src/sync/push.ts` | Data-file push and rewrite-and-force-push paths, sharing the private `withDataFileInTempWorktree` preamble (their empty-stage / missing-file policies are explicit options). | `gitPushDataFileToBranch`, `rewriteAndForcePushDataFile` |
 
 ### Cycle-safe layering
 
