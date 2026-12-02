@@ -2806,7 +2806,7 @@ refusal. The header/dialog still read the pane-aware display count
 pre-change **pre-proxy** decision for the audit tier — `budget.json`
 `maxAudit` + the local `dispatch-budget.json` ledger, with the tokens
 `host-budget-audit` (at every cap, including the `maxAudit: 1` default) /
-`host-budget-unknown` (unreadable ledger) — and never consults the proxy. It is
+`host-budget-unknown` (lock/I-O failure) — and never consults the proxy. It is
 read per tick, and the legacy path writes an `audit-budget-legacy` decision
 entry so a host still running the escape hatch is visible in the log. It is an
 environment variable (not a persisted setting) so it can be reverted without
@@ -5270,8 +5270,11 @@ without any `wl` call, so the audit tier is skipped host-wide. The reported
 reason token is:
   - **`host-budget-audit`** at EVERY cap, including `maxAudit: 1` (default)
     and `maxAudit: 0` (live/max `0/0`);
-  - **`host-budget-unknown`** when an unreadable ledger had to be rewritten
-    from the live pane list (fail-closed; the next tick can decide again).
+  - **`host-budget-corrupt`** when the audit ledger could not be read
+    as a valid document (corrupt/unreadable bytes — the ledger is left
+    byte-identical; recovery is `--repair-budget-ledger`), or
+    **`host-budget-unknown`** when the reservation lock or an I/O read fails
+    (fail-closed; the next tick can decide again).
   All of these are neutral **holds on one candidate** — never `no-candidate`, so
   the no-candidate cooldown is not entered and the next idle tick re-checks.
   The head scan records the hold and keeps scanning, so a `plan`/`intake`
@@ -7062,9 +7065,10 @@ likewise re-read live every tick and clamped on load
   ledger (`cat ~/.herdr/downtime/dispatch-budget.json`), the legacy cap (`cat
   ~/.herdr/downtime/budget.json`) and the decision log
   (`grep -E 'host-budget-audit' <root>/.worklog/downtime-coordination.log`).
-  `host-budget-unknown` means the ledger was unreadable and had to be rewritten
-  from the live pane list — check for a hand-edited/corrupt
-  `dispatch-budget.json`. A leftover `active-audit` file is ignored entirely
+  `host-budget-corrupt` means the ledger contained corrupt/unreadable bytes
+  (left byte-identical; recovery is `--repair-budget-ledger` — check for a
+  hand-edited/corrupt `dispatch-budget.json`), or
+  `host-budget-unknown` means the reservation lock or an I/O read failed. A leftover `active-audit` file is ignored entirely
   (its readers were deleted). Remove `HERDR_AUDIT_LOCAL_BUDGET` to return to
   the proxy-owned budget.
   Set `HERDR_COORDINATION_DIR` when testing to avoid the live machine dir.
