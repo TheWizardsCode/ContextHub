@@ -44,9 +44,12 @@ if [ "$#" -gt 0 ]; then
 fi
 
 # Minimal logging: enabled when WORKLOG_GIT_MOCK_DEBUG=1. Default is quiet.
-# Set WORKLOG_GIT_MOCK_DEBUG=1 in your environment to produce /tmp/worklog-mock.log entries.
+# Set WORKLOG_GIT_MOCK_DEBUG=1 to produce log entries. WORKLOG_GIT_MOCK_LOG
+# overrides the destination (default /tmp/worklog-mock.log) so parallel test
+# workers can keep their traces in separate files.
 DEBUG=${WORKLOG_GIT_MOCK_DEBUG:-0}
-log() { if [ "$DEBUG" = "1" ]; then echo "[mock-git] $*" >> /tmp/worklog-mock.log 2>/dev/null || true; fi }
+MOCK_LOG=${WORKLOG_GIT_MOCK_LOG:-/tmp/worklog-mock.log}
+log() { if [ "$DEBUG" = "1" ]; then echo "[mock-git] $*" >> "$MOCK_LOG" 2>/dev/null || true; fi }
 log "INVOKE: $PWD -- $*"
 
 # Simulate the hook-env GIT_DIR leak (WL-0MS99Y6R40028Q9G): git exports

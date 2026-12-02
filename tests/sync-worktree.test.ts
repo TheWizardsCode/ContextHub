@@ -20,13 +20,31 @@ import * as path from 'path';
 import * as os from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { gitPushDataFileToBranch, type GitTarget } from '../src/sync.js';
+import { gitPushDataFileToBranch, rewriteAndForcePushDataFile, type GitTarget } from '../src/sync.js';
 import { readInitFamilySource } from './cli/init/split-guard-scan.js';
 import { fixtureGitEnv, realGitPath } from './cli/git-helpers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const mockBinDir = path.join(__dirname, 'cli', 'mock-bin');
+
+/**
+ * Read the mock-git invocation trace written when WORKLOG_GIT_MOCK_DEBUG=1.
+ * WORKLOG_GIT_MOCK_LOG keeps each test's trace in its own file so parallel
+ * workers never interleave entries in the shared default log.
+ */
+function readMockGitInvocations(logPath: string): string[] {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, 'utf8')
+    .split('\n')
+    .filter(line => line.includes('[mock-git] INVOKE:'));
+}
+
+/** Select the `git … push …` invocations from a mock-git invocation trace. */
+function readMockGitPushes(logPath: string): string[] {
+  return readMockGitInvocations(logPath).filter(line => / -- push(?: |$)/.test(line));
+}
 
 /** Set up a minimal mock git repo that simulates "no remote worklog/data ref". */
 function createMockRepo(tmpDir: string): { localRepo: string; dataFilePath: string } {
@@ -184,6 +202,8 @@ describe('gitPushDataFileToBranch target validation', () => {
   let cleanupDirs: string[] = [];
   let origCwd: string;
   let origPath: string | undefined;
+  let origGitMockDebug: string | undefined;
+  let origGitMockLog: string | undefined;
 
   afterEach(() => {
     if (origCwd) {
@@ -191,6 +211,16 @@ describe('gitPushDataFileToBranch target validation', () => {
     }
     if (origPath !== undefined) {
       process.env.PATH = origPath;
+    }
+    if (origGitMockDebug === undefined) {
+      delete process.env.WORKLOG_GIT_MOCK_DEBUG;
+    } else {
+      process.env.WORKLOG_GIT_MOCK_DEBUG = origGitMockDebug;
+    }
+    if (origGitMockLog === undefined) {
+      delete process.env.WORKLOG_GIT_MOCK_LOG;
+    } else {
+      process.env.WORKLOG_GIT_MOCK_LOG = origGitMockLog;
     }
     for (const dir of cleanupDirs) {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -320,28 +350,60 @@ describe('gitPushDataFileToBranch target validation', () => {
     expect(fs.existsSync(worklogDir)).toBe(true);
   });
 
-  it('push command uses --no-verify to avoid recursive pre-push hook', async () => {
-    // Verify the source code contains --no-verify in the push command.
-    // This prevents the pre-push hook from running recursively inside the temp worktree.
-    // The push path lives in `src/sync/push.ts` since the sync split
-    // (WL-0MVP9RW4Z006VLW1); the assertion is unchanged, only the module it
-    // reads moved.
-    const syncSource = fs.readFileSync(
-      new URL('../src/sync/push.ts', import.meta.url),
-      'utf8'
-    );
-    const pushLine = syncSource
-      .split('\n')
-      .find(line => line.includes('git -C') && line.includes('push') && !line.includes('no-verify'));
-    // There should be no push command without --no-verify
-    expect(pushLine).toBeUndefined();
+  it('incremental push is recorded with --no-verify (bypasses the pre-push hook)', async () => {
+    // Behavioural proof (replaces the old source-grep assertion): drive the
+    // real push path through the git mock and assert the recorded invocation.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-push-noverify-'));
+    cleanupDirs.push(tmpDir);
 
-    // The correct push command should have --no-verify
-    const noVerifyLine = syncSource
-      .split('\n')
-      .find(line => line.includes('git -C') && line.includes('push --no-verify'));
-    expect(noVerifyLine).toBeDefined();
-    expect(noVerifyLine).toContain('--no-verify');
+    const { localRepo, dataFilePath } = createMockRepo(tmpDir);
+    const mockLogPath = path.join(tmpDir, 'git-mock.log');
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+
+    origCwd = process.cwd();
+    origPath = process.env.PATH;
+    origGitMockDebug = process.env.WORKLOG_GIT_MOCK_DEBUG;
+    origGitMockLog = process.env.WORKLOG_GIT_MOCK_LOG;
+    process.chdir(localRepo);
+    process.env.PATH = `${mockBinDir}${path.delimiter}${origPath || ''}`;
+    process.env.WORKLOG_GIT_MOCK_DEBUG = '1';
+    process.env.WORKLOG_GIT_MOCK_LOG = mockLogPath;
+
+    await expect(gitPushDataFileToBranch(dataFilePath, 'behavioural push', target))
+      .resolves.toBeUndefined();
+
+    const pushes = readMockGitPushes(mockLogPath);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain('push --no-verify');
+  });
+
+  it('ref rewrite force-push is recorded with --force --no-verify', async () => {
+    // The rewrite path force-pushes a fresh orphan commit; it must bypass the
+    // pre-push hook too. Proven by driving rewriteAndForcePushDataFile through
+    // the mock rather than reading the production source.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-rewrite-noverify-'));
+    cleanupDirs.push(tmpDir);
+
+    const { localRepo, dataFilePath } = createMockRepo(tmpDir);
+    const mockLogPath = path.join(tmpDir, 'git-mock.log');
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+
+    origCwd = process.cwd();
+    origPath = process.env.PATH;
+    origGitMockDebug = process.env.WORKLOG_GIT_MOCK_DEBUG;
+    origGitMockLog = process.env.WORKLOG_GIT_MOCK_LOG;
+    process.chdir(localRepo);
+    process.env.PATH = `${mockBinDir}${path.delimiter}${origPath || ''}`;
+    process.env.WORKLOG_GIT_MOCK_DEBUG = '1';
+    process.env.WORKLOG_GIT_MOCK_LOG = mockLogPath;
+
+    await expect(
+      rewriteAndForcePushDataFile(dataFilePath, 'behavioural rewrite', target)
+    ).resolves.toEqual(expect.any(String));
+
+    const pushes = readMockGitPushes(mockLogPath);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain('push --force --no-verify');
   });
 });
 
