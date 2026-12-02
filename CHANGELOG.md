@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.3.0 (2026-12-02)
+> **Release focus:** This release focuses on improving worklist usability and reliability, with acceptance criteria now tracked as individual items, inline commenting, and a clearer view of work ready to start today. It also strengthens scheduling and audit stability, ensuring projects always have ready tasks, audits recover automatically from stuck slots, and idle workers pick up available work instead of stalling.
+### Features
+- Acceptance criteria are now tracked as individual items you can view, search and update. (WL-0MWXBHODR002ZLJG)
+- Comment on work items directly from the worklist without leaving it. (WL-0MX4IN4ZY001B45I)
+- Your worklist now shows only work you can start today; press f-f to see scheduled items. (WL-0MX1T2Q3B008070E)
+- Every active project now always has at least one task ready to work on, so nothing stalls waiting for work. (WL-0MWTVPM0D009FMG3)
+- We assessed whether moving our tools to a new platform makes sense, so future updates can be planned with fewer surprises. (WL-0MWXBZEYH001GFBX)
+- Audits of producer-review flags can now be re-run reliably, so stale flags are cleared safely. (WL-0MWTWQSN8005FK5P)
+- Dispatchers now tag each job with its host, so per-machine fairness can be tracked. (WL-0MX3LR5JE002Z4PS)
+### Bug Fixes
+- Audits no longer stall for hours when a slot gets stuck; they recover automatically within minutes. (WL-0MX1QOWNX003CO98)
+- Wiki tests now skip cleanly when dependencies are missing, so audits no longer raise false critical failures. (WL-0MWZIF2W40092R5V)
+- The budget counter no longer shows a phantom audit running when none is. (WL-0MX4K8676004IRII)
+- Idle workers now pick up available implement and prep work instead of stalling when the audit budget is full. (WL-0MX1QP135005CZ0I)
+- Rebuilding now clears cached test failures, so red results reflect your current code. (WL-0MWRZZ98Y007RKZ4)
+- Docs now correctly explain how to recover a damaged dispatch budget instead of waiting for an automatic repair that never happens. (WL-0MX3SJJ2E005X4BX)
+- Startup error messages now point to the real cause and the fix that actually works. (WL-0MWKQ50CT0022PGK)
+- Deleting or restoring items now syncs correctly for approved authors, without false warnings. (WL-0MWRQYK3X007RQ1T)
+- Restored items now stay editable after syncing, so you won't need to undelete them again. (WL-0MWUSJTZN000MXTF)
+- Each cleanup suggestion now appears only once, so approving or skipping a row is clear and unambiguous. (WL-0MVI8YJ1H007HUEZ)
+### Other
+- Shared GPU slots are now split fairly between machines, so one busy host can't hog capacity. (WL-0MWNYIL3Y0093GY0)
+- Test runs stay reliable and fast with no change to how the game behaves. (WL-0MVHVZDPT005KDQK)
+
 ## v1.2.0 (2026-11-28)
 > **Release focus:** This release focuses on improving the reliability and fairness of the automated work system, with idle workers now taking on extra jobs, machine time shared fairly across projects, and more consistent audit dispatch and sync behaviour. It also hardens the tooling itself, fixing flaky benchmarks, time-zone handling, and test selection so builds stay green and real breakage is easier to spot.
 ### Features
