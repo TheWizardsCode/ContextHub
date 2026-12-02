@@ -20,6 +20,11 @@ against `@earendil-works/pi-durable` and concludes the orchestration layer shoul
 stay here — see
 [pi-durable-migration-evaluation.md](./pi-durable-migration-evaluation.md).
 
+Audit lifecycle contract for epic children — what a parent audit may and may not
+do to a child's status/stage, and how a producer recovers a demoted child — is
+documented in [audit-child-lifecycle.md](./audit-child-lifecycle.md)
+(WL-0MX58L8GA003HXM6).
+
 ## Module layout (WL-0MVF3F9A7000HKP7)
 
 `packages/herdr/src/downtime-worker.ts` is a **thin barrel** — a module-level
