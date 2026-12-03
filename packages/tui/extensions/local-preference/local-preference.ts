@@ -74,6 +74,14 @@
  * remains the admit-body projection. Every other non-2xx (404/405 from an
  * older proxy) still fails open.
  *
+ * A **non-healable** refusal (`prefill_budget_exceeded`, `context_too_large`,
+ * `prefill_eta_exceeds_capacity`) is SENT ANYWAY — waiting cannot heal it —
+ * with zero sleeps and no further probe, recording the verbatim reason and a
+ * `nonHealable: true` marker (WL-0MX6SP6ZD0094V9K). Every other refusal waits
+ * `max(retry_after_s × 1000, ADMISSION_MIN_PROBE_INTERVAL_MS)` (default
+ * 1000 ms), so `retry_after_s: 1` cannot spin the loop; the budget check uses
+ * the floored wait and still bounds the deferral.
+ *
  * The gate is fail-open in every direction: a pane that is not
  * `local-preferred`, a model whose `baseUrl` does not resolve (so the gate
  * cannot know the proxy), an older proxy (404), a network error or an
@@ -140,6 +148,43 @@ export const ADMISSION_PROBE_TIMEOUT_MS = 5_000;
 
 /** Hard attempt ceiling, so a misbehaving proxy can never spin the turn. */
 export const ADMISSION_MAX_ATTEMPTS = 64;
+
+/**
+ * Refusal reasons that CANNOT be healed by waiting (proxy answer 3,
+ * 2026-12-02). `prefill_budget_exceeded`, `context_too_large` and
+ * `prefill_eta_exceeds_capacity` come back with `retry_after_s: 1` because the
+ * hint is `ceil(eta - budget)`; waiting cannot change that, so the correct
+ * client move is SEND ANYWAY — a pinned too-large request is declined and
+ * served remotely, never refused. Recorded verbatim; this single exported
+ * tuple is the only place the client acts on a reason, so the list is
+ * auditable and one-line adjustable (additions are additive).
+ */
+export const NON_HEALABLE_REFUSAL_REASONS = [
+  'prefill_budget_exceeded',
+  'context_too_large',
+  'prefill_eta_exceeds_capacity',
+] as const;
+
+/**
+ * Minimum inter-probe interval, in milliseconds (default 1000 ms — the floor
+ * of the proxy's documented 1–60 s `retry_after_s` range). Every retry sleep
+ * is `max(retry_after_s × 1000, ADMISSION_MIN_PROBE_INTERVAL_MS)`, so a
+ * pathological stream of `retry_after_s: 1` refusals cannot spin the loop;
+ * the total wait budget still bounds the deferral. One-line adjustable.
+ */
+export const ADMISSION_MIN_PROBE_INTERVAL_MS = 1_000;
+
+/**
+ * True when a refusal reason is one the client must not wait out
+ * ({@link NON_HEALABLE_REFUSAL_REASONS}). Matched verbatim — the vocabulary is
+ * never normalised.
+ */
+export function isNonHealableRefusal(reason: string | undefined): boolean {
+  return (
+    reason !== undefined &&
+    (NON_HEALABLE_REFUSAL_REASONS as readonly string[]).includes(reason)
+  );
+}
 
 const VALID_PREFERENCES: readonly LocalPreference[] = ['local-preferred', 'remote-ok'];
 
@@ -230,6 +275,8 @@ export interface DeferralEvidence {
   projectedWaitS?: number;
   /** The proxy's last refusal reason, recorded verbatim (e.g. `saturated`). */
   reason?: string;
+  /** True when the gate sent anyway on a non-healable refusal (AC3). */
+  nonHealable?: boolean;
 }
 
 /**
@@ -523,6 +570,11 @@ export interface AdmissionOutcome {
    * from an occupancy deferral.
    */
   cooldownWaitMs?: number;
+  /**
+   * True when the gate stopped because the refusal reason is non-healable
+   * (send anyway): zero sleeps and no further probe (AC3).
+   */
+  nonHealable?: boolean;
 }
 
 /** Abortable sleep; resolves early (never rejects) when the signal aborts. */
@@ -755,14 +807,26 @@ export async function awaitAdmission(opts: {
       outcome.lastProjectedWaitS = probe.verdict.projectedWaitS;
     }
 
-    const waitMs = (probe.verdict.retryAfterS ?? 0) * 1000;
+    // AC3: a non-healable refusal cannot be healed by waiting — send anyway
+    // with zero sleeps and zero further probes. `retry_after_s: 1` is
+    // `ceil(eta - budget)` and is explicitly NOT a timer to sit out.
+    if (isNonHealableRefusal(probe.verdict.reason)) {
+      outcome.nonHealable = true;
+      return outcome;
+    }
+
+    const retryAfterS = probe.verdict.retryAfterS;
     // A refusal without a usable retry_after_s cannot make progress: stop
     // rather than spin (parseAdmissionVerdict already rejects most of these).
-    if (!Number.isFinite(waitMs) || waitMs <= 0) {
+    if (retryAfterS === undefined || !Number.isFinite(retryAfterS) || retryAfterS <= 0) {
       outcome.failOpen = true;
       return outcome;
     }
-    // Sleeping past the budget is pointless — proceed and let admission decide.
+    // AC4: floor each inter-probe gap so `retry_after_s: 1` cannot spin the
+    // loop. The budget check uses the FLOORED wait, so the floor can never
+    // push a sleep past the budget — an over-budget floored wait simply stops
+    // the loop (the request is sent anyway).
+    const waitMs = Math.max(retryAfterS * 1000, ADMISSION_MIN_PROBE_INTERVAL_MS);
     if (now() - startedAt + waitMs > opts.maxWaitMs) {
       outcome.exhausted = true;
       return outcome;
@@ -793,6 +857,7 @@ export function buildDeferralLogEntry(opts: {
   retryAfterS?: number;
   projectedWaitS?: number;
   reason?: string;
+  nonHealable?: boolean;
 }): RouteLogEntry | null {
   if (!Number.isFinite(opts.attempts) || opts.attempts < 1) return null;
   const deferred: DeferralEvidence = {
@@ -801,6 +866,9 @@ export function buildDeferralLogEntry(opts: {
     ...(opts.retryAfterS !== undefined ? { retryAfterS: opts.retryAfterS } : {}),
     ...(opts.projectedWaitS !== undefined ? { projectedWaitS: opts.projectedWaitS } : {}),
     ...(opts.reason !== undefined && opts.reason !== '' ? { reason: opts.reason } : {}),
+    // A send-anyway deferral carries an explicit marker, so the evidence
+    // distinguishes "we gave up waiting" from "we waited and proceeded".
+    ...(opts.nonHealable === true ? { nonHealable: true } : {}),
   };
   return {
     at: opts.at ?? new Date().toISOString(),
@@ -901,6 +969,7 @@ export function registerLocalPreference(
           ? { projectedWaitS: outcome.lastProjectedWaitS }
           : {}),
         ...(outcome.lastReason !== undefined ? { reason: outcome.lastReason } : {}),
+        ...(outcome.nonHealable === true ? { nonHealable: true } : {}),
       });
       if (entry !== null) void recordRouteEntry(cwd, entry);
     } catch {

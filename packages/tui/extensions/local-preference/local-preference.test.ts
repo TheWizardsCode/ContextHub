@@ -961,6 +961,151 @@ describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
       expect(outcome.failOpen).toBe(false);
     }
   });
+
+  // ── Non-healable send-anyway + probe floor (WL-0MX6SP6ZD0094V9K, AC3/AC4) ──
+  //
+  // `prefill_budget_exceeded`, `context_too_large` and
+  // `prefill_eta_exceeds_capacity` come back with `retry_after_s: 1` because
+  // the hint is `ceil(eta - budget)`; waiting cannot heal them. The correct
+  // client move is SEND ANYWAY with no sleep and no further probe. Every
+  // other (healable) refusal keeps waiting, floored at
+  // ADMISSION_MIN_PROBE_INTERVAL_MS so `retry_after_s: 1` cannot spin the
+  // loop, with the budget check using the floored value.
+
+  it('pins the non-healable vocabulary and the probe floor (AC3/AC4)', async () => {
+    const m = (await loadModule()) as unknown as {
+      NON_HEALABLE_REFUSAL_REASONS: readonly string[];
+      ADMISSION_MIN_PROBE_INTERVAL_MS: number;
+    };
+    // The only reasons the client acts on, in one auditable, adjustable tuple.
+    expect(m.NON_HEALABLE_REFUSAL_REASONS).toEqual([
+      'prefill_budget_exceeded',
+      'context_too_large',
+      'prefill_eta_exceeds_capacity',
+    ]);
+    // Default floor = the proxy's 1 s `retry_after_s` floor.
+    expect(m.ADMISSION_MIN_PROBE_INTERVAL_MS).toBe(1_000);
+  });
+
+  it('sends anyway on every non-healable refusal: zero sleeps, zero further probes (AC3)', async () => {
+    const m = (await loadModule()) as unknown as {
+      NON_HEALABLE_REFUSAL_REASONS: readonly string[];
+      awaitAdmission(opts: Record<string, unknown>): Promise<Record<string, unknown>>;
+    };
+    for (const reason of m.NON_HEALABLE_REFUSAL_REASONS) {
+      const { fetchImpl, calls } = fetchSequence([
+        // `retry_after_s: 1` — the exact hint that cannot heal these reasons.
+        { status: 429, json: { admit: false, reason, retry_after_s: 1, queue_eta_s: 0 } },
+        { json: { admit: true } },
+      ]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 900,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      // Sent anyway: exactly one probe, no sleep, no re-probe.
+      expect(calls).toHaveLength(1);
+      expect(d.sleeps).toEqual([]);
+      expect(outcome.deferred).toBe(true);
+      expect(outcome.exhausted).toBe(false);
+      expect(outcome.failOpen).toBe(false);
+      expect(outcome.nonHealable).toBe(true);
+      // The verbatim reason is recorded, never normalised.
+      expect(outcome.lastReason).toBe(reason);
+    }
+  });
+
+  it('still waits a healable refusal (the floor does not make it send anyway) (AC3)', async () => {
+    const { fetchImpl, calls } = fetchSequence([
+      { status: 429, json: { admit: false, reason: 'saturated', retry_after_s: 1 } },
+      { json: { admit: true } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 300_000,
+      deps: d.deps,
+    });
+    expect(calls).toHaveLength(2);
+    expect(d.sleeps).toEqual([1_000]);
+    expect(outcome.nonHealable).toBeUndefined();
+    expect(outcome.failOpen).toBe(false);
+  });
+
+  it('floors a sub-second retry_after_s at ADMISSION_MIN_PROBE_INTERVAL_MS (AC4)', async () => {
+    const { fetchImpl, calls } = fetchSequence([
+      { status: 429, json: { admit: false, reason: 'saturated', retry_after_s: 0.5 } },
+      { json: { admit: true } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 300_000,
+      deps: d.deps,
+    });
+    expect(calls).toHaveLength(2);
+    // max(0.5 * 1000, 1000) = 1000 — never a sub-floor inter-probe gap.
+    expect(d.sleeps).toEqual([1_000]);
+    expect(outcome.waitedMs).toBe(1_000);
+  });
+
+  it('uses the floored wait in the budget check, so the floor cannot overshoot the budget (AC4)', async () => {
+    // The natural 500 ms would fit an 800 ms budget, but the floored 1000 ms
+    // must stop the loop instead of sleeping past the budget.
+    const { fetchImpl, calls } = fetchSequence([
+      { status: 429, json: { admit: false, reason: 'saturated', retry_after_s: 0.5 } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 800,
+      deps: d.deps,
+    });
+    expect(calls).toHaveLength(1);
+    expect(d.sleeps).toEqual([]);
+    expect(outcome.exhausted).toBe(true);
+    expect(outcome.deferred).toBe(true);
+  });
+
+  it('builds a send-anyway deferral entry with the verbatim reason and marker (AC3)', async () => {
+    const { buildDeferralLogEntry } = (await loadModule()) as unknown as {
+      buildDeferralLogEntry(opts: Record<string, unknown>): {
+        deferred?: Record<string, unknown>;
+      } | null;
+    };
+    const entry = buildDeferralLogEntry({
+      sessionId: 'herdr-gate',
+      preference: 'local-preferred',
+      model: 'local-qwen3',
+      at: '2026-01-01T00:00:00.000Z',
+      attempts: 1,
+      waitedMs: 0,
+      reason: 'context_too_large',
+      nonHealable: true,
+    });
+    expect(entry?.deferred).toEqual({
+      attempts: 1,
+      waitedMs: 0,
+      reason: 'context_too_large',
+      nonHealable: true,
+    });
+    // A healable (waited) deferral carries no send-anyway marker.
+    const waited = buildDeferralLogEntry({
+      attempts: 2,
+      waitedMs: 4_000,
+      reason: 'saturated',
+      retryAfterS: 4,
+    });
+    expect(waited?.deferred).not.toHaveProperty('nonHealable');
+  });
 });
 
 // ── Route cooldown pre-check (WL-0MX6SP7PO0039896, AC6/AC7) ───────────────
@@ -1336,8 +1481,10 @@ describe('admission gate wiring (AC1/AC7)', () => {
       at?: string;
       attempts: number;
       waitedMs: number;
+      retryAfterS?: number;
       projectedWaitS?: number;
       reason?: string;
+      nonHealable?: boolean;
     }): Record<string, unknown> | null;
   }
 
@@ -1531,6 +1678,54 @@ describe('admission gate wiring (AC1/AC7)', () => {
     expect(entry.deferred?.retryAfterS).toBe(5);
     expect(entry.deferred?.projectedWaitS).toBe(277);
     expect(entry.deferred?.reason).toBe('prefill-eta');
+  });
+
+  it('sends anyway on a non-healable refusal and records the marker (AC3)', async () => {
+    const cwd = makeTempCwd();
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      if (String(input).endsWith('/llama/local/status')) {
+        return { ok: true, status: 200, json: async () => ({ local_route_available: true }) };
+      }
+      return {
+        ok: false,
+        status: 429,
+        json: async () => ({
+          admit: false,
+          reason: 'context_too_large',
+          retry_after_s: 1,
+          queue_eta_s: 44,
+        }),
+      };
+    });
+    const { handlers, sleeps } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await request({ payload: { messages: [{ role: 'user', content: 'hi' }] } }, gateCtx(cwd));
+    // The evidence write is fire-and-forget; let it settle.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Sent anyway: no sleep, a single reserve probe.
+    expect(sleeps).toEqual([]);
+    const reserveCalls = fetchImpl.mock.calls.filter(([u]) =>
+      String(u).endsWith('/llama/local/reserve'),
+    );
+    expect(reserveCalls).toHaveLength(1);
+
+    const lines = readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8')
+      .split('\n')
+      .filter((line) => line.trim() !== '');
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]) as {
+      deferred?: { attempts?: number; waitedMs?: number; reason?: string; nonHealable?: boolean };
+    };
+    expect(entry.deferred?.attempts).toBe(1);
+    expect(entry.deferred?.waitedMs).toBe(0);
+    // The verbatim reason plus the send-anyway marker.
+    expect(entry.deferred?.reason).toBe('context_too_large');
+    expect(entry.deferred?.nonHealable).toBe(true);
   });
 
   it('pre-checks the route status and records the cooldown wait (AC6/AC7)', async () => {
