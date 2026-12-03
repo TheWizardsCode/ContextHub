@@ -1761,6 +1761,8 @@ Validate work items against config-driven status/stage rules. Reports invalid va
 
 `wl doctor` also reports pending schema migrations and outdated git hooks (read-only) and instructs you to run `wl doctor upgrade`; when validation is clean but upgrades are pending, it prints the pending-upgrade notice instead of a bare `Doctor: no issues found.`. The notice is advisory and does not change the exit code.
 
+It also reports a `hooks.not-installed` finding when the worklog-managed git hooks were never installed in the repository's effective hooks directory (`core.hooksPath`, else the common `.git/hooks`) — for example when `wl init` ran before `git init`. The finding names each missing hook and `wl doctor --fix` installs them by reusing the `wl init` installers (additive: a pre-existing non-worklog hook is never overwritten). The probe is silent outside a git work tree and when the hooks are already current.
+
 For detailed migration policy, backup behavior, and CI guidance, see [DOCTOR_AND_MIGRATIONS.md](DOCTOR_AND_MIGRATIONS.md).
 
 Options:

@@ -45,6 +45,32 @@ fix for the improvement belongs **upstream**, in `PRE_PUSH_HOOK_CONTENT`, not in
 a forced downgrade of the project (WL-0MWWS66JM0090RQ5 — measured on
 `llm`'s `v4` pre-push, which `wl doctor upgrade` used to rewrite to `v3`).
 
+## Installing the hook: `wl init` ordering and `wl doctor --fix`
+
+The installers run from `wl init` (`src/commands/init.hooks.ts`) and each one
+bails out with `not a git repository` outside a git work tree. A project that
+runs `wl init` **before** `git init` therefore ends up with no pre-push hook at
+all — and no warning — so the gates above are silently absent
+(WL-0MWIGQ6P0003SVSE).
+
+Re-running `wl init` after `git init` installs the hooks, but nothing used to
+surface the gap. The root `wl doctor` now reports a global `hooks.not-installed`
+finding when any worklog-managed hook is missing from the effective hooks
+directory, and `wl doctor --fix` installs them by calling the same `wl init`
+installers (so the installed `pre-push` is byte-identical to
+`PRE_PUSH_HOOK_CONTENT` and the fixture).
+
+- **Detection** resolves the hooks directory with
+  `git rev-parse --git-path hooks`: `core.hooksPath` is honoured, and a linked
+  worktree resolves the shared common git dir. It never reads `.githooks/`, so a
+  repository whose committed hooks directory was never created is still
+  flagged. See [DOCTOR_AND_MIGRATIONS.md](../../DOCTOR_AND_MIGRATIONS.md#missing-git-hooks-hooksnot-installed).
+- **Additive only.** A pre-existing non-worklog `pre-push` is never
+  overwritten; the finding keeps reporting it as foreign and explains why it
+  was left alone.
+- **Silent outside a work tree** (no finding, no error, exit code unchanged)
+  and **silent when every hook is current**.
+
 **The upgrade does not commit.** Hook content is pinned by the consuming
 project's own tests (e.g. `llm:tests/test_git_hooks.py` asserts
 `ERROR: no test runner found`), so a same-version refresh is a contract change

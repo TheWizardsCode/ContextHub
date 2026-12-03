@@ -577,8 +577,8 @@ reading the prefix rename (WL-0MVGKH1770008MNU).
 
 The CLI-agnostic validators under `src/doctor/` (`status-stage-check.ts`,
 `dependency-check.ts`, `file-paths-check.ts`, `hook-upgrade.ts`,
-`foreign-items-check.ts`, `audit-gaps-check.ts`, `parent-check.ts`,
-`podcast-scripts-check.ts`, `prefix-check.ts`,
+`hooks-installed-check.ts`, `foreign-items-check.ts`, `audit-gaps-check.ts`,
+`parent-check.ts`, `podcast-scripts-check.ts`, `prefix-check.ts`,
 `audit-fingerprint-skew-check.ts`, `fix.ts`) are a **different**
 family: they are pure, `PluginContext`-free logic consumed as-is by the command
 modules.
