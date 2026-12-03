@@ -748,6 +748,8 @@ describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
     expect(outcome.lastReason).toBe('prefill-eta');
     // The LAST refusal's projection (the first reported 277 s).
     expect(outcome.lastProjectedWaitS).toBe(90);
+    // AC8: a reserve refusal is an occupancy deferral.
+    expect(outcome.phase).toBe('occupancy');
   });
 
   it('stops at the wait budget and reports exhaustion, without a huge sleep (AC4)', async () => {
@@ -1108,6 +1110,175 @@ describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
   });
 });
 
+// ── Deferral evidence phase (WL-0MX6SPB9Y003DFF2, AC8) ────────────────────
+//
+// A deferral line must answer the operator's question — was this turn held
+// back by a route cooldown or by slot contention? The deferral object
+// therefore carries an explicit `phase` beside the verbatim `reason`:
+// `route-cooldown` when the gate waited on `/llama/local/status`,
+// `occupancy` when it waited on a reserve refusal. The LAST wait wins, so a
+// refusal that follows a cooldown wait is an occupancy deferral (its
+// verbatim reason is what the operator acts on). `nonHealable: true` still
+// marks a send-anyway.
+
+describe('deferral evidence phase (AC8)', () => {
+  type Build = (opts: Record<string, unknown>) => {
+    deferred?: Record<string, unknown>;
+  } | null;
+
+  it('emits `route-cooldown` for a cooldown deferral with no refusal reason', async () => {
+    const { buildDeferralLogEntry } = (await loadModule()) as unknown as {
+      buildDeferralLogEntry: Build;
+    };
+    const entry = buildDeferralLogEntry({
+      sessionId: 'herdr-gate',
+      preference: 'local-preferred',
+      at: '2026-01-01T00:00:00.000Z',
+      attempts: 1,
+      waitedMs: 12_000,
+      phase: 'route-cooldown',
+    });
+    expect(entry?.deferred).toEqual({
+      attempts: 1,
+      waitedMs: 12_000,
+      phase: 'route-cooldown',
+    });
+    // A cooldown deferral has no occupancy reason to report.
+    expect(entry?.deferred).not.toHaveProperty('reason');
+  });
+
+  it('emits `occupancy` beside the verbatim refusal reason', async () => {
+    const { buildDeferralLogEntry } = (await loadModule()) as unknown as {
+      buildDeferralLogEntry: Build;
+    };
+    const entry = buildDeferralLogEntry({
+      attempts: 2,
+      waitedMs: 5_000,
+      retryAfterS: 5,
+      projectedWaitS: 277,
+      reason: 'prefill-eta',
+      phase: 'occupancy',
+    });
+    expect(entry?.deferred).toEqual({
+      attempts: 2,
+      waitedMs: 5_000,
+      retryAfterS: 5,
+      projectedWaitS: 277,
+      reason: 'prefill-eta',
+      phase: 'occupancy',
+    });
+  });
+
+  it('marks a send-anyway with the verbatim reason and the occupancy phase', async () => {
+    const { buildDeferralLogEntry } = (await loadModule()) as unknown as {
+      buildDeferralLogEntry: Build;
+    };
+    const entry = buildDeferralLogEntry({
+      attempts: 1,
+      waitedMs: 0,
+      reason: 'prefill_budget_exceeded',
+      phase: 'occupancy',
+      nonHealable: true,
+    });
+    expect(entry?.deferred).toEqual({
+      attempts: 1,
+      waitedMs: 0,
+      reason: 'prefill_budget_exceeded',
+      phase: 'occupancy',
+      nonHealable: true,
+    });
+  });
+
+  it('keeps the rest of the evidence shape unchanged', async () => {
+    const { buildDeferralLogEntry } = (await loadModule()) as unknown as {
+      buildDeferralLogEntry: Build;
+    };
+    // `phase` is additive: an entry built without one keeps the old shape.
+    const withoutPhase = buildDeferralLogEntry({
+      attempts: 2,
+      waitedMs: 4_000,
+    });
+    expect(withoutPhase?.deferred).toEqual({ attempts: 2, waitedMs: 4_000 });
+    // The < 1 attempt guard still wins over every new field.
+    expect(
+      buildDeferralLogEntry({
+        attempts: 0,
+        waitedMs: 1_000,
+        phase: 'route-cooldown',
+        nonHealable: true,
+      }),
+    ).toBeNull();
+  });
+
+  it('reports the phase on the gate outcome, with the last wait winning', async () => {
+    const fetched = (bodies: Array<{ status?: number; json: unknown }>): typeof fetch => {
+      let index = 0;
+      return (async () => {
+        const spec = bodies[Math.min(index, bodies.length - 1)];
+        index += 1;
+        const status = spec.status ?? 200;
+        return {
+          ok: status >= 200 && status < 300,
+          status,
+          json: async () => spec.json,
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+    };
+    const deps = (fetchImpl: typeof fetch) => ({
+      fetchImpl,
+      now: () => 0,
+      sleep: async () => undefined,
+    });
+    const m = await loadModule();
+    const admission = (statusUrl: string | undefined, fetchImpl: typeof fetch) =>
+      m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        ...(statusUrl !== undefined ? { statusUrl } : {}),
+        estimatedTokens: 21,
+        maxWaitMs: 300_000,
+        deps: deps(fetchImpl),
+      });
+
+    const occupancy = await admission(
+      undefined,
+      fetched([
+        { status: 429, json: { admit: false, reason: 'saturated', retry_after_s: 1 } },
+        { json: { admit: true } },
+      ]),
+    );
+    expect(occupancy.phase).toBe('occupancy');
+
+    const cooldown = await admission(
+      'http://proxy.test:8000/llama/local/status',
+      fetched([
+        { json: { local_route_available: false, local_route_cooldown_remaining_s: 9 } },
+        { json: { local_route_available: true } },
+        { json: { admit: true } },
+      ]),
+    );
+    expect(cooldown.phase).toBe('route-cooldown');
+
+    // A refusal after the cooldown wait: the LAST wait wins, so the line
+    // names occupancy while `waitedMs` still covers both waits.
+    const both = await admission(
+      'http://proxy.test:8000/llama/local/status',
+      fetched([
+        { json: { local_route_available: false, local_route_cooldown_remaining_s: 9 } },
+        { json: { local_route_available: true } },
+        { status: 429, json: { admit: false, reason: 'saturated', retry_after_s: 6 } },
+        { json: { admit: true } },
+      ]),
+    );
+    expect(both.phase).toBe('occupancy');
+    expect(both.waitedMs).toBe(15_000);
+
+    // An admitted turn is not a deferral: it carries no phase at all.
+    const admitted = await admission(undefined, fetched([{ json: { admit: true } }]));
+    expect(admitted.deferred).toBe(false);
+    expect(admitted.phase).toBeUndefined();
+  });
+});
+
 // ── Route cooldown pre-check (WL-0MX6SP7PO0039896, AC6/AC7) ───────────────
 //
 // `/reserve` considers only occupancy, so during a route cooldown it answers
@@ -1286,6 +1457,33 @@ describe('awaitAdmission route cooldown pre-check (AC6/AC7)', () => {
     expect(outcome.attempts).toBe(1);
     expect(outcome.failOpen).toBe(false);
     expect(outcome.exhausted).toBe(false);
+    // AC8: the cooldown deferral names its own phase.
+    expect(outcome.phase).toBe('route-cooldown');
+  });
+
+  it('marks the last wait: a refusal after the cooldown wait is occupancy (AC8)', async () => {
+    const { fetchImpl } = routedFetch({
+      status: (call) => ({
+        json:
+          call === 0
+            ? { local_route_available: false, local_route_cooldown_remaining_s: 4 }
+            : { local_route_available: true },
+      }),
+      reserve: (call) =>
+        call === 0
+          ? {
+              status: 429,
+              json: { admit: false, reason: 'saturated', retry_after_s: 3 },
+            }
+          : { json: { admit: true } },
+    });
+    const d = deps(fetchImpl);
+    const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+
+    expect(d.sleeps).toEqual([4_000, 3_000]);
+    expect(outcome.deferred).toBe(true);
+    expect(outcome.lastReason).toBe('saturated');
+    expect(outcome.phase).toBe('occupancy');
   });
 
   it('carries the same timeout/abort handling on the status read as on the probe (AC6)', async () => {
@@ -1484,6 +1682,7 @@ describe('admission gate wiring (AC1/AC7)', () => {
       retryAfterS?: number;
       projectedWaitS?: number;
       reason?: string;
+      phase?: string;
       nonHealable?: boolean;
     }): Record<string, unknown> | null;
   }
@@ -1668,6 +1867,7 @@ describe('admission gate wiring (AC1/AC7)', () => {
         projectedWaitS?: number;
         retryAfterS?: number;
         reason?: string;
+        phase?: string;
       };
     };
     expect(entry.sessionId).toBe('herdr-gate');
@@ -1678,6 +1878,8 @@ describe('admission gate wiring (AC1/AC7)', () => {
     expect(entry.deferred?.retryAfterS).toBe(5);
     expect(entry.deferred?.projectedWaitS).toBe(277);
     expect(entry.deferred?.reason).toBe('prefill-eta');
+    // AC8: a reserve refusal is an occupancy deferral.
+    expect(entry.deferred?.phase).toBe('occupancy');
   });
 
   it('sends anyway on a non-healable refusal and records the marker (AC3)', async () => {
@@ -1719,13 +1921,21 @@ describe('admission gate wiring (AC1/AC7)', () => {
       .filter((line) => line.trim() !== '');
     expect(lines).toHaveLength(1);
     const entry = JSON.parse(lines[0]) as {
-      deferred?: { attempts?: number; waitedMs?: number; reason?: string; nonHealable?: boolean };
+      deferred?: {
+        attempts?: number;
+        waitedMs?: number;
+        reason?: string;
+        phase?: string;
+        nonHealable?: boolean;
+      };
     };
     expect(entry.deferred?.attempts).toBe(1);
     expect(entry.deferred?.waitedMs).toBe(0);
     // The verbatim reason plus the send-anyway marker.
     expect(entry.deferred?.reason).toBe('context_too_large');
     expect(entry.deferred?.nonHealable).toBe(true);
+    // AC8: the send-anyway carries the phase of the refusal that triggered it.
+    expect(entry.deferred?.phase).toBe('occupancy');
   });
 
   it('pre-checks the route status and records the cooldown wait (AC6/AC7)', async () => {
@@ -1769,9 +1979,12 @@ describe('admission gate wiring (AC1/AC7)', () => {
     ]);
     const entry = JSON.parse(
       readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8').trim(),
-    ) as { deferred?: { attempts?: number; waitedMs?: number } };
+    ) as { deferred?: { attempts?: number; waitedMs?: number; phase?: string } };
     expect(entry.deferred?.attempts).toBe(1);
     expect(entry.deferred?.waitedMs).toBe(8_000);
+    // AC8: a route cooldown deferral is labelled as such, with no refusal reason.
+    expect(entry.deferred?.phase).toBe('route-cooldown');
+    expect(entry.deferred).not.toHaveProperty('reason');
   });
 
   it('never throws into the turn when the probe fails (AC5)', async () => {

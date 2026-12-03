@@ -82,6 +82,13 @@
  * 1000 ms), so `retry_after_s: 1` cannot spin the loop; the budget check uses
  * the floored wait and still bounds the deferral.
  *
+ * The deferral evidence names the wait that most recently held the turn back
+ * (WL-0MX6SPB9Y003DFF2): `phase: 'route-cooldown'` for a `/llama/local/status`
+ * cooldown wait, `phase: 'occupancy'` for a reserve refusal. The phase sits
+ * beside the verbatim `reason`, so a cooldown deferral (no reason) and an
+ * occupancy refusal are distinguishable; a send-anyway carries the phase of
+ * the refusal that triggered it.
+ *
  * The gate is fail-open in every direction: a pane that is not
  * `local-preferred`, a model whose `baseUrl` does not resolve (so the gate
  * cannot know the proxy), an older proxy (404), a network error or an
@@ -275,9 +282,19 @@ export interface DeferralEvidence {
   projectedWaitS?: number;
   /** The proxy's last refusal reason, recorded verbatim (e.g. `saturated`). */
   reason?: string;
+  /**
+   * Which wait most recently held the turn back (AC8): a route cooldown
+   * (`/llama/local/status`) or a reserve refusal (occupancy). The phase sits
+   * beside the verbatim `reason`, so the two deferral kinds are
+   * distinguishable — a cooldown deferral has no occupancy reason.
+   */
+  phase?: DeferralPhase;
   /** True when the gate sent anyway on a non-healable refusal (AC3). */
   nonHealable?: boolean;
 }
+
+/** Which wait held a deferred turn back (AC8). */
+export type DeferralPhase = 'route-cooldown' | 'occupancy';
 
 /**
  * Build a route-log entry from one response's parsed headers.
@@ -571,6 +588,13 @@ export interface AdmissionOutcome {
    */
   cooldownWaitMs?: number;
   /**
+   * Which wait most recently held the turn back, when deferred (AC8), so the
+   * evidence line can name the deferral's phase. The LAST wait wins: a
+   * refusal that follows a cooldown wait is an occupancy deferral. `undefined`
+   * on an admitted turn.
+   */
+  phase?: DeferralPhase;
+  /**
    * True when the gate stopped because the refusal reason is non-healable
    * (send anyway): zero sleeps and no further probe (AC3).
    */
@@ -728,6 +752,7 @@ async function preCheckRouteCooldown(
   outcome.waitedMs += waitMs;
   outcome.cooldownWaitMs = (outcome.cooldownWaitMs ?? 0) + waitMs;
   outcome.deferred = true;
+  outcome.phase = 'route-cooldown';
 
   // Aborted mid-wait: do not re-read; the probe fails open immediately.
   if (opts.signal?.aborted === true) return;
@@ -799,6 +824,9 @@ export async function awaitAdmission(opts: {
     if (probe.kind === 'admit') return outcome;
 
     outcome.deferred = true;
+    // AC8: a reserve refusal is an occupancy deferral — the last wait wins,
+    // so a refusal after a cooldown wait replaces the cooldown phase.
+    outcome.phase = 'occupancy';
     if (probe.verdict.reason !== undefined) outcome.lastReason = probe.verdict.reason;
     if (probe.verdict.retryAfterS !== undefined) {
       outcome.lastRetryAfterS = probe.verdict.retryAfterS;
@@ -857,6 +885,7 @@ export function buildDeferralLogEntry(opts: {
   retryAfterS?: number;
   projectedWaitS?: number;
   reason?: string;
+  phase?: DeferralPhase;
   nonHealable?: boolean;
 }): RouteLogEntry | null {
   if (!Number.isFinite(opts.attempts) || opts.attempts < 1) return null;
@@ -866,6 +895,9 @@ export function buildDeferralLogEntry(opts: {
     ...(opts.retryAfterS !== undefined ? { retryAfterS: opts.retryAfterS } : {}),
     ...(opts.projectedWaitS !== undefined ? { projectedWaitS: opts.projectedWaitS } : {}),
     ...(opts.reason !== undefined && opts.reason !== '' ? { reason: opts.reason } : {}),
+    // AC8: the phase sits beside the verbatim reason, so a cooldown deferral
+    // (no reason) is distinguishable from an occupancy refusal.
+    ...(opts.phase !== undefined ? { phase: opts.phase } : {}),
     // A send-anyway deferral carries an explicit marker, so the evidence
     // distinguishes "we gave up waiting" from "we waited and proceeded".
     ...(opts.nonHealable === true ? { nonHealable: true } : {}),
@@ -969,6 +1001,7 @@ export function registerLocalPreference(
           ? { projectedWaitS: outcome.lastProjectedWaitS }
           : {}),
         ...(outcome.lastReason !== undefined ? { reason: outcome.lastReason } : {}),
+        ...(outcome.phase !== undefined ? { phase: outcome.phase } : {}),
         ...(outcome.nonHealable === true ? { nonHealable: true } : {}),
       });
       if (entry !== null) void recordRouteEntry(cwd, entry);
