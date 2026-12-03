@@ -9,9 +9,12 @@
  *
  * The pass reads the machine-wide trusted pane list and hands it to
  * {@link reconcileBudgetLedger}: a confirmed entry whose pane has closed is
- * dropped within one cadence, a stale pane-less entry is reaped, and a
- * pane-less entry whose pane has since appeared is re-confirmed (adopted). A
- * FAILED pane read is UNKNOWN — never "no panes" — so nothing is written.
+ * dropped within one cadence, a stale pane-less entry is reaped, a confirmed
+ * entry whose pane's Pi session is FINISHED while the pane is still open is
+ * released (WL-0MX7TX1VN003O3OM — independent of `paneCloseEnabled`, covering
+ * the implement AND audit tiers), and a pane-less entry whose pane has since
+ * appeared is re-confirmed (adopted). A FAILED pane read is UNKNOWN — never
+ * "no panes" — so nothing is written.
  *
  * Failures are SURFACED (one stderr line + one non-blocking decision entry)
  * instead of swallowed, and nothing here can change a dispatch decision: the
@@ -35,7 +38,22 @@ import type {
 import { reconcileBudgetLedger } from './host-dispatch-budget.reconcile.js';
 import type { HostBudgetLivePane } from './host-dispatch-budget.js';
 import { liveBudgetPanesFromRecords } from './host-dispatch-budget.live-panes.js';
+import {
+  finishedSessionPaneIds,
+  type FinalAssistantTextReader,
+} from './host-dispatch-budget.finished-sessions.js';
+import { readFinalAssistantEntries } from './pane-close-herdr.js';
+import { extractFinalAssistantText } from './pane-close.js';
 import { resolveEffectiveDir } from './coordination.js';
+
+/**
+ * Default session-file reader for finished-session detection: the bounded tail
+ * of the pi session log, reduced to the final assistant message text. Fail-open
+ * — `readFinalAssistantEntries` already returns `[]` on an unreadable file, so
+ * an absent/missing session reads as "no text" (NOT finished).
+ */
+const defaultFinalAssistantTextReader: FinalAssistantTextReader = (sessionPath) =>
+  extractFinalAssistantText(readFinalAssistantEntries(sessionPath));
 
 /**
  * Cadence-gated, fire-and-forget reconciliation pass for the worker tick.
@@ -62,6 +80,7 @@ export async function reconcileHostBudgetPass(
 ): Promise<void> {
   const deps = ctx.opts.deps;
   let panes: HostBudgetLivePane[] | undefined;
+  let finishedPaneIds: Set<string> | undefined;
   if (typeof deps.getRunningDowntimePanes === 'function') {
     try {
       const read = await deps.getRunningDowntimePanes(cfg.cwd);
@@ -71,8 +90,16 @@ export async function reconcileHostBudgetPass(
       panes = read.ok
         ? liveBudgetPanesFromRecords(read.records ?? [])
         : undefined;
+      // Finished-session detection (WL-0MX7TX1VN003O3OM) reads the raw record
+      // set (which carries each pane's agent status + session path). Only an
+      // authoritative read yields a set; on UNKNOWN the release is skipped
+      // along with the rest of the pass (nothing is written).
+      finishedPaneIds = read.ok
+        ? finishedSessionPaneIds(read.records ?? [], defaultFinalAssistantTextReader)
+        : undefined;
     } catch {
       panes = undefined;
+      finishedPaneIds = undefined;
     }
   }
 
@@ -88,7 +115,7 @@ export async function reconcileHostBudgetPass(
     outcome = reconcileBudgetLedger(panes, {
       dir: resolveEffectiveDir(cfg.cwd),
       actor: `herdr:${process.pid}`,
-    });
+    }, finishedPaneIds);
   } catch (err) {
     warn(`budget reconcile pass threw: ${err instanceof Error ? err.message : String(err)}`);
     return;
@@ -117,7 +144,7 @@ export async function reconcileHostBudgetPass(
       contentionDepth: 0,
       detail:
         `${summary} (swept=${outcome.swept}, reaped=${outcome.reaped}, ` +
-        `adopted=${outcome.adopted.length})`,
+        `released=${outcome.released}, adopted=${outcome.adopted.length})`,
     },
     { blocking: false },
   );

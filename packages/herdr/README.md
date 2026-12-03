@@ -704,14 +704,19 @@ dispatches; the other herdr instances coordinate instead of polling:
     own expiry. See
     [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-lease-acquisition-and-release-discipline).
   - **A finished session frees its slot without closing its pane
-    (WL-0MWJVY6NR001E0FS).** The pane-close reaper releases a dispatch's
-    ledger entry when its Pi session is **finished** — the final assistant
-    message ends with the `</end_session>` marker, or the herdr agent status
-    is terminal (`done`/`exited`) — on its 60 s cadence and **independently of
-    any close**. This matters for the panes the close policy deliberately
-    leaves open: an `implement` pane is never auto-closed and a
-    terminal-status `audit` pane hits the dead-agent guard, so before this
-    they held their tier until the 2 h staleness window expired. Only the
+    (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM).** The **tick budget
+    reconciliation pass** releases a dispatch's ledger entry when its Pi
+    session is **finished** — the final assistant message ends with the
+    `</end_session>` marker, or the herdr agent status is terminal
+    (`done`/`exited`) — on its 60 s cadence and **independently of any close**
+    and **independently of `paneCloseEnabled`**. The pane-close reaper performs
+    the same release (idempotent) when it runs, but it is no longer the only
+    caller: an operator who keeps `paneCloseEnabled: false` (no auto-close)
+    still gets finished sessions' slots freed. This matters for the panes the
+    close policy deliberately leaves open: an `implement` pane is never
+    auto-closed and a terminal-status `audit` pane hits the dead-agent guard,
+    so before this they held their tier until the 2 h staleness window
+    expired. Both the **implement** and **audit** tiers are covered. Only the
     budget is freed; the pane stays open. The release is identity-safe (keyed
     by the finished **pane id**, so a sibling dispatch for the same item keeps
     its entry) and kind-generic (it omits `kind`, so the ledger entry's own

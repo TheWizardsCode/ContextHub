@@ -79,6 +79,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `host-dispatch-budget.audit.ts` | Append-only audit trail for ledger mutations: one JSONL line per reserve/confirm/release/reap/sweep/repair, bounded by the coordination-log retention policy, fail-open (WL-0MWFJDGXQ001OXP8) | `appendBudgetAuditLine`, `budgetAuditTrailPath`, `readBudgetAuditTrail`, `budgetAuditRotatedFiles` |
 | `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed; the bounded audit-lease leak self-heal) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
 | `host-dispatch-budget.repair.ts` | Explicit operator repair of a damaged ledger from the live pane list: decoration-stripping label decode for every dispatcher form, conservative tier fallback, all-or-nothing reconstruction (WL-0MWFJD8ZO000J1R8) | `decodeBudgetPaneLabel`, `planBudgetRepair`, `repairBudgetLedgerFromPanes` |
+| `host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents from the full pane-record set so a finished session whose pane stays open no longer counts against its tier (WL-0MWJVY6NR001E0FS) | `liveBudgetPanesFromRecords` |
+| `host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (shared `isSessionFinished`: the `</end_session>` marker in the pane's session file, or a terminal `done`/`exited` status) so the tick reconcile pass can free their budget slot independent of `paneCloseEnabled` (WL-0MX7TX1VN003O3OM) | `finishedSessionPaneIds`, `FinalAssistantTextReader` |
+| `host-dispatch-budget.reconcile.ts` | The tick reconciliation pass: sweep closed panes, reap stale, release finished sessions (identity-safe, kind-general — implement and audit), adopt pane-less entries; UNKNOWN read writes nothing (WL-0MWFJDEY5002FBRE, WL-0MX7TX1VN003O3OM) | `reconcileBudgetLedger`, `budgetReconcileDue`, `HOST_BUDGET_RECONCILE_INTERVAL_MS` |
 | `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
 | `host-dispatch-budget.audit-leak-heal.ts` | The bounded, idempotent self-heal for a confirmed leak: release the SAME still-served stale lease, or escalate (fail closed) — never admits a dispatch | `decideAuditLeakHeal`, `performAuditLeakHeal` |
 | `host-dispatch-budget.interactive.ts` | User-fired over-quota gate half: kind detection (all five kinds) and prompt-then-claim (F4) | `budgetKindForAgentCommand`, `prepareInteractiveAgentDispatch` |
@@ -5107,24 +5110,39 @@ ends:
   only ACTIVE close path owns all three side effects, so a release and the
   record it explains cannot drift apart (WL-0MWJ7QYX0001KAQX AC1 — see
   *Audit-lease acquisition and release discipline*);
-- **session finished (WL-0MWJVY6NR001E0FS)** — the reaper releases the
-  finished session's entry on its own cadence, **independently of any close**
-  (`ReaperDeps.releaseFinishedSessionBudget`). "Finished" is the shared
-  `isSessionFinished` predicate: the final assistant message ends with the
-  `</end_session>` marker **or** the herdr agent status is terminal
-  (`done`/`exited`). This is the earlier trigger for the panes the close
-  policy deliberately leaves **open** — an `implement` pane (never
-  auto-closed) and a terminal-status `audit` pane caught by the dead-agent
-  guard — which previously held their tier slot for the whole 2 h staleness
-  window after the session had ended. The release is
-  **identity-safe and kind-generic**: it removes only the entry owned by the
-  finished **pane id** (a sibling dispatch for the same item keeps its entry,
-  WL-0MWFJD5T4003OM91) and omits `kind`, so `release` keys off the ledger
-  entry's OWN kind and a future capped skill kind is covered with no change.
-  A still-working session (a `work`-class status or an active-agent signal
-  with no marker) and an unknown/empty status never release, and an
-  unreadable/UNKNOWN pane read releases nothing (no pane is classified). The
-  pane itself is **not** closed: only the budget is freed;
+- **session finished (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM)** — a
+  finished session's entry is released **independently of any close** and
+  **independently of `paneCloseEnabled`**. There are two callers, both
+  applying the same shared `isSessionFinished` predicate (the final assistant
+  message ends with the `</end_session>` marker **or** the herdr agent status
+  is terminal `done`/`exited`):
+  - the **tick budget reconciliation pass** (`downtime-worker.budget-reconcile.ts`,
+    60 s cadence — see *Tick budget reconciliation pass* below) is the
+    authoritative trigger. It runs regardless of the pane-close setting, so
+    an operator who keeps `paneCloseEnabled: false` (no auto-close) still gets
+    finished sessions' slots freed. It detects finished panes from the raw
+    `herdr pane list` records (`finishedSessionPaneIds`, marker via the pane's
+    session file + terminal status) and releases each matching confirmed entry
+    (`WL-0MX7TX1VN003O3OM`);
+  - the **pane-close reaper** (`ReaperDeps.releaseFinishedSessionBudget`) is an
+    additional, idempotent caller that fires only when the reaper runs
+    (`paneCloseEnabled: true`). Keeping it means re-enabling auto-close does
+    not stop the release and, because `release` is idempotent, never
+    double-releases.
+
+  This is the earlier trigger for the panes the close policy deliberately
+  leaves **open** — an `implement` pane (never auto-closed) and a
+  terminal-status `audit` pane caught by the dead-agent guard — which
+  previously held their tier slot for the whole 2 h staleness window after the
+  session had ended. It covers **both** the implement and audit tiers. The
+  release is **identity-safe and kind-generic**: it removes only the entry
+  owned by the finished **pane id** (a sibling dispatch for the same item
+  keeps its entry, WL-0MWFJD5T4003OM91) and omits `kind`, so `release` keys
+  off the ledger entry's OWN kind and a future capped skill kind is covered
+  with no change. A still-working session (a `work`-class status or an
+  active-agent signal with no marker) and an unknown/empty status never
+  release, and an unreadable/UNKNOWN pane read releases nothing (no pane is
+  classified). The pane itself is **not** closed: only the budget is freed;
 - **staleness** — the ledger's own 2 h heartbeat-staleness reap remains the
   final backstop. Since WL-0MW9VQ08W000SN63 this reap is **pane-derived** for
   the implement tier: a stale heartbeat alone never releases a confirmed
@@ -5134,10 +5152,12 @@ ends:
   staleness only once its pane is also gone.
 
 The finished-session release is additive — the pane-close release, the
-dead-pane sweep and the 2 h staleness reap all remain in place. It runs on
-the reaper cadence (`PANE_CLOSE_REAPER_INTERVAL_MS`, 60 s) and is fail-open:
-a release error never crashes the reaper or blocks a dispatch, and a missed
-release is bounded by the staleness window. A dry run mutates nothing.
+dead-pane sweep and the 2 h staleness reap all remain in place. The tick
+reconcile pass releases on its 60 s cadence (`HOST_BUDGET_RECONCILE_INTERVAL_MS`);
+the reaper's own call uses the reaper cadence (`PANE_CLOSE_REAPER_INTERVAL_MS`,
+60 s). Both are fail-open: a release error never crashes the pass/reaper or
+blocks a dispatch, and a missed release is bounded by the staleness window. A
+dry run mutates nothing.
 
 **Releasing the entry is not, by itself, enough (WL-0MWJVY6NR001E0FS).**
 The in-flight figure is the union rule — *ledger entries + live dispatcher
@@ -5281,12 +5301,24 @@ inventory: [release-dispatch-budget-evaluation.md](release-dispatch-budget-evalu
 (WL-0MWUON2T9003Q0MU)
 
 The worker tick runs the host-budget reconciliation pass (sweep → reap →
-adopt) at a bounded cadence — 60 s (`HOST_BUDGET_RECONCILE_INTERVAL_MS`), so
-it always fires on a worker's **first** tick. It is deliberately
-**fire-and-forget** (a pre-dispatch `await` would let a second tick win the
-single-flight dispatch race), it never gates a dispatch, and every failure is
-surfaced as a NON-BLOCKING `host-budget-reconcile-failed` observation recorded
-through the same `deps.recordDecision` sink the refusal paths use.
+finished-session release → adopt) at a bounded cadence — 60 s
+(`HOST_BUDGET_RECONCILE_INTERVAL_MS`), so it always fires on a worker's
+**first** tick. It is deliberately **fire-and-forget** (a pre-dispatch
+`await` would let a second tick win the single-flight dispatch race), it
+never gates a dispatch, and every failure is surfaced as a NON-BLOCKING
+`host-budget-reconcile-failed` observation recorded through the same
+`deps.recordDecision` sink the refusal paths use.
+
+The **finished-session release** step (`WL-0MX7TX1VN003O3OM`) runs here — not
+only in the reaper — so a finished `implement`/`audit` session's slot is
+freed with `paneCloseEnabled: false` (an operator's deliberate "no
+auto-close" must not also disable budget management). It reads the pane list
+once and, for every confirmed entry whose pane's Pi session is authoritatively
+finished (`finishedSessionPaneIds`: the `</end_session>` marker in the pane's
+session file, or a terminal `done`/`exited` status), calls the identity-safe
+`release` with reason `session-finished`. It runs **before** adoption so a
+finished pane's entry is never re-confirmed onto it; it is a no-op on an
+UNKNOWN pane read, and it never closes a pane.
 
 Two consequences are load-bearing for tests:
 
@@ -7095,7 +7127,7 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/downtime-log*.ts` | The downtime-log module family: the barrel (`downtime-log.ts`, re-exports only) over the sibling modules — storage/rotation policy and atomic append (`downtime-log-storage.ts`), host-budget refusal vocabulary (`downtime-log-budget.ts`), coordination/decision log (`downtime-log-coordination.ts`), dispatch log and pane-close entries (`downtime-log-entries.ts`), dispatched-marker readers and suppression decisions (`downtime-log-markers.ts`), recent-dispatches projection and time blocks (`downtime-log-recent.ts`) (full layout: [downtime-log module layout](#downtime-log-module-layout-wl-0mvgkhft4003x6jw)) |
 | `packages/herdr/src/pane-close.ts` | Shared pane-closure classifier (`classifySession`, `extractFinalAssistantText`) and the shared finished-session predicate (`isSessionFinished`, `hasEndSessionMarker`) consumed by the reaper, the finished-session budget release and `pane-triage` (WL-0MUJL1NAH0042GOS, WL-0MWJVY6NR001E0FS) |
 | `packages/herdr/src/host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents from the full pane-record set so a finished session whose pane stays open no longer counts against its tier (WL-0MWJVY6NR001E0FS) |
-| `packages/herdr/src/pane-close-reaper.ts` | Closure reaper orchestration + CLI (`runReaper`, `runReaperCli`, `finishedSessionReleaseIdentity`) — close decisions, the finished-session budget release, and the single close block that owns the rolling-log `entryType:'pane-close'` record + audit-lease release (WL-0MWJ7QYX0001KAQX AC1) |
+| `packages/herdr/src/pane-close-reaper.ts` | Closure reaper orchestration + CLI (`runReaper`, `runReaperCli`, `finishedSessionReleaseIdentity`) — close decisions, the finished-session budget release (an additional, idempotent caller of the tick pass's release; runs only when `paneCloseEnabled`), and the single close block that owns the rolling-log `entryType:'pane-close'` record + audit-lease release (WL-0MWJ7QYX0001KAQX AC1, WL-0MX7TX1VN003O3OM) |
 | `packages/herdr/src/pane-close-scheduler.ts` | Periodic scheduling, settings clamps, enabled guard (`runScheduledPaneClose`) |
 | `packages/herdr/src/pane-close-herdr.ts` | Production `ReaperDeps` over `herdr pane list` + `herdr pane process-info` + pi session logs (activity probes: agent status, recent file modifications, spawned child processes) |
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
