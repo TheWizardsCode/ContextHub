@@ -52,8 +52,16 @@
  * 7.5 h on this host after the `local-preferred` opt-in). Before each
  * request from a `local-preferred` pane this module therefore asks the
  * proxy's OWN estimator — `POST {origin}/llama/local/reserve` with
- * `dry_run: true`, whose verdict is identical to the admission guard's —
- * and WAITS `retry_after_s` and re-asks instead of letting the turn fail.
+ * `{estimated_tokens, dry_run: true, session_id}`, whose verdict is identical
+ * to the admission guard's — and WAITS the refusal's `retry_after_s` and
+ * re-asks instead of letting the turn fail.
+ *
+ * A refusal arrives as HTTP **429** with a JSON body, NOT as a 200 with
+ * `admit: false` (WL-0MX6SP3Y0008USZ0): both shapes are parsed by
+ * `parseAdmissionVerdict` and both defer. A refusal's wait key is
+ * `retry_after_s`, its projected wait is `queue_eta_s`; `projected_wait_s`
+ * remains the admit-body projection. Every other non-2xx (404/405 from an
+ * older proxy) still fails open.
  *
  * The gate is fail-open in every direction: a pane that is not
  * `local-preferred`, a model whose `baseUrl` does not resolve (so the gate
@@ -197,9 +205,11 @@ export interface DeferralEvidence {
   attempts: number;
   /** Total milliseconds spent waiting between probes. */
   waitedMs: number;
-  /** The proxy's last projected wait, when reported. */
+  /** The last refusal's wait, in seconds (`retry_after_s`). */
+  retryAfterS?: number;
+  /** The proxy's last projected wait, in seconds (`queue_eta_s` on a refusal). */
   projectedWaitS?: number;
-  /** The proxy's last refusal reason (e.g. `prefill-eta`). */
+  /** The proxy's last refusal reason, recorded verbatim (e.g. `saturated`). */
   reason?: string;
 }
 
@@ -364,26 +374,47 @@ function positiveNumber(value: unknown): number | undefined {
 /**
  * Parse a `POST /llama/local/reserve` body.
  *
+ * The proxy answers a refusal with HTTP **429** and the same JSON verdict
+ * shape (WL-0MX6SP3Y0008USZ0), so the caller parses both the 200 admit body
+ * and the 429 refusal body with this one parser:
+ *
+ *   admit:    `{ admit: true, projected_wait_s }`
+ *   refusal:  `{ admit: false, retry_after_s, queue_eta_s, reason }`
+ *
+ * `projected_wait_s` is the ADMIT-body projection; a refusal's projection is
+ * `queue_eta_s`, and its wait is `retry_after_s`. Reading the wrong key would
+ * either invent a delay from an admit-only field or wait the wrong amount.
+ *
  * Returns `undefined` for anything unusable — a non-object body, a missing or
  * non-boolean `admit`, or a refusal without a usable `retry_after_s`. The
  * caller treats `undefined` as fail-open (AC5), never as a refusal: guessing
- * "refused" would delay a turn on the strength of a malformed answer.
+ * "refused" would delay a turn on the strength of a malformed answer, and
+ * inventing a default wait would hot-loop.
  */
 export function parseAdmissionVerdict(body: unknown): AdmissionVerdict | undefined {
   if (body === null || typeof body !== 'object') return undefined;
   const record = body as Record<string, unknown>;
   if (typeof record.admit !== 'boolean') return undefined;
-  const projectedWaitS = positiveNumber(record.projected_wait_s);
   const reason =
     typeof record.reason === 'string' && record.reason !== '' ? record.reason : undefined;
-  const shared = {
-    ...(projectedWaitS !== undefined ? { projectedWaitS } : {}),
-    ...(reason !== undefined ? { reason } : {}),
-  };
-  if (record.admit) return { admit: true, ...shared };
+  const withReason = reason !== undefined ? { reason } : {};
+  if (record.admit) {
+    const projectedWaitS = positiveNumber(record.projected_wait_s);
+    return {
+      admit: true,
+      ...(projectedWaitS !== undefined ? { projectedWaitS } : {}),
+      ...withReason,
+    };
+  }
   const retryAfterS = positiveNumber(record.retry_after_s);
   if (retryAfterS === undefined) return undefined;
-  return { admit: false, retryAfterS, ...shared };
+  const projectedWaitS = positiveNumber(record.queue_eta_s);
+  return {
+    admit: false,
+    retryAfterS,
+    ...(projectedWaitS !== undefined ? { projectedWaitS } : {}),
+    ...withReason,
+  };
 }
 
 /** Injectable time/IO seams so the gate is unit-testable without network. */
@@ -407,7 +438,9 @@ export interface AdmissionOutcome {
   failOpen: boolean;
   /** The proxy's last refusal reason. */
   lastReason?: string;
-  /** The proxy's last projected wait, in seconds. */
+  /** The proxy's last refusal wait, in seconds (`retry_after_s`). */
+  lastRetryAfterS?: number;
+  /** The proxy's last projected wait, in seconds (refusal `queue_eta_s`). */
   lastProjectedWaitS?: number;
 }
 
@@ -442,19 +475,46 @@ type ProbeResult =
 
 /** One verdict probe; every error path is `fail` (never throws). */
 async function probeAdmission(
-  opts: { reserveUrl: string; estimatedTokens: number; signal?: AbortSignal },
+  opts: {
+    reserveUrl: string;
+    estimatedTokens: number;
+    sessionId?: string;
+    signal?: AbortSignal;
+  },
   deps: AdmissionDeps,
 ): Promise<ProbeResult> {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const signal = probeSignal(opts.signal);
+  // AC5: the proxy prices a probe against the session's measured reusable
+  // prefix (`cached_ratio_source: "live"`) and excludes that session's own
+  // record from the occupancy term. Omitted when the context exposes no
+  // session, so a pane without one still probes (fail-open).
+  const body: Record<string, unknown> = {
+    estimated_tokens: opts.estimatedTokens,
+    dry_run: true,
+  };
+  if (typeof opts.sessionId === 'string' && opts.sessionId !== '') {
+    body.session_id = opts.sessionId;
+  }
   try {
     const response = await fetchImpl(opts.reserveUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ estimated_tokens: opts.estimatedTokens, dry_run: true }),
+      body: JSON.stringify(body),
       ...(signal !== undefined ? { signal } : {}),
     });
-    // An older proxy answers 404/405 here: no verdict, no delay (fail-open).
+    // AC1: a real refusal answers HTTP **429** with a JSON verdict body, not a
+    // 200 with `admit: false`. Parse it with the same parser and DEFER —
+    // treating it as a transport failure is the defect this gate repairs
+    // (a 429 that is not a refusal, or a body that will not parse, still
+    // fails open).
+    if (response.status === 429) {
+      const verdict = parseAdmissionVerdict(await response.json());
+      if (verdict === undefined || verdict.admit) return { kind: 'fail' };
+      return { kind: 'refuse', verdict };
+    }
+    // Any other non-2xx (e.g. 404/405 from an older proxy): no verdict, no
+    // delay (fail-open).
     if (!response.ok) return { kind: 'fail' };
     const verdict = parseAdmissionVerdict(await response.json());
     if (verdict === undefined) return { kind: 'fail' };
@@ -475,6 +535,7 @@ async function probeAdmission(
 export async function awaitAdmission(opts: {
   reserveUrl: string;
   estimatedTokens: number;
+  sessionId?: string;
   maxWaitMs: number;
   signal?: AbortSignal;
   deps?: AdmissionDeps;
@@ -497,6 +558,7 @@ export async function awaitAdmission(opts: {
       {
         reserveUrl: opts.reserveUrl,
         estimatedTokens: opts.estimatedTokens,
+        ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       },
       deps,
@@ -511,6 +573,9 @@ export async function awaitAdmission(opts: {
 
     outcome.deferred = true;
     if (probe.verdict.reason !== undefined) outcome.lastReason = probe.verdict.reason;
+    if (probe.verdict.retryAfterS !== undefined) {
+      outcome.lastRetryAfterS = probe.verdict.retryAfterS;
+    }
     if (probe.verdict.projectedWaitS !== undefined) {
       outcome.lastProjectedWaitS = probe.verdict.projectedWaitS;
     }
@@ -550,6 +615,7 @@ export function buildDeferralLogEntry(opts: {
   at?: string;
   attempts: number;
   waitedMs: number;
+  retryAfterS?: number;
   projectedWaitS?: number;
   reason?: string;
 }): RouteLogEntry | null {
@@ -557,6 +623,7 @@ export function buildDeferralLogEntry(opts: {
   const deferred: DeferralEvidence = {
     attempts: opts.attempts,
     waitedMs: Math.max(0, opts.waitedMs),
+    ...(opts.retryAfterS !== undefined ? { retryAfterS: opts.retryAfterS } : {}),
     ...(opts.projectedWaitS !== undefined ? { projectedWaitS: opts.projectedWaitS } : {}),
     ...(opts.reason !== undefined && opts.reason !== '' ? { reason: opts.reason } : {}),
   };
@@ -631,9 +698,11 @@ export function registerLocalPreference(
       if (reserveUrl === undefined) return;
 
       const payload = (event as { payload?: unknown }).payload;
+      const sessionId = safeSessionId(routeCtx);
       const outcome = await awaitAdmission({
         reserveUrl,
         estimatedTokens: estimatePromptTokens(payload),
+        ...(sessionId !== undefined ? { sessionId } : {}),
         maxWaitMs: resolveAdmissionMaxWaitMs(),
         ...(routeCtx?.signal !== undefined ? { signal: routeCtx.signal } : {}),
         ...(admissionDeps !== undefined ? { deps: admissionDeps } : {}),
@@ -643,11 +712,14 @@ export function registerLocalPreference(
       const cwd = routeCtx?.cwd;
       if (cwd === undefined || cwd === '') return;
       const entry = buildDeferralLogEntry({
-        sessionId: safeSessionId(routeCtx),
+        sessionId,
         preference: 'local-preferred',
         model: routeCtx?.model?.id,
         attempts: outcome.attempts,
         waitedMs: outcome.waitedMs,
+        ...(outcome.lastRetryAfterS !== undefined
+          ? { retryAfterS: outcome.lastRetryAfterS }
+          : {}),
         ...(outcome.lastProjectedWaitS !== undefined
           ? { projectedWaitS: outcome.lastProjectedWaitS }
           : {}),

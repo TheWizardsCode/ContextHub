@@ -730,7 +730,7 @@ per-turn capacity claim against the llama-proxy:
   including the retired `local-only` — is treated exactly like an absent knob:
   no header, no route-log line.
 
-### Per-turn admission deferral (WL-0MX6O1BP6005LK8K)
+### Per-turn admission deferral (WL-0MX6O1BP6005LK8K, refusal wire contract WL-0MX6SP3Y0008USZ0)
 
 A dispatch-time reservation is **single-use** and covers only a pane's FIRST
 provider request, so turns 2..N arrive unreserved and are judged by the proxy's
@@ -740,22 +740,32 @@ admission guard — where contention surfaces as
 estimator and waits out a refusal instead of failing the turn:
 
 - **Probe** — `POST <model baseUrl origin>/llama/local/reserve` with
-  `{ estimated_tokens, dry_run: true }`. `estimated_tokens` is the serialised
-  payload length / 4 (rounded up, floored at 1) — deliberately crude, and an
-  over-estimate is the safe direction. `dry_run` claims no ticket; the verdict
-  is the one admission itself uses.
-- **Wait** — `admit: false` waits `retry_after_s` and re-probes, repeating
-  until a verdict admits. The total wait is bounded by
-  `HERDR_LOCAL_ADMISSION_MAX_WAIT_S` (default `300` s); on exhaustion the
-  request is sent anyway and the proxy decides — a turn is never blocked
-  indefinitely behind a long local occupant.
+  `{ estimated_tokens, dry_run: true, session_id }`. `estimated_tokens` is the
+  serialised payload length / 4 (rounded up, floored at 1) — deliberately
+  crude, and an over-estimate is the safe direction. `dry_run` claims no
+  ticket; the verdict is the one admission itself uses. `session_id` is the pi
+  session id (`ctx.sessionManager.getSessionId()`), so the proxy prices the
+  session's measured reusable prefix instead of pricing the probe cold and
+  over-deferring (WL-0MX6SP3Y0008USZ0); it is omitted when the context exposes
+  no session, and the probe still runs.
+- **Wait** — a refusal answers **HTTP 429** with a JSON body (`admit: false`);
+  a `200` body with `admit: false` is honoured identically. Both wait the
+  refusal's `retry_after_s` and re-probe, repeating until a verdict admits.
+  The refusal's **projected wait** is `queue_eta_s` (`projected_wait_s` stays
+  the admit-body key), and a refusal without a usable `retry_after_s` fails
+  open — no default is invented and the loop cannot hot-spin. The total wait
+  is bounded by `HERDR_LOCAL_ADMISSION_MAX_WAIT_S` (default `300` s); on
+  exhaustion the request is sent anyway and the proxy decides — a turn is
+  never blocked indefinitely behind a long local occupant.
 - **Evidence** — a deferred turn appends ONE line carrying
   `{ at, sessionId, preference, model, deferred: { attempts, waitedMs,
-  projectedWaitS?, reason? } }` to the same `local-route.log`. An admitted
-  turn writes no deferral line.
+  retryAfterS?, projectedWaitS?, reason? } }` to the same `local-route.log`,
+  recording the refusal's wait and its `queue_eta_s` projection verbatim. An
+  admitted turn writes no deferral line.
 - **Fail-open** — a pane that is not `local-preferred`, a model whose `baseUrl`
-  does not resolve, an older proxy (404/405), a network error, an abort (Esc)
-  or an unusable body all leave the request unmodified and un-delayed, and
+  does not resolve, an older proxy (404/405), any other non-2xx, a network
+  error, an abort (Esc), a 429 whose body does not parse, or a 429 without a
+  usable `retry_after_s` all leave the request unmodified and un-delayed, and
   never throw.
 
 > **`local-only` is retired** (WL-0MVSI1S5P003UAMB, following herdr

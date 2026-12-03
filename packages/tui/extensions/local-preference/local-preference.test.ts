@@ -601,6 +601,73 @@ describe('resolveAdmissionMaxWaitMs (AC4)', () => {
   });
 });
 
+// The wire contract of a REFUSAL (WL-0MX6SP3Y0008USZ0): the proxy answers a
+// refused reserve with HTTP 429 and a JSON body, whose wait key is
+// `retry_after_s` and whose projected-wait key is `queue_eta_s`. A 200 body
+// with `admit: false` stays supported and `projected_wait_s` remains the
+// admit-body key. Both shapes must defer; anything else fails open.
+describe('parseAdmissionVerdict refusal wire contract (AC2)', () => {
+  it('reads projected_wait_s on an ADMIT body', async () => {
+    const { parseAdmissionVerdict } = (await loadModule()) as unknown as {
+      parseAdmissionVerdict(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(parseAdmissionVerdict({ admit: true, projected_wait_s: 21.8 })).toEqual({
+      admit: true,
+      projectedWaitS: 21.8,
+    });
+    // A `queue_eta_s` on an admit body is not the admit projection.
+    expect(parseAdmissionVerdict({ admit: true, queue_eta_s: 9 })).toEqual({ admit: true });
+  });
+
+  it('reads retry_after_s and queue_eta_s on a REFUSAL body', async () => {
+    const { parseAdmissionVerdict } = (await loadModule()) as unknown as {
+      parseAdmissionVerdict(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(
+      parseAdmissionVerdict({
+        admit: false,
+        reason: 'saturated',
+        retry_after_s: 4,
+        queue_eta_s: 33,
+      }),
+    ).toEqual({ admit: false, retryAfterS: 4, projectedWaitS: 33, reason: 'saturated' });
+  });
+
+  it('never reads projected_wait_s on a refusal — it is the admit-body key', async () => {
+    const { parseAdmissionVerdict } = (await loadModule()) as unknown as {
+      parseAdmissionVerdict(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(
+      parseAdmissionVerdict({ admit: false, retry_after_s: 4, projected_wait_s: 999 }),
+    ).toEqual({ admit: false, retryAfterS: 4 });
+  });
+
+  it('rejects a refusal without a usable retry_after_s (fail open, never invent one)', async () => {
+    const { parseAdmissionVerdict } = (await loadModule()) as unknown as {
+      parseAdmissionVerdict(body: unknown): Record<string, unknown> | undefined;
+    };
+    for (const body of [
+      { admit: false, queue_eta_s: 33 },
+      { admit: false, retry_after_s: 0, queue_eta_s: 33 },
+      { admit: false, retry_after_s: -2 },
+      { admit: false, retry_after_s: '5' },
+      { admit: false, retry_after_s: Number.POSITIVE_INFINITY },
+      { admit: false, retry_after_s: Number.NaN },
+    ]) {
+      expect(parseAdmissionVerdict(body)).toBeUndefined();
+    }
+  });
+
+  it('rejects a non-boolean admit and a non-object body', async () => {
+    const { parseAdmissionVerdict } = (await loadModule()) as unknown as {
+      parseAdmissionVerdict(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(parseAdmissionVerdict({ retry_after_s: 4 })).toBeUndefined();
+    expect(parseAdmissionVerdict({ admit: 'no', retry_after_s: 4 })).toBeUndefined();
+    expect(parseAdmissionVerdict(null)).toBeUndefined();
+  });
+});
+
 describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
   /** Build an injectable fetch returning the given bodies in order. */
   function fetchSequence(
@@ -660,8 +727,8 @@ describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
 
   it('waits retry_after_s and re-checks until admitted (AC3)', async () => {
     const { fetchImpl, calls } = fetchSequence([
-      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 7, projected_wait_s: 277 } },
-      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 3, projected_wait_s: 90 } },
+      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 7, queue_eta_s: 277 } },
+      { json: { admit: false, reason: 'prefill-eta', retry_after_s: 3, queue_eta_s: 90 } },
       { json: { admit: true } },
     ]);
     const d = deps(fetchImpl);
@@ -752,6 +819,146 @@ describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
       });
       expect(outcome.failOpen).toBe(true);
       expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('defers on a real 429 refusal body (AC1)', async () => {
+    const { fetchImpl, calls } = fetchSequence([
+      {
+        status: 429,
+        json: { admit: false, reason: 'saturated', retry_after_s: 4, queue_eta_s: 33 },
+      },
+      { json: { admit: true } },
+    ]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    const outcome = await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 21,
+      maxWaitMs: 300_000,
+      deps: d.deps,
+    });
+    expect(calls).toHaveLength(2);
+    expect(d.sleeps).toEqual([4_000]);
+    expect(outcome.deferred).toBe(true);
+    expect(outcome.failOpen).toBe(false);
+    expect(outcome.exhausted).toBe(false);
+    expect(outcome.attempts).toBe(2);
+    expect(outcome.waitedMs).toBe(4_000);
+    // AC2: the refusal's wait is `retry_after_s`, its projection `queue_eta_s`.
+    expect(outcome.lastRetryAfterS).toBe(4);
+    expect(outcome.lastProjectedWaitS).toBe(33);
+    expect(outcome.lastReason).toBe('saturated');
+  });
+
+  it('treats a 429 refusal exactly like a 200 admit:false body (AC1)', async () => {
+    const m = await loadModule();
+    const refusal = { admit: false, reason: 'saturated', retry_after_s: 6, queue_eta_s: 45 };
+    const shapes: Array<{ status: number; sleeps: number[]; deferred: boolean }> = [];
+    for (const status of [429, 200]) {
+      const { fetchImpl } = fetchSequence([{ status, json: refusal }, { json: { admit: true } }]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 21,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      shapes.push({
+        status,
+        sleeps: d.sleeps,
+        deferred: outcome.deferred,
+      });
+      expect(outcome.lastProjectedWaitS).toBe(45);
+      expect(outcome.failOpen).toBe(false);
+    }
+    // Neither refusal shape is a transport failure: both wait identically.
+    expect(shapes[0]).toEqual({ status: 429, sleeps: [6_000], deferred: true });
+    expect(shapes[1]).toEqual({ status: 200, sleeps: [6_000], deferred: true });
+  });
+
+  it('fails open on a non-429 non-2xx response and on an unparseable 429 (AC1)', async () => {
+    const m = await loadModule();
+    const specs = [
+      { status: 404, json: { detail: 'Not Found' } },
+      { status: 405, json: { detail: 'Method Not Allowed' } },
+      { status: 500, json: { detail: 'boom' } },
+      { status: 429, json: { detail: 'not a verdict' } },
+      { status: 429, json: null },
+    ];
+    for (const spec of specs) {
+      const { fetchImpl, calls } = fetchSequence([spec]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 21,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      expect(calls).toHaveLength(1);
+      expect(d.sleeps).toEqual([]);
+      expect(outcome.failOpen).toBe(true);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('fails open on a 429 whose retry_after_s is absent or unusable (AC1/AC2)', async () => {
+    const m = await loadModule();
+    for (const body of [
+      { admit: false, reason: 'saturated', queue_eta_s: 33 },
+      { admit: false, reason: 'saturated', retry_after_s: 0, queue_eta_s: 33 },
+      { admit: false, reason: 'saturated', retry_after_s: 'soon', queue_eta_s: 33 },
+      { admit: false, reason: 'saturated', retry_after_s: -1, queue_eta_s: 33 },
+    ]) {
+      const { fetchImpl, calls } = fetchSequence([{ status: 429, json: body }]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 21,
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      // No invented default, no sleep, no hot loop.
+      expect(calls).toHaveLength(1);
+      expect(d.sleeps).toEqual([]);
+      expect(outcome.deferred).toBe(false);
+      expect(outcome.failOpen).toBe(true);
+    }
+  });
+
+  it('sends session_id in the probe body when the caller supplies one (AC5)', async () => {
+    const { fetchImpl, calls } = fetchSequence([{ json: { admit: true } }]);
+    const d = deps(fetchImpl);
+    const m = await loadModule();
+    await m.awaitAdmission({
+      reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+      estimatedTokens: 120,
+      sessionId: '01a187e9-2e34-72c3-b1b0-cf42d269c1a0',
+      maxWaitMs: 300_000,
+      deps: d.deps,
+    });
+    expect(calls[0].body).toEqual({
+      estimated_tokens: 120,
+      dry_run: true,
+      session_id: '01a187e9-2e34-72c3-b1b0-cf42d269c1a0',
+    });
+  });
+
+  it('omits session_id when the caller has none, and still probes (AC5)', async () => {
+    const m = await loadModule();
+    for (const sessionId of [undefined, '']) {
+      const { fetchImpl, calls } = fetchSequence([{ json: { admit: true } }]);
+      const d = deps(fetchImpl);
+      const outcome = await m.awaitAdmission({
+        reserveUrl: 'http://proxy.test:8000/llama/local/reserve',
+        estimatedTokens: 120,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        maxWaitMs: 300_000,
+        deps: d.deps,
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].body).toEqual({ estimated_tokens: 120, dry_run: true });
+      expect(outcome.failOpen).toBe(false);
     }
   });
 });
@@ -869,24 +1076,58 @@ describe('admission gate wiring (AC1/AC7)', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('http://proxy.test:8000/llama/local/reserve');
-    const body = JSON.parse(String(init.body)) as { dry_run: boolean; estimated_tokens: number };
+    const body = JSON.parse(String(init.body)) as {
+      dry_run: boolean;
+      estimated_tokens: number;
+      session_id?: string;
+    };
     expect(body.dry_run).toBe(true);
     expect(body.estimated_tokens).toBeGreaterThanOrEqual(1);
+    // AC5: the probe is priced against the pi session's cached prefix.
+    expect(body.session_id).toBe('herdr-gate');
   });
 
-  it('waits out a refusal and records one deferral line (AC3/AC7)', async () => {
+  it('omits session_id on a ctx without a session manager, and still probes (AC5)', async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ admit: true }),
+    }));
+    const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await request(
+      { payload: { messages: [{ role: 'user', content: 'hello' }] } },
+      { cwd: makeTempCwd(), model: PROXY_MODEL },
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(
+      String((fetchImpl.mock.calls[0] as [string, RequestInit])[1].body),
+    ) as Record<string, unknown>;
+    expect(body).not.toHaveProperty('session_id');
+    expect(body.dry_run).toBe(true);
+  });
+
+  it('waits out a real 429 refusal and records one deferral line (AC1/AC2/AC8)', async () => {
     const cwd = makeTempCwd();
     let call = 0;
     const fetchImpl = vi.fn(async () => {
       call += 1;
-      return {
-        ok: true,
-        status: 200,
-        json: async () =>
-          call === 1
-            ? { admit: false, reason: 'prefill-eta', retry_after_s: 5, projected_wait_s: 277 }
-            : { admit: true },
-      };
+      return call === 1
+        ? {
+            ok: false,
+            status: 429,
+            json: async () => ({
+              admit: false,
+              reason: 'prefill-eta',
+              retry_after_s: 5,
+              queue_eta_s: 277,
+            }),
+          }
+        : { ok: true, status: 200, json: async () => ({ admit: true }) };
     });
     const { handlers, sleeps } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
     process.env[ENV_VAR] = 'local-preferred';
@@ -906,12 +1147,20 @@ describe('admission gate wiring (AC1/AC7)', () => {
     const entry = JSON.parse(lines[0]) as {
       sessionId?: string;
       preference?: string;
-      deferred?: { attempts?: number; waitedMs?: number; projectedWaitS?: number; reason?: string };
+      deferred?: {
+        attempts?: number;
+        waitedMs?: number;
+        projectedWaitS?: number;
+        retryAfterS?: number;
+        reason?: string;
+      };
     };
     expect(entry.sessionId).toBe('herdr-gate');
     expect(entry.preference).toBe('local-preferred');
     expect(entry.deferred?.attempts).toBe(2);
     expect(entry.deferred?.waitedMs).toBe(5_000);
+    // AC2: both the refusal wait and the `queue_eta_s` projection are recorded.
+    expect(entry.deferred?.retryAfterS).toBe(5);
     expect(entry.deferred?.projectedWaitS).toBe(277);
     expect(entry.deferred?.reason).toBe('prefill-eta');
   });
