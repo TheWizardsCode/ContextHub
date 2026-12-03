@@ -67,12 +67,12 @@
  * malformed body, an absent/unknown route field, a non-positive cooldown, an
  * abort or an over-budget wait all fall through to probing immediately.
  *
- * A refusal arrives as HTTP **429** with a JSON body, NOT as a 200 with
- * `admit: false` (WL-0MX6SP3Y0008USZ0): both shapes are parsed by
- * `parseAdmissionVerdict` and both defer. A refusal's wait key is
- * `retry_after_s`, its projected wait is `queue_eta_s`; `projected_wait_s`
- * remains the admit-body projection. Every other non-2xx (404/405 from an
- * older proxy) still fails open.
+ * In practice a refusal arrives as HTTP **429** with a JSON body rather than
+ * a 200 with `admit: false` (WL-0MX6SP3Y0008USZ0); both shapes are parsed by
+ * `parseAdmissionVerdict` and both defer, so neither is treated as a
+ * transport failure. A refusal's wait key is `retry_after_s`, its projected
+ * wait is `queue_eta_s`; `projected_wait_s` remains the admit-body projection.
+ * Every other non-2xx (404/405 from an older proxy) still fails open.
  *
  * A **non-healable** refusal (`prefill_budget_exceeded`, `context_too_large`,
  * `prefill_eta_exceeds_capacity`) is SENT ANYWAY — waiting cannot heal it —

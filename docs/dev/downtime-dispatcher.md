@@ -2538,6 +2538,18 @@ It never raises the free-slot budget and never bypasses the fail-closed
 `slots-unavailable` / `capacity-saturated` / prefill-gate checks, which all run
 earlier in the tick.
 
+**Per-turn admission is not a reservation.** The handshake above covers only a
+pane's FIRST provider request; every later turn is judged by the proxy's own
+admission guard, and the Worklog pi extension absorbs a refusal per turn
+(429 body, `retry_after_s` / `queue_eta_s`, non-healable send-anyway, the
+`ADMISSION_MIN_PROBE_INTERVAL_MS` floor, the `session_id` probe body, the
+`/llama/local/status` route pre-check and the `phase` / `nonHealable`
+evidence fields). That contract is documented in
+[`packages/tui/extensions/README.md`](../../packages/tui/extensions/README.md)
+(*Per-turn admission deferral*) and pinned by
+`packages/tui/extensions/local-preference/local-preference.test.ts`; this
+document describes only the dispatch-time reservation.
+
 **Ticket forwarding.** The pane's first request must carry
 `X-Local-Reservation: <ticket_id>`, but an env var set on the launching script
 does not reach the herdr pane process. The dispatcher therefore forwards the id
