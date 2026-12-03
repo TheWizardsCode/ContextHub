@@ -748,6 +748,17 @@ estimator and waits out a refusal instead of failing the turn:
   session's measured reusable prefix instead of pricing the probe cold and
   over-deferring (WL-0MX6SP3Y0008USZ0); it is omitted when the context exposes
   no session, and the probe still runs.
+- **Route pre-check** — before the FIRST probe the extension reads
+  `GET <origin>/llama/local/status` (WL-0MX6SP7PO0039896). `/reserve` sees only
+  occupancy, so during a route cooldown it answers `admit: true` and the next
+  request is refused with `local_provider_cooldown`; when the status reports
+  `local_route_available: false` the gate waits
+  `local_route_cooldown_remaining_s` within the same total wait budget,
+  re-reads the status once and then probes. The pre-check is an optimisation,
+  never a gate: it runs once per turn (never a polling loop), and an
+  unreachable/malformed read, an absent/unknown route field, a non-positive
+  cooldown, an abort or a wait that would exceed the budget all fall through
+  to probing immediately.
 - **Wait** — a refusal answers **HTTP 429** with a JSON body (`admit: false`);
   a `200` body with `admit: false` is honoured identically. Both wait the
   refusal's `retry_after_s` and re-probe, repeating until a verdict admits.

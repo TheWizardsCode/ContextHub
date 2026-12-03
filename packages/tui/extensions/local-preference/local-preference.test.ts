@@ -963,6 +963,366 @@ describe('awaitAdmission (AC2/AC3/AC4/AC5)', () => {
   });
 });
 
+// ── Route cooldown pre-check (WL-0MX6SP7PO0039896, AC6/AC7) ───────────────
+//
+// `/reserve` considers only occupancy, so during a route cooldown it answers
+// `admit: true` and the very next request is refused with
+// `local_provider_cooldown`. Before the FIRST probe the gate therefore reads
+// `GET <origin>/llama/local/status`: `local_route_available === false` waits
+// `local_route_cooldown_remaining_s` within the same total budget, re-reads
+// once, then probes. The pre-check is an optimisation, never a gate: every
+// unreadable/unknown/over-budget/aborted path probes immediately and throws
+// nothing.
+
+describe('resolveStatusUrl (AC6)', () => {
+  it('derives the status endpoint from the same origin as the reserve endpoint', async () => {
+    const m = (await loadModule()) as unknown as {
+      ADMISSION_STATUS_PATH: string;
+      resolveStatusUrl(baseUrl?: string): string | undefined;
+    };
+    expect(m.ADMISSION_STATUS_PATH).toBe('/llama/local/status');
+    expect(m.resolveStatusUrl('http://192.168.0.199:8000/v1')).toBe(
+      'http://192.168.0.199:8000/llama/local/status',
+    );
+    expect(m.resolveStatusUrl('http://proxy.local:8000/v1/')).toBe(
+      'http://proxy.local:8000/llama/local/status',
+    );
+  });
+
+  it('returns undefined for an absent or unparseable baseUrl (fail-open)', async () => {
+    const m = (await loadModule()) as unknown as {
+      resolveStatusUrl(baseUrl?: string): string | undefined;
+    };
+    expect(m.resolveStatusUrl(undefined)).toBeUndefined();
+    expect(m.resolveStatusUrl('')).toBeUndefined();
+    expect(m.resolveStatusUrl('not-a-url')).toBeUndefined();
+  });
+});
+
+describe('parseRouteStatus (AC6/AC7)', () => {
+  it('reads a disabled route and a positive cooldown', async () => {
+    const { parseRouteStatus } = (await loadModule()) as unknown as {
+      parseRouteStatus(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(
+      parseRouteStatus({ local_route_available: false, local_route_cooldown_remaining_s: 12 }),
+    ).toEqual({ available: false, cooldownRemainingS: 12 });
+    expect(parseRouteStatus({ local_route_available: true })).toEqual({ available: true });
+  });
+
+  it('ignores absent, unknown or unusable route fields (probe as today)', async () => {
+    const { parseRouteStatus } = (await loadModule()) as unknown as {
+      parseRouteStatus(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(parseRouteStatus({})).toEqual({});
+    expect(parseRouteStatus({ local_route_available: 'maybe' })).toEqual({});
+    expect(parseRouteStatus({ local_route_available: false })).toEqual({ available: false });
+    // A non-positive/non-numeric cooldown is not a usable timer: no wait.
+    for (const cooldown of [0, -3, '12', null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        parseRouteStatus({
+          local_route_available: false,
+          local_route_cooldown_remaining_s: cooldown,
+        }),
+      ).toEqual({ available: false });
+    }
+  });
+
+  it('rejects a non-object body', async () => {
+    const { parseRouteStatus } = (await loadModule()) as unknown as {
+      parseRouteStatus(body: unknown): Record<string, unknown> | undefined;
+    };
+    expect(parseRouteStatus(null)).toBeUndefined();
+    expect(parseRouteStatus('not-json')).toBeUndefined();
+    expect(parseRouteStatus(undefined)).toBeUndefined();
+  });
+});
+
+describe('awaitAdmission route cooldown pre-check (AC6/AC7)', () => {
+  const STATUS_URL = 'http://proxy.test:8000/llama/local/status';
+  const RESERVE_URL = 'http://proxy.test:8000/llama/local/reserve';
+
+  type Spec = { status?: number; json: unknown } | 'network-error';
+  interface RouteCall {
+    url: string;
+    method: string;
+    body?: unknown;
+    signal?: unknown;
+  }
+
+  /** Route the fetch stub by URL so a status read and a probe are separable. */
+  function routedFetch(handlers: {
+    status?: (call: number) => Spec;
+    reserve?: (call: number) => Spec;
+  }): { fetchImpl: typeof fetch; calls: RouteCall[] } {
+    const calls: RouteCall[] = [];
+    let statusCalls = 0;
+    let reserveCalls = 0;
+    const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const isStatus = url === STATUS_URL;
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}),
+        signal: init?.signal,
+      });
+      const spec = isStatus
+        ? (handlers.status ?? (() => ({ json: { local_route_available: true } })))(statusCalls++)
+        : (handlers.reserve ?? (() => ({ json: { admit: true } })))(reserveCalls++);
+      if (spec === 'network-error') throw new Error('ECONNREFUSED');
+      const status = spec.status ?? 200;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => spec.json,
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    return { fetchImpl, calls };
+  }
+
+  function deps(fetchImpl: typeof fetch) {
+    const sleeps: number[] = [];
+    let clock = 0;
+    return {
+      deps: {
+        fetchImpl,
+        now: () => clock,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+      },
+      sleeps,
+    };
+  }
+
+  async function gate(opts: {
+    deps: Record<string, unknown>;
+    statusUrl?: string;
+    maxWaitMs?: number;
+    signal?: AbortSignal;
+  }) {
+    const m = await loadModule();
+    return m.awaitAdmission({
+      reserveUrl: RESERVE_URL,
+      ...(opts.statusUrl !== undefined ? { statusUrl: opts.statusUrl } : {}),
+      estimatedTokens: 21,
+      maxWaitMs: opts.maxWaitMs ?? 300_000,
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      deps: opts.deps,
+    });
+  }
+
+  it('waits the cooldown, re-reads once, then probes (AC6)', async () => {
+    const { fetchImpl, calls } = routedFetch({
+      status: (call) => ({
+        json:
+          call === 0
+            ? { local_route_available: false, local_route_cooldown_remaining_s: 12 }
+            : { local_route_available: true },
+      }),
+      reserve: () => ({ json: { admit: true } }),
+    });
+    const d = deps(fetchImpl);
+    const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+
+    expect(d.sleeps).toEqual([12_000]);
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET ${STATUS_URL}`,
+      `GET ${STATUS_URL}`,
+      `POST ${RESERVE_URL}`,
+    ]);
+    // The cooldown wait is real deferral: it is counted in the budget and
+    // reported through the existing evidence fields.
+    expect(outcome.deferred).toBe(true);
+    expect(outcome.waitedMs).toBe(12_000);
+    expect(outcome.cooldownWaitMs).toBe(12_000);
+    expect(outcome.attempts).toBe(1);
+    expect(outcome.failOpen).toBe(false);
+    expect(outcome.exhausted).toBe(false);
+  });
+
+  it('carries the same timeout/abort handling on the status read as on the probe (AC6)', async () => {
+    const { fetchImpl, calls } = routedFetch({
+      status: () => ({ json: { local_route_available: true } }),
+    });
+    const d = deps(fetchImpl);
+    await gate({ statusUrl: STATUS_URL, deps: d.deps });
+
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      // The per-attempt timeout/abort signal is attached to BOTH reads.
+      expect(call.signal).toBeInstanceOf(AbortSignal);
+    }
+  });
+
+  it('probes immediately when the route is available (AC6)', async () => {
+    const { fetchImpl, calls } = routedFetch({
+      status: () => ({ json: { local_route_available: true } }),
+    });
+    const d = deps(fetchImpl);
+    const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+
+    expect(d.sleeps).toEqual([]);
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET ${STATUS_URL}`,
+      `POST ${RESERVE_URL}`,
+    ]);
+    expect(outcome.deferred).toBe(false);
+    expect(outcome.waitedMs).toBe(0);
+    expect(outcome.cooldownWaitMs).toBeUndefined();
+  });
+
+  it('probes immediately on absent or unknown route fields (AC7)', async () => {
+    const bodies = [
+      {},
+      { local_route_available: 'maybe' },
+      { local_route_cooldown_remaining_s: 30 },
+    ];
+    for (const body of bodies) {
+      const { fetchImpl, calls } = routedFetch({ status: () => ({ json: body }) });
+      const d = deps(fetchImpl);
+      const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+      expect(d.sleeps).toEqual([]);
+      expect(calls.map((c) => c.method)).toEqual(['GET', 'POST']);
+      expect(outcome.failOpen).toBe(false);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('probes immediately on a non-positive or unusable cooldown (AC7)', async () => {
+    for (const cooldown of [0, -3, '12', null]) {
+      const { fetchImpl, calls } = routedFetch({
+        status: () => ({
+          json: { local_route_available: false, local_route_cooldown_remaining_s: cooldown },
+        }),
+      });
+      const d = deps(fetchImpl);
+      const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+      expect(d.sleeps).toEqual([]);
+      expect(calls.map((c) => c.method)).toEqual(['GET', 'POST']);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('fails open when the status read is unreachable or not-ok (AC7)', async () => {
+    for (const spec of [
+      'network-error',
+      { status: 404, json: { detail: 'Not Found' } },
+      { status: 500, json: { detail: 'boom' } },
+    ] as const) {
+      const { fetchImpl, calls } = routedFetch({ status: () => spec });
+      const d = deps(fetchImpl);
+      const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+      expect(d.sleeps).toEqual([]);
+      expect(calls.map((c) => c.method)).toEqual(['GET', 'POST']);
+      expect(outcome.failOpen).toBe(false);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('fails open on a malformed status body, never throwing (AC7)', async () => {
+    for (const body of [null, 'not-json', 42]) {
+      const { fetchImpl, calls } = routedFetch({ status: () => ({ json: body }) });
+      const d = deps(fetchImpl);
+      const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+      expect(d.sleeps).toEqual([]);
+      expect(calls.map((c) => c.method)).toEqual(['GET', 'POST']);
+      expect(outcome.deferred).toBe(false);
+    }
+  });
+
+  it('does not sleep past the total wait budget — it probes instead (AC6)', async () => {
+    const { fetchImpl, calls } = routedFetch({
+      status: () => ({
+        json: { local_route_available: false, local_route_cooldown_remaining_s: 400 },
+      }),
+    });
+    const d = deps(fetchImpl);
+    const outcome = await gate({ statusUrl: STATUS_URL, maxWaitMs: 60_000, deps: d.deps });
+
+    expect(d.sleeps).toEqual([]);
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'POST']);
+    expect(outcome.deferred).toBe(false);
+    expect(outcome.waitedMs).toBe(0);
+  });
+
+  it('probes regardless of the re-read outcome — the pre-check is not a gate (AC6)', async () => {
+    const { fetchImpl, calls } = routedFetch({
+      status: () => ({
+        json: { local_route_available: false, local_route_cooldown_remaining_s: 12 },
+      }),
+    });
+    const d = deps(fetchImpl);
+    const outcome = await gate({ statusUrl: STATUS_URL, deps: d.deps });
+
+    // Exactly one wait and one re-read: never a polling loop.
+    expect(d.sleeps).toEqual([12_000]);
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET ${STATUS_URL}`,
+      `GET ${STATUS_URL}`,
+      `POST ${RESERVE_URL}`,
+    ]);
+    expect(outcome.attempts).toBe(1);
+  });
+
+  it('probes immediately when the turn is already aborted (AC7)', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { fetchImpl, calls } = routedFetch({});
+    const d = deps(fetchImpl);
+    const outcome = await gate({
+      statusUrl: STATUS_URL,
+      signal: controller.signal,
+      deps: d.deps,
+    });
+
+    // No status read and no wait: the turn proceeds to the probe.
+    expect(d.sleeps).toEqual([]);
+    expect(calls.map((c) => c.method)).toEqual(['POST']);
+    expect(outcome.deferred).toBe(false);
+  });
+
+  it('stops the wait when the turn aborts mid-cooldown and never re-reads (AC7)', async () => {
+    const controller = new AbortController();
+    const { fetchImpl, calls } = routedFetch({
+      status: () => ({
+        json: { local_route_available: false, local_route_cooldown_remaining_s: 12 },
+      }),
+    });
+    const sleeps: number[] = [];
+    let clock = 0;
+    const outcome = await gate({
+      statusUrl: STATUS_URL,
+      signal: controller.signal,
+      deps: {
+        fetchImpl,
+        now: () => clock,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+          clock += ms;
+          controller.abort();
+        },
+      },
+    });
+
+    expect(sleeps).toEqual([12_000]);
+    // Abort during the wait: no re-read, straight to the probe.
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'POST']);
+    expect(outcome.deferred).toBe(true);
+  });
+
+  it('does not read the status endpoint when no statusUrl is supplied', async () => {
+    const { fetchImpl, calls } = routedFetch({});
+    const d = deps(fetchImpl);
+    const outcome = await gate({ deps: d.deps });
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([`POST ${RESERVE_URL}`]);
+    expect(outcome.deferred).toBe(false);
+  });
+});
+
 describe('admission gate wiring (AC1/AC7)', () => {
   interface GateModule extends LocalPreferenceModule {
     ADMISSION_MAX_WAIT_ENV_VAR: string;
@@ -1058,11 +1418,11 @@ describe('admission gate wiring (AC1/AC7)', () => {
   });
 
   it('probes the derived reserve endpoint with a dry run (AC2/AC6)', async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ admit: true }),
-    }));
+    const fetchImpl = vi.fn(async (input: unknown) =>
+      String(input).endsWith('/llama/local/status')
+        ? { ok: true, status: 200, json: async () => ({ local_route_available: true }) }
+        : { ok: true, status: 200, json: async () => ({ admit: true }) },
+    );
     const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
     process.env[ENV_VAR] = 'local-preferred';
     const request = handlers.before_provider_request as (
@@ -1073,8 +1433,12 @@ describe('admission gate wiring (AC1/AC7)', () => {
       { payload: { messages: [{ role: 'user', content: 'hello there' }] } },
       gateCtx(makeTempCwd()),
     );
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    // The status pre-check reads first, then the reserve probe runs.
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(String(fetchImpl.mock.calls[0][0])).toBe(
+      'http://proxy.test:8000/llama/local/status',
+    );
+    const [url, init] = fetchImpl.mock.calls[1] as [string, RequestInit];
     expect(url).toBe('http://proxy.test:8000/llama/local/reserve');
     const body = JSON.parse(String(init.body)) as {
       dry_run: boolean;
@@ -1088,11 +1452,11 @@ describe('admission gate wiring (AC1/AC7)', () => {
   });
 
   it('omits session_id on a ctx without a session manager, and still probes (AC5)', async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ admit: true }),
-    }));
+    const fetchImpl = vi.fn(async (input: unknown) =>
+      String(input).endsWith('/llama/local/status')
+        ? { ok: true, status: 200, json: async () => ({ local_route_available: true }) }
+        : { ok: true, status: 200, json: async () => ({ admit: true }) },
+    );
     const { handlers } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
     process.env[ENV_VAR] = 'local-preferred';
     const request = handlers.before_provider_request as (
@@ -1103,20 +1467,24 @@ describe('admission gate wiring (AC1/AC7)', () => {
       { payload: { messages: [{ role: 'user', content: 'hello' }] } },
       { cwd: makeTempCwd(), model: PROXY_MODEL },
     );
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(
-      String((fetchImpl.mock.calls[0] as [string, RequestInit])[1].body),
-    ) as Record<string, unknown>;
+    const probeCall = fetchImpl.mock.calls.find(([u]) =>
+      String(u).endsWith('/llama/local/reserve'),
+    ) as [string, RequestInit] | undefined;
+    expect(probeCall).toBeDefined();
+    const body = JSON.parse(String(probeCall?.[1].body)) as Record<string, unknown>;
     expect(body).not.toHaveProperty('session_id');
     expect(body.dry_run).toBe(true);
   });
 
   it('waits out a real 429 refusal and records one deferral line (AC1/AC2/AC8)', async () => {
     const cwd = makeTempCwd();
-    let call = 0;
-    const fetchImpl = vi.fn(async () => {
-      call += 1;
-      return call === 1
+    let reserveCall = 0;
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      if (String(input).endsWith('/llama/local/status')) {
+        return { ok: true, status: 200, json: async () => ({ local_route_available: true }) };
+      }
+      reserveCall += 1;
+      return reserveCall === 1
         ? {
             ok: false,
             status: 429,
@@ -1163,6 +1531,52 @@ describe('admission gate wiring (AC1/AC7)', () => {
     expect(entry.deferred?.retryAfterS).toBe(5);
     expect(entry.deferred?.projectedWaitS).toBe(277);
     expect(entry.deferred?.reason).toBe('prefill-eta');
+  });
+
+  it('pre-checks the route status and records the cooldown wait (AC6/AC7)', async () => {
+    const cwd = makeTempCwd();
+    const calls: string[] = [];
+    let statusCall = 0;
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/llama/local/status')) {
+        statusCall += 1;
+        return statusCall === 1
+          ? {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                local_route_available: false,
+                local_route_cooldown_remaining_s: 8,
+              }),
+            }
+          : { ok: true, status: 200, json: async () => ({ local_route_available: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ admit: true }) };
+    });
+    const { handlers, sleeps } = await registerWithDeps(fetchImpl as unknown as typeof fetch);
+    process.env[ENV_VAR] = 'local-preferred';
+    const request = handlers.before_provider_request as (
+      event: Record<string, unknown>,
+      c: unknown,
+    ) => Promise<void>;
+    await request({ payload: { messages: [{ role: 'user', content: 'hi' }] } }, gateCtx(cwd));
+    // The evidence write is fire-and-forget; let it settle.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Status read, one bounded cooldown wait, one re-read, then the probe.
+    expect(sleeps).toEqual([8_000]);
+    expect(calls).toEqual([
+      'http://proxy.test:8000/llama/local/status',
+      'http://proxy.test:8000/llama/local/status',
+      'http://proxy.test:8000/llama/local/reserve',
+    ]);
+    const entry = JSON.parse(
+      readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8').trim(),
+    ) as { deferred?: { attempts?: number; waitedMs?: number } };
+    expect(entry.deferred?.attempts).toBe(1);
+    expect(entry.deferred?.waitedMs).toBe(8_000);
   });
 
   it('never throws into the turn when the probe fails (AC5)', async () => {

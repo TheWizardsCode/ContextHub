@@ -56,6 +56,17 @@
  * to the admission guard's — and WAITS the refusal's `retry_after_s` and
  * re-asks instead of letting the turn fail.
  *
+ * Before the FIRST probe it also reads `GET {origin}/llama/local/status`
+ * (WL-0MX6SP7PO0039896): `/reserve` considers only occupancy, so during a
+ * route cooldown it answers `admit: true` and the next request is refused
+ * with `local_provider_cooldown` — 13 of 26 measured refusals. When the body
+ * reports `local_route_available: false`, the gate waits
+ * `local_route_cooldown_remaining_s` within the same total budget, re-reads
+ * the status once, then probes. The pre-check runs once per turn (never a
+ * polling loop) and is an optimisation, never a gate: an unreachable read, a
+ * malformed body, an absent/unknown route field, a non-positive cooldown, an
+ * abort or an over-budget wait all fall through to probing immediately.
+ *
  * A refusal arrives as HTTP **429** with a JSON body, NOT as a 200 with
  * `admit: false` (WL-0MX6SP3Y0008USZ0): both shapes are parsed by
  * `parseAdmissionVerdict` and both defer. A refusal's wait key is
@@ -105,6 +116,14 @@ export const LOCAL_ROUTE_LOG_MAX_ENTRIES = 2000;
 
 /** Proxy endpoint answering the admission verdict (`dry_run` = no ticket). */
 export const ADMISSION_RESERVE_PATH = '/llama/local/reserve';
+
+/**
+ * Proxy endpoint reporting whether the local route can launch and, when it
+ * cannot, the bounded cooldown left (WL-0MX6SP7PO0039896). `/reserve` sees
+ * only occupancy, so during a route cooldown it admits and the next request
+ * is refused with `local_provider_cooldown`; this read is the pre-check.
+ */
+export const ADMISSION_STATUS_PATH = '/llama/local/status';
 
 /**
  * Environment knob bounding the TOTAL per-turn deferral, in seconds.
@@ -307,24 +326,48 @@ export async function recordRouteEntry(
 // ── Per-turn admission deferral (WL-0MX6O1BP6005LK8K) ───────────────
 
 /**
- * Derive the reserve endpoint from the active model's `baseUrl`.
+ * Derive the proxy origin from the active model's `baseUrl`.
  *
  * The provider base URL points at the proxy with an API prefix
- * (`http://host:8000/v1`), while the reserve endpoint hangs off the ORIGIN
- * (`http://host:8000/llama/local/reserve`), so the prefix is dropped rather
- * than concatenated.
+ * (`http://host:8000/v1`), while the local endpoints hang off the ORIGIN
+ * (`http://host:8000/llama/...`), so the prefix is dropped rather than
+ * concatenated.
+ *
+ * @returns The origin, or `undefined` when the base URL is absent or
+ *   unparseable — the caller then leaves the gate inert (AC8).
+ */
+function resolveProxyOrigin(baseUrl?: string): string | undefined {
+  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') return undefined;
+  try {
+    const origin = new URL(baseUrl).origin;
+    return origin === 'null' ? undefined : origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Derive the reserve endpoint from the active model's `baseUrl`.
  *
  * @returns The endpoint, or `undefined` when the base URL is absent or
  *   unparseable — the caller then leaves the gate inert (AC8).
  */
 export function resolveAdmissionUrl(baseUrl?: string): string | undefined {
-  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') return undefined;
-  try {
-    const origin = new URL(baseUrl).origin;
-    return origin === 'null' ? undefined : `${origin}${ADMISSION_RESERVE_PATH}`;
-  } catch {
-    return undefined;
-  }
+  const origin = resolveProxyOrigin(baseUrl);
+  return origin === undefined ? undefined : `${origin}${ADMISSION_RESERVE_PATH}`;
+}
+
+/**
+ * Derive the route-status endpoint from the same `baseUrl` origin as the
+ * reserve endpoint, so the pre-check and the probe always address the same
+ * proxy.
+ *
+ * @returns The endpoint, or `undefined` when the base URL is absent or
+ *   unparseable — the pre-check is then skipped (fail-open).
+ */
+export function resolveStatusUrl(baseUrl?: string): string | undefined {
+  const origin = resolveProxyOrigin(baseUrl);
+  return origin === undefined ? undefined : `${origin}${ADMISSION_STATUS_PATH}`;
 }
 
 /**
@@ -369,6 +412,38 @@ export interface AdmissionVerdict {
 /** Read a finite, positive number, or `undefined`. */
 function positiveNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** What `GET /llama/local/status` reported about the local route. */
+export interface RouteStatus {
+  /** `local_route_available`; absent when the field was not a boolean. */
+  available?: boolean;
+  /** `local_route_cooldown_remaining_s`; present only when finite and > 0. */
+  cooldownRemainingS?: number;
+}
+
+/**
+ * Parse a `GET /llama/local/status` body.
+ *
+ * Only two fields matter to the pre-check: `local_route_available` (a false
+ * means "don't launch") and the bounded `local_route_cooldown_remaining_s`
+ * (the wait to sit out). Everything else is ignored. An absent/unknown route
+ * field, or a non-positive/non-numeric cooldown, simply leaves the field out
+ * so the caller probes as it does today (fail-open).
+ *
+ * Returns `undefined` for a non-object body; the caller treats that exactly
+ * like an unreachable read (probe immediately).
+ */
+export function parseRouteStatus(body: unknown): RouteStatus | undefined {
+  if (body === null || typeof body !== 'object') return undefined;
+  const record = body as Record<string, unknown>;
+  const status: RouteStatus = {};
+  if (typeof record.local_route_available === 'boolean') {
+    status.available = record.local_route_available;
+  }
+  const cooldown = positiveNumber(record.local_route_cooldown_remaining_s);
+  if (cooldown !== undefined) status.cooldownRemainingS = cooldown;
+  return status;
 }
 
 /**
@@ -442,6 +517,12 @@ export interface AdmissionOutcome {
   lastRetryAfterS?: number;
   /** The proxy's last projected wait, in seconds (refusal `queue_eta_s`). */
   lastProjectedWaitS?: number;
+  /**
+   * Milliseconds of `waitedMs` spent sitting out a route cooldown
+   * (`GET /llama/local/status`), so a cooldown deferral is distinguishable
+   * from an occupancy deferral.
+   */
+  cooldownWaitMs?: number;
 }
 
 /** Abortable sleep; resolves early (never rejects) when the signal aborts. */
@@ -525,6 +606,85 @@ async function probeAdmission(
 }
 
 /**
+ * Read the proxy's route status once. Every error path is `undefined`
+ * (fail-open): an unreachable read, a non-2xx (an older proxy without the
+ * endpoint), an unparseable body or an abort never delays or breaks a turn.
+ *
+ * The read carries the same per-attempt timeout and caller-abort signal as
+ * the reserve probe ({@link probeSignal}).
+ */
+async function readRouteStatus(
+  statusUrl: string,
+  signal: AbortSignal | undefined,
+  deps: AdmissionDeps,
+): Promise<RouteStatus | undefined> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const probeAbort = probeSignal(signal);
+  try {
+    const response = await fetchImpl(statusUrl, {
+      method: 'GET',
+      ...(probeAbort !== undefined ? { signal: probeAbort } : {}),
+    });
+    if (!response.ok) return undefined;
+    return parseRouteStatus(await response.json());
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sit out ONE route cooldown before the first probe (AC6).
+ *
+ * `/reserve` considers only occupancy, so during a cooldown it answers
+ * `admit: true` and the next request is refused with
+ * `local_provider_cooldown`. Reading the route status first turns that
+ * refusal into a bounded wait.
+ *
+ * The pre-check is an optimisation, never a gate. It runs once per turn —
+ * one wait and one re-read, never a polling loop — and falls through to the
+ * probe immediately when the read is unreachable/malformed, the route field
+ * is absent or unknown, the cooldown is not a usable positive number, the
+ * turn is already aborted, or the wait would exceed the total budget. After
+ * the wait it re-reads once and probes regardless of the result.
+ */
+async function preCheckRouteCooldown(
+  opts: {
+    statusUrl?: string;
+    maxWaitMs: number;
+    signal?: AbortSignal;
+  },
+  deps: AdmissionDeps,
+  outcome: AdmissionOutcome,
+  startedAt: number,
+): Promise<void> {
+  if (opts.statusUrl === undefined || opts.signal?.aborted === true) return;
+
+  const status = await readRouteStatus(opts.statusUrl, opts.signal, deps);
+  if (status === undefined || status.available !== false) return;
+
+  const cooldownS = status.cooldownRemainingS;
+  if (cooldownS === undefined) return;
+  const waitMs = cooldownS * 1000;
+  if (!Number.isFinite(waitMs) || waitMs <= 0) return;
+
+  const now = deps.now ?? Date.now;
+  // Sleeping past the budget is pointless — probe and let admission decide.
+  if (now() - startedAt + waitMs > opts.maxWaitMs) return;
+
+  const sleep = deps.sleep ?? sleepWithSignal;
+  await sleep(waitMs, opts.signal);
+  outcome.waitedMs += waitMs;
+  outcome.cooldownWaitMs = (outcome.cooldownWaitMs ?? 0) + waitMs;
+  outcome.deferred = true;
+
+  // Aborted mid-wait: do not re-read; the probe fails open immediately.
+  if (opts.signal?.aborted === true) return;
+
+  // One re-read, whose outcome never gates the probe.
+  await readRouteStatus(opts.statusUrl, opts.signal, deps);
+}
+
+/**
  * Ask the proxy's own admission estimator whether a turn will be admitted,
  * waiting out refusals within the budget.
  *
@@ -534,6 +694,7 @@ async function probeAdmission(
  */
 export async function awaitAdmission(opts: {
   reserveUrl: string;
+  statusUrl?: string;
   estimatedTokens: number;
   sessionId?: string;
   maxWaitMs: number;
@@ -552,6 +713,20 @@ export async function awaitAdmission(opts: {
     exhausted: false,
     failOpen: false,
   };
+
+  // AC6: read the route status once, before the first probe, so a route
+  // cooldown is sat out instead of surfacing as a `local_provider_cooldown`
+  // refusal after an `admit: true`.
+  await preCheckRouteCooldown(
+    {
+      ...(opts.statusUrl !== undefined ? { statusUrl: opts.statusUrl } : {}),
+      maxWaitMs: opts.maxWaitMs,
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    },
+    deps,
+    outcome,
+    startedAt,
+  );
 
   while (outcome.attempts < ADMISSION_MAX_ATTEMPTS) {
     const probe = await probeAdmission(
@@ -696,11 +871,13 @@ export function registerLocalPreference(
       const routeCtx = ctx as unknown as RouteContext | undefined;
       const reserveUrl = resolveAdmissionUrl(routeCtx?.model?.baseUrl);
       if (reserveUrl === undefined) return;
+      const statusUrl = resolveStatusUrl(routeCtx?.model?.baseUrl);
 
       const payload = (event as { payload?: unknown }).payload;
       const sessionId = safeSessionId(routeCtx);
       const outcome = await awaitAdmission({
         reserveUrl,
+        ...(statusUrl !== undefined ? { statusUrl } : {}),
         estimatedTokens: estimatePromptTokens(payload),
         ...(sessionId !== undefined ? { sessionId } : {}),
         maxWaitMs: resolveAdmissionMaxWaitMs(),
