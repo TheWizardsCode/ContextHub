@@ -1452,7 +1452,16 @@ Diagnostics:
 ```sh
 wl sync debug
 wl --json sync debug
+wl sync debug --git-remote upstream --git-branch refs/worklog/custom
 ```
+
+`sync debug` reports which remote and ref a sync would use, and accepts
+`--git-remote <remote>` / `--git-branch <ref>` to diagnose a non-default
+layout. The supplied values (given before or after `debug`) are the ones
+reported and the ones used to inspect the remote worklog ref — text output
+shows them as `Git remote:` / `Git ref:`, `--json` as `debug.git.remote` /
+`debug.git.branch` (WL-0MX6OP9WQ0012P9H). Without the flags the defaults
+(`origin`, `refs/worklog/data`) apply.
 
 #### Held claims and store identity
 

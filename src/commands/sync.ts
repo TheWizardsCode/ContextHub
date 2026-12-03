@@ -2,6 +2,7 @@
  * Sync command - Sync work items with git repository
  */
 
+import type { Command } from 'commander';
 import type { PluginContext } from '../plugin-types.js';
 import type { SyncOptions, SyncDebugOptions } from '../cli-types.js';
 import type { WorkItem, Comment, DependencyEdge, AcceptanceCriterion } from '../types.js';
@@ -804,9 +805,11 @@ async function getGitInfo(remote: string): Promise<{ repoRoot?: string; currentB
   }
 }
 
-// Test-only alias so the shell-escaping regression can drive getGitInfo()
-// directly (the `sync debug --git-remote` CLI path is shadowed by the parent
-// command's identically named option). Not part of the public command surface.
+// Test-only alias so the shell-escaping unit test can drive getGitInfo()
+// directly and inspect the exact command it hands to the shell, without
+// spawning the CLI. The `sync debug --git-remote` flag path itself is covered
+// end-to-end by tests/cli/sync-debug-git-remote.test.ts (WL-0MX6OP9WQ0012P9H).
+// Not part of the public command surface.
 export const _testOnly_getGitInfo = getGitInfo;
 
 function getLocalDataInfo(filePath: string): { exists: boolean; items: number; comments: number; bytes: number } {
@@ -942,14 +945,27 @@ export default function register(ctx: PluginContext): void {
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--git-remote <remote>', 'Git remote to use for syncing data', DEFAULT_GIT_REMOTE)
     .option('--git-branch <ref>', 'Git ref to store worklog data (use refs/worklog/data to avoid GitHub PR banners)', DEFAULT_GIT_BRANCH)
-    .action(async (options: SyncDebugOptions) => {
+    .action(async (options: SyncDebugOptions, cmd: Command) => {
       utils.requireInitialized();
       const isJsonMode = utils.isJsonMode();
 
       const config = utils.getConfig();
       const defaults = getSyncDefaults(config || undefined);
-      const gitRemote = options.gitRemote || defaults.gitRemote;
-      const gitBranch = options.gitBranch || defaults.gitBranch;
+      // `--git-remote` / `--git-branch` are declared on BOTH the parent `sync`
+      // command and this `debug` subcommand. With Commander 11 the value
+      // supplied on the command line (before or after `debug`) is attached to
+      // the PARENT's option object, so the subcommand's own `options` still
+      // carries the declared default — `wl sync debug --git-remote upstream`
+      // silently reported and used `origin` (WL-0MX6OP9WQ0012P9H). Resolve
+      // these two from the merged option set instead: `optsWithGlobals()`
+      // merges the parent's parsed options with the child's, so the value the
+      // command line actually supplied (held by the parent) is visible here.
+      // `--file` / `--prefix` are shadowed the same way but are deliberately
+      // left untouched here (out of scope — follow-up WL-0MX6T4END002OJUL); the
+      // parent `sync` command's resolution is likewise unchanged.
+      const mergedOptions = cmd.optsWithGlobals() as SyncDebugOptions;
+      const gitRemote = mergedOptions.gitRemote || defaults.gitRemote;
+      const gitBranch = mergedOptions.gitBranch || defaults.gitBranch;
       const filePath = options.file || dataPath;
 
       const gitInfo = await getGitInfo(gitRemote);
