@@ -105,7 +105,7 @@ single responsibility, and no family module exceeds 1,000 lines (enforced by
 | `dispatcher-anchor.cli-parsers.ts` | Decode raw `herdr` JSON envelopes and `/proc/<pid>/environ` blobs into the contract types | `parseTabListOutput`, `parseTabCreateOutput`, `parsePaneListOutput`, `parseMachinePaneListOutput`, `parsePaneProcessInfoOutput`, `parseProcEnviron` |
 | `dispatcher-anchor.herdr-cli.ts` | Run the `herdr` binary, read pane process environments, and build the production deps object | `createDispatcherAnchorDeps`, `listMachinePanes`, `getPaneProcessInfo`, `readProcEnvironFile`, `listTabsInWorkspace`, `listPanesInWorkspace`, `createTabInWorkspace` |
 | `dispatcher-anchor.persistence.ts` | Atomic anchor and per-prefix tab-anchor file persistence (fail-closed reads) | *(internal to the family — not re-exported by the barrel)* |
-| `dispatcher-anchor.tab-anchors.ts` | Strategies 2 and 3: per-prefix tabs and the machine-wide Dispatcher anchor, including the coordination lock and stale-pane re-provision | `getDispatcherAnchor`, `getDispatcherTabAnchor` |
+| `dispatcher-anchor.tab-anchors.ts` | Strategies 2 and 3: per-prefix tabs and the machine-wide Dispatcher anchor, including the coordination lock, stale-pane re-provision and dormant-workspace adoption | `getDispatcherAnchor`, `getDispatcherTabAnchor` |
 | `dispatcher-anchor.placement.ts` | Strategy 1: project-workspace resolution and the item-ID tab anchor (ambiguity rules, create-vs-reuse) | `resolveProjectWorkspace`, `getItemTabAnchor` |
 
 Layering: extracted modules import concrete siblings (and the coordination
@@ -4148,7 +4148,10 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
   freshly-provisioned root pane is adopted into a `Downtime` tab (`herdr pane
   move <id> --new-tab --tab-label Downtime --no-focus`, best-effort) so the
   workspace never shows a blank pane (WL-0MU2EOHK900425VU). `isPaneAlive`
-  (`herdr pane get <id>`) detects a closed anchor and re-provisions.
+  (`herdr pane get <id>`) detects a closed anchor and re-provisions. Before
+  provisioning, the shared recovery path prefers adopting an existing dormant
+  `Dispatcher` workspace (see *Dispatcher workspace adoption and backlog
+  cleanup*) so a restart stops adding a husk.
 - **Wiring:** `createDowntimeDeps` wires `defaultProjectWorkspaceResolver` /
   `defaultItemTabAnchorResolver` (primary), `defaultDispatcherTabAnchorResolver`
   (per-prefix fallback), and `defaultDispatcherAnchorResolver` (final fallback
@@ -4179,13 +4182,76 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
    fall back to the leader pane or (for the project path) a wrong tab; fix the
    herdr CLI/parse failure and the next idle window retries.
 
-Duplicate `Dispatcher` workspaces are harmless — the persisted anchor file is
-the authority, not the label count; close surplus idle ones one at a time
-without disturbing active `Downtime triggered …` panes. `open-worklist` /
-`open-pi-agent` flows are unaffected by the **automated** placement above
-(they carry no work-item ID). The following sub-section documents the
-**interactive** counterpart, which does place worklist-dispatched,
-ID-carrying panes into an item-ID tab.
+The `open-worklist` / `open-pi-agent` flows are unaffected by the
+**automated** placement above (they carry no work-item ID). The following
+sub-section documents the **interactive** counterpart, which does place
+worklist-dispatched, ID-carrying panes into an item-ID tab.
+
+#### Dispatcher workspace adoption and backlog cleanup (WL-0MWHD0V41007ESWR)
+
+**Decision (producer, 2026-11-15): adopt on recovery + document backlog
+cleanup.** Recovery now prefers an existing dormant `Dispatcher` workspace
+instead of provisioning a fresh one, and the already-accumulated orphans are
+cleared by the documented operator procedure below. Adoption stops future
+growth at the source; the procedure handles the existing backlog.
+
+**Why.** Every herdr restart invalidated the persisted Dispatcher workspace
+id, so recovery provisioned a fresh `Dispatcher` workspace while the previous
+one was left behind with its `WL` tab and (often) its panes. Measured live on
+2026-11-15: 35 workspaces, 30 labelled `Dispatcher` (w6C–w76), almost all
+2-pane husks (tab `1` dead root pane + tab `WL` done dispatch pane). The growth
+was unbounded; the persisted anchor file was never the problem.
+
+**Adoption rule (AC2).** On the recovery / fresh-provision path (persisted
+workspace positively `missing`, or the persisted anchor pane dead), the
+resolver reads the workspace list once and considers workspaces labelled
+exactly `Dispatcher`:
+
+1. A candidate is **dormant** only when its pane list reads cleanly and no pane
+   is a live downtime dispatch pane (no `Downtime …`-labelled pane whose agent
+   session is live — `done`/`exited` panes do not disqualify). A candidate
+   that hosts a live `Downtime triggered …` pane is never adoptable.
+2. Among dormant candidates the pick is deterministic: the **lowest workspace
+   id**. "Unambiguous" cannot mean "exactly one candidate" once a backlog
+   exists, so the rule is a pure function of the candidate set.
+3. The adopted workspace gets a **fresh `Downtime` root tab as its live anchor
+   pane** (an orphan husk's own root pane is usually dead; persisting a dead
+   pane would re-trigger recovery every cycle). The husk's existing dead root
+   pane and done dispatch panes are left inert — nothing is auto-closed.
+4. **Fresh provisioning only when no dormant candidate exists.** An unreadable
+   `workspace list`, or a candidate whose pane probe cannot be read, fails
+   closed (provision nothing) rather than guessing; an excluded unverifiable
+   candidate blocks fresh provisioning when it is the only remaining option.
+
+This is **on-read validation, not a reaper** (WL-0MWH50EN4007C6YH non-goal): a
+workspace is reused because the thing it points at is dead, never because it
+is old, and no workspace is ever closed automatically. There is no age
+threshold and no automatic workspace deletion (AC4).
+
+**Backlog cleanup (AC3).** Close the existing orphans by hand, one at a time,
+never touching a live dispatch:
+
+1. List the workspaces and pick the `Dispatcher`-labelled ones:
+   `herdr workspace list` (the records carry `workspace_id`, `label`,
+   `pane_count` and `tab_count`; a healthy Dispatcher workspace has a live
+   `Downtime` root tab and its per-prefix tabs).
+2. Inspect a candidate before closing it:
+   `herdr pane list --workspace <workspace-id>`. **Skip** the workspace if any
+   pane is a `Downtime triggered …` pane whose agent session is live
+   (`agent_status` not `done`/`exited`, e.g. `working`/`idle`/`unknown`) — that
+   is an in-flight dispatch and closing it would kill work.
+3. Close the confirmed-dormant workspace: `herdr workspace close
+   <workspace-id>`. Do this one workspace at a time — never loop over a list —
+   and re-check the anchor files afterwards
+   (`~/.herdr/downtime/downtime-dispatch-anchor.json` and
+   `~/.herdr/downtime/downtime-dispatch-tab-anchors.json`): if they pointed at
+   the workspace you closed, the next dispatch self-heals by adopting another
+   dormant workspace or provisioning a fresh one.
+4. Repeat until only the active `Dispatcher` workspace remains.
+
+The pre-adoption note that "duplicate `Dispatcher` workspaces are harmless"
+is **superseded**: recovery no longer produces duplicates, and the surplus
+backlog should be cleared with the procedure above.
 
 ### Interactive dispatch pane placement (WL-0MUYI3JAO002BTNL)
 
