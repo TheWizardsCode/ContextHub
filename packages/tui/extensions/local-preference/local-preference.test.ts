@@ -2004,4 +2004,155 @@ describe('admission gate wiring (AC1/AC7)', () => {
     // No evidence line: nothing was deferred.
     expect(() => readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8')).toThrow();
   });
+
+  // ── End-to-end turn path through the registered hook ────────────────────
+  //
+  // The per-slice specs each prove ONE refusal shape. These specs drive the
+  // whole `before_provider_request` hook (the turn's real entry point) with a
+  // URL-routing fetch stub and a fake clock, so the integrated behaviour is
+  // proven: a cooldown wait followed by an occupancy refusal inside ONE
+  // budget writes exactly one deferral line describing the LAST wait; and an
+  // unreachable status read followed by a network-error probe leaves the turn
+  // un-delayed, un-logged and unbroken (WL-0MX6SPCSS005M48N).
+  describe('end-to-end turn-path integration (WL-0MX6SPCSS005M48N)', () => {
+    it('waits a route cooldown then a 429 occupancy refusal in one turn, recording the last refusal', async () => {
+      const cwd = makeTempCwd();
+      const previousBudget = process.env.HERDR_LOCAL_ADMISSION_MAX_WAIT_S;
+      // ONE 10 s budget for the whole turn: 4 s cooldown + 3 s occupancy.
+      process.env.HERDR_LOCAL_ADMISSION_MAX_WAIT_S = '10';
+      try {
+        const calls: Array<{ method: string; url: string }> = [];
+        let statusCalls = 0;
+        let reserveCalls = 0;
+        const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+          const url = String(input);
+          calls.push({ method: init?.method ?? 'GET', url });
+          if (url.endsWith('/llama/local/status')) {
+            const first = statusCalls === 0;
+            statusCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                first
+                  ? { local_route_available: false, local_route_cooldown_remaining_s: 4 }
+                  : { local_route_available: true },
+            };
+          }
+          const firstProbe = reserveCalls === 0;
+          reserveCalls += 1;
+          return firstProbe
+            ? {
+                ok: false,
+                status: 429,
+                json: async () => ({
+                  admit: false,
+                  reason: 'saturated',
+                  retry_after_s: 3,
+                  queue_eta_s: 41,
+                }),
+              }
+            : { ok: true, status: 200, json: async () => ({ admit: true }) };
+        });
+        const { handlers, sleeps } = await registerWithDeps(
+          fetchImpl as unknown as typeof fetch,
+        );
+        process.env[ENV_VAR] = 'local-preferred';
+        const request = handlers.before_provider_request as (
+          event: Record<string, unknown>,
+          c: unknown,
+        ) => Promise<void>;
+
+        await request(
+          { payload: { messages: [{ role: 'user', content: 'hi' }] } },
+          gateCtx(cwd),
+        );
+
+        // Both waits happen in order, inside the single budget.
+        expect(sleeps).toEqual([4_000, 3_000]);
+        expect(calls.map((c) => `${c.method} ${c.url.split('/').pop()}`)).toEqual([
+          'GET status',
+          'GET status',
+          'POST reserve',
+          'POST reserve',
+        ]);
+
+        // Exactly ONE deferral line for the whole turn.
+        const lines = await vi.waitFor(() => {
+          const raw = readFileSync(
+            join(cwd, '.worklog', 'local-route.log'),
+            'utf8',
+          );
+          const parsed = raw.split('\n').filter((line) => line.trim() !== '');
+          expect(parsed).toHaveLength(1);
+          return parsed;
+        });
+        const entry = JSON.parse(lines[0]) as {
+          sessionId?: string;
+          preference?: string;
+          deferred?: {
+            attempts?: number;
+            waitedMs?: number;
+            retryAfterS?: number;
+            projectedWaitS?: number;
+            reason?: string;
+            phase?: string;
+          };
+        };
+        expect(entry.sessionId).toBe('herdr-gate');
+        expect(entry.preference).toBe('local-preferred');
+        // The LAST wait wins: the occupancy refusal, not the cooldown.
+        expect(entry.deferred?.phase).toBe('occupancy');
+        // The reason is verbatim and the projection is the refusal's
+        // `queue_eta_s` (never the admit body's `projected_wait_s`).
+        expect(entry.deferred?.reason).toBe('saturated');
+        expect(entry.deferred?.projectedWaitS).toBe(41);
+        expect(entry.deferred?.retryAfterS).toBe(3);
+        // Both waits are accounted for under the one budget.
+        expect(entry.deferred?.waitedMs).toBe(7_000);
+        expect(entry.deferred?.attempts).toBe(2);
+      } finally {
+        if (previousBudget === undefined) {
+          delete process.env.HERDR_LOCAL_ADMISSION_MAX_WAIT_S;
+        } else {
+          process.env.HERDR_LOCAL_ADMISSION_MAX_WAIT_S = previousBudget;
+        }
+      }
+    });
+
+    it('fails open end-to-end: unreachable status read then a dropped probe, no delay and no line', async () => {
+      const cwd = makeTempCwd();
+      const calls: string[] = [];
+      const fetchImpl = vi.fn(async (input: unknown) => {
+        calls.push(String(input));
+        throw new Error('ECONNREFUSED');
+      });
+      const { handlers, sleeps } = await registerWithDeps(
+        fetchImpl as unknown as typeof fetch,
+      );
+      process.env[ENV_VAR] = 'local-preferred';
+      const request = handlers.before_provider_request as (
+        event: Record<string, unknown>,
+        c: unknown,
+      ) => Promise<void>;
+
+      // Never throws into the turn.
+      await expect(
+        request(
+          { payload: { messages: [{ role: 'user', content: 'hi' }] } },
+          gateCtx(cwd),
+        ),
+      ).resolves.toBeUndefined();
+
+      // The unreachable status read falls through to exactly one probe, in
+      // order — the pre-check is not a gate and does not retry.
+      expect(calls.map((url) => url.split('/').pop())).toEqual(['status', 'reserve']);
+      // Neither the failed read nor the dropped probe waits the turn.
+      expect(sleeps).toEqual([]);
+      // Nothing was deferred, so the turn leaves no evidence line.
+      expect(() =>
+        readFileSync(join(cwd, '.worklog', 'local-route.log'), 'utf8'),
+      ).toThrow();
+    });
+  });
 });
