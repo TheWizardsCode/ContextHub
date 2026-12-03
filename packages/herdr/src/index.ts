@@ -84,9 +84,14 @@ import {
   sweepClosedPanes,
 } from './host-dispatch-budget.js';
 // The budget's LIVE-pane projection (WL-0MWJVY6NR001E0FS): trims terminal-status
-// agents from the FULL pane-record set so a finished session whose pane stays
-// open stops counting against its tier.
+// agents AND marker-finished panes from the FULL pane-record set so a finished
+// session whose pane stays open stops counting against its tier
+// (WL-0MX7YDJUT006W9YI).
 import { liveBudgetPanesFromRecords } from './host-dispatch-budget.live-panes.js';
+import {
+  defaultFinalAssistantTextReader,
+  finishedSessionPaneIds,
+} from './host-dispatch-budget.finished-sessions.js';
 import {
   auditLeaseSessionId,
   createAuditLeaseClient,
@@ -452,10 +457,16 @@ async function hostBudgetLivePanes(
       // pane stays open (implement is never auto-closed) is not in-flight WORK
       // and must not hold a dispatch-budget slot. `records` is the FULL pane set
       // (other consumers need every label suffix); the budget projection trims
-      // terminal-status agents so the header and admission stop counting them.
+      // terminal-status agents AND marker-finished panes (`finishedSessionPaneIds`
+      // — the `</end_session>` marker / `exited`) so the header and admission
+      // stop counting a finished-but-open implement pane (WL-0MX7YDJUT006W9YI).
+      const finishedPaneIds = finishedSessionPaneIds(
+        running.records,
+        defaultFinalAssistantTextReader,
+      );
       return {
         ok: true,
-        panes: liveBudgetPanesFromRecords(running.records),
+        panes: liveBudgetPanesFromRecords(running.records, finishedPaneIds),
       };
     }
     if (Array.isArray(running.paneIds)) {

@@ -80,6 +80,7 @@ export async function reconcileHostBudgetPass(
 ): Promise<void> {
   const deps = ctx.opts.deps;
   let panes: HostBudgetLivePane[] | undefined;
+  let presentPaneIds: Set<string> | undefined;
   let finishedPaneIds: Set<string> | undefined;
   if (typeof deps.getRunningDowntimePanes === 'function') {
     try {
@@ -87,18 +88,26 @@ export async function reconcileHostBudgetPass(
       // Only an authoritative read is usable: `ok:false` is the tri-state
       // UNKNOWN that the ledger must never treat as an empty list (an empty
       // list would sweep every confirmed entry off the ledger).
-      panes = read.ok
-        ? liveBudgetPanesFromRecords(read.records ?? [])
-        : undefined;
-      // Finished-session detection (WL-0MX7TX1VN003O3OM) reads the raw record
-      // set (which carries each pane's agent status + session path). Only an
-      // authoritative read yields a set; on UNKNOWN the release is skipped
-      // along with the rest of the pass (nothing is written).
-      finishedPaneIds = read.ok
-        ? finishedSessionPaneIds(read.records ?? [], defaultFinalAssistantTextReader)
-        : undefined;
+      if (read.ok) {
+        const records = read.records ?? [];
+        // Finished-session detection (WL-0MX7TX1VN003O3OM) reads the raw record
+        // set (which carries each pane's agent status + session path). The
+        // marker-finished panes are excluded from the live-count feed so a
+        // finished-but-open implement pane no longer counts (WL-0MX7YDJUT006W9YI).
+        finishedPaneIds = finishedSessionPaneIds(records, defaultFinalAssistantTextReader);
+        panes = liveBudgetPanesFromRecords(records, finishedPaneIds);
+        // The RAW presence set (every listed pane id, any status): the sweep's
+        // "pane closed" test, so a freshly-spawned pane transiently reporting
+        // `done`/`exited` is never treated as closed (WL-0MX7YDJUT006W9YI).
+        presentPaneIds = new Set(records.map((record) => record.paneId));
+      } else {
+        panes = undefined;
+        presentPaneIds = undefined;
+        finishedPaneIds = undefined;
+      }
     } catch {
       panes = undefined;
+      presentPaneIds = undefined;
       finishedPaneIds = undefined;
     }
   }
@@ -112,10 +121,15 @@ export async function reconcileHostBudgetPass(
     // `~/.herdr/downtime` lock and never sweeps real ledger entries against
     // the test mocks' pane list (WL-0MWJPVWB6002208H). Production worklog
     // roots resolve to the machine dir exactly as before.
-    outcome = reconcileBudgetLedger(panes, {
-      dir: resolveEffectiveDir(cfg.cwd),
-      actor: `herdr:${process.pid}`,
-    }, finishedPaneIds);
+    outcome = reconcileBudgetLedger(
+      panes,
+      {
+        dir: resolveEffectiveDir(cfg.cwd),
+        actor: `herdr:${process.pid}`,
+      },
+      finishedPaneIds,
+      presentPaneIds,
+    );
   } catch (err) {
     warn(`budget reconcile pass threw: ${err instanceof Error ? err.message : String(err)}`);
     return;

@@ -122,11 +122,21 @@ export function budgetReconcileDue(lastPassAt: number, tickNow: number): boolean
  * authoritatively finished, computed from the trusted pane read. Omitting it
  * (or passing an empty set) makes step 3 a no-op; callers that do not detect
  * finished sessions are unaffected.
+ *
+ * `presentPaneIds` (optional) is the RAW set of pane ids present in the trusted
+ * read, regardless of agent status. When supplied, the sweep uses THIS set (a
+ * pane is "closed" only when its id is absent), never the status-filtered
+ * `livePanes` — otherwise a freshly-spawned pane that transiently reports
+ * `done`/`exited` (before pi registers `working`) is wrongly treated as closed
+ * and its just-confirmed entry is reaped (WL-0MX7YDJUT006W9YI). Omitting it
+ * keeps the historical sweep semantics (sweep against `livePanes`) for callers
+ * that pass an already-raw list.
  */
 export function reconcileBudgetLedger(
   livePanes: readonly HostBudgetLivePane[] | undefined,
   opts: HostBudgetOptions = {},
   finishedPaneIds?: ReadonlySet<string>,
+  presentPaneIds?: ReadonlySet<string>,
 ): BudgetReconcileOutcome {
   const outcome: BudgetReconcileOutcome = {
     ran: false,
@@ -141,7 +151,15 @@ export function reconcileBudgetLedger(
   if (livePanes === undefined) return outcome;
   outcome.ran = true;
 
-  const swept = sweepClosedPanes(livePanes, { ...opts, reason: 'reconcile-sweep' });
+  // The sweep's "pane closed" test uses the RAW presence set when the caller
+  // supplied one: a pane that is still listed (any status) has NOT closed, so
+  // its confirmed entry must survive the sweep. Only the finished-session
+  // release (identity-safe) frees a present-but-finished pane's entry.
+  const sweepPanes: readonly HostBudgetLivePane[] =
+    presentPaneIds === undefined
+      ? livePanes
+      : [...presentPaneIds].map((paneId) => ({ paneId }));
+  const swept = sweepClosedPanes(sweepPanes, { ...opts, reason: 'reconcile-sweep' });
   if (swept.ok) outcome.swept = swept.reaped;
   else outcome.failures.push({ op: 'sweep', message: describeFailure(swept) });
 

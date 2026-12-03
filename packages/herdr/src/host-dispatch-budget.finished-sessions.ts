@@ -27,16 +27,21 @@
  * implement and audit tiers (the release keys off the ledger entry's own
  * `kind`). It is purely a *budget* signal: a finished pane is never closed.
  *
- * The "finished" definition is the ONE already used by the pane-close
- * classifier ({@link isSessionFinished}): the session file's final assistant
- * message ends with the `</end_session>` marker, OR the herdr agent status is
- * terminal (`done`/`exited`). A still-working session (`working` and no
- * marker), an unknown/blank status with no marker, or an unreadable session
- * file are NOT finished — fail-open, so a live session never loses its slot.
+ * The "finished" definition is the `</end_session>` marker (the authoritative
+ * end-of-session contract the skills emit) OR an `exited` herdr status (the
+ * process is genuinely gone). `done` is deliberately NOT finished: herdr
+ * documents it as "ready for input" (a completed turn; the session may
+ * continue) and a freshly-spawned dispatch pane transiently reports `done`
+ * before pi registers `working`, so treating it as finished wrongly freed a
+ * just-confirmed entry and dropped a running audit to `0/1`
+ * (WL-0MX7YDJUT006W9YI). A still-working session (`working`/`idle`/`unknown`
+ * and no marker), or an unreadable session file, are NOT finished — fail-open,
+ * so a live session never loses its slot.
  */
 
-import { isSessionFinished } from './pane-close.js';
-import { isTerminalAgentStatus, type HerdrPaneRecord } from './pane-discovery.js';
+import { extractFinalAssistantText, hasEndSessionMarker } from './pane-close.js';
+import type { HerdrPaneRecord } from './pane-discovery.js';
+import { readFinalAssistantEntries } from './pane-close-herdr.js';
 import { decodeBudgetPaneLabel } from './host-dispatch-budget.repair.js';
 
 /**
@@ -44,10 +49,22 @@ import { decodeBudgetPaneLabel } from './host-dispatch-budget.repair.js';
  * detector is unit-testable without real files; the worker wires the real
  * `readFinalAssistantEntries` + `extractFinalAssistantText` composition.
  *
- * Called only for a pane that carries a budget label and a non-terminal
- * status; a throw is swallowed (treated as "no text" → not finished).
+ * Called only for a pane that carries a budget label with a session path; a
+ * throw is swallowed (treated as "no text" → not finished).
  */
 export type FinalAssistantTextReader = (sessionPath: string) => string;
+
+/**
+ * The production session-file reader: the bounded tail of the pi session log,
+ * reduced to the final assistant message text. Fail-open — `readFinalAssistantEntries`
+ * already returns `[]` on an unreadable file, so an absent/missing session
+ * reads as "no text" (NOT finished).
+ *
+ * Exported so the count path (`hostBudgetLivePanes`) and the tick reconcile
+ * pass share ONE reader, and therefore ONE definition of "finished".
+ */
+export const defaultFinalAssistantTextReader: FinalAssistantTextReader = (sessionPath) =>
+  extractFinalAssistantText(readFinalAssistantEntries(sessionPath));
 
 /**
  * Pane ids (from `records`) whose Pi session is authoritatively FINISHED.
@@ -55,11 +72,20 @@ export type FinalAssistantTextReader = (sessionPath: string) => string;
  * A record is considered only when its label decodes to a budget pane (a
  * `Downtime`/`Manually triggered` dispatch) with a work-item id — an unrelated
  * panel pane (the worklist TUI, an idle shell) can never own a ledger entry,
- * so it is skipped without a session-file read. Among those:
+ * so it is skipped without a session-file read. Among those, "finished" is:
  *
- *  - a terminal agent status (`done`/`exited`) ⇒ finished (no file read);
- *  - otherwise the session's final assistant text is read and the marker
- *    decides; an absent/empty/unreadable session path ⇒ NOT finished.
+ *  - the session's final assistant text ends with the `</end_session>` marker
+ *    (the authoritative end-of-session contract the skills emit); OR
+ *  - the herdr agent status is **`exited`** — the process is genuinely gone.
+ *
+ * `done` is deliberately NOT treated as finished: herdr documents `done` as
+ * "the agent is ready for input" (a completed *turn*, the session may
+ * continue), and a freshly-spawned dispatch pane transiently reports `done`
+ * before pi registers `working`. Treating it as finished released a
+ * just-confirmed entry and dropped the running audit to `0/1`
+ * (WL-0MX7YDJUT006W9YI). `working`/`idle`/`unknown`/blank are likewise not
+ * finished. An absent/empty/unreadable session path with no `exited` status is
+ * NOT finished (fail-open, so a live session never loses its slot).
  *
  * Order-preserving and side-effect-free apart from the injected reader.
  */
@@ -74,7 +100,8 @@ export function finishedSessionPaneIds(
     const decoded = decodeBudgetPaneLabel(record.label);
     if (decoded.kind === null || decoded.itemId === null) continue;
 
-    if (isTerminalAgentStatus(record.agentStatus)) {
+    // `exited` is the process-is-gone terminal state; `done` is NOT (see above).
+    if ((record.agentStatus ?? '').toLowerCase() === 'exited') {
       finished.add(paneId);
       continue;
     }
@@ -87,7 +114,7 @@ export function finishedSessionPaneIds(
     } catch {
       lastAssistantText = ''; // fail-open: an unreadable file is NOT finished
     }
-    if (isSessionFinished({ lastAssistantText, agentStatus: record.agentStatus })) {
+    if (hasEndSessionMarker(lastAssistantText)) {
       finished.add(paneId);
     }
   }

@@ -64,7 +64,10 @@ describe('finishedSessionPaneIds', () => {
     expect([...ids]).toEqual(['p:1']);
   });
 
-  it('flags a pane with a terminal agent status without reading the session file', () => {
+  it('flags `exited` without reading the session file, but NOT `done` (WL-0MX7YDJUT006W9YI)', () => {
+    // `exited` = the process is genuinely gone → finished. `done` = "ready for
+    // input" (a completed turn; the session may continue) and is what a
+    // freshly-spawned dispatch pane transiently reports, so it is NOT finished.
     let reads = 0;
     const reader: FinalAssistantTextReader = () => {
       reads += 1;
@@ -77,9 +80,22 @@ describe('finishedSessionPaneIds', () => {
       ],
       reader,
     );
+    expect(ids.has('p:1')).toBe(false); // `done` alone is NOT finished
+    expect(ids.has('p:2')).toBe(true); // `exited` is finished (process gone)
+    // `exited` short-circuits the file read; the `done` pane still reads (to
+    // check the authoritative marker).
+    expect(reads).toBe(1);
+  });
+
+  it('flags a `done` pane when its session carries the </end_session> marker', () => {
+    // A finished session that settles to `done` is still recognised via the
+    // authoritative marker, even though `done` alone is not terminal.
+    const reader: FinalAssistantTextReader = () => 'All done.</end_session>';
+    const ids = finishedSessionPaneIds(
+      [paneRecord('p:1', implementLabel('WL-1'), { agentStatus: 'done', sessionPath: '/s.p1' })],
+      reader,
+    );
     expect(ids.has('p:1')).toBe(true);
-    expect(ids.has('p:2')).toBe(true);
-    expect(reads).toBe(0); // terminal status short-circuits the file read
   });
 
   it('does NOT flag a still-working pane whose text lacks the marker (AC4 fail-open)', () => {
