@@ -13,6 +13,10 @@
  * These tests drive the real CLI entry point (`tsx src/cli.ts`) and assert
  * both what `sync debug` reports (text and `--json`) and the remote/ref it
  * actually hands to git (captured from the `tests/cli/mock-bin/git` trace).
+ *
+ * The same shadowing affected `-f, --file` and `--prefix`
+ * (WL-0MX6T4END002OJUL); those cases live in the nested describe below and
+ * assert both the reported value and the file the diagnostics actually read.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -26,6 +30,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { exportToJsonl } from '../../src/jsonl.js';
 
 const projectRoot = path.resolve(path.dirname(cliPath), '..');
 const mockBinDir = path.join(projectRoot, 'tests', 'cli', 'mock-bin');
@@ -153,5 +158,130 @@ describe('sync debug option resolution (WL-0MX6OP9WQ0012P9H)', () => {
 
     expect(stdout).toContain('--git-remote <remote>');
     expect(stdout).toContain('--git-branch <ref>');
+  });
+
+  describe('--file / --prefix resolution (WL-0MX6T4END002OJUL)', () => {
+    /** A minimal valid WorkItem for seeding a JSONL store. */
+    function makeItem(id: string): any {
+      const now = new Date().toISOString();
+      return {
+        id,
+        title: id,
+        description: '',
+        status: 'open',
+        priority: 'medium',
+        sortIndex: 0,
+        parentId: null,
+        createdAt: now,
+        updatedAt: now,
+        tags: [],
+        assignee: '',
+        stage: '',
+        issueType: '',
+        createdBy: '',
+        deletedBy: '',
+        deleteReason: '',
+        risk: '',
+        effort: '',
+      };
+    }
+
+    function customDataFile(): string {
+      return path.join(tempState.tempDir, 'custom-store.jsonl');
+    }
+
+    it('reports the supplied --file in JSON output', async () => {
+      const file = customDataFile();
+      const { stdout } = await execAsync(
+        `tsx ${cliPath} --json sync debug --file ${file}`
+      );
+
+      expect(JSON.parse(stdout).debug.file).toBe(file);
+    });
+
+    it('reports the supplied --file in text output', async () => {
+      const file = customDataFile();
+      const { stdout } = await execAsync(
+        `tsx ${cliPath} sync debug --file ${file}`
+      );
+
+      expect(stdout).toContain(`Data file: ${file}`);
+      // Not silently the default store's data file.
+      expect(stdout).not.toContain(
+        path.join(tempState.tempDir, '.worklog', 'worklog-data.jsonl')
+      );
+    });
+
+    it('reads the supplied --file for local inspection and derives the remote path from it', async () => {
+      const file = customDataFile();
+      exportToJsonl([makeItem('SDO-FILE-1'), makeItem('SDO-FILE-2')], [], file, [], []);
+
+      // A mock remote holding a DIFFERENT data file lets the test prove the
+      // remote inspection also resolves its `<ref>:<repo-relative path>` from
+      // the supplied file (not the default `worklog-data.jsonl`).
+      const remoteDir = path.join(tempState.tempDir, 'remote');
+      fs.mkdirSync(path.join(remoteDir, '.worklog'), { recursive: true });
+      fs.writeFileSync(path.join(tempState.tempDir, '.git', 'remote_origin'), remoteDir);
+      exportToJsonl(
+        [makeItem('SDO-REMOTE-1')],
+        [],
+        path.join(remoteDir, '.worklog', 'custom-store.jsonl'),
+        [],
+        []
+      );
+
+      const { stdout } = await execAsync(
+        `tsx ${cliPath} --json sync debug --file ${file}`
+      );
+      const result = JSON.parse(stdout);
+      expect(result.debug.file).toBe(file);
+      expect(result.debug.local.exists).toBe(true);
+      expect(result.debug.local.items).toBe(2);
+
+      // The remote fetch builds its `<ref>:<repo-relative path>` from the
+      // supplied data file, so the read is observable in the git trace (the
+      // mock resolves that relative path back to the local file, hence the
+      // count check stays on the local side).
+      const trace = readGitTrace(mockLogPath).join('\n');
+      expect(trace).toContain('custom-store.jsonl');
+      expect(trace).not.toContain('worklog-data.jsonl');
+    });
+
+    it('resolves --file when it is given before the debug subcommand', async () => {
+      const file = customDataFile();
+      const { stdout } = await execAsync(
+        `tsx ${cliPath} --json sync --file ${file} debug`
+      );
+
+      expect(JSON.parse(stdout).debug.file).toBe(file);
+    });
+
+    it('reports the supplied --prefix in JSON and text output', async () => {
+      const json = await execAsync(
+        `tsx ${cliPath} --json sync debug --prefix OTHER`
+      );
+      expect(JSON.parse(json.stdout).debug.prefix).toBe('OTHER');
+
+      const text = await execAsync(`tsx ${cliPath} sync debug --prefix OTHER`);
+      expect(text.stdout).toContain('Prefix: OTHER');
+    });
+
+    it('resolves --prefix when it is given before the debug subcommand', async () => {
+      const { stdout } = await execAsync(
+        `tsx ${cliPath} --json sync --prefix OTHER debug`
+      );
+
+      expect(JSON.parse(stdout).debug.prefix).toBe('OTHER');
+    });
+
+    it('falls back to the configured prefix and data path with no flags', async () => {
+      const { stdout } = await execAsync(`tsx ${cliPath} --json sync debug`);
+      const result = JSON.parse(stdout);
+
+      expect(result.debug.prefix).toBe('SDO');
+      expect(result.debug.file).toBe(
+        path.join(tempState.tempDir, '.worklog', 'worklog-data.jsonl')
+      );
+    });
   });
 });

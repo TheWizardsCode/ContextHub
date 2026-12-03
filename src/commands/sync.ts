@@ -15,7 +15,7 @@ import { mergeAuditResults } from '../sync.js';
 import { mergeAcceptanceCriteria } from '../sync/merge-collateral.js';
 import { isOwnProjectItemId } from '../sync/prefix-filter.js';
 import { createSyncPhaseTimer, formatSyncPhaseTimings } from '../sync-phase-timings.js';
-import { loadConfig } from '../config.js';
+import { loadConfig, getDefaultPrefix } from '../config.js';
 import { applyClaimHold, resolveClaimHoldTtlHours, type ClaimHoldDecision } from '../claim-hold.js';
 import { readCurrentClaimRows } from '../claim-hold-read.js';
 import { detectSecondStore, isInsideWorktreeRoot } from '../worklog-paths.js';
@@ -945,28 +945,28 @@ export default function register(ctx: PluginContext): void {
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--git-remote <remote>', 'Git remote to use for syncing data', DEFAULT_GIT_REMOTE)
     .option('--git-branch <ref>', 'Git ref to store worklog data (use refs/worklog/data to avoid GitHub PR banners)', DEFAULT_GIT_BRANCH)
-    .action(async (options: SyncDebugOptions, cmd: Command) => {
+    .action(async (_options: SyncDebugOptions, cmd: Command) => {
       utils.requireInitialized();
       const isJsonMode = utils.isJsonMode();
 
       const config = utils.getConfig();
       const defaults = getSyncDefaults(config || undefined);
-      // `--git-remote` / `--git-branch` are declared on BOTH the parent `sync`
-      // command and this `debug` subcommand. With Commander 11 the value
-      // supplied on the command line (before or after `debug`) is attached to
-      // the PARENT's option object, so the subcommand's own `options` still
-      // carries the declared default — `wl sync debug --git-remote upstream`
-      // silently reported and used `origin` (WL-0MX6OP9WQ0012P9H). Resolve
-      // these two from the merged option set instead: `optsWithGlobals()`
-      // merges the parent's parsed options with the child's, so the value the
-      // command line actually supplied (held by the parent) is visible here.
-      // `--file` / `--prefix` are shadowed the same way but are deliberately
-      // left untouched here (out of scope — follow-up WL-0MX6T4END002OJUL); the
-      // parent `sync` command's resolution is likewise unchanged.
+      // `--file` / `--prefix` are shadowed exactly the same way as the git
+      // options below: both are declared on the parent `sync` command AND on
+      // this `debug` subcommand, so Commander 11 attaches a supplied value to
+      // the PARENT's option object while the action's own `options` keeps the
+      // declared default. Reading `options.file` therefore always reported the
+      // default data path and `options.prefix` was ignored entirely
+      // (WL-0MX6T4END002OJUL). Resolve both from the merged option set
+      // (`optsWithGlobals()`) so the value the command line actually supplied
+      // is honoured, whether it appears before or after `debug`. The prefix
+      // resolution mirrors `getDatabase()` (explicit flag → config → default)
+      // so the reported prefix is the one a real sync would use.
       const mergedOptions = cmd.optsWithGlobals() as SyncDebugOptions;
       const gitRemote = mergedOptions.gitRemote || defaults.gitRemote;
       const gitBranch = mergedOptions.gitBranch || defaults.gitBranch;
-      const filePath = options.file || dataPath;
+      const filePath = mergedOptions.file || dataPath;
+      const prefix = mergedOptions.prefix || config?.prefix || getDefaultPrefix();
 
       const gitInfo = await getGitInfo(gitRemote);
       const localInfo = getLocalDataInfo(filePath);
@@ -1003,6 +1003,7 @@ export default function register(ctx: PluginContext): void {
         success: true,
         debug: {
           file: filePath,
+          prefix,
           git: {
             remote: gitRemote,
             branch: gitBranch,
@@ -1023,6 +1024,7 @@ export default function register(ctx: PluginContext): void {
 
       console.log('Sync Debug');
       console.log(`Data file: ${filePath}`);
+      console.log(`Prefix: ${prefix}`);
       console.log(`Git remote: ${gitRemote}`);
       console.log(`Git ref: ${gitBranch}`);
       if (gitInfo.repoRoot) console.log(`Repo root: ${gitInfo.repoRoot}`);

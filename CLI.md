@@ -1453,15 +1453,21 @@ Diagnostics:
 wl sync debug
 wl --json sync debug
 wl sync debug --git-remote upstream --git-branch refs/worklog/custom
+wl sync debug --file /other/project/.worklog/worklog-data.jsonl --prefix OTHER
 ```
 
-`sync debug` reports which remote and ref a sync would use, and accepts
-`--git-remote <remote>` / `--git-branch <ref>` to diagnose a non-default
-layout. The supplied values (given before or after `debug`) are the ones
-reported and the ones used to inspect the remote worklog ref — text output
-shows them as `Git remote:` / `Git ref:`, `--json` as `debug.git.remote` /
-`debug.git.branch` (WL-0MX6OP9WQ0012P9H). Without the flags the defaults
-(`origin`, `refs/worklog/data`) apply.
+`sync debug` reports which data file, prefix, remote and ref a sync would use,
+and accepts `-f, --file <filepath>`, `--prefix <prefix>`, `--git-remote
+<remote>` and `--git-branch <ref>` to diagnose a non-default layout. The
+supplied values (given before or after `debug`) are the ones reported and the
+ones actually used: `--file` selects the data file both the local and the
+remote inspections read, `--prefix` selects the prefix a sync would resolve for
+the store, and the git flags select the remote worklog ref that is fetched and
+inspected. Text output shows them as `Data file:` / `Prefix:` / `Git remote:` /
+`Git ref:`; `--json` as `debug.file` / `debug.prefix` / `debug.git.remote` /
+`debug.git.branch` (WL-0MX6OP9WQ0012P9H, WL-0MX6T4END002OJUL). Without the flags
+the defaults apply — the resolved data path (including `--worklog-dir`), the
+configured prefix, `origin` and `refs/worklog/data`.
 
 #### Held claims and store identity
 
