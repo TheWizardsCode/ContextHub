@@ -76,6 +76,9 @@ the read-time `currentFingerprint` agree:
 | `src/list-enrichment.ts` (`wl list` / `wl worklist`) | `computeContentFingerprint({ title, description, acceptanceCriteria: db.getAcceptanceCriteria(item.id) })` |
 | `src/commands/update.ts` (`wl update --audit-text`) | same, over the **pre-update** item and rows |
 | `src/commands/audit-result.ts` (`wl audit-set`) | same, over the **pre-write** item and rows |
+| `src/commands/create.ts` (`wl create --audit-text` / `--audit`) | `computeContentFingerprint({ title, description })` — the item does not exist yet and `create` persists no AC rows, so the read-time digest hashes the same empty row list |
+| `src/api.ts` (`POST /items`, create) | same as `wl create --audit-text` |
+| `src/api.ts` (`PUT /items/:id`, update) | same as `wl update --audit-text` — over the **pre-update** item and rows (`db.get`) |
 
 Python counterpart: `audit_runner._compute_content_fingerprint` with
 `_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3` and
@@ -85,16 +88,19 @@ Python counterpart: `audit_runner._compute_content_fingerprint` with
 
 ## Manual (synthetic) audit writes
 
-Every CLI audit write records a fingerprint, including manual approvals
-(WL-0MVK01BBD005V7KK). `wl audit-set` and `wl update --audit-text` resolve the
-fingerprint in this order, and the first available value wins:
+Every manual audit write records a fingerprint, including manual approvals
+(WL-0MVK01BBD005V7KK, extended to create and the HTTP API by
+WL-0MVYUJZBS0094OJJ). The four write surfaces — `wl audit-set`,
+`wl update --audit-text`, `wl create --audit-text` and the HTTP API
+(`POST /items` + `PUT /items/:id`) — resolve the fingerprint in the order
+below, and the first available value wins:
 
-| Order | `wl audit-set` | `wl update --audit-text` |
-|---|---|---|
-| 1 | `--fingerprint <value>` | `--audit-fingerprint <value>` |
-| 2 | `Audit content fingerprint:` line in `--raw-output`/`--audit-file` | `Audit content fingerprint:` line in the audit text |
-| 3 | `Audit content fingerprint:` line in `--summary` | — |
-| 4 | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` |
+| Order | `wl audit-set` | `wl update --audit-text` | `wl create --audit-text` | HTTP API (`audit` field) |
+|---|---|---|---|---|
+| 1 | `--fingerprint <value>` | `--audit-fingerprint <value>` | `--audit-fingerprint <value>` | `auditFingerprint` field |
+| 2 | `Audit content fingerprint:` line in `--raw-output`/`--audit-file` | `Audit content fingerprint:` line in the audit text | `Audit content fingerprint:` line in the audit text | `Audit content fingerprint:` line in the `audit` text |
+| 3 | `Audit content fingerprint:` line in `--summary` | — | — | — |
+| 4 | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` over the pre-write item | same, over the **pre-update** item | **auto-computed** `computeContentFingerprint({ title, description })` (no item/AC rows exist yet) | create: `computeContentFingerprint({ title, description })`; update: over the **pre-update** item and rows |
 
 The fallback exists because manual approvals — the herdr `a-y` chord
 (`wl audit-set --ready-to-close yes --summary 'Approved by manual review'`)
@@ -112,8 +118,12 @@ Properties of the fallback:
   `--ready-to-close no` alike — a rejected audit is time-bound the same way.
 - **Parity by construction.** It calls the same `computeContentFingerprint`
   `list-enrichment` uses to compute `currentFingerprint` at read time, so a
-  CLI-stored digest matches the read-time digest whenever the content is
-  unchanged. Zero git invocations on the write path.
+  stored digest matches the read-time digest whenever the content is
+  unchanged. Zero git invocations on the write path. The create surfaces have
+  no AC rows to hash (the item does not exist yet, and `create` cannot persist
+  criteria), which matches the read-time row list for a freshly created item.
+  The HTTP update surface reads the **pre-update** item and rows for the same
+  fail-safe reason as `wl update --audit-text`.
 - **Not a backfill.** Audits already stored without a fingerprint are left
   untouched: the content they were performed against cannot be proven
   retroactively, so backfilling could mark changed content as fresh. Affected

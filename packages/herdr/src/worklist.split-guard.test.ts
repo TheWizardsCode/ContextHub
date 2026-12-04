@@ -205,12 +205,14 @@ describe('worklist split baseline', () => {
   });
 
   it('records the pre-existing unexported consumer imports', () => {
-    // Recorded reality, shrink-only: the list may lose `WorkItem` once the
-    // barrel exports it, but it may never gain another gap.
+    // Recorded reality, shrink-only: the list may only lose entries, never
+    // gain another gap. `WorkItem` was the last recorded gap and is now part
+    // of the exported surface (WL-0MVPC3K3V007ELS1).
     for (const name of baseline.unexportedConsumerSymbols) {
       expect(KNOWN_MISSING_CONSUMER_EXPORTS_CEILING).toContain(name);
     }
-    expect(baseline.unexportedConsumerSymbols).toContain('WorkItem');
+    expect(baseline.unexportedConsumerSymbols).not.toContain('WorkItem');
+    expect(baseline.symbols).toContain('WorkItem');
   });
 
   it('records a representative slice of the current surface', () => {

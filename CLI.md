@@ -1452,7 +1452,22 @@ Diagnostics:
 ```sh
 wl sync debug
 wl --json sync debug
+wl sync debug --git-remote upstream --git-branch refs/worklog/custom
+wl sync debug --file /other/project/.worklog/worklog-data.jsonl --prefix OTHER
 ```
+
+`sync debug` reports which data file, prefix, remote and ref a sync would use,
+and accepts `-f, --file <filepath>`, `--prefix <prefix>`, `--git-remote
+<remote>` and `--git-branch <ref>` to diagnose a non-default layout. The
+supplied values (given before or after `debug`) are the ones reported and the
+ones actually used: `--file` selects the data file both the local and the
+remote inspections read, `--prefix` selects the prefix a sync would resolve for
+the store, and the git flags select the remote worklog ref that is fetched and
+inspected. Text output shows them as `Data file:` / `Prefix:` / `Git remote:` /
+`Git ref:`; `--json` as `debug.file` / `debug.prefix` / `debug.git.remote` /
+`debug.git.branch` (WL-0MX6OP9WQ0012P9H, WL-0MX6T4END002OJUL). Without the flags
+the defaults apply — the resolved data path (including `--worklog-dir`), the
+configured prefix, `origin` and `refs/worklog/data`.
 
 #### Held claims and store identity
 
@@ -1745,6 +1760,8 @@ wl doctor upgrade --confirm       # Apply pending schema migrations (creates bac
 Validate work items against config-driven status/stage rules. Reports invalid values or incompatible combinations.
 
 `wl doctor` also reports pending schema migrations and outdated git hooks (read-only) and instructs you to run `wl doctor upgrade`; when validation is clean but upgrades are pending, it prints the pending-upgrade notice instead of a bare `Doctor: no issues found.`. The notice is advisory and does not change the exit code.
+
+It also reports a `hooks.not-installed` finding when the worklog-managed git hooks were never installed in the repository's effective hooks directory (`core.hooksPath`, else the common `.git/hooks`) — for example when `wl init` ran before `git init`. The finding names each missing hook and `wl doctor --fix` installs them by reusing the `wl init` installers (additive: a pre-existing non-worklog hook is never overwritten). The probe is silent outside a git work tree and when the hooks are already current.
 
 For detailed migration policy, backup behavior, and CI guidance, see [DOCTOR_AND_MIGRATIONS.md](DOCTOR_AND_MIGRATIONS.md).
 

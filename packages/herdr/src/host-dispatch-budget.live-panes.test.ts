@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { admitHostDispatch } from './host-dispatch-budget.admission.js';
-import { countLiveWork, readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
+import { countAuditDisplayWork, countLiveWork, readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
 import { HOST_BUDGET_CONFIG_FILE } from './host-dispatch-budget.js';
 import { readHostBudgetStatus } from './host-budget-status.js';
 import { liveBudgetPanesFromRecords } from './host-dispatch-budget.live-panes.js';
@@ -232,5 +232,88 @@ describe('audit tier — a finished audit session frees its slot (AC2)', () => {
       const status = readHostBudgetStatus({ dir, now: NOW, livePanes });
       expect(status?.audit.live).toBe(1);
     });
+  });
+});
+
+// ── WL-0MX7YDJUT006W9YI: finished-but-open implement + audit union ────────
+
+describe('a marker-finished, open implement pane does not count (AC1)', () => {
+  it('excludes an idle pane whose session ended with </end_session>', () => {
+    // A finished implement session settles to herdr `idle` (pi alive at the
+    // prompt) with the final assistant message ending in the marker. Its ledger
+    // entry is released by the tick pass; without the marker-aware exclusion the
+    // union rule would re-count the pane as unreserved and the tier stays full.
+    const entries = [makeBudgetEntry({ itemId: 'WL-FIN', paneId: 'p:fin' })];
+    const finished = new Set(['p:fin']);
+    const records = [
+      record({ paneId: 'p:fin', agentStatus: 'idle', label: implementLabel('WL-FIN') }),
+    ];
+    // Before the fix the projection keeps the pane; with the finished set it is
+    // excluded from the count entirely.
+    expect(countLiveWork(entries, liveBudgetPanesFromRecords(records), 'implement', NOW).live).toBe(1);
+    expect(
+      countLiveWork(entries, liveBudgetPanesFromRecords(records, finished), 'implement', NOW).live,
+    ).toBe(0);
+  });
+
+  it('end-to-end: the header implement count drops for an idle, marker-finished pane', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { maxImplement: 1 });
+      writeBudgetLedger(dir, []);
+      // No ledger entry (already released), only the open finished pane.
+      const records = [
+        record({ paneId: 'p:fin', agentStatus: 'idle', label: implementLabel('WL-FIN') }),
+      ];
+      const livePanes = liveBudgetPanesFromRecords(records, new Set(['p:fin']));
+
+      expect(readHostBudgetStatus({ dir, now: NOW, livePanes })?.implement.live).toBe(0);
+    });
+  });
+
+  it('still counts a working implement pane not in the finished set', () => {
+    const records = [
+      record({ paneId: 'p:live', agentStatus: 'working', label: implementLabel('WL-LIVE') }),
+    ];
+    expect(
+      countLiveWork([], liveBudgetPanesFromRecords(records, new Set(['p:fin'])), 'implement', NOW)
+        .live,
+    ).toBe(1);
+  });
+});
+
+describe('audit union — a live audit pane with no entry still counts (AC2)', () => {
+  it('counts a working audit pane whose ledger entry was previously swept', () => {
+    // The audit's ledger entry was wrongly swept; only the live, working audit
+    // pane remains. The header must still show 1 in flight.
+    const livePanes = liveBudgetPanesFromRecords([
+      record({ paneId: 'p:audit', agentStatus: 'working', label: auditLabel('WL-RUN') }),
+    ]);
+    expect(countAuditDisplayWork([], livePanes, NOW)).toBe(1);
+  });
+
+  it('does NOT double count when the entry is present AND accounted for', () => {
+    const entries = [
+      makeBudgetEntry({ kind: 'audit', itemId: 'WL-RUN', paneId: 'p:audit' }),
+    ];
+    const livePanes = liveBudgetPanesFromRecords([
+      record({ paneId: 'p:audit', agentStatus: 'working', label: auditLabel('WL-RUN') }),
+    ]);
+    expect(countAuditDisplayWork(entries, livePanes, NOW)).toBe(1);
+  });
+
+  it('does NOT count a live audit pane that is a DIFFERENT item from the entry', () => {
+    const entries = [
+      makeBudgetEntry({ kind: 'audit', itemId: 'WL-ONE', paneId: 'p:one' }),
+    ];
+    const livePanes = liveBudgetPanesFromRecords([
+      record({ paneId: 'p:one', agentStatus: 'working', label: auditLabel('WL-ONE') }),
+      record({ paneId: 'p:two', agentStatus: 'working', label: auditLabel('WL-TWO') }),
+    ]);
+    expect(countAuditDisplayWork(entries, livePanes, NOW)).toBe(2);
+  });
+
+  it('falls back to the freshness rule when the live pane list is UNKNOWN', () => {
+    const entries = [makeBudgetEntry({ kind: 'audit', itemId: 'WL-ONE' })];
+    expect(countAuditDisplayWork(entries, undefined, NOW)).toBe(1);
   });
 });

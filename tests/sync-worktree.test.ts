@@ -14,17 +14,37 @@
  * Uses the git mock at tests/cli/mock-bin/git.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { gitPushDataFileToBranch, type GitTarget } from '../src/sync.js';
+import { gitPushDataFileToBranch, rewriteAndForcePushDataFile, type GitTarget } from '../src/sync.js';
 import { readInitFamilySource } from './cli/init/split-guard-scan.js';
+import { fixtureGitEnv, realGitPath } from './cli/git-helpers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const mockBinDir = path.join(__dirname, 'cli', 'mock-bin');
+
+/**
+ * Read the mock-git invocation trace written when WORKLOG_GIT_MOCK_DEBUG=1.
+ * WORKLOG_GIT_MOCK_LOG keeps each test's trace in its own file so parallel
+ * workers never interleave entries in the shared default log.
+ */
+function readMockGitInvocations(logPath: string): string[] {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, 'utf8')
+    .split('\n')
+    .filter(line => line.includes('[mock-git] INVOKE:'));
+}
+
+/** Select the `git … push …` invocations from a mock-git invocation trace. */
+function readMockGitPushes(logPath: string): string[] {
+  return readMockGitInvocations(logPath).filter(line => / -- push(?: |$)/.test(line));
+}
 
 /** Set up a minimal mock git repo that simulates "no remote worklog/data ref". */
 function createMockRepo(tmpDir: string): { localRepo: string; dataFilePath: string } {
@@ -182,6 +202,8 @@ describe('gitPushDataFileToBranch target validation', () => {
   let cleanupDirs: string[] = [];
   let origCwd: string;
   let origPath: string | undefined;
+  let origGitMockDebug: string | undefined;
+  let origGitMockLog: string | undefined;
 
   afterEach(() => {
     if (origCwd) {
@@ -189,6 +211,16 @@ describe('gitPushDataFileToBranch target validation', () => {
     }
     if (origPath !== undefined) {
       process.env.PATH = origPath;
+    }
+    if (origGitMockDebug === undefined) {
+      delete process.env.WORKLOG_GIT_MOCK_DEBUG;
+    } else {
+      process.env.WORKLOG_GIT_MOCK_DEBUG = origGitMockDebug;
+    }
+    if (origGitMockLog === undefined) {
+      delete process.env.WORKLOG_GIT_MOCK_LOG;
+    } else {
+      process.env.WORKLOG_GIT_MOCK_LOG = origGitMockLog;
     }
     for (const dir of cleanupDirs) {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -234,6 +266,35 @@ describe('gitPushDataFileToBranch target validation', () => {
     await expect(gitPushDataFileToBranch(dataFilePath, 'test', target))
       .rejects.toThrow(/refusing to push worklog data/i);
   });
+
+  it.each(['refs/heads/dev', 'refs/tags/v1.0'])(
+    'rejects %s with today\'s exact message, including the WORKLOG_SKIP_PRE_PUSH hint',
+    async (branch) => {
+      // Policy pinned for the push-preamble dedupe (WL-0MVPUCVXL0099TND): the
+      // incremental path's guard message carries the pre-push bypass hint, and
+      // the rewrite path's does NOT (pinned in
+      // tests/rewrite-and-force-push.test.ts). Swapping the messages fails here.
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-val-exact-'));
+      cleanupDirs.push(tmpDir);
+
+      const { localRepo, dataFilePath } = createMockRepo(tmpDir);
+      const target: GitTarget = { remote: 'origin', branch };
+
+      origCwd = process.cwd();
+      origPath = process.env.PATH;
+      process.chdir(localRepo);
+      process.env.PATH = `${mockBinDir}${path.delimiter}${origPath || ''}`;
+
+      const err = await gitPushDataFileToBranch(dataFilePath, 'test', target)
+        .then(() => null, (e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err!.message).toBe(
+        `Refusing to push worklog data to '${branch}'. ` +
+        `Worklog data must be pushed to a dedicated ref under refs/worklog/ ` +
+        `(e.g. refs/worklog/data). Use WORKLOG_SKIP_PRE_PUSH=1 to bypass the pre-push hook.`
+      );
+    }
+  );
 
   it('accepts refs/worklog/data (the valid target)', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-val-accept-'));
@@ -289,28 +350,215 @@ describe('gitPushDataFileToBranch target validation', () => {
     expect(fs.existsSync(worklogDir)).toBe(true);
   });
 
-  it('push command uses --no-verify to avoid recursive pre-push hook', async () => {
-    // Verify the source code contains --no-verify in the push command.
-    // This prevents the pre-push hook from running recursively inside the temp worktree.
-    // The push path lives in `src/sync/push.ts` since the sync split
-    // (WL-0MVP9RW4Z006VLW1); the assertion is unchanged, only the module it
-    // reads moved.
-    const syncSource = fs.readFileSync(
-      new URL('../src/sync/push.ts', import.meta.url),
-      'utf8'
-    );
-    const pushLine = syncSource
-      .split('\n')
-      .find(line => line.includes('git -C') && line.includes('push') && !line.includes('no-verify'));
-    // There should be no push command without --no-verify
-    expect(pushLine).toBeUndefined();
+  it('incremental push is recorded with --no-verify (bypasses the pre-push hook)', async () => {
+    // Behavioural proof (replaces the old source-grep assertion): drive the
+    // real push path through the git mock and assert the recorded invocation.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-push-noverify-'));
+    cleanupDirs.push(tmpDir);
 
-    // The correct push command should have --no-verify
-    const noVerifyLine = syncSource
-      .split('\n')
-      .find(line => line.includes('git -C') && line.includes('push --no-verify'));
-    expect(noVerifyLine).toBeDefined();
-    expect(noVerifyLine).toContain('--no-verify');
+    const { localRepo, dataFilePath } = createMockRepo(tmpDir);
+    const mockLogPath = path.join(tmpDir, 'git-mock.log');
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+
+    origCwd = process.cwd();
+    origPath = process.env.PATH;
+    origGitMockDebug = process.env.WORKLOG_GIT_MOCK_DEBUG;
+    origGitMockLog = process.env.WORKLOG_GIT_MOCK_LOG;
+    process.chdir(localRepo);
+    process.env.PATH = `${mockBinDir}${path.delimiter}${origPath || ''}`;
+    process.env.WORKLOG_GIT_MOCK_DEBUG = '1';
+    process.env.WORKLOG_GIT_MOCK_LOG = mockLogPath;
+
+    await expect(gitPushDataFileToBranch(dataFilePath, 'behavioural push', target))
+      .resolves.toBeUndefined();
+
+    const pushes = readMockGitPushes(mockLogPath);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain('push --no-verify');
+  });
+
+  it('ref rewrite force-push is recorded with --force --no-verify', async () => {
+    // The rewrite path force-pushes a fresh orphan commit; it must bypass the
+    // pre-push hook too. Proven by driving rewriteAndForcePushDataFile through
+    // the mock rather than reading the production source.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-rewrite-noverify-'));
+    cleanupDirs.push(tmpDir);
+
+    const { localRepo, dataFilePath } = createMockRepo(tmpDir);
+    const mockLogPath = path.join(tmpDir, 'git-mock.log');
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+
+    origCwd = process.cwd();
+    origPath = process.env.PATH;
+    origGitMockDebug = process.env.WORKLOG_GIT_MOCK_DEBUG;
+    origGitMockLog = process.env.WORKLOG_GIT_MOCK_LOG;
+    process.chdir(localRepo);
+    process.env.PATH = `${mockBinDir}${path.delimiter}${origPath || ''}`;
+    process.env.WORKLOG_GIT_MOCK_DEBUG = '1';
+    process.env.WORKLOG_GIT_MOCK_LOG = mockLogPath;
+
+    await expect(
+      rewriteAndForcePushDataFile(dataFilePath, 'behavioural rewrite', target)
+    ).resolves.toEqual(expect.any(String));
+
+    const pushes = readMockGitPushes(mockLogPath);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain('push --force --no-verify');
+  });
+});
+
+// ── Policy pinning against the pre-refactor implementation (WL-0MVRN37Y1000WP6Q) ──
+//
+// The push-preamble dedupe (WL-0MVPUCVXL0099TND) merges the shared preamble of
+// `gitPushDataFileToBranch` and `rewriteAndForcePushDataFile` into one helper.
+// These tests pin the incremental path's half of the two policies that
+// deliberately diverge — empty stage and missing data file — plus the exact
+// guard text and the `--no-verify` push flag, so a shared helper cannot
+// silently unify them. The rewrite path's half lives in
+// tests/rewrite-and-force-push.test.ts.
+
+function fixtureGit(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf-8', env: fixtureGitEnv() });
+}
+
+interface PushFixture {
+  root: string;
+  remote: string;
+  local: string;
+  dataPath: string;
+}
+
+/** Real-git local repo on `main` with a commit and an `origin` bare remote. */
+function createPushFixture(): PushFixture {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-push-policy-'));
+  const remote = path.join(root, 'remote.git');
+  const local = path.join(root, 'local');
+  fixtureGit(root, 'init', '--bare', '-q', remote);
+  fixtureGit(root, 'init', '-q', local);
+  fixtureGit(local, 'config', 'user.email', 'test@example.com');
+  fixtureGit(local, 'config', 'user.name', 'Test User');
+  fixtureGit(local, 'remote', 'add', 'origin', remote);
+
+  const dataPath = path.join(local, '.worklog', 'worklog-data.jsonl');
+  fs.mkdirSync(path.dirname(dataPath), { recursive: true });
+  fs.writeFileSync(dataPath, '{"type":"workitem","data":{"id":"LOCAL-1"}}\n', 'utf-8');
+
+  fixtureGit(local, 'checkout', '-q', '-b', 'main');
+  fixtureGit(local, 'add', '-A');
+  fixtureGit(local, 'commit', '-q', '-m', 'init');
+  return { root, remote, local, dataPath };
+}
+
+/** Publish the current data file to the bare remote's `refs/worklog/data`. */
+function seedRemoteDataRef(local: string): void {
+  fixtureGit(local, 'checkout', '-q', '--orphan', 'worklog/data');
+  fixtureGit(local, 'add', '-f', '.worklog/worklog-data.jsonl');
+  fixtureGit(local, 'commit', '-q', '-m', 'seeded data');
+  fixtureGit(local, 'push', '-q', 'origin', 'HEAD:refs/worklog/data');
+  fixtureGit(local, 'checkout', '-q', 'main');
+}
+
+/** Tip SHA of the remote's `refs/worklog/data` (empty when absent). */
+function remoteDataSha(local: string): string {
+  return fixtureGit(local, 'ls-remote', 'origin', 'refs/worklog/data').split('\t')[0]?.trim() ?? '';
+}
+
+/** Install a pre-push hook that records a marker and fails the push. */
+function installFailingPrePushHook(local: string, marker: string): void {
+  const hooksDir = path.join(local, '.git', 'hooks');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hookPath = path.join(hooksDir, 'pre-push');
+  fs.writeFileSync(hookPath, `#!/bin/sh\n: > ${JSON.stringify(marker)}\nexit 1\n`, 'utf-8');
+  fs.chmodSync(hookPath, 0o755);
+}
+
+describe('gitPushDataFileToBranch policy pinning (real git)', () => {
+  let fixture: PushFixture;
+  let origCwd: string;
+  let origPath: string | undefined;
+
+  beforeEach(() => {
+    fixture = createPushFixture();
+    origCwd = process.cwd();
+    origPath = process.env.PATH;
+    process.chdir(fixture.local);
+    // Real git: the suite-wide PATH carries tests/cli/mock-bin, whose fallback
+    // exits 0 and would mask real failures.
+    process.env.PATH = realGitPath();
+  });
+
+  afterEach(() => {
+    try { process.chdir(origCwd); } catch { /* ignore */ }
+    if (origPath !== undefined) process.env.PATH = origPath;
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  });
+
+  it('empty stage: resolves without error and performs no push', async () => {
+    seedRemoteDataRef(fixture.local);
+    const before = remoteDataSha(fixture.local);
+    expect(before).not.toBe('');
+
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+    // The remote ref already carries byte-identical JSONL, so copying it into
+    // the temp worktree stages nothing. The incremental path treats that as a
+    // silent no-op; the rewrite path throws (pinned in
+    // tests/rewrite-and-force-push.test.ts). Swapping the policies fails this
+    // resolves-assertion.
+    await expect(gitPushDataFileToBranch(fixture.dataPath, 'no-op sync', target))
+      .resolves.toBeUndefined();
+
+    expect(remoteDataSha(fixture.local)).toBe(before);
+  });
+
+  it('missing data file: resolves without error (no "Worklog data file not found")', async () => {
+    seedRemoteDataRef(fixture.local);
+    const before = remoteDataSha(fixture.local);
+
+    // The .worklog directory exists, so the cross-project guard resolves the
+    // owning repo; only the file itself is absent.
+    const missing = path.join(fixture.local, '.worklog', 'absent.jsonl');
+    expect(fs.existsSync(missing)).toBe(false);
+
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+    // Negative proof: the rewrite path rejects with `Worklog data file not
+    // found`. If the policies are swapped this assertion fails.
+    const err = await gitPushDataFileToBranch(missing, 'missing file', target)
+      .then(() => null, (e: Error) => e);
+    expect(err).toBeNull();
+    expect(remoteDataSha(fixture.local)).toBe(before);
+  });
+
+  it('cross-project guard: refuses a data file owned by another git repository', async () => {
+    const other = path.join(fixture.root, 'other-repo');
+    fixtureGit(fixture.root, 'init', '-q', other);
+    const otherData = path.join(other, '.worklog', 'worklog-data.jsonl');
+    fs.mkdirSync(path.dirname(otherData), { recursive: true });
+    fs.writeFileSync(otherData, '{"type":"workitem","data":{"id":"OTHER-1"}}\n', 'utf-8');
+
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+    const err = await gitPushDataFileToBranch(otherData, 'cross-project', target)
+      .then(() => null, (e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err!.message).toContain('Cross-project sync blocked');
+    expect(err!.message).toContain('belongs to git repository');
+  });
+
+  it('push carries --no-verify: an installed pre-push hook never runs', async () => {
+    seedRemoteDataRef(fixture.local);
+    const before = remoteDataSha(fixture.local);
+    const marker = path.join(fixture.root, 'pre-push-ran');
+    installFailingPrePushHook(fixture.local, marker);
+
+    // New content so the incremental path commits and pushes (linked
+    // worktrees share the common git dir's hooks).
+    fs.writeFileSync(fixture.dataPath, '{"type":"workitem","data":{"id":"LOCAL-2"}}\n', 'utf-8');
+
+    const target: GitTarget = { remote: 'origin', branch: 'refs/worklog/data' };
+    await expect(gitPushDataFileToBranch(fixture.dataPath, 'incremental push', target))
+      .resolves.toBeUndefined();
+
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(remoteDataSha(fixture.local)).not.toBe(before);
   });
 });
 

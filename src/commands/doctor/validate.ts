@@ -30,6 +30,16 @@ import { validatePodcastScripts } from '../../doctor/podcast-scripts-check.js';
 import { probeAuditFingerprintSkewFinding } from '../../doctor/audit-fingerprint-skew-check.js';
 import { probeAuditFingerprintStaleWaveFinding } from '../../doctor/audit-fingerprint-stale-wave.js';
 import {
+  HOOKS_NOT_INSTALLED_CHECK_ID,
+  buildHooksNotInstalledFinding,
+  detectMissingWorklogHooks,
+} from '../../doctor/hooks-installed-check.js';
+import {
+  installCommittedHooks,
+  installPostPullHooks,
+  installPrePushHook,
+} from '../init.hooks.js';
+import {
   summariseMissingStartOn,
   validateStartOnInstants,
 } from '../../doctor/start-on-check.js';
@@ -164,6 +174,13 @@ export function registerValidateCommand(doctor: Command, ctx: ValidateCommandCon
       // and read-only.
       const startOnMissing = summariseMissingStartOn(db.getItemIdsMissingStartOn());
 
+      // Worklog git hooks that were never installed (WL-0MWIGQ6P0003SVSE):
+      // `wl init` run before `git init` silently skips every hook installer.
+      // Read-only probe; the `--fix` branch below reuses the `wl init`
+      // installers. Silent outside a git work tree.
+      const hooksInstalled = detectMissingWorklogHooks();
+      const hooksFinding = buildHooksNotInstalledFinding(hooksInstalled);
+
       let findings: any[] = [
         // Dependency-graph findings come first: an unresolved foreign edge is
         // the item's primary dependency signal and must not be buried behind
@@ -189,10 +206,34 @@ export function registerValidateCommand(doctor: Command, ctx: ValidateCommandCon
         ...(auditFingerprintStaleWave ? [auditFingerprintStaleWave] : []),
         ...validateStartOnInstants(items),
         ...(startOnMissing ? [startOnMissing] : []),
+        ...(hooksFinding ? [hooksFinding] : []),
       ];
 
       // If --fix was provided, attempt to apply safe fixes and prompt per non-safe finding
       if (options.fix) {
+        // Install missing git hooks by delegating to the `wl init` installers
+        // (single source of truth for hook content). Installation is additive:
+        // a pre-existing non-worklog hook is never overwritten, so it stays a
+        // foreign entry and the refreshed finding keeps explaining why it was
+        // left alone. Hook writes never touch the database, so this runs
+        // outside the store mutation lock and before the DB fix loop.
+        const hooksFindingIndex = findings.findIndex(
+          (f) => f && f.checkId === HOOKS_NOT_INSTALLED_CHECK_ID,
+        );
+        if (hooksFindingIndex >= 0) {
+          try {
+            installPrePushHook({ silent: true });
+            installPostPullHooks({ silent: true });
+            installCommittedHooks({ silent: true });
+          } catch (_e) {
+            // Installers report failures in their result objects; a write
+            // problem must never abort the doctor pass.
+          }
+          const refreshed = buildHooksNotInstalledFinding(detectMissingWorklogHooks());
+          if (refreshed) findings[hooksFindingIndex] = refreshed;
+          else findings.splice(hooksFindingIndex, 1);
+        }
+
         // Compute a sensible default stage from rules (prefer a stage that allows 'open')
         let defaultStage = 'idea';
         try {

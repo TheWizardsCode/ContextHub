@@ -112,7 +112,10 @@ export function parseTabCreateOutput(raw: string): ItemTabAnchor | null {
 }
 
 /**
- * Parse `herdr pane list` records down to `{ paneId, tabId }` (tab routing).
+ * Parse `herdr pane list` records down to the pane/tab routing fields plus the
+ * label and agent-liveness fields the dormant-workspace adoption scan needs
+ * (WL-0MWHD0V41007ESWR). The extra fields are optional and only present when
+ * herdr reports them, so existing routing consumers are unaffected.
  *
  * Thin adapter over the canonical shared parse contract
  * (`parseHerdrPaneCloseList` in `pane-discovery.ts`, AC2): this family must
@@ -125,7 +128,13 @@ export function parsePaneListOutput(raw: string): DispatcherPaneInfo[] | null {
   const out: DispatcherPaneInfo[] = [];
   for (const pane of panes) {
     if (pane.tabId === undefined || pane.tabId === '') continue;
-    out.push({ paneId: pane.paneId, tabId: pane.tabId });
+    out.push({
+      paneId: pane.paneId,
+      tabId: pane.tabId,
+      ...(pane.label !== '' ? { label: pane.label } : {}),
+      ...(pane.agent !== undefined ? { agent: pane.agent } : {}),
+      ...(pane.agentStatus !== undefined ? { agentStatus: pane.agentStatus } : {}),
+    });
   }
   return out;
 }

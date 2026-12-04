@@ -147,3 +147,54 @@ describe('probeWorkspace (via createDispatcherAnchorDeps)', () => {
     expect(verdict).toBe('unreadable');
   });
 });
+
+// ── Dormant-workspace adoption seam (WL-0MWHD0V41007ESWR) ──────────────
+//
+describe('listWorkspaces (via createDispatcherAnchorDeps)', () => {
+  it('returns id + label entries, tolerating label/title/name variants', async () => {
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) =>
+      cb(
+        null,
+        JSON.stringify({
+          result: {
+            workspaces: [
+              { workspace_id: 'w6C', label: 'Dispatcher' },
+              { workspaceId: 'w76', title: 'Dispatcher' },
+              { id: 'w7D', name: 'Context Hub' },
+            ],
+          },
+        }),
+      ),
+    );
+    const deps = createDispatcherAnchorDeps('/tmp', HERDR_BIN);
+    await expect(deps.listWorkspaces!()).resolves.toEqual([
+      { workspaceId: 'w6C', label: 'Dispatcher' },
+      { workspaceId: 'w76', label: 'Dispatcher' },
+      { workspaceId: 'w7D', label: 'Context Hub' },
+    ]);
+  });
+
+  it('returns `null` on a CLI error or unparseable output (fail closed)', async () => {
+    const deps = createDispatcherAnchorDeps('/tmp', HERDR_BIN);
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) =>
+      cb(new Error('herdr workspace list exited 1')),
+    );
+    await expect(deps.listWorkspaces!()).resolves.toBeNull();
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) =>
+      cb(null, 'not json at all'),
+    );
+    await expect(deps.listWorkspaces!()).resolves.toBeNull();
+  });
+
+  it('issues exactly one `herdr workspace list` spawn (same read as the probe)', async () => {
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) =>
+      cb(null, listJson('w57')),
+    );
+    const deps = createDispatcherAnchorDeps('/tmp', HERDR_BIN);
+    await deps.listWorkspaces!();
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+    const [cmd, args] = mockExecFile.mock.calls[0] as [string, string[]];
+    expect(cmd).toBe(HERDR_BIN);
+    expect(args).toEqual(['workspace', 'list']);
+  });
+});

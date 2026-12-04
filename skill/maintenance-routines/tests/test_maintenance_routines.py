@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # <!-- REFACTOR-WL-0MW34DE4F0028UF0
 # smell: formatting
 # severity: low

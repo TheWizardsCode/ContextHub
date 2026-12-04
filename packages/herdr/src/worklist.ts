@@ -155,6 +155,11 @@ export {
   STAGE_MAP,
 } from './worklist.constants.js';
 export type { Stage } from './worklist.constants.js';
+// `WorkItem` is part of this barrel's public surface: consumer test suites
+// import it as a type from `worklist.js`, so re-export the type `fetcher.js`
+// already owns (WL-0MVPC3K3V007ELS1). Type-only — the existing runtime import
+// cycle is unchanged.
+export type { WorkItem } from './fetcher.js';
 export { computeMetadataPanelHeight, getTermSize } from './worklist.layout.js';
 export type {
   ChordState,

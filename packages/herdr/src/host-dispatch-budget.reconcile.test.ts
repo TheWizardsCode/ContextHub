@@ -54,6 +54,37 @@ describe('cadence constant', () => {
 });
 
 describe('reconcileBudgetLedger', () => {
+  it('does NOT sweep a confirmed entry whose pane is still present but transiently terminal (AC2/AC3, WL-0MX7YDJUT006W9YI)', async () => {
+    await withMachineDir((dir) => {
+      // A freshly-spawned pane briefly reads `done`/`exited` before pi registers
+      // `working`. The raw presence set says the pane id is still listed, so the
+      // sweep must NOT treat it as closed.
+      writeBudgetLedger(dir, [makeBudgetEntry({ itemId: 'WL-FRESH', paneId: 'p:1' })]);
+      const outcome = reconcileBudgetLedger(
+        // The status-filtered live feed would DROP a `done` pane → historic bug.
+        makeLivePaneList([]),
+        { dir, now: NOW },
+        undefined,
+        new Set(['p:1']),
+      );
+      expect(outcome.swept).toBe(0);
+      expect(readBudgetLedger(dir)?.entries.map((entry) => entry.itemId)).toEqual(['WL-FRESH']);
+    });
+  });
+
+  it('does sweep a confirmed entry whose pane is genuinely absent from the raw read (AC4)', async () => {
+    await withMachineDir((dir) => {
+      writeBudgetLedger(dir, [makeBudgetEntry({ itemId: 'WL-GONE', paneId: 'p:gone' })]);
+      const outcome = reconcileBudgetLedger(
+        makeLivePaneList([]),
+        { dir, now: NOW },
+        undefined,
+        new Set(['p:other']),
+      );
+      expect(outcome.swept).toBe(1);
+      expect(readBudgetLedger(dir)?.entries).toEqual([]);
+    });
+  });
   it('drops a confirmed entry whose pane has closed — the 2026-11-13 dead entry (AC2)', async () => {
     await withMachineDir((dir) => {
       // The dead entry from the RCA: confirmed, its pane long gone, heartbeat

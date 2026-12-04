@@ -13,6 +13,7 @@ This document describes the `wl doctor` command and the migration policy for Wor
 - **Podcast script `Key Files:`** — flags a `podcast` item at a script-bearing stage (`plan_complete` / `in_review` / `done`) whose `Key Files:` contains no `.podcast.md` path that resolves to an existing file under the worklog root, and any `podcast` item whose listed `.podcast.md` path does not resolve. Detection is artifact-based (filesystem), not stage/status-based. `wl doctor --fix` backfills the path when a matching script is found (see `docs/FILE_PATH_CONVENTION.md`).
 - **Pending migrations** — the top-level `wl doctor` reports pending schema migrations and outdated git hooks (read-only) and instructs you to run `wl doctor upgrade`; the `upgrade` subcommand detects and applies them.
 - **Outdated git hooks** — the top-level `wl doctor` reports worklog-managed hooks whose committed content differs from the installed hook, alongside pending migrations.
+- **Missing git hooks** — a `hooks.not-installed` finding when the worklog hooks were never installed in the repository's effective hooks directory (e.g. `wl init` ran before `git init`); `wl doctor --fix` installs them.
 - **Stale deleted items** — the `prune` subcommand removes soft-deleted items older than a configurable threshold.
 - **Orphaned children** — a `parent.missing-endpoint` finding for every live item whose `parentId` no longer resolves to a live row — including a **soft-deleted** parent (R3b) — summarised by lost-parent id (see [Orphan retention and remediation](#orphan-retention-and-remediation)).
 - **Audit gaps** — the `audit-gaps` subcommand reports `completed`/`in_review` items with no audit record (read-only).
@@ -80,6 +81,57 @@ a synthetic finding:
 
 Consumers that iterate findings should skip `itemId: null` / `type:
 "pending-upgrade"` entries when grouping by work item.
+
+### Missing git hooks (`hooks.not-installed`)
+
+`wl init` installs three sets of git hooks: the canonical `pre-push` hook, the
+post-pull wrapper hooks (`post-merge`, `post-checkout`, `post-rewrite`) plus the
+central `worklog-post-pull` script, and the committed `.githooks/` directory.
+Each installer bails out with `not a git repository` when it runs outside a git
+work tree, so running `wl init` **before** `git init` leaves a repository with
+no hooks and no warning — its branch-policy, context-budget and full-suite push
+gates are silently absent.
+
+The root `wl doctor` closes that gap with a global (`itemId: null`)
+`hooks.not-installed` finding. Detection is read-only and independent of
+`.githooks/` (a repository whose committed hooks directory was never created is
+still flagged), and resolves the directory git actually uses via
+`git rev-parse --git-path hooks` — so `core.hooksPath` projects and linked
+worktrees are handled correctly. A hook is considered installed when the file
+exists and carries a `worklog:<kind>-hook:vN` marker; a pre-existing non-worklog
+hook is reported as foreign and never counted as installed.
+
+```json
+{
+  "checkId": "hooks.not-installed",
+  "type": "hooks-not-installed",
+  "severity": "warning",
+  "itemId": null,
+  "message": "Worklog git hooks are not installed in /repo/.git/hooks — missing: pre-push, post-merge, post-checkout, post-rewrite, worklog-post-pull. Run `wl doctor --fix` (or `wl init`) to install them.",
+  "proposedFix": null,
+  "safe": false,
+  "context": {
+    "hooksDir": "/repo/.git/hooks",
+    "missingHooks": ["pre-push", "post-merge", "post-checkout", "post-rewrite", "worklog-post-pull"],
+    "foreignHooks": []
+  }
+}
+```
+
+`wl doctor --fix` installs the missing hooks by calling the existing `wl init`
+installers (`installPrePushHook`, `installPostPullHooks`,
+`installCommittedHooks`) rather than duplicating hook templates, so installed
+content can never drift from `PRE_PUSH_HOOK_CONTENT` / the committed
+`.githooks/` tree. Installation is additive: a pre-existing non-worklog hook is
+never overwritten; it remains a foreign entry and the refreshed finding explains
+why it was left alone. The probe stays silent (no finding, no error, exit code
+unchanged) outside a git work tree and when every hook is already installed.
+
+The finding is advisory and does not change `wl doctor`'s exit status.
+Regression guard: `tests/doctor-hooks-installed.test.ts` (real git, including a
+linked worktree and `core.hooksPath`) and
+`tests/cli/doctor-hooks-not-installed.test.ts` (CLI `--fix`, foreign-hook
+preservation, no-op cases).
 
 ### Schema migrations (`wl doctor upgrade`)
 

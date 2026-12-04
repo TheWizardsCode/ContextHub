@@ -8,6 +8,7 @@ import { CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, WorkItemStatus
 import { exportToJsonlAsync, importFromJsonl, getDefaultDataPath } from './jsonl.js';
 import { loadConfig } from './config.js';
 import { buildAuditEntry, extractAuditFingerprint, hasAcceptanceCriteria } from './audit.js';
+import { computeContentFingerprint } from './audit-fingerprint.js';
 import { getConfiguredUserEmail } from './sync.js';
 
 function parseNeedsProducerReview(value: unknown): boolean | undefined {
@@ -24,11 +25,19 @@ function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDa
     const entry = buildAuditEntry(rawAudit, undefined, { hasAcceptanceCriteria: hasAcceptanceCriteria(input.description) });
     // Return cleaned input without audit field, plus audit result for the new table
     // Extract fingerprint from the audit text (embedded report line) or from
-    // an explicit fingerprint field in the audit object.
+    // an explicit fingerprint field in the audit object. The final fallback
+    // (WL-0MVYUJZBS0094OJJ) records the new item's content fingerprint so a
+    // create-time audit participates in the content-fingerprint freshness
+    // gate. The item does not exist yet and `create` persists no acceptance
+    // criterion rows, so the read-time fingerprint hashes the same empty row
+    // list (parity by construction).
     const fingerprint =
       (input as any).auditFingerprint ??
       extractAuditFingerprint(entry.text) ??
-      null;
+      computeContentFingerprint({
+        title: input.title,
+        description: input.description,
+      });
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;
     delete (cleanedInput as any).auditFingerprint;
@@ -53,11 +62,23 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
   if (typeof rawAudit === 'string') {
     const entry = buildAuditEntry(rawAudit, undefined, { hasAcceptanceCriteria: hasAcceptanceCriteria((input as any).description) });
     // Extract fingerprint from the audit text (embedded report line) or from
-    // an explicit fingerprint field in the audit object.
+    // an explicit fingerprint field in the audit object. The final fallback
+    // (WL-0MVYUJZBS0094OJJ) records the **pre-update** item's content
+    // fingerprint (title, description and ordered AC rows) so an HTTP audit
+    // write participates in the freshness gate. Reading the pre-update item
+    // on purpose: an audit written in the same request as a title/description
+    // edit is stored against the content it was performed on and is therefore
+    // immediately stale (fail-safe → re-audit), never falsely fresh — the same
+    // contract as `wl update --audit-text`.
+    const current = db.get(itemId);
     const fingerprint =
       (input as any).auditFingerprint ??
       extractAuditFingerprint(entry.text) ??
-      null;
+      computeContentFingerprint({
+        title: current?.title ?? (input as any).title,
+        description: current?.description ?? (input as any).description,
+        acceptanceCriteria: current ? db.getAcceptanceCriteria(current.id) : undefined,
+      });
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;
     delete (cleanedInput as any).auditFingerprint;

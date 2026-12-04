@@ -139,17 +139,15 @@ export const SINGLE_OWNER_DECLARATION = 'WorkItemListState';
 /**
  * Symbols consumers import from the barrel that it does **not** export today.
  *
- * Recorded reality, not a target: four test files use
- * `import type { WorkItem } from './worklist.js'` even though `worklist.ts`
- * only imports `WorkItem` from `./fetcher.js`. Vitest does not typecheck and the
- * herdr tsconfig excludes test files, so the gap has never failed a gate. The
- * guard records it (and forbids *new* gaps) rather than widening the barrel
- * during a move-only refactor.
+ * Recorded reality, not a target: the list is empty because the barrel now
+ * exports every symbol its consumers import (the last gap, `WorkItem`, was
+ * closed by WL-0MVPC3K3V007ELS1). The guard records the gap list (and forbids
+ * *new* gaps) rather than widening the barrel during a move-only refactor.
  */
-export const KNOWN_MISSING_CONSUMER_EXPORTS: readonly string[] = ['WorkItem'];
+export const KNOWN_MISSING_CONSUMER_EXPORTS: readonly string[] = [];
 
 /** The pre-existing gap list as recorded at guard creation (shrink-only). */
-export const KNOWN_MISSING_CONSUMER_EXPORTS_CEILING: readonly string[] = ['WorkItem'];
+export const KNOWN_MISSING_CONSUMER_EXPORTS_CEILING: readonly string[] = [];
 
 /** Generation command recorded in the baseline provenance. */
 export const WORKLIST_BASELINE_COMMAND =

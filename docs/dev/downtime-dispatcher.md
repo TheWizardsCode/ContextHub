@@ -20,6 +20,11 @@ against `@earendil-works/pi-durable` and concludes the orchestration layer shoul
 stay here — see
 [pi-durable-migration-evaluation.md](./pi-durable-migration-evaluation.md).
 
+Audit lifecycle contract for epic children — what a parent audit may and may not
+do to a child's status/stage, and how a producer recovers a demoted child — is
+documented in [audit-child-lifecycle.md](./audit-child-lifecycle.md)
+(WL-0MX58L8GA003HXM6).
+
 ## Module layout (WL-0MVF3F9A7000HKP7)
 
 `packages/herdr/src/downtime-worker.ts` is a **thin barrel** — a module-level
@@ -74,6 +79,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `host-dispatch-budget.audit.ts` | Append-only audit trail for ledger mutations: one JSONL line per reserve/confirm/release/reap/sweep/repair, bounded by the coordination-log retention policy, fail-open (WL-0MWFJDGXQ001OXP8) | `appendBudgetAuditLine`, `budgetAuditTrailPath`, `readBudgetAuditTrail`, `budgetAuditRotatedFiles` |
 | `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed; the bounded audit-lease leak self-heal) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
 | `host-dispatch-budget.repair.ts` | Explicit operator repair of a damaged ledger from the live pane list: decoration-stripping label decode for every dispatcher form, conservative tier fallback, all-or-nothing reconstruction (WL-0MWFJD8ZO000J1R8) | `decodeBudgetPaneLabel`, `planBudgetRepair`, `repairBudgetLedgerFromPanes` |
+| `host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents AND marker-finished panes (given the `finishedSessionPaneIds` set) from the full pane-record set, so a finished session whose pane stays open (including a settled-to-`idle` implement pane) no longer counts against its tier (WL-0MWJVY6NR001E0FS, WL-0MX7YDJUT006W9YI) | `liveBudgetPanesFromRecords` |
+| `host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (the shared `</end_session>` marker in the pane's session file, or an `exited` status — deliberately NOT `done`, which is "ready for input") so the tick reconcile pass can free their budget slot independent of `paneCloseEnabled`; also exports the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `finishedSessionPaneIds`, `defaultFinalAssistantTextReader`, `FinalAssistantTextReader` |
+| `host-dispatch-budget.reconcile.ts` | The tick reconciliation pass: sweep closed panes (against RAW pane presence, so a transiently-terminal fresh pane is never swept as closed), reap stale, release finished sessions (identity-safe, kind-general — implement and audit), adopt pane-less entries; UNKNOWN read writes nothing (WL-0MWFJDEY5002FBRE, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `reconcileBudgetLedger`, `budgetReconcileDue`, `HOST_BUDGET_RECONCILE_INTERVAL_MS` |
 | `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
 | `host-dispatch-budget.audit-leak-heal.ts` | The bounded, idempotent self-heal for a confirmed leak: release the SAME still-served stale lease, or escalate (fail closed) — never admits a dispatch | `decideAuditLeakHeal`, `performAuditLeakHeal` |
 | `host-dispatch-budget.interactive.ts` | User-fired over-quota gate half: kind detection (all five kinds) and prompt-then-claim (F4) | `budgetKindForAgentCommand`, `prepareInteractiveAgentDispatch` |
@@ -100,7 +108,7 @@ single responsibility, and no family module exceeds 1,000 lines (enforced by
 | `dispatcher-anchor.cli-parsers.ts` | Decode raw `herdr` JSON envelopes and `/proc/<pid>/environ` blobs into the contract types | `parseTabListOutput`, `parseTabCreateOutput`, `parsePaneListOutput`, `parseMachinePaneListOutput`, `parsePaneProcessInfoOutput`, `parseProcEnviron` |
 | `dispatcher-anchor.herdr-cli.ts` | Run the `herdr` binary, read pane process environments, and build the production deps object | `createDispatcherAnchorDeps`, `listMachinePanes`, `getPaneProcessInfo`, `readProcEnvironFile`, `listTabsInWorkspace`, `listPanesInWorkspace`, `createTabInWorkspace` |
 | `dispatcher-anchor.persistence.ts` | Atomic anchor and per-prefix tab-anchor file persistence (fail-closed reads) | *(internal to the family — not re-exported by the barrel)* |
-| `dispatcher-anchor.tab-anchors.ts` | Strategies 2 and 3: per-prefix tabs and the machine-wide Dispatcher anchor, including the coordination lock and stale-pane re-provision | `getDispatcherAnchor`, `getDispatcherTabAnchor` |
+| `dispatcher-anchor.tab-anchors.ts` | Strategies 2 and 3: per-prefix tabs and the machine-wide Dispatcher anchor, including the coordination lock, stale-pane re-provision and dormant-workspace adoption | `getDispatcherAnchor`, `getDispatcherTabAnchor` |
 | `dispatcher-anchor.placement.ts` | Strategy 1: project-workspace resolution and the item-ID tab anchor (ambiguity rules, create-vs-reuse) | `resolveProjectWorkspace`, `getItemTabAnchor` |
 
 Layering: extracted modules import concrete siblings (and the coordination
@@ -2533,6 +2541,18 @@ It never raises the free-slot budget and never bypasses the fail-closed
 `slots-unavailable` / `capacity-saturated` / prefill-gate checks, which all run
 earlier in the tick.
 
+**Per-turn admission is not a reservation.** The handshake above covers only a
+pane's FIRST provider request; every later turn is judged by the proxy's own
+admission guard, and the Worklog pi extension absorbs a refusal per turn
+(429 body, `retry_after_s` / `queue_eta_s`, non-healable send-anyway, the
+`ADMISSION_MIN_PROBE_INTERVAL_MS` floor, the `session_id` probe body, the
+`/llama/local/status` route pre-check and the `phase` / `nonHealable`
+evidence fields). That contract is documented in
+[`packages/tui/extensions/README.md`](../../packages/tui/extensions/README.md)
+(*Per-turn admission deferral*) and pinned by
+`packages/tui/extensions/local-preference/local-preference.test.ts`; this
+document describes only the dispatch-time reservation.
+
 **Ticket forwarding.** The pane's first request must carry
 `X-Local-Reservation: <ticket_id>`, but an env var set on the launching script
 does not reach the herdr pane process. The dispatcher therefore forwards the id
@@ -4143,7 +4163,10 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
   freshly-provisioned root pane is adopted into a `Downtime` tab (`herdr pane
   move <id> --new-tab --tab-label Downtime --no-focus`, best-effort) so the
   workspace never shows a blank pane (WL-0MU2EOHK900425VU). `isPaneAlive`
-  (`herdr pane get <id>`) detects a closed anchor and re-provisions.
+  (`herdr pane get <id>`) detects a closed anchor and re-provisions. Before
+  provisioning, the shared recovery path prefers adopting an existing dormant
+  `Dispatcher` workspace (see *Dispatcher workspace adoption and backlog
+  cleanup*) so a restart stops adding a husk.
 - **Wiring:** `createDowntimeDeps` wires `defaultProjectWorkspaceResolver` /
   `defaultItemTabAnchorResolver` (primary), `defaultDispatcherTabAnchorResolver`
   (per-prefix fallback), and `defaultDispatcherAnchorResolver` (final fallback
@@ -4174,13 +4197,76 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
    fall back to the leader pane or (for the project path) a wrong tab; fix the
    herdr CLI/parse failure and the next idle window retries.
 
-Duplicate `Dispatcher` workspaces are harmless — the persisted anchor file is
-the authority, not the label count; close surplus idle ones one at a time
-without disturbing active `Downtime triggered …` panes. `open-worklist` /
-`open-pi-agent` flows are unaffected by the **automated** placement above
-(they carry no work-item ID). The following sub-section documents the
-**interactive** counterpart, which does place worklist-dispatched,
-ID-carrying panes into an item-ID tab.
+The `open-worklist` / `open-pi-agent` flows are unaffected by the
+**automated** placement above (they carry no work-item ID). The following
+sub-section documents the **interactive** counterpart, which does place
+worklist-dispatched, ID-carrying panes into an item-ID tab.
+
+#### Dispatcher workspace adoption and backlog cleanup (WL-0MWHD0V41007ESWR)
+
+**Decision (producer, 2026-11-15): adopt on recovery + document backlog
+cleanup.** Recovery now prefers an existing dormant `Dispatcher` workspace
+instead of provisioning a fresh one, and the already-accumulated orphans are
+cleared by the documented operator procedure below. Adoption stops future
+growth at the source; the procedure handles the existing backlog.
+
+**Why.** Every herdr restart invalidated the persisted Dispatcher workspace
+id, so recovery provisioned a fresh `Dispatcher` workspace while the previous
+one was left behind with its `WL` tab and (often) its panes. Measured live on
+2026-11-15: 35 workspaces, 30 labelled `Dispatcher` (w6C–w76), almost all
+2-pane husks (tab `1` dead root pane + tab `WL` done dispatch pane). The growth
+was unbounded; the persisted anchor file was never the problem.
+
+**Adoption rule (AC2).** On the recovery / fresh-provision path (persisted
+workspace positively `missing`, or the persisted anchor pane dead), the
+resolver reads the workspace list once and considers workspaces labelled
+exactly `Dispatcher`:
+
+1. A candidate is **dormant** only when its pane list reads cleanly and no pane
+   is a live downtime dispatch pane (no `Downtime …`-labelled pane whose agent
+   session is live — `done`/`exited` panes do not disqualify). A candidate
+   that hosts a live `Downtime triggered …` pane is never adoptable.
+2. Among dormant candidates the pick is deterministic: the **lowest workspace
+   id**. "Unambiguous" cannot mean "exactly one candidate" once a backlog
+   exists, so the rule is a pure function of the candidate set.
+3. The adopted workspace gets a **fresh `Downtime` root tab as its live anchor
+   pane** (an orphan husk's own root pane is usually dead; persisting a dead
+   pane would re-trigger recovery every cycle). The husk's existing dead root
+   pane and done dispatch panes are left inert — nothing is auto-closed.
+4. **Fresh provisioning only when no dormant candidate exists.** An unreadable
+   `workspace list`, or a candidate whose pane probe cannot be read, fails
+   closed (provision nothing) rather than guessing; an excluded unverifiable
+   candidate blocks fresh provisioning when it is the only remaining option.
+
+This is **on-read validation, not a reaper** (WL-0MWH50EN4007C6YH non-goal): a
+workspace is reused because the thing it points at is dead, never because it
+is old, and no workspace is ever closed automatically. There is no age
+threshold and no automatic workspace deletion (AC4).
+
+**Backlog cleanup (AC3).** Close the existing orphans by hand, one at a time,
+never touching a live dispatch:
+
+1. List the workspaces and pick the `Dispatcher`-labelled ones:
+   `herdr workspace list` (the records carry `workspace_id`, `label`,
+   `pane_count` and `tab_count`; a healthy Dispatcher workspace has a live
+   `Downtime` root tab and its per-prefix tabs).
+2. Inspect a candidate before closing it:
+   `herdr pane list --workspace <workspace-id>`. **Skip** the workspace if any
+   pane is a `Downtime triggered …` pane whose agent session is live
+   (`agent_status` not `done`/`exited`, e.g. `working`/`idle`/`unknown`) — that
+   is an in-flight dispatch and closing it would kill work.
+3. Close the confirmed-dormant workspace: `herdr workspace close
+   <workspace-id>`. Do this one workspace at a time — never loop over a list —
+   and re-check the anchor files afterwards
+   (`~/.herdr/downtime/downtime-dispatch-anchor.json` and
+   `~/.herdr/downtime/downtime-dispatch-tab-anchors.json`): if they pointed at
+   the workspace you closed, the next dispatch self-heals by adopting another
+   dormant workspace or provisioning a fresh one.
+4. Repeat until only the active `Dispatcher` workspace remains.
+
+The pre-adoption note that "duplicate `Dispatcher` workspaces are harmless"
+is **superseded**: recovery no longer produces duplicates, and the surplus
+backlog should be cleared with the procedure above.
 
 ### Interactive dispatch pane placement (WL-0MUYI3JAO002BTNL)
 
@@ -4431,6 +4517,39 @@ through `DowntimeWorkerConfig.config()` → both dispatch paths →
   background fallback agree on `remote-ok`.
 - **Interactive panes** carry no preference unless the operator exports
   `HERDR_LOCAL_PREFERENCE` — requests stay byte-identical to today.
+
+> **This deployment's decision (WL-0MX5MQQ9P00220TS).** The host settings file
+> `~/.config/herdr/worklog-plugin.json` persists
+> `"downtimeLocalPreference": "local-preferred"`; the shipped `remote-ok`
+> default and the priority rule above are unchanged in code (the value is an
+> explicit per-deployment opt-in, hot-read every tick — no restart). The reason:
+> unattended downtime backlog should use this box's local capacity
+> deliberately rather than occupy remote capacity by default. Two consequences
+> are accepted with the choice. First, a contended local slot now **defers**
+> the pane's turns (a retryable 429 + `Retry-After`) instead of silently going
+> remote, so dispatch can stall behind interactive work — revert the key to
+> `remote-ok` (or remove it) if deferrals dominate. Second, an explicit setting
+> bypasses the priority rule, so **every** dispatch on this host now resolves
+> `local-preferred` and its marker records
+> `localPreferenceReason: operator-setting` (never `priority-low`/`default`).
+
+> **Per-turn deferral closes the second consequence
+> (WL-0MX6O1BP6005LK8K).** The launch reservation is TTL-bound and
+> **single-use**: it covers only the pane's FIRST provider request, so turns
+> 2..N arrive unreserved and are judged by the proxy's admission guard. With
+> the `local-preferred` opt-in that gap was visible — measured 2026-12-02,
+> 38 refusals in 7.5 h, every one from a `herdr-*` dispatch pane and none from
+> `remote-ok` interactive traffic — and it is not a dispatch failure: the
+> dispatcher gated on `evaluateIdle` and reserved before launching each of
+> those panes; they were refused minutes later, mid-session. The Worklog pi
+> extension now asks `POST /llama/local/reserve` with `dry_run: true` before
+> each request from a `local-preferred` pane and waits `retry_after_s` and
+> re-asks (bounded by `HERDR_LOCAL_ADMISSION_MAX_WAIT_S`, default 300 s), so
+> contention **defers** the turn instead of failing it. Do not read
+> `live_local_leases` as a capacity signal — it is a reporting leak tracked as
+> LP-0MX6NKOX0009YKU8 and admission never consults it; `available_slots`,
+> `total_slots`, `capacity_hint` and `GET /llama/local/audit/availability`
+> are the supported signals.
 
 Downtime-spawned panes take both pane-launch knobs (`HERDR_LOCAL_PREFERENCE`,
 `PI_LOCAL_RESERVATION_TICKET`) from the **resolved dispatch decision only**:
@@ -4991,24 +5110,44 @@ ends:
   only ACTIVE close path owns all three side effects, so a release and the
   record it explains cannot drift apart (WL-0MWJ7QYX0001KAQX AC1 — see
   *Audit-lease acquisition and release discipline*);
-- **session finished (WL-0MWJVY6NR001E0FS)** — the reaper releases the
-  finished session's entry on its own cadence, **independently of any close**
-  (`ReaperDeps.releaseFinishedSessionBudget`). "Finished" is the shared
-  `isSessionFinished` predicate: the final assistant message ends with the
-  `</end_session>` marker **or** the herdr agent status is terminal
-  (`done`/`exited`). This is the earlier trigger for the panes the close
-  policy deliberately leaves **open** — an `implement` pane (never
-  auto-closed) and a terminal-status `audit` pane caught by the dead-agent
-  guard — which previously held their tier slot for the whole 2 h staleness
-  window after the session had ended. The release is
-  **identity-safe and kind-generic**: it removes only the entry owned by the
-  finished **pane id** (a sibling dispatch for the same item keeps its entry,
-  WL-0MWFJD5T4003OM91) and omits `kind`, so `release` keys off the ledger
-  entry's OWN kind and a future capped skill kind is covered with no change.
-  A still-working session (a `work`-class status or an active-agent signal
-  with no marker) and an unknown/empty status never release, and an
-  unreadable/UNKNOWN pane read releases nothing (no pane is classified). The
-  pane itself is **not** closed: only the budget is freed;
+- **session finished (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI)** — a
+  finished session's entry is released **independently of any close** and
+  **independently of `paneCloseEnabled`**. There are two callers, both
+  applying the same shared `finishedSessionPaneIds` predicate: the final
+  assistant message ends with the `</end_session>` marker **or** the herdr agent
+  status is **`exited`** (the process is genuinely gone). `done` is deliberately
+  NOT treated as finished — herdr documents `done` as "ready for input" (a
+  completed turn; the session may continue), and a freshly-spawned dispatch
+  pane transiently reports `done` before pi registers `working`, so treating it
+  as finished wrongly freed a just-confirmed entry and dropped a running audit
+  to `0/1` (the WL-0MX7YDJUT006W9YI defect):
+  - the **tick budget reconciliation pass** (`downtime-worker.budget-reconcile.ts`,
+    60 s cadence — see *Tick budget reconciliation pass* below) is the
+    authoritative trigger. It runs regardless of the pane-close setting, so
+    an operator who keeps `paneCloseEnabled: false` (no auto-close) still gets
+    finished sessions' slots freed. It detects finished panes from the raw
+    `herdr pane list` records (`finishedSessionPaneIds`, marker via the pane's
+    session file + `exited` status) and releases each matching confirmed entry
+    (`WL-0MX7TX1VN003O3OM`);
+  - the **pane-close reaper** (`ReaperDeps.releaseFinishedSessionBudget`) is an
+    additional, idempotent caller that fires only when the reaper runs
+    (`paneCloseEnabled: true`). Keeping it means re-enabling auto-close does
+    not stop the release and, because `release` is idempotent, never
+    double-releases.
+
+  This is the earlier trigger for the panes the close policy deliberately
+  leaves **open** — an `implement` pane (never auto-closed) and a
+  terminal-status `audit` pane caught by the dead-agent guard — which
+  previously held their tier slot for the whole 2 h staleness window after the
+  session had ended. It covers **both** the implement and audit tiers. The
+  release is **identity-safe and kind-generic**: it removes only the entry
+  owned by the finished **pane id** (a sibling dispatch for the same item
+  keeps its entry, WL-0MWFJD5T4003OM91) and omits `kind`, so `release` keys
+  off the ledger entry's OWN kind and a future capped skill kind is covered
+  with no change. A still-working session (a `work`-class status or an
+  active-agent signal with no marker) and an unknown/empty status never
+  release, and an unreadable/UNKNOWN pane read releases nothing (no pane is
+  classified). The pane itself is **not** closed: only the budget is freed;
 - **staleness** — the ledger's own 2 h heartbeat-staleness reap remains the
   final backstop. Since WL-0MW9VQ08W000SN63 this reap is **pane-derived** for
   the implement tier: a stale heartbeat alone never releases a confirmed
@@ -5018,26 +5157,39 @@ ends:
   staleness only once its pane is also gone.
 
 The finished-session release is additive — the pane-close release, the
-dead-pane sweep and the 2 h staleness reap all remain in place. It runs on
-the reaper cadence (`PANE_CLOSE_REAPER_INTERVAL_MS`, 60 s) and is fail-open:
-a release error never crashes the reaper or blocks a dispatch, and a missed
-release is bounded by the staleness window. A dry run mutates nothing.
+dead-pane sweep and the 2 h staleness reap all remain in place. The tick
+reconcile pass releases on its 60 s cadence (`HOST_BUDGET_RECONCILE_INTERVAL_MS`);
+the reaper's own call uses the reaper cadence (`PANE_CLOSE_REAPER_INTERVAL_MS`,
+60 s). Both are fail-open: a release error never crashes the pass/reaper or
+blocks a dispatch, and a missed release is bounded by the staleness window. A
+dry run mutates nothing.
 
-**Releasing the entry is not, by itself, enough (WL-0MWJVY6NR001E0FS).**
+**Releasing the entry is not, by itself, enough (WL-0MWJVY6NR001E0FS,
+WL-0MX7YDJUT006W9YI).**
 The in-flight figure is the union rule — *ledger entries + live dispatcher
 panes that no entry accounts for* — so a released entry whose pane is still
 listed would simply be re-counted as an *unreserved* live pane, and the tier
 would stay at its cap with idle, finished panes sitting open. The budget's
 pane feed therefore projects the full `herdr pane list` record set onto the
-**LIVE** subset (`liveBudgetPanesFromRecords` → the shared `isPaneAgentLive`
-definition: agent present, status not `done`/`exited`) in both the admission
-and header path (`hostBudgetLivePanes`) and the tick reconciliation pass. A
-session whose agent has ended stops counting in the same cadence, and its
+**LIVE** subset (`liveBudgetPanesFromRecords`) in both the admission and
+header path (`hostBudgetLivePanes`) and the tick reconciliation pass. The
+projection excludes two things:
+
+- **terminal agent status** (`done`/`exited`, the shared `isPaneAgentLive`
+definition); and
+- **marker-finished panes** — a pane id in the `finishedSessionPaneIds` set
+(the final assistant message ends with `</end_session>`, or the status is
+`exited`). This is what stops a finished `implement` pane that settled to
+herdr **`idle`** (pi alive at the prompt) from being re-counted as an
+unreserved live pane after its entry was released (`WL-0MX7YDJUT006W9YI`).
+
+A session whose agent has ended stops counting in the same cadence, and its
 confirmed entry is swept (or reaped by the reaper's own release). The full
 record set is still what the in-flight guard and the pane-close paths read —
-only the *budget* projection trims terminal agents, so a finished pane can be
-logged and inspected while no longer holding a slot. Unknown/blank statuses
-stay counted (fail-open: a herdr quirk can never over-admit).
+only the *budget* projection trims terminal/marker-finished panes, so a
+finished pane can be logged and inspected while no longer holding a slot.
+Unknown/blank statuses stay counted unless marker-finished (fail-open: a herdr
+quirk can never over-admit).
 
 A pane can still be closed *outside* those paths (the operator closes it in
 herdr, a session crashes, the window is torn down). Because the audit tier
@@ -5053,18 +5205,34 @@ Entries with no `paneId` (the reserve→spawn window) are retained, and a
 failed/unparseable pane read never sweeps (a synthetic empty list would
 over-reap and over-admit).
 
-**The header's audit count is pane-aware (WL-0MW8D4UQH002TWJV).** Admission
-keeps the marker's liveness-free rule on purpose (a slot is held from dispatch
-until a release point or staleness). The **display** does not: the worklist
-header's `audit n/max` uses `reduceAuditDisplayCounts` (through the single
-read-only `readHostBudgetStatus` reader), which excludes a fresh **confirmed**
-entry whose `paneId` is absent from the trusted live pane list. A pane closed
-outside the release paths therefore stops being reported immediately — the
-header shows `audit 0/1` as soon as the audit pane is gone, instead of a
-phantom slot for the remainder of the 2 h window.
+**"Closed" is pane-id ABSENCE, not agent status (WL-0MX7YDJUT006W9YI).** The
+tick reconcile sweep keys the "closed" test off the **raw** `herdr pane list`
+id set (every listed pane, any status), never the status-filtered live feed. A
+freshly-spawned dispatch pane transiently reports `done`/`exited` before pi
+registers `working`; a sweep fed the status-filtered feed treated that as
+"pane gone" and reaped the just-confirmed entry within a minute (confirm→sweep
+deltas of 11 s / 28 s / 56 s were common), which dropped a running audit to
+`0/1`. The raw-presence sweep keeps the entry alive; only the finished-session
+release (identity-safe) frees a present-but-finished pane's entry.
+
+**The header's audit count is pane-aware (WL-0MW8D4UQH002TWJV, WL-0MX7YDJUT006W9YI).**
+Admission keeps the marker's liveness-free rule on purpose (a slot is held from
+dispatch until a release point or staleness). The **display** does not: the
+worklist header's `audit n/max` uses `countAuditDisplayWork` (through the
+single read-only `readHostBudgetStatus` reader), which is the entry half
+(`reduceAuditDisplayCounts` — excludes a fresh **confirmed** entry whose
+`paneId` is absent from the trusted live pane list) PLUS the **live-audit-pane
+union** — a live, non-finished audit-labelled pane that no retained entry
+accounts for counts once, mirroring the implement tier. So a pane closed
+outside the release paths stops being reported immediately (`audit 0/1` as
+soon as the audit pane is gone, instead of a phantom slot for the remainder of
+the 2 h window), AND a running audit whose ledger entry was wrongly swept is
+still reported as in flight (`1/1`) rather than dropping to `0/1`.
 
 - Unconfirmed entries (no `paneId`, the reserve→spawn window) still count while
-  fresh, so a just-reserved audit is not hidden.
+  fresh, so a just-reserved audit is not hidden; and a live audit pane with no
+  entry still counts (the union half), so a wrongly-swept running audit is not
+  lost.
 - An absent live-pane list falls back to the marker-compatible freshness rule
   (the display cannot distinguish "gone" from "unknown", and it never invents
   a zero). Since WL-0MW9VQX5T001GCUP **both** figures — the implement count
@@ -5165,12 +5333,27 @@ inventory: [release-dispatch-budget-evaluation.md](release-dispatch-budget-evalu
 (WL-0MWUON2T9003Q0MU)
 
 The worker tick runs the host-budget reconciliation pass (sweep → reap →
-adopt) at a bounded cadence — 60 s (`HOST_BUDGET_RECONCILE_INTERVAL_MS`), so
-it always fires on a worker's **first** tick. It is deliberately
-**fire-and-forget** (a pre-dispatch `await` would let a second tick win the
-single-flight dispatch race), it never gates a dispatch, and every failure is
-surfaced as a NON-BLOCKING `host-budget-reconcile-failed` observation recorded
-through the same `deps.recordDecision` sink the refusal paths use.
+finished-session release → adopt) at a bounded cadence — 60 s
+(`HOST_BUDGET_RECONCILE_INTERVAL_MS`), so it always fires on a worker's
+**first** tick. It is deliberately **fire-and-forget** (a pre-dispatch
+`await` would let a second tick win the single-flight dispatch race), it
+never gates a dispatch, and every failure is surfaced as a NON-BLOCKING
+`host-budget-reconcile-failed` observation recorded through the same
+`deps.recordDecision` sink the refusal paths use.
+
+The **finished-session release** step (`WL-0MX7TX1VN003O3OM`) runs here — not
+only in the reaper — so a finished `implement`/`audit` session's slot is
+freed with `paneCloseEnabled: false` (an operator's deliberate "no
+auto-close" must not also disable budget management). It reads the pane list
+once and, for every confirmed entry whose pane's Pi session is authoritatively
+finished (`finishedSessionPaneIds`: the `</end_session>` marker in the pane's
+session file, or an `exited` status — NOT `done`, see above), calls the
+identity-safe `release` with reason `session-finished`. It runs **before**
+adoption so a finished pane's entry is never re-confirmed onto it; it is a
+no-op on an UNKNOWN pane read, and it never closes a pane. The sweep step is
+fed the **raw pane-id presence set** (every listed pane, any status): a
+transiently-terminal fresh pane is therefore never treated as closed, so its
+just-confirmed entry survives the pass (`WL-0MX7YDJUT006W9YI`).
 
 Two consequences are load-bearing for tests:
 
@@ -6894,7 +7077,7 @@ as fallback — they are orphaned and ignored. Guarantees:
 
 The original spec (parent AC8) said "30s proxy poll + 4 min continuous idle
 threshold". **Accepted variance (2026-08-24): the code defaults are
-canonical — 10s dispatch poll, 75s continuous idle threshold, with the proxy
+canonical — 10s dispatch poll, 60s continuous idle threshold, with the proxy
 status refresh unchanged at 30s.**
 
 **Shipped slot pool: `N = 2`, current since 2026-10-17** (llama-server
@@ -6911,7 +7094,7 @@ runs one live tick through the production path and prints the entry it wrote.
 | Setting | Default | Source |
 |---|---|---|
 | Dispatch poll interval | **10 s** (`downtimePollIntervalMs`) | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, floor 10 s (`downtime-worker.constants.ts`) |
-| LLM continuous idle threshold | **75 s** (`downtimeIdleThresholdMs`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
+| LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee; the per-threshold collision numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
 | Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
@@ -6935,9 +7118,15 @@ Both dispatch-poll and idle-threshold are configurable in the herdr plugin
 settings file (`~/.config/herdr/worklog-plugin.json`,
 `downtimePollIntervalMs` / `downtimeIdleThresholdMs`) and are clamped on
 load (see `clampDowntimePollInterval` / `clampDowntimeIdleThresholdMs` in
-`downtime-worker.clamps.ts`). The 75 s idle threshold exceeds the 1-minute
-slot-exhaustion cooldown so that existing sessions have a chance to reclaim
-the slot before a new work item is dispatched. The success-marker staleness
+`downtime-worker.clamps.ts`). The **superseded** rationale for the old 75 s
+threshold — that it exceeded the 1-minute slot-exhaustion cooldown so existing
+sessions could reclaim the slot before a new work item was dispatched — was
+refuted by the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7): the 45–60 s knee is
+flat, so 75 s's extra 15 s bought only ~1 pp of collision reduction while
+discarding ~half the quiet windows. The shipped 60 s threshold sits at the top
+of that measured knee; the per-threshold numbers are the hazard table in
+`DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`).
+The success-marker staleness
 window (`downtimeMarkerStaleWindowMs`) is likewise configurable and clamped
 on load
 (`clampDowntimeMarkerStaleWindowMs`). The non-terminal pane-close cooldown
@@ -6972,8 +7161,9 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/long-running-panes.ts` | Long-running pane detector (`classifyLongRunningPane`, `scanLongRunningPanes`, clamp) — observation only (WL-0MVKNC2N50025HXE) |
 | `packages/herdr/src/downtime-log*.ts` | The downtime-log module family: the barrel (`downtime-log.ts`, re-exports only) over the sibling modules — storage/rotation policy and atomic append (`downtime-log-storage.ts`), host-budget refusal vocabulary (`downtime-log-budget.ts`), coordination/decision log (`downtime-log-coordination.ts`), dispatch log and pane-close entries (`downtime-log-entries.ts`), dispatched-marker readers and suppression decisions (`downtime-log-markers.ts`), recent-dispatches projection and time blocks (`downtime-log-recent.ts`) (full layout: [downtime-log module layout](#downtime-log-module-layout-wl-0mvgkhft4003x6jw)) |
 | `packages/herdr/src/pane-close.ts` | Shared pane-closure classifier (`classifySession`, `extractFinalAssistantText`) and the shared finished-session predicate (`isSessionFinished`, `hasEndSessionMarker`) consumed by the reaper, the finished-session budget release and `pane-triage` (WL-0MUJL1NAH0042GOS, WL-0MWJVY6NR001E0FS) |
-| `packages/herdr/src/host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents from the full pane-record set so a finished session whose pane stays open no longer counts against its tier (WL-0MWJVY6NR001E0FS) |
-| `packages/herdr/src/pane-close-reaper.ts` | Closure reaper orchestration + CLI (`runReaper`, `runReaperCli`, `finishedSessionReleaseIdentity`) — close decisions, the finished-session budget release, and the single close block that owns the rolling-log `entryType:'pane-close'` record + audit-lease release (WL-0MWJ7QYX0001KAQX AC1) |
+| `packages/herdr/src/host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents AND marker-finished panes (via the `finishedSessionPaneIds` set) from the full pane-record set, so a finished session whose pane stays open no longer counts against its tier (WL-0MWJVY6NR001E0FS, WL-0MX7YDJUT006W9YI) |
+| `packages/herdr/src/host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (`</end_session>` marker or `exited` status; NOT `done`) so the tick reconcile pass frees their budget slot independent of `paneCloseEnabled`; owns the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) |
+| `packages/herdr/src/pane-close-reaper.ts` | Closure reaper orchestration + CLI (`runReaper`, `runReaperCli`, `finishedSessionReleaseIdentity`) — close decisions, the finished-session budget release (an additional, idempotent caller of the tick pass's release; runs only when `paneCloseEnabled`), and the single close block that owns the rolling-log `entryType:'pane-close'` record + audit-lease release (WL-0MWJ7QYX0001KAQX AC1, WL-0MX7TX1VN003O3OM) |
 | `packages/herdr/src/pane-close-scheduler.ts` | Periodic scheduling, settings clamps, enabled guard (`runScheduledPaneClose`) |
 | `packages/herdr/src/pane-close-herdr.ts` | Production `ReaperDeps` over `herdr pane list` + `herdr pane process-info` + pi session logs (activity probes: agent status, recent file modifications, spawned child processes) |
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
@@ -7014,7 +7204,7 @@ likewise re-read live every tick and clamped on load
   reconstruction — close or rename any listed pane whose label carries no
   work-item id, then re-run).
 - **No dispatches happening:** confirm a leader is elected (lease file
-  present + recent `lastUpdated` refresh), the proxy reports idle for ≥ 75 s
+  present + recent `lastUpdated` refresh), the proxy reports idle for ≥ 60 s
   continuously, and the coordination list has offers. Check
   `downtime-coordination.log` for check-ins and the dispatches log for the
   last dispatch.

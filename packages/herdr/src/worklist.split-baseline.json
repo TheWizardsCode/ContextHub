@@ -2,8 +2,8 @@
   "version": 1,
   "provenance": {
     "generatedBy": "npx tsx packages/herdr/test/split-guard/worklist-family.ts --write-baseline",
-    "sourceCommit": "be2d7771127bf5fc93282df91724a5c5c8c04e68",
-    "generatedAt": "2026-10-26T12:59:17.512Z",
+    "sourceCommit": "de70577756950b9448895cdebe4bfc6b97e1a87f",
+    "generatedAt": "2026-12-02T14:21:13.704Z",
     "barrel": "packages/herdr/src/worklist.ts",
     "consumerGlobs": [
       "src/**/*.ts",
@@ -28,9 +28,9 @@
     "SHIP_IT_COMMAND",
     "STAGES",
     "STAGE_MAP",
-    "Stage",
     "StageFilter",
     "TermSize",
+    "WorkItem",
     "WorkItemListState",
     "applyNoteEditToFile",
     "buildMetaRows",
@@ -86,7 +86,5 @@
     "reviewQueueBannerText",
     "runWorklistTui"
   ],
-  "unexportedConsumerSymbols": [
-    "WorkItem"
-  ]
+  "unexportedConsumerSymbols": []
 }

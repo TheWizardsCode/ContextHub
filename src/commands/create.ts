@@ -10,6 +10,7 @@ import { canValidateStatusStage, validateStatusStageCompatibility, validateStatu
 import { promises as fs } from 'fs';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
+import { computeContentFingerprint } from '../audit-fingerprint.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
 import { isAutomationAuthoredChild } from '../automation.js';
@@ -82,7 +83,7 @@ export default function register(ctx: PluginContext): void {
     .option('--dedup-window <duration>', 'Dedup match window: recent non-terminal same-title items created within this window are reused instead of creating a twin (e.g. 30s, 5m, 1h; default 5m)')
     .action(async (...rawArgs: any[]) =>
       withStoreMutationLock(ctx.dataPath, async () => {
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','needsProducerReview','audit','auditText','auditFile','prefix','noReSort','reSortSync','allowDuplicate','dedupWindow']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync','allowDuplicate','dedupWindow']);
       let options: CreateOptions = normalized.options as any || {};
       utils.requireInitialized();
       const db = utils.getDatabase(options.prefix);
@@ -205,10 +206,21 @@ export default function register(ctx: PluginContext): void {
         // Prepare audit result for the new audit_results table
         // Extract fingerprint from the audit text (embedded report line)
         // or from an explicit --audit-fingerprint flag.
+        // Resolution order: explicit flag → embedded report line → the
+        // item's content fingerprint. The final fallback
+        // (WL-0MVYUJZBS0094OJJ) lets a create-time audit participate in the
+        // content-fingerprint freshness gate instead of degrading to the 60 s
+        // time gate. The item does not exist yet, so there are no acceptance
+        // criterion rows to hash; `create` cannot persist AC rows, so the
+        // read-time fingerprint for a freshly created item hashes the same
+        // empty row list (parity by construction).
         const fingerprint =
           options.auditFingerprint ??
           extractAuditFingerprint(auditEntry.text) ??
-          null;
+          computeContentFingerprint({
+            title: options.title,
+            description,
+          });
         auditResultData = {
           workItemId: '', // Will be set after item creation
           readyToClose: auditEntry.status === 'Complete',

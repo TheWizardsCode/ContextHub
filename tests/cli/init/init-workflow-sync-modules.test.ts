@@ -45,6 +45,11 @@ const WORKFLOW_MODULE = 'src/commands/init.workflow.ts';
 const SYNC_MODULE = 'src/commands/init.sync.ts';
 /** The module that owns the init flow since WL-0MW0KE2DO000IK63. */
 const REGISTER_MODULE = 'src/commands/init.register.ts';
+/**
+ * The module that owns the shared provisioning sequence since
+ * WL-0MW3MIAML005LSV3. It consumes `init.workflow.ts` on the flow's behalf.
+ */
+const PROVISIONING_MODULE = 'src/commands/init.provisioning.ts';
 
 /** AC3: the only relative modules `init.workflow.ts` may reach for. */
 const WORKFLOW_ALLOWED_RELATIVE = new Set([
@@ -129,6 +134,13 @@ function registerSpecifiers(): string[] {
     .imports.map((imp) => imp.specifier);
 }
 
+/** Repo-relative specifiers imported by the shared provisioning module. */
+function provisioningSpecifiers(): string[] {
+  return loadModuleIndex(repoRoot, ['src'])
+    .byFile.get(PROVISIONING_MODULE)!
+    .imports.map((imp) => imp.specifier);
+}
+
 const index = loadModuleIndex(repoRoot, ['src']);
 const moduleAt = (file: string): ParsedModule => {
   const found = index.byFile.get(file);
@@ -206,11 +218,12 @@ describe('init workflow/sync modules — live tree', () => {
       expect.arrayContaining([...MOVED_DECLARATIONS[WORKFLOW_MODULE]]),
     );
     // The init flow consumes the extracted modules rather than re-declaring
-    // them. Since WL-0MW0KE2DO000IK63 that flow lives in `init.register.ts`
-    // and the barrel only re-exports it.
+    // them. Since WL-0MW0KE2DO000IK63 the flow lives in `init.register.ts`
+    // and the barrel only re-exports it; since WL-0MW3MIAML005LSV3 the
+    // workflow consumption moved into the shared provisioning module.
     const specifiers = registerSpecifiers();
-    expect(specifiers).toContain('./init.workflow.js');
     expect(specifiers).toContain('./init.sync.js');
+    expect(provisioningSpecifiers()).toContain('./init.workflow.js');
     expect(barrelSpecifiers()).toEqual([]);
     expect(barrelReexports()).toEqual(['./init.register.js', './init.sorra-agents.js']);
   });

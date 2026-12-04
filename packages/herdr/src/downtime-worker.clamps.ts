@@ -65,7 +65,7 @@ export function clampDowntimePollInterval(value: number): number {
 }
 /**
  * Clamp the idle threshold: reject negative/non-finite (fall back to the
- * 75s default, DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS) and floor at 1s to
+ * 60s default, DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS) and floor at 1s to
  * prevent immediate dispatch.
  */
 export function clampDowntimeIdleThresholdMs(value: number): number {

@@ -18,6 +18,15 @@
  * coordination lock (`provisionDispatcherAnchorUnderLock`) instead of wedging
  * the per-prefix resolver with `anchor-unavailable` forever.
  *
+ * Adoption (WL-0MWHD0V41007ESWR): the `create` half of that shared sequence
+ * first scans the machine workspace list for an existing dormant
+ * `Dispatcher`-labelled workspace (no live `Downtime …` dispatch pane,
+ * deterministic lowest-id pick) and adopts it instead of provisioning a fresh
+ * one — so every herdr restart/recovery no longer leaves another husk behind.
+ * The scan is strictly read-only against herdr and adds no age/TTL reaper: a
+ * workspace is reused because the thing it points at is dead, never because it
+ * is old, and no workspace is ever closed automatically (AC4).
+ *
  * Moved verbatim out of `dispatcher-anchor.ts` (parent WL-0MVGKHCP9005SJPZ;
  * child WL-0MW0JHC92005XRT1). No logic, signature or coordination-semantics
  * change: the same doc comments, the same lock ordering and the same
@@ -49,6 +58,7 @@ import type {
   DispatcherAnchor,
   DispatcherPrefixTabAnchor,
   DispatcherAnchorDeps,
+  DispatcherTabAnchors,
   DispatcherTabInfo,
   DispatcherPaneInfo,
   ItemTabAnchor,
@@ -58,6 +68,7 @@ import {
   readAnchor,
   writeAnchor,
   readTabAnchors,
+  writeTabAnchors,
   readDispatcherWorkspaceId,
   persistPrefixTab,
 } from './dispatcher-anchor.persistence.js';
@@ -70,6 +81,7 @@ import {
   findOrProvisionUnderLock,
   type ProvisionFind,
 } from './dispatcher-anchor.provision.js';
+import { countRunningDowntimePanes } from './pane-discovery.js';
 
 /**
  * Result of ensuring the Dispatcher workspace.
@@ -158,9 +170,173 @@ async function ensureDispatcherWorkspace(
 }
 
 /**
+ * Result of scanning for an existing dormant `Dispatcher` workspace to adopt
+ * (WL-0MWHD0V41007ESWR):
+ *
+ *  - `adopted` — a dormant candidate was adopted and its newly created live
+ *    anchor pane was persisted to the single-anchor file.
+ *  - `none` — no adoptable candidate; the caller provisions a fresh workspace
+ *    exactly as it did before adoption existed.
+ *  - `unreadable` — the workspace list (or every remaining candidate's pane
+ *    probe) could not be read; fail closed and provision NOTHING (never guess
+ *    that an unreadable herdr has no dormant candidate).
+ */
+type DormantAdoption =
+  | { status: 'adopted'; anchor: DispatcherAnchor }
+  | { status: 'none' }
+  | { status: 'unreadable' };
+
+/**
+ * Deterministic candidate ordering for the adoption pick: lowest workspace id
+ * first (plain lexicographic comparison — stable regardless of the order
+ * `herdr workspace list` reports). "Unambiguous" can never mean "exactly one
+ * candidate" once a backlog of husks exists, so the pick must be a pure
+ * function of the candidate set.
+ */
+function compareWorkspaceIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Classify one `Dispatcher`-labelled workspace for adoption:
+ *
+ *  - `dormant` — its pane list was read and no `Downtime …` pane hosts a live
+ *    agent (the AC's "no live dispatch pane" rule; `countRunningDowntimePanes`
+ *    is the canonical liveness predicate, so a `done`/`exited` dispatch pane
+ *    does not disqualify an otherwise-dormant husk).
+ *  - `live` — it hosts a live dispatch pane; never adoptable (a live dispatch
+ *    must never be disturbed).
+ *  - `unverifiable` — the pane list could not be read; never adopt a
+ *    workspace we cannot prove dormant.
+ */
+async function assessWorkspaceDormancy(
+  deps: DispatcherAnchorDeps,
+  workspaceId: string,
+): Promise<'dormant' | 'live' | 'unverifiable'> {
+  if (typeof deps.listPanes !== 'function') return 'unverifiable';
+  let panes: DispatcherPaneInfo[] | null;
+  try {
+    panes = await deps.listPanes(workspaceId);
+  } catch {
+    return 'unverifiable';
+  }
+  if (panes === null) return 'unverifiable';
+  return countRunningDowntimePanes(panes).length === 0 ? 'dormant' : 'live';
+}
+
+/**
+ * Prefer an existing dormant `Dispatcher` workspace over provisioning a fresh
+ * one (WL-0MWHD0V41007ESWR, AC2). Called from the shared provisioning
+ * sequence's `create` hook — i.e. while the machine coordination lock is held
+ * and after the in-lock double-check found no live anchor — so racing callers
+ * serialise here and can never adopt *and* provision two workspaces.
+ *
+ * Rule (producer decision, 2026-11-15):
+ *  1. Read the workspace list once and keep entries labelled exactly
+ *     `Dispatcher`.
+ *  2. Order them deterministically (lowest workspace id) and classify each:
+ *     a candidate is adoptable only when its pane list reads cleanly AND no
+ *     pane is a live `Downtime …` dispatch (see
+ *     {@link assessWorkspaceDormancy}).
+ *  3. Adopt the first dormant candidate, giving it a LIVE anchor pane by
+ *     creating the root `Downtime` tab (an orphan husk's own panes may all be
+ *     dead; persisting a dead pane would re-trigger recovery every cycle).
+ *  4. No clean candidate → `none` (fresh provisioning, unchanged). A
+ *     candidate whose pane probe could not be read is excluded; if no clean
+ *     candidate remains but an excluded candidate was unreadable, fail closed
+ *     (`unreadable`) rather than create over an unverifiable workspace.
+ *
+ * Deliberately **not** an age/TTL reaper: a workspace is reused because the
+ * thing it points at is dead, never because it is old, and no workspace is
+ * ever closed automatically (AC4). Best-effort and read-only against herdr
+ * until the single adoption write.
+ */
+async function tryAdoptDormantWorkspace(
+  dir: string,
+  deps: DispatcherAnchorDeps,
+): Promise<DormantAdoption> {
+  // Legacy/test callers without the adoption seam keep the pre-adoption
+  // behaviour byte-for-byte (fresh provisioning).
+  if (typeof deps.listWorkspaces !== 'function') return { status: 'none' };
+  let workspaces: Array<{ workspaceId: string; label: string }> | null;
+  try {
+    workspaces = await deps.listWorkspaces();
+  } catch {
+    return { status: 'unreadable' };
+  }
+  // Unreadable herdr → fail closed; never treat it as "no candidates".
+  if (workspaces === null) return { status: 'unreadable' };
+
+  const candidates = workspaces
+    .filter((entry) => entry.label === DISPATCHER_WORKSPACE_LABEL)
+    .map((entry) => entry.workspaceId)
+    .filter((id) => id !== '')
+    .sort(compareWorkspaceIds);
+
+  let sawUnverifiable = false;
+  for (const workspaceId of candidates) {
+    const dormancy = await assessWorkspaceDormancy(deps, workspaceId);
+    if (dormancy === 'unverifiable') {
+      sawUnverifiable = true;
+      continue;
+    }
+    if (dormancy === 'live') continue; // never disturb a live dispatch
+
+    // Dormant candidate: without a createTab seam we cannot give it a live
+    // anchor pane, so fall back to fresh provisioning rather than adopt a
+    // workspace whose persisted anchor would be dead.
+    if (typeof deps.createTab !== 'function') return { status: 'none' };
+    let created: ItemTabAnchor | null = null;
+    try {
+      created = await deps.createTab(workspaceId, DISPATCHER_ROOT_TAB_LABEL);
+    } catch {
+      created = null;
+    }
+    if (created === null) continue; // could not anchor into it; try the next
+    const anchor: DispatcherAnchor = { paneId: created.paneId, workspaceId };
+    if (!writeAnchor(dir, anchor)) {
+      // A workspace we cannot record is never adopted (fail closed).
+      return { status: 'unreadable' };
+    }
+    // Rewrite BOTH anchors to the adopted workspace. Per-prefix entries that
+    // cannot resolve in it (they point at the dead workspace) are dropped by
+    // the same workspace-scoped rule `persistPrefixTab` applies; the next
+    // per-prefix resolution repopulates the map. Best-effort: the map is
+    // self-healing, so a failed rewrite never blocks the adoption itself.
+    writeAdoptedTabAnchors(dir, workspaceId);
+    return { status: 'adopted', anchor };
+  }
+
+  // Never create over an unverifiable candidate: if the only remaining
+  // candidates could not be probed, fail closed (provision nothing).
+  if (sawUnverifiable) return { status: 'unreadable' };
+  return { status: 'none' };
+}
+
+/**
+ * Point the per-prefix tab-anchors map at the adopted workspace, carrying over
+ * only entries whose ids belong to it (the same `<workspaceId>:` membership
+ * rule `persistPrefixTab` applies). Entries pointing at the superseded
+ * workspace are dropped so a dead id can never mask the adoption.
+ */
+function writeAdoptedTabAnchors(dir: string, workspaceId: string): void {
+  const current = readTabAnchors(dir);
+  const wsPrefix = `${workspaceId}:`;
+  const byPrefix: DispatcherTabAnchors['byPrefix'] = {};
+  if (current !== null) {
+    for (const [prefix, entry] of Object.entries(current.byPrefix)) {
+      if (entry.tabId.startsWith(wsPrefix) && entry.paneId.startsWith(wsPrefix)) {
+        byPrefix[prefix] = entry;
+      }
+    }
+  }
+  writeTabAnchors(dir, { workspaceId, byPrefix });
+}
+
+/**
  * Provision exactly ONE Dispatcher anchor under the machine coordination lock
- * (lock → in-lock double-check → create workspace → adopt root pane → write
- * anchor → release). Returns the anchor, or `null` on any failure.
+ * (lock → in-lock double-check → adopt-or-create workspace → adopt root pane →
+ * write anchor → release). Returns the anchor, or `null` on any failure.
  *
  * Shared by `getDispatcherAnchor` and the recovery path in
  * `ensureDispatcherWorkspace` (positively-missing workspace) — the single
@@ -170,8 +346,9 @@ async function ensureDispatcherWorkspace(
  * Implemented on the family's shared `findOrProvisionUnderLock` (AC1): the
  * in-lock `find` re-reads the anchor and probes liveness (a racing caller may
  * have written one), the raced single re-check adopts a winner's anchor, and
- * `create` provisions the workspace + adopts the root pane + persists the
- * anchor file, failing closed when any step fails.
+ * `create` first tries to adopt an existing dormant `Dispatcher` workspace
+ * (WL-0MWHD0V41007ESWR) before provisioning a fresh workspace + adopting its
+ * root pane + persisting the anchor file, failing closed when any step fails.
  */
 async function provisionDispatcherAnchorUnderLock(
   dir: string,
@@ -191,6 +368,16 @@ async function provisionDispatcherAnchorUnderLock(
       }
     },
     create: async () => {
+      // Recovery / fresh-provision path: prefer adopting an existing dormant
+      // `Dispatcher` workspace so a herdr restart stops adding one husk per
+      // restart (WL-0MWHD0V41007ESWR AC2). Runs inside the coordination
+      // lock's `create` hook (in-lock double-check already found no live
+      // anchor), so concurrent recoveries cannot adopt + provision twice.
+      const adoption = await tryAdoptDormantWorkspace(dir, deps);
+      if (adoption.status === 'adopted') return adoption.anchor;
+      if (adoption.status === 'unreadable') return null; // fail closed
+
+      // No adoptable candidate → today's fresh provisioning, unchanged.
       let created: { workspaceId: string; paneId: string };
       try {
         created = await deps.createWorkspace(DISPATCHER_WORKSPACE_LABEL);

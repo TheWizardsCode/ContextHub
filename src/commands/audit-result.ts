@@ -9,6 +9,7 @@ import type { PluginContext } from '../plugin-types.js';
 import { promises as fs } from 'fs';
 import { extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText, resolveAuditAuthor } from '../audit.js';
 import { computeContentFingerprint } from '../audit-fingerprint.js';
+import { applyAuditLifecycle } from '../audit-lifecycle.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
 
 export default function register(ctx: PluginContext): void {
@@ -102,6 +103,10 @@ export default function register(ctx: PluginContext): void {
     .option('--audit-file <file>', 'Read audit raw output from a file')
     .option('--author <author>', 'Author of the audit (defaults to current user)')
     .option('--fingerprint <fingerprint>', 'Content fingerprint for freshness gate (WL-0MUBVH5S0008NQ9K)')
+    .option(
+      '--preserve-lifecycle',
+      'Persist the verdict without reverting the item\'s lifecycle (cascade audits: a parent audit persisting a child audit must never move the child)',
+    )
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--json', 'Output in JSON format')
     .action(async (id: string, options: {
@@ -111,6 +116,7 @@ export default function register(ctx: PluginContext): void {
       auditFile?: string;
       author?: string;
       fingerprint?: string;
+      preserveLifecycle?: boolean;
       prefix?: string;
       json?: boolean;
     }) => withStoreMutationLock(ctx.dataPath, async () => {
@@ -214,24 +220,42 @@ export default function register(ctx: PluginContext): void {
         process.exit(1);
       }
 
-      // Reversion: when the verdict is "not ready to close" on an item in
-      // `in_review` (status `completed`), move it back to `open` /
+      // Lifecycle side effect: when the verdict is "not ready to close" on an
+      // item in `in_review` (status `completed`), move it back to `open` /
       // `plan_complete` so it drops out of the ready-to-close queue and
-      // returns to the planning queue (WL-0MSKHYI5U0069FVV). Best-effort:
-      // a reversion failure must not abort the command — surface a warning.
-      let reverted = null;
-      if (rtc === 'no') {
-        try {
-          reverted = db.revertToPlanComplete(normalizedId);
-        } catch (err) {
-          console.error(`Warning: failed to revert ${normalizedId} to open/plan_complete: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
+      // returns to the planning queue (WL-0MSKHYI5U0069FVV).
+      //
+      // Never silent and never inappropriate (WL-0MX58L8GA003HXM6):
+      // - `--preserve-lifecycle` skips the move entirely, which is what a
+      //   cascade audit (parent → child) needs — the child is a read-only side
+      //   effect of the parent and the old undo-after-the-fact restore raced.
+      // - a demotion, and a demotion that fails, is recorded as a persisted
+      //   comment naming the reason and the prior lifecycle, so a demoted
+      //   child is recoverable instead of vanishing from the review queue.
+      // The verdict itself always persists: a lifecycle side effect never
+      // aborts the command.
+      const lifecycle = applyAuditLifecycle({
+        store: {
+          revertToPlanComplete: (itemId: string) => db.revertToPlanComplete(itemId),
+          createComment: (input) => db.createComment(input),
+          countAcceptanceCriteria: (itemId: string) => db.getAcceptanceCriteria(itemId).length,
+        },
+        itemId: normalizedId,
+        priorStatus: item.status,
+        priorStage: item.stage,
+        readyToClose,
+        preserveLifecycle: options.preserveLifecycle === true,
+        author,
+        onWarning: (message) => console.error(`Warning: ${message}`),
+      });
+      const reverted = lifecycle.reverted;
 
       if (options.json || utils.isJsonMode()) {
         output.json({
           success: true,
           workItemId: normalizedId,
+          ...(lifecycle.lifecyclePreserved ? { lifecyclePreserved: true } : {}),
+          ...(lifecycle.failure ? { lifecycleFailure: lifecycle.failure } : {}),
           ...(reverted ? { reverted } : {}),
           audit: {
             workItemId: normalizedId,
@@ -253,6 +277,13 @@ export default function register(ctx: PluginContext): void {
       if (fingerprint) console.log(`  Fingerprint:   ${fingerprint}`);
       if (reverted) {
         console.log(`[${reverted.item.id} reverted from ${reverted.from.status}/${reverted.from.stage} to ${reverted.to.status}/${reverted.to.stage}]`);
+        console.log(`  Lifecycle note: ${lifecycle.comment ? 'recorded on the item' : 'NOT recorded (comment write failed)'}`);
+      }
+      if (lifecycle.lifecyclePreserved) {
+        console.log(`  Lifecycle preserved: ${item.status}/${item.stage}`);
+      }
+      if (lifecycle.failure) {
+        console.log(`  Lifecycle reversion issue: ${lifecycle.failure}`);
       }
     }));
 }

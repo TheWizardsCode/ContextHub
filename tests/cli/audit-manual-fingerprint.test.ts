@@ -149,6 +149,93 @@ describe('manual audit writes record a content fingerprint (WL-0MVK01BBD005V7KK)
     });
   });
 
+  describe('wl create --audit-text auto-records a fingerprint (WL-0MVYUJZBS0094OJJ)', () => {
+    /** Create an item with an inline audit, returning its stored content. */
+    async function createWithAudit(
+      title: string,
+      auditText = 'Ready to close: Yes',
+      extraFlags = '',
+    ): Promise<{ id: string; title: string; description: string }> {
+      const descFile = path.join(tempDir, 'create-audit-description.md');
+      fs.writeFileSync(descFile, DESCRIPTION);
+      const res = await runInProcess(
+        `tsx ${cliPath} --json --worklog-dir ${wlDir} create -t "${title}" ` +
+          `--description-file ${descFile} --audit-text "${auditText}" ${extraFlags}`,
+      );
+      const created = JSON.parse(res.stdout);
+      expect(created.success).toBe(true);
+      return {
+        id: created.workItem.id,
+        title: created.workItem.title,
+        description: created.workItem.description,
+      };
+    }
+
+    it('stores the content fingerprint when no explicit input is supplied', async () => {
+      const item = await createWithAudit('Create audit target');
+
+      const audit = await auditShow(item.id);
+      expect(audit.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(audit.fingerprint).toBe(
+        computeContentFingerprint({ title: item.title, description: item.description }),
+      );
+      // Parity with the read-time value the freshness gate compares against.
+      expect(audit.fingerprint).toBe(await currentFingerprint(item.id));
+    });
+
+    it('stores the fingerprint for a ready-to-close no (reject) create audit too', async () => {
+      const item = await createWithAudit('Create reject target', 'Ready to close: No\nNot ready');
+
+      expect((await auditShow(item.id)).fingerprint).toBe(
+        computeContentFingerprint({ title: item.title, description: item.description }),
+      );
+    });
+
+    it('keeps an explicit --audit-fingerprint flag over the computed value', async () => {
+      const item = await createWithAudit(
+        'Create explicit flag target',
+        'Ready to close: Yes',
+        '--audit-fingerprint sha256-create-explicit',
+      );
+
+      expect((await auditShow(item.id)).fingerprint).toBe('sha256-create-explicit');
+    });
+
+    it('keeps a fingerprint embedded in --audit-text over the computed value', async () => {
+      const item = await createWithAudit(
+        'Create embedded line target',
+        'Ready to close: Yes\nAudit content fingerprint: sha256-create-embedded',
+      );
+
+      expect((await auditShow(item.id)).fingerprint).toBe('sha256-create-embedded');
+    });
+
+    it('a create-time approval survives a sync updatedAt bump while content is unchanged', async () => {
+      const item = await createWithAudit('Create churn-survivor target');
+      const audit = await auditShow(item.id);
+
+      const syncedUpdatedAt = new Date(new Date(audit.auditedAt).getTime() + 30 * 60 * 1000).toISOString();
+      expect(
+        isAuditFresh(audit.auditedAt, syncedUpdatedAt, audit.fingerprint, await currentFingerprint(item.id)),
+      ).toBe(true);
+    });
+
+    it('a content edit after a create-time approval invalidates the audit', async () => {
+      const item = await createWithAudit('Create content-change target');
+      const audit = await auditShow(item.id);
+
+      const res = await runInProcess(
+        `tsx ${cliPath} --json --worklog-dir ${wlDir} update ${item.id} --title "Create content-change target (edited)"`,
+      );
+      expect(JSON.parse(res.stdout).success).toBe(true);
+
+      const refreshed = await currentFingerprint(item.id);
+      expect(refreshed).not.toBe(audit.fingerprint);
+      const syncedUpdatedAt = new Date(new Date(audit.auditedAt).getTime() + 30 * 60 * 1000).toISOString();
+      expect(isAuditFresh(audit.auditedAt, syncedUpdatedAt, audit.fingerprint, refreshed)).toBe(false);
+    });
+  });
+
   describe('AC3 — explicit input keeps precedence', () => {
     it('keeps an explicit --fingerprint flag over the computed value', async () => {
       const item = await createItem('Explicit flag target');

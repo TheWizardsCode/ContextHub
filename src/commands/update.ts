@@ -20,6 +20,7 @@ import { canValidateStatusStage, validateStatusStageCompatibility, validateStatu
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
 import { computeContentFingerprint } from '../audit-fingerprint.js';
+import { applyAuditLifecycle } from '../audit-lifecycle.js';
 import { loadStatusStageRules, normalizeStatusValue } from '../status-stage-rules.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
@@ -60,6 +61,7 @@ export default function register(ctx: PluginContext): void {
     .option('--audit-text <text>', 'Set structured audit text. First non-empty line must be "Ready to close: Yes" or "Ready to close: No" (see docs/AUDIT_STATUS.md)')
     .option('--audit-file <file>', 'Read audit text from a file')
     .option('--audit-fingerprint <fingerprint>', 'Content fingerprint for freshness gate when persisting audit (WL-0MUBVH5S0008NQ9K)')
+    .option('--preserve-lifecycle', 'Persist the audit verdict without reverting the item\'s lifecycle (cascade audits: a parent audit persisting a child audit must never move the child)')
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--no-re-sort', 'Skip automatic re-sort after the update')
     .option('--re-sort-sync', 'Force a synchronous re-sort after the update', false)
@@ -68,14 +70,14 @@ export default function register(ctx: PluginContext): void {
       // --no-re-sort: skip auto re-sort
       // --re-sort-sync: force synchronous re-sort (blocking)
       // Normalize re-sort flags from commander/options
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','prefix','noReSort','reSortSync']);
       // Robust detection of --no-re-sort that accepts multiple forms Commander
       // may expose (`noReSort`, `reSort: false`) and also checks raw argv.
       const cliNoReSort = process.argv.includes('--no-re-sort') || process.argv.includes('--noReSort');
       const reSortNo = (((normalized.options as any)?.noReSort === true) || ((normalized.options as any)?.reSort === false) || cliNoReSort);
       const reSortSync = Boolean((normalized.options as any)?.reSortSync);
       const knownOptionKeys = [
-        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync'
+        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','prefix','noReSort','reSortSync'
       ];
       const argsHint = rawArgs.map(a => Array.isArray(a) ? `array(${a.length})` : `${typeof a}:${String(a).slice(0,100)}`);
       if (process.env.WL_DEBUG_UPDATE_ACTION) {
@@ -429,20 +431,36 @@ export default function register(ctx: PluginContext): void {
             continue;
           }
 
-          // Reversion: when the verdict is "Ready to close: No" on an item in
-          // `in_review` (status `completed`), move it back to `open` /
-          // `plan_complete` so it drops out of the ready-to-close queue and
+          // Lifecycle side effect: when the verdict is "Ready to close: No" on
+          // an item in `in_review` (status `completed`), move it back to `open`
+          // / `plan_complete` so it drops out of the ready-to-close queue and
           // returns to the planning queue (WL-0MSKHYI5U0069FVV). This is an
           // intentional lifecycle consequence of the audit verdict, applied
           // here (before the no-field-changed guard below) so the guard never
-          // blocks it. Best-effort: a reversion failure must not abort the
-          // update — surface a warning instead.
+          // blocks it.
+          //
+          // Never silent and never inappropriate (WL-0MX58L8GA003HXM6):
+          // `--preserve-lifecycle` skips the move (a cascade audit persisting a
+          // child audit must not move the child), every demotion is recorded as
+          // a persisted comment naming the reason and the prior lifecycle, and
+          // a failed reversion is recorded the same way instead of dying in
+          // stderr. The verdict itself always persists.
           if (auditEntry.status === 'Partial') {
-            try {
-              reverted = db.revertToPlanComplete(normalizedId);
-            } catch (err) {
-              console.error(`Warning: failed to revert ${normalizedId} to open/plan_complete: ${err instanceof Error ? err.message : String(err)}`);
-            }
+            const lifecycle = applyAuditLifecycle({
+              store: {
+                revertToPlanComplete: (itemId: string) => db.revertToPlanComplete(itemId),
+                createComment: (input) => db.createComment(input),
+                countAcceptanceCriteria: (itemId: string) => db.getAcceptanceCriteria(itemId).length,
+              },
+              itemId: normalizedId,
+              priorStatus: current.status,
+              priorStage: current.stage,
+              readyToClose: false,
+              preserveLifecycle: (options as { preserveLifecycle?: boolean }).preserveLifecycle === true,
+              author: auditEntry.author || resolveAuditAuthor(),
+              onWarning: (message) => console.error(`Warning: ${message}`),
+            });
+            reverted = lifecycle.reverted;
           }
         }
 

@@ -44,6 +44,10 @@ wl audit-set SA-123 --ready-to-close yes --summary "Manual review approved." --a
 
 # Mark an audit as not yet ready (e.g., after a failed review)
 wl audit-set SA-123 --ready-to-close no --summary "Manual review failed: criteria X not met."
+
+# Persist a *cascade* verdict without touching the item's lifecycle
+# (a parent audit persisting a child audit — see docs/dev/audit-child-lifecycle.md)
+wl audit-set SA-123 --ready-to-close no --preserve-lifecycle --summary "Child screen: not met"
 ```
 
 > **Note:** `--ready-to-close` accepts both a bare flag (`--ready-to-close`) which defaults to `yes`,
@@ -92,6 +96,12 @@ Reporting (mirrors the priority-downgrade cascade / `demotedParent` convention):
 - **REST API** `PUT` responses include the same `reverted` field when the update caused a reversion.
 
 The reversion is **best-effort**: if the lifecycle write fails (e.g. database lock), the audit write still succeeds and a warning is surfaced — the command never crashes.
+
+**Every demotion is recorded (WL-0MX58L8GA003HXM6).** A demotion writes a comment on the item, authored `wl-audit-set`, naming the prior lifecycle, the reason and the audit author, the acceptance-criteria row count (0 rows is flagged as a spurious-demotion risk) and the exact recovery command. A demotion that *fails* is recorded the same way, so it is never only ephemeral stderr.
+
+### Lifecycle preservation for cascade audits (`--preserve-lifecycle`)
+
+A parent audit persisting a **child** audit must not move the child: the verdict is a read-only side effect of the parent run. `wl audit-set <child> --ready-to-close no --preserve-lifecycle` persists the verdict and skips the reversion entirely — no demote-then-restore window to race. JSON output reports `lifecyclePreserved: true`; the flag is a no-op for a `yes` verdict. Full contract and the producer recovery runbook: [audit-child-lifecycle.md](./dev/audit-child-lifecycle.md).
 
 The REST API path applies the same reversion for consistency with the CLI (decision recorded in WL-0MT0T1EQJ009DHO8). The `audit` field in a `PUT` body is routed to the `audit_results` table (the sole source of truth); a not-ready verdict then triggers the same reversion as the CLI commands.
 

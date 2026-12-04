@@ -2,6 +2,7 @@
  * Sync command - Sync work items with git repository
  */
 
+import type { Command } from 'commander';
 import type { PluginContext } from '../plugin-types.js';
 import type { SyncOptions, SyncDebugOptions } from '../cli-types.js';
 import type { WorkItem, Comment, DependencyEdge, AcceptanceCriterion } from '../types.js';
@@ -14,7 +15,7 @@ import { mergeAuditResults } from '../sync.js';
 import { mergeAcceptanceCriteria } from '../sync/merge-collateral.js';
 import { isOwnProjectItemId } from '../sync/prefix-filter.js';
 import { createSyncPhaseTimer, formatSyncPhaseTimings } from '../sync-phase-timings.js';
-import { loadConfig } from '../config.js';
+import { loadConfig, getDefaultPrefix } from '../config.js';
 import { applyClaimHold, resolveClaimHoldTtlHours, type ClaimHoldDecision } from '../claim-hold.js';
 import { readCurrentClaimRows } from '../claim-hold-read.js';
 import { detectSecondStore, isInsideWorktreeRoot } from '../worklog-paths.js';
@@ -26,6 +27,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 import { contextExec } from '../process-lifecycle.js';
+import { escapeShellArg } from '../sync/git-exec.js';
 import { invalidateCacheForWrite } from '../read-cache-cli.js';
 
 const execAsync = contextExec;
@@ -788,7 +790,7 @@ async function getGitInfo(remote: string): Promise<{ repoRoot?: string; currentB
     const { stdout: currentBranch } = await execAsync('git rev-parse --abbrev-ref HEAD');
     let remoteUrl: string | undefined;
     try {
-      const { stdout } = await execAsync(`git remote get-url ${remote}`);
+      const { stdout } = await execAsync(`git remote get-url ${escapeShellArg(remote)}`);
       remoteUrl = stdout.trim();
     } catch {
       remoteUrl = undefined;
@@ -802,6 +804,13 @@ async function getGitInfo(remote: string): Promise<{ repoRoot?: string; currentB
     return { error: (error as Error).message };
   }
 }
+
+// Test-only alias so the shell-escaping unit test can drive getGitInfo()
+// directly and inspect the exact command it hands to the shell, without
+// spawning the CLI. The `sync debug --git-remote` flag path itself is covered
+// end-to-end by tests/cli/sync-debug-git-remote.test.ts (WL-0MX6OP9WQ0012P9H).
+// Not part of the public command surface.
+export const _testOnly_getGitInfo = getGitInfo;
 
 function getLocalDataInfo(filePath: string): { exists: boolean; items: number; comments: number; bytes: number } {
   if (!fs.existsSync(filePath)) {
@@ -936,15 +945,28 @@ export default function register(ctx: PluginContext): void {
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--git-remote <remote>', 'Git remote to use for syncing data', DEFAULT_GIT_REMOTE)
     .option('--git-branch <ref>', 'Git ref to store worklog data (use refs/worklog/data to avoid GitHub PR banners)', DEFAULT_GIT_BRANCH)
-    .action(async (options: SyncDebugOptions) => {
+    .action(async (_options: SyncDebugOptions, cmd: Command) => {
       utils.requireInitialized();
       const isJsonMode = utils.isJsonMode();
 
       const config = utils.getConfig();
       const defaults = getSyncDefaults(config || undefined);
-      const gitRemote = options.gitRemote || defaults.gitRemote;
-      const gitBranch = options.gitBranch || defaults.gitBranch;
-      const filePath = options.file || dataPath;
+      // `--file` / `--prefix` are shadowed exactly the same way as the git
+      // options below: both are declared on the parent `sync` command AND on
+      // this `debug` subcommand, so Commander 11 attaches a supplied value to
+      // the PARENT's option object while the action's own `options` keeps the
+      // declared default. Reading `options.file` therefore always reported the
+      // default data path and `options.prefix` was ignored entirely
+      // (WL-0MX6T4END002OJUL). Resolve both from the merged option set
+      // (`optsWithGlobals()`) so the value the command line actually supplied
+      // is honoured, whether it appears before or after `debug`. The prefix
+      // resolution mirrors `getDatabase()` (explicit flag → config → default)
+      // so the reported prefix is the one a real sync would use.
+      const mergedOptions = cmd.optsWithGlobals() as SyncDebugOptions;
+      const gitRemote = mergedOptions.gitRemote || defaults.gitRemote;
+      const gitBranch = mergedOptions.gitBranch || defaults.gitBranch;
+      const filePath = mergedOptions.file || dataPath;
+      const prefix = mergedOptions.prefix || config?.prefix || getDefaultPrefix();
 
       const gitInfo = await getGitInfo(gitRemote);
       const localInfo = getLocalDataInfo(filePath);
@@ -981,6 +1003,7 @@ export default function register(ctx: PluginContext): void {
         success: true,
         debug: {
           file: filePath,
+          prefix,
           git: {
             remote: gitRemote,
             branch: gitBranch,
@@ -1001,6 +1024,7 @@ export default function register(ctx: PluginContext): void {
 
       console.log('Sync Debug');
       console.log(`Data file: ${filePath}`);
+      console.log(`Prefix: ${prefix}`);
       console.log(`Git remote: ${gitRemote}`);
       console.log(`Git ref: ${gitBranch}`);
       if (gitInfo.repoRoot) console.log(`Repo root: ${gitInfo.repoRoot}`);
