@@ -42,6 +42,7 @@ import {
 import {
   DOWNTIME_SPARE_CAPACITY_SLOTS,
   resolveRequiredFreeSlots,
+  SHIPPED_POOL_SIZE,
 } from './downtime-worker.constants.js';
 import {
   createTempDirTracker,
@@ -454,6 +455,29 @@ describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002
   it('keeps the configured default as a ceiling of 2 (the N=3-equivalent intent)', () => {
     expect(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS).toBe(2);
     expect(DOWNTIME_SPARE_CAPACITY_SLOTS).toBe(1);
+  });
+
+  it('SHIPPED_POOL_SIZE equals the dispatcher-assumed total (AC3 regression)', () => {
+    // WL-0MX4TH1IZ002M5DU AC3: the dispatcher reads `total_slots` from the
+    // proxy status endpoint, whose value is set by llm-manager's
+    // `proxy/config.yaml` `session_slot_pool_size` (2) and llama-server's
+    // `--parallel` (2). SHIPPED_POOL_SIZE is the in-repo ground truth for that
+    // shipped total; if the pool geometry changes, this fails until both the
+    // constant and the llm-manager config are updated together.
+    expect(SHIPPED_POOL_SIZE).toBe(2);
+
+    // At the shipped total the dispatcher default must select the documented
+    // spare-capacity branch (1-of-2), NOT the pre-fix all-slots-free fallback.
+    expect(
+      resolveRequiredFreeSlots(
+        DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+        SHIPPED_POOL_SIZE,
+      ),
+    ).toBe(SHIPPED_POOL_SIZE - DOWNTIME_SPARE_CAPACITY_SLOTS);
+    // Spare capacity is active (strictly fewer than all slots required).
+    expect(
+      resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, SHIPPED_POOL_SIZE),
+    ).toBeLessThan(SHIPPED_POOL_SIZE);
   });
 
   it('resolves the default to 1-of-2 at the shipped two-slot pool (spare capacity)', () => {

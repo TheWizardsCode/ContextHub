@@ -146,6 +146,7 @@ export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
  * only marginally quieter at 75 s than 60 s, owner mid-task equally often.
  */
 export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 60_000;
+export const SHIPPED_POOL_SIZE = 2; // shipped N=2 (llm-manager `session_slot_pool_size`); pinned by `downtime-worker.idle.test.ts` AC3
 /**
  * Number of pool slots kept FREE for interactive/operator work
  * (spare-capacity dispatch, parent WL-0MT32F90V008UAD2). One slot is enough
