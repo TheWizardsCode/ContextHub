@@ -19,7 +19,9 @@
  * `downtime-worker.fixtures.ts`; no setup logic is re-implemented here.
  */
 
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
@@ -478,6 +480,23 @@ describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002
     expect(
       resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, SHIPPED_POOL_SIZE),
     ).toBeLessThan(SHIPPED_POOL_SIZE);
+  });
+
+  it('the ACTUAL llm-manager session_slot_pool_size equals SHIPPED_POOL_SIZE (cross-repo)', () => {
+    // WL-0MX4TH1IZ002M5DU AC3, cross-repo half: assert the shipped pool total
+    // the dispatcher assumes (SHIPPED_POOL_SIZE) against llm-manager's ACTUAL
+    // `proxy/config.yaml` `session_slot_pool_size`. Discoverable via
+    // LLM_MANAGER_ROOT or a sibling `llm-manager` checkout; skipped in a
+    // hermetic environment where the sibling repo is absent (the in-repo pin
+    // above still guards the dispatcher side there).
+    const root = process.env.LLM_MANAGER_ROOT ?? join(homedir(), 'projects', 'llm-manager');
+    const configPath = join(root, 'proxy', 'config.yaml');
+    if (!existsSync(configPath)) return; // hermetic environment: nothing to assert
+    const match = readFileSync(configPath, 'utf-8').match(
+      /^\s*session_slot_pool_size:\s*(\d+)\s*$/m,
+    );
+    expect(match, `session_slot_pool_size not found in ${configPath}`).toBeTruthy();
+    expect(Number(match![1])).toBe(SHIPPED_POOL_SIZE);
   });
 
   it('resolves the default to 1-of-2 at the shipped two-slot pool (spare capacity)', () => {
