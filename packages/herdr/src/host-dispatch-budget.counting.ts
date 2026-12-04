@@ -43,6 +43,8 @@
 
 import {
   livePaneIdSet,
+  reduceAuditDisplayCounts,
+  reduceFreshCounts,
   reduceLedgerCounts,
   reap,
   readBudget,
@@ -130,6 +132,61 @@ export function countLiveWork(
     counts: reduction.counts,
     reaped: reduction.reaped.length,
   };
+}
+
+/**
+ * The audit tier's pane-aware DISPLAY count \u2014 entry half PLUS live-audit-pane
+ * union (WL-0MX7YDJUT006W9YI).
+ *
+ * The entry half is {@link reduceAuditDisplayCounts}: fresh audit entries whose
+ * pane is live (a confirmed entry whose pane is gone is a dead audit and must
+ * not render as in flight), with `undefined` panes falling back to the
+ * freshness rule.
+ *
+ * The pane half is the SAME union shape the implement tier uses: a live
+ * audit-labelled pane that NO retained entry accounts for counts once. It is
+ * what keeps the header honest when a running audit's ledger entry was
+ * wrongly swept (the `done`-transient bug this item fixes) — the audit is
+ * still in flight even though its local ledger row is gone. A finished
+ * (marker/`exited`) pane is already excluded from `livePanes` by
+ * `liveBudgetPanesFromRecords`, so it never re-appears here. `undefined` panes
+ * contribute nothing (UNKNOWN never invents work).
+ *
+ * Read-only: unlike {@link readHostBudgetLiveWork} it never reaps or rewrites
+ * the ledger (the header render and the interactive gate must not mutate
+ * machine state).
+ */
+export function countAuditDisplayWork(
+  entries: readonly HostBudgetEntry[],
+  livePanes: readonly HostBudgetLivePane[] | undefined,
+  now: number,
+  staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+): number {
+  if (livePanes === undefined) {
+    return reduceFreshCounts(entries, now, staleWindowMs).counts.audit;
+  }
+  const livePaneIds = livePaneIdSet(livePanes);
+  const reduction = reduceAuditDisplayCounts(entries, livePaneIds, now, staleWindowMs);
+  let live = reduction.counts.audit;
+
+  const owned = new Set<string>();
+  for (const entry of reduction.retained) {
+    if (entry.kind !== 'audit') continue;
+    owned.add(entry.itemId);
+    if (entry.paneId !== undefined) owned.add(`pane:${entry.paneId}`);
+  }
+  const seen = new Set<string>();
+  for (const pane of livePanes) {
+    if (typeof pane.paneId !== 'string' || pane.paneId === '') continue;
+    const decoded = decodeBudgetPaneLabel(pane.title);
+    if (decoded.kind !== 'audit') continue;
+    if (decoded.itemId === null) continue;
+    if (owned.has(decoded.itemId) || owned.has(`pane:${pane.paneId}`)) continue;
+    if (seen.has(decoded.itemId)) continue;
+    seen.add(decoded.itemId);
+    live += 1;
+  }
+  return live;
 }
 
 /**

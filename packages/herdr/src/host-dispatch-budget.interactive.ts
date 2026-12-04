@@ -48,8 +48,6 @@
 
 import {
   HOST_BUDGET_STALE_WINDOW_MS,
-  auditDisplayCount,
-  livePaneIdSet,
   readBudget,
   readBudgetConfig,
   reserve,
@@ -58,7 +56,7 @@ import {
   type HostBudgetLivePanesResult,
   type HostBudgetOptions,
 } from './host-dispatch-budget.js';
-import { readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
+import { countAuditDisplayWork, readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
 import {
   resolveEffectiveHostBudgetCap,
   resolveModelBlockedPanes,
@@ -233,8 +231,9 @@ function readTierCount(
   }
 
   // Audit tier: pane-aware DISPLAY count, identical to the worklist header
-  // (`readHostBudgetStatus` → `auditDisplayCount`). A trusted pane list lets
-  // a confirmed entry whose pane is gone be excluded; without one (an
+  // (`readHostBudgetStatus` → `countAuditDisplayWork`). A trusted pane list
+  // lets a confirmed entry whose pane is gone be excluded AND a live audit
+  // pane with no entry still count (WL-0MX7YDJUT006W9YI); without one (an
   // UNKNOWN pane read), fall back to the freshness rule rather than
   // inventing a zero.
   const read = readBudget(opts);
@@ -246,12 +245,7 @@ function readTierCount(
   }
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
-  const live = auditDisplayCount(
-    read.ledger.entries,
-    livePanes === undefined ? undefined : livePaneIdSet(livePanes),
-    now,
-    windowMs,
-  );
+  const live = countAuditDisplayWork(read.ledger.entries, livePanes, now, windowMs);
   return { state: 'counted', live };
 }
 

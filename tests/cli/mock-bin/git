@@ -44,9 +44,12 @@ if [ "$#" -gt 0 ]; then
 fi
 
 # Minimal logging: enabled when WORKLOG_GIT_MOCK_DEBUG=1. Default is quiet.
-# Set WORKLOG_GIT_MOCK_DEBUG=1 in your environment to produce /tmp/worklog-mock.log entries.
+# Set WORKLOG_GIT_MOCK_DEBUG=1 to produce log entries. WORKLOG_GIT_MOCK_LOG
+# overrides the destination (default /tmp/worklog-mock.log) so parallel test
+# workers can keep their traces in separate files.
 DEBUG=${WORKLOG_GIT_MOCK_DEBUG:-0}
-log() { if [ "$DEBUG" = "1" ]; then echo "[mock-git] $*" >> /tmp/worklog-mock.log 2>/dev/null || true; fi }
+MOCK_LOG=${WORKLOG_GIT_MOCK_LOG:-/tmp/worklog-mock.log}
+log() { if [ "$DEBUG" = "1" ]; then echo "[mock-git] $*" >> "$MOCK_LOG" 2>/dev/null || true; fi }
 log "INVOKE: $PWD -- $*"
 
 # Simulate the hook-env GIT_DIR leak (WL-0MS99Y6R40028Q9G): git exports
@@ -114,7 +117,55 @@ case "$1" in
     fi
     if [ "$2" = "--git-path" ]; then
       _check_timeout
-      echo "hooks"
+      # Resolve a git path like real git does for the `hooks` path used by
+      # `wl init` / `wl doctor`: honour a seeded core.hooksPath, else resolve
+      # relative to the repository's git dir. A linked worktree (a `.git` FILE)
+      # resolves through its `commondir` to the shared hooks directory.
+      target="$3"
+      hp=""
+      if [ -f .git/config-hooks-path ]; then
+        hp=$(cat .git/config-hooks-path 2>/dev/null || true)
+      fi
+      if [ -n "$hp" ]; then
+        echo "$hp"
+        exit 0
+      fi
+      dir=$(pwd)
+      _iter=0
+      while [ "$dir" != "/" ]; do
+        _iter=$((_iter + 1))
+        if [ $_iter -gt 100 ]; then
+          exit 124
+        fi
+        _check_timeout
+        if [ -d "$dir/.git" ]; then
+          echo "$dir/.git/$target"
+          exit 0
+        fi
+        if [ -f "$dir/.git" ]; then
+          gd=$(sed -n 's/^gitdir: //p' "$dir/.git" 2>/dev/null | head -n1)
+          case "$gd" in
+            /*) : ;;
+            *) gd="$dir/$gd" ;;
+          esac
+          common=""
+          if [ -f "$gd/commondir" ]; then
+            rel=$(cat "$gd/commondir" 2>/dev/null || true)
+            case "$rel" in
+              /*) common="$rel" ;;
+              *) common="$gd/$rel" ;;
+            esac
+          else
+            common="$gd"
+          fi
+          echo "$common/$target"
+          exit 0
+        fi
+        dir=$(dirname "$dir")
+      done
+      # Fallback for a workspace with no repository metadata (keeps the legacy
+      # behaviour of an unreconciled path rather than failing).
+      echo "$target"
       exit 0
     fi
     # Resolve a bare ref (e.g. refs/worklog/remotes/origin/worklog/data) from
@@ -589,6 +640,32 @@ case "$1" in
         exit 0
       fi
       exit 1
+    fi
+    # core.hooksPath: mirrors real git closely enough for the hook installers
+    # and `detectHooksTargetDir()` — persisted under `.git/config-hooks-path`
+    # because this mock does not parse `.git/config`.
+    if [ "$last" = "core.hooksPath" ]; then
+      _check_timeout
+      case "$2" in
+        --unset)
+          rm -f .git/config-hooks-path 2>/dev/null || true
+          exit 0
+          ;;
+        core.hooksPath|--get)
+          if [ -f .git/config-hooks-path ]; then
+            cat .git/config-hooks-path
+            exit 0
+          fi
+          exit 1
+          ;;
+      esac
+    fi
+    # Set form: `git config core.hooksPath <value>`.
+    if [ "$2" = "core.hooksPath" ] && [ "$#" -eq 3 ]; then
+      _check_timeout
+      mkdir -p .git 2>/dev/null || true
+      printf '%s\n' "$3" > .git/config-hooks-path 2>/dev/null || true
+      exit 0
     fi
     exit 0
     ;;

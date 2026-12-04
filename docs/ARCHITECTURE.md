@@ -319,7 +319,7 @@ push code and a newcomer can read one concern in one sitting
 | `src/sync/repo-context.ts` | Repo-root resolution and the data-file cross-project assertion. | `assertDataFileInCwdRepo` |
 | `src/sync/worktree.ts` | Temporary-worktree lifecycle helpers. | none (internal) |
 | `src/sync/remote.ts` | Remote-ref reading and delta-chain replay. | `getRemoteDataFileContentWithRef`, `getRemoteDataFileContent`, `replayRemoteDeltaChain` |
-| `src/sync/push.ts` | Data-file push and rewrite-and-force-push paths. | `gitPushDataFileToBranch`, `rewriteAndForcePushDataFile` |
+| `src/sync/push.ts` | Data-file push and rewrite-and-force-push paths, sharing the private `withDataFileInTempWorktree` preamble (their empty-stage / missing-file policies are explicit options). | `gitPushDataFileToBranch`, `rewriteAndForcePushDataFile` |
 
 ### Cycle-safe layering
 
@@ -577,8 +577,8 @@ reading the prefix rename (WL-0MVGKH1770008MNU).
 
 The CLI-agnostic validators under `src/doctor/` (`status-stage-check.ts`,
 `dependency-check.ts`, `file-paths-check.ts`, `hook-upgrade.ts`,
-`foreign-items-check.ts`, `audit-gaps-check.ts`, `parent-check.ts`,
-`podcast-scripts-check.ts`, `prefix-check.ts`,
+`hooks-installed-check.ts`, `foreign-items-check.ts`, `audit-gaps-check.ts`,
+`parent-check.ts`, `podcast-scripts-check.ts`, `prefix-check.ts`,
 `audit-fingerprint-skew-check.ts`, `fix.ts`) are a **different**
 family: they are pure, `PluginContext`-free logic consumed as-is by the command
 modules.

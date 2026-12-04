@@ -730,6 +730,76 @@ per-turn capacity claim against the llama-proxy:
   including the retired `local-only` — is treated exactly like an absent knob:
   no header, no route-log line.
 
+### Per-turn admission deferral (WL-0MX6O1BP6005LK8K, refusal wire contract WL-0MX6SP3Y0008USZ0, corrected contract WL-0MX6SPC00009IT5X)
+
+A dispatch-time reservation is **single-use** and covers only a pane's FIRST
+provider request, so turns 2..N arrive unreserved and are judged by the proxy's
+admission guard — where contention surfaces as
+`Error: 429 "Local admission refused"`. Before every request from a
+`local-preferred` pane the extension therefore asks the proxy's **own**
+estimator and waits out a refusal instead of failing the turn:
+
+- **Probe** — `POST <model baseUrl origin>/llama/local/reserve` with
+  `{ estimated_tokens, dry_run: true, session_id }`. `estimated_tokens` is the
+  serialised payload length / 4 (rounded up, floored at 1) — deliberately
+  crude, and an over-estimate is the safe direction. `dry_run` claims no
+  ticket; the verdict is the one admission itself uses. `session_id` is the pi
+  session id (`ctx.sessionManager.getSessionId()`), so the proxy prices the
+  session's measured reusable prefix instead of pricing the probe cold and
+  over-deferring (WL-0MX6SP3Y0008USZ0); it is omitted when the context exposes
+  no session, and the probe still runs.
+- **Route pre-check** — before the FIRST probe the extension reads
+  `GET <origin>/llama/local/status` (WL-0MX6SP7PO0039896). `/reserve` sees only
+  occupancy, so during a route cooldown it answers `admit: true` and the next
+  request is refused with `local_provider_cooldown`; when the status reports
+  `local_route_available: false` the gate waits
+  `local_route_cooldown_remaining_s` within the same total wait budget,
+  re-reads the status once and then probes. The pre-check is an optimisation,
+  never a gate: it runs once per turn (never a polling loop), and an
+  unreachable/malformed read, an absent/unknown route field, a non-positive
+  cooldown, an abort or a wait that would exceed the budget all fall through
+  to probing immediately.
+- **Wait** — a refusal answers **HTTP 429** with a JSON body (`admit: false`);
+  a `200` body with `admit: false` is honoured identically. Both are parsed by
+  `parseAdmissionVerdict`, both wait the refusal's `retry_after_s` and
+  re-probe, repeating until a verdict admits. The refusal's **projected wait**
+  is `queue_eta_s` (`projected_wait_s` stays the admit-body key), and a
+  refusal without a usable `retry_after_s` fails open — no default is
+  invented. Each inter-probe sleep is
+  `max(retry_after_s × 1000, ADMISSION_MIN_PROBE_INTERVAL_MS)` (default
+  `1000` ms — the floor of the proxy's 1–60 s `retry_after_s` range), so a
+  stream of `retry_after_s: 1` refusals cannot hot-spin the loop; the budget
+  check uses the floored wait. The total wait is bounded by
+  `HERDR_LOCAL_ADMISSION_MAX_WAIT_S` (default `300` s); on exhaustion the
+  request is sent anyway and the proxy decides — a turn is never blocked
+  indefinitely behind a long local occupant.
+- **Send anyway on a non-healable refusal** — a refusal whose `reason` is
+  `prefill_budget_exceeded`, `context_too_large` or
+  `prefill_eta_exceeds_capacity` (the `NON_HEALABLE_REFUSAL_REASONS` tuple)
+  cannot be healed by waiting: it stops immediately with zero sleeps and no
+  further probe, even though the proxy returns `retry_after_s: 1`. The
+  verbatim reason is recorded and the evidence carries `nonHealable: true`,
+  so a send-anyway is distinguishable from a waited deferral. The tuple is
+  the only place the client acts on a reason; every other refusal is recorded
+  verbatim and never keyed on.
+- **Evidence** — a deferred turn appends ONE line carrying
+  `{ at, sessionId, preference, model, deferred: { attempts, waitedMs,
+  retryAfterS?, projectedWaitS?, reason?, phase?, nonHealable? } }` to the
+  same `local-route.log`. `retryAfterS` is the refusal's `retry_after_s` and
+  `projectedWaitS` its `queue_eta_s` projection (or the admit body's
+  `projected_wait_s`), both recorded verbatim. `phase` names the wait that
+  most recently held the turn back — `route-cooldown` for a
+  `/llama/local/status` cooldown wait, `occupancy` for a reserve refusal — so
+  a cooldown deferral (no `reason`) is distinguishable from an occupancy
+  refusal; a send-anyway carries the phase of the refusal that triggered it.
+  An admitted turn writes no deferral line.
+- **Fail-open** — a pane that is not `local-preferred`, a model whose `baseUrl`
+  does not resolve, an older proxy (404/405), any other non-2xx, a network
+  error, an abort (Esc), a 429 whose body does not parse, or a 429 without a
+  usable `retry_after_s` all leave the request unmodified and un-delayed, and
+  never throw (a non-healable refusal is the one send-anyway exception — it
+  proceeds without waiting).
+
 > **`local-only` is retired** (WL-0MVSI1S5P003UAMB, following herdr
 > WL-0MVSI1RX2005O9NE). It is **not** a deprecated alias and is **not**
 > normalised onto `local-preferred`: an older herdr that still forwards

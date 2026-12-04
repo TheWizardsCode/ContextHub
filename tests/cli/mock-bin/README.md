@@ -44,7 +44,8 @@ The timeout uses:
 
 ## Debugging
 - **Mock git logs:** Set `WORKLOG_GIT_MOCK_DEBUG=1` to write debug traces to
-  `/tmp/worklog-mock.log`.
+  `/tmp/worklog-mock.log`. Set `WORKLOG_GIT_MOCK_LOG=<path>` to redirect the trace
+  to a per-test file (avoids collisions between parallel workers).
 - **Timeout guard:** `WORKLOG_MOCK_TIMEOUT=0` behaves differently per mock
   implementation: the bash mocks (`git`, `gh`) treat `0` as an instantaneous
   timeout — every execution exceeds the budget, so the dispatch guard

@@ -183,6 +183,8 @@ wl sync --dry-run
 # Diagnostics for troubleshooting sync setup
 wl sync debug
 wl --json sync debug
+# Inspect a non-default remote/ref
+wl sync debug --git-remote upstream --git-branch refs/worklog/custom
 ```
 
 See [DATA_SYNCING.md](DATA_SYNCING.md) for full sync workflow details and [GIT_WORKFLOW.md](GIT_WORKFLOW.md) for team collaboration patterns.

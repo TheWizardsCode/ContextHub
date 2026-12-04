@@ -121,6 +121,7 @@ export function createDispatcherAnchorDeps(
     getPaneProcessInfo: (paneId: string) => getPaneProcessInfo(cwd, paneId, herdrBin),
     readProcEnviron: async (shellPid: string) => readProcEnvironFile(shellPid),
     probeWorkspace: (workspaceId: string) => probeWorkspace(cwd, workspaceId, herdrBin),
+    listWorkspaces: () => readWorkspaceList(cwd, herdrBin, 'adoption scan'),
   };
 }
 
@@ -231,16 +232,21 @@ export async function listTabsInWorkspace(
 }
 
 /**
- * Parse `herdr workspace list` JSON into the workspace ids it reports.
+ * Parse `herdr workspace list` JSON into the workspace id + label entries it
+ * reports (WL-0MWHD0V41007ESWR: the label lets the recovery path adopt an
+ * existing dormant `Dispatcher` workspace instead of provisioning another).
  *
  * Tolerates log lines before the JSON envelope, the
  * `{ result: { workspaces: [...] } }` envelope and the bare-array shape,
- * plus the `workspace_id` / `workspaceId` / `id` key variants. Returns
- * `null` when no workspace array can be found (unparseable/empty output) so
- * the caller fails closed — never treat an unreadable list as "missing",
- * which would reprovision a live workspace.
+ * plus the `workspace_id` / `workspaceId` / `id` key variants and the
+ * `label` / `title` / `name` label variants. Returns `null` when no workspace
+ * array can be found (unparseable/empty output) so the caller fails closed —
+ * never treat an unreadable list as "missing", which would reprovision a live
+ * workspace.
  */
-function parseWorkspaceListOutput(raw: string): string[] | null {
+function parseWorkspaceListOutput(
+  raw: string,
+): Array<{ workspaceId: string; label: string }> | null {
   const start = raw.indexOf('{');
   if (start < 0) return null;
   let payload: unknown;
@@ -262,14 +268,57 @@ function parseWorkspaceListOutput(raw: string): string[] | null {
       : null;
   if (workspaces === null) return null;
 
-  const ids: string[] = [];
+  const entries: Array<{ workspaceId: string; label: string }> = [];
   for (const entry of workspaces) {
     if (entry === null || typeof entry !== 'object') continue;
     const rec = entry as Record<string, unknown>;
     const id = rec.workspace_id ?? rec.workspaceId ?? rec.id;
-    if (typeof id === 'string' && id !== '') ids.push(id);
+    if (typeof id !== 'string' || id === '') continue;
+    const rawLabel = rec.label ?? rec.title ?? rec.name;
+    entries.push({ workspaceId: id, label: typeof rawLabel === 'string' ? rawLabel : '' });
   }
-  return ids;
+  return entries;
+}
+
+/**
+ * Read the machine's herdr workspaces (id + label) with exactly ONE
+ * `herdr workspace list` spawn. Returns `null` (and logs) on any CLI error or
+ * unparseable output so every caller fails closed.
+ *
+ * Shared by the persisted-workspace probe (`probeWorkspace`, a single-id
+ * membership read, WL-0MWHCUPGQ001FASL) and the dormant-workspace adoption
+ * scan (`listWorkspaces`, WL-0MWHD0V41007ESWR) so the family keeps one
+ * workspace-list parse and one spawn contract.
+ */
+async function readWorkspaceList(
+  cwd: string,
+  herdrBin: string,
+  context: string,
+): Promise<Array<{ workspaceId: string; label: string }> | null> {
+  let out: string;
+  try {
+    out = await spawnCliStdout(
+      getExecFileAsync(),
+      [herdrBin],
+      ['workspace', 'list'],
+      { cwd, maxBuffer: 1024 * 1024 },
+    );
+  } catch (err) {
+    process.stderr.write(
+      `[worklog-plugin] herdr workspace list failed (${context}): ${
+        err instanceof Error ? err.message : String(err)
+      }\n`,
+    );
+    return null;
+  }
+  const entries = parseWorkspaceListOutput(out);
+  if (entries === null) {
+    process.stderr.write(
+      `[worklog-plugin] herdr workspace list unparseable output (${context}): ${out.slice(0, 400)}\n`,
+    );
+    return null;
+  }
+  return entries;
 }
 
 /**
@@ -288,30 +337,9 @@ async function probeWorkspace(
   workspaceId: string,
   herdrBin: string,
 ): Promise<'alive' | 'missing' | 'unreadable'> {
-  let out: string;
-  try {
-    out = await spawnCliStdout(
-      getExecFileAsync(),
-      [herdrBin],
-      ['workspace', 'list'],
-      { cwd, maxBuffer: 1024 * 1024 },
-    );
-  } catch (err) {
-    process.stderr.write(
-      `[worklog-plugin] herdr workspace list failed (probing ${workspaceId}): ${
-        err instanceof Error ? err.message : String(err)
-      }\n`,
-    );
-    return 'unreadable';
-  }
-  const ids = parseWorkspaceListOutput(out);
-  if (ids === null) {
-    process.stderr.write(
-      `[worklog-plugin] herdr workspace list unparseable output (probing ${workspaceId}): ${out.slice(0, 400)}\n`,
-    );
-    return 'unreadable';
-  }
-  return ids.includes(workspaceId) ? 'alive' : 'missing';
+  const entries = await readWorkspaceList(cwd, herdrBin, `probing ${workspaceId}`);
+  if (entries === null) return 'unreadable';
+  return entries.some((entry) => entry.workspaceId === workspaceId) ? 'alive' : 'missing';
 }
 
 /**

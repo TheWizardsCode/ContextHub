@@ -192,6 +192,19 @@ export interface DispatcherAnchorDeps {
    * on the recovery path — never on the healthy dispatch path.
    */
   probeWorkspace?(workspaceId: string): Promise<'alive' | 'missing' | 'unreadable'>;
+  /**
+   * List the machine's herdr workspaces with their labels (`herdr workspace
+   * list`), consumed by the dormant-workspace adoption scan on the
+   * fresh-provision/recovery path (WL-0MWHD0V41007ESWR). Returns `null` on any
+   * CLI/parse failure so the caller fails closed — an unreadable list is never
+   * treated as "no Dispatcher workspace exists". Optional; production supplies
+   * it. When absent, adoption is skipped and provisioning is byte-identical to
+   * the pre-adoption behaviour (legacy/test callers).
+   *
+   * Inline object type deliberately avoids adding a new named export to the
+   * frozen 38-symbol barrel surface (WL-0MWHCUPGQ001FASL precedent).
+   */
+  listWorkspaces?(): Promise<Array<{ workspaceId: string; label: string }> | null>;
 }
 
 /** One parsed `herdr tab list` record (id + label, plus agent liveness). */
@@ -202,10 +215,19 @@ export interface DispatcherTabInfo {
   agentStatus?: string;
 }
 
-/** One parsed workspace-scoped `herdr pane list` record (tab routing). */
+/**
+ * One parsed workspace-scoped `herdr pane list` record (tab routing and the
+ * dormant-workspace adoption scan).
+ */
 export interface DispatcherPaneInfo {
   paneId: string;
   tabId: string;
+  /** Pane label, when herdr reports one (dormancy scan, WL-0MWHD0V41007ESWR). */
+  label?: string;
+  /** Attached agent name, when present (dormancy scan liveness input). */
+  agent?: string;
+  /** Raw `agent_status`, when herdr reports it (dormancy scan liveness input). */
+  agentStatus?: string;
 }
 
 /** One parsed machine-wide `herdr pane list` record (project-workspace resolution). */

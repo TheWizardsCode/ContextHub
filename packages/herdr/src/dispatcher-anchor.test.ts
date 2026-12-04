@@ -247,10 +247,16 @@ describe('tab/pane CLI parsers', () => {
     expect(parseTabCreateOutput('garbage')).toBeNull();
   });
 
-  it('parsePaneListOutput: filters to paneId + tabId', () => {
-    const raw = '{"result":{"panes":[{"pane_id":"wD:tWL:p1","tab_id":"wD:tWL","label":"x"},{"pane_id":"wD:tTCE:p1","tab_id":"wD:tTCE"}]}}';
+  it('parsePaneListOutput: keeps paneId + tabId plus the dormancy label/liveness fields', () => {
+    const raw = '{"result":{"panes":[{"pane_id":"wD:tWL:p1","tab_id":"wD:tWL","label":"Downtime triggered implement X - WL-ABC","agent":"pi","agent_status":"done"},{"pane_id":"wD:tTCE:p1","tab_id":"wD:tTCE"}]}}';
     expect(parsePaneListOutput(raw)).toEqual([
-      { paneId: 'wD:tWL:p1', tabId: 'wD:tWL' },
+      {
+        paneId: 'wD:tWL:p1',
+        tabId: 'wD:tWL',
+        label: 'Downtime triggered implement X - WL-ABC',
+        agent: 'pi',
+        agentStatus: 'done',
+      },
       { paneId: 'wD:tTCE:p1', tabId: 'wD:tTCE' },
     ]);
   });
@@ -767,6 +773,7 @@ function makeTabDeps(over: ResolverOverrides & {
   listPanes?: DispatcherAnchorDeps['listPanes'];
   moveTab?: DispatcherAnchorDeps['moveTab'];
   probeWorkspace?: DispatcherAnchorDeps['probeWorkspace'];
+  listWorkspaces?: DispatcherAnchorDeps['listWorkspaces'];
 } = {}): DispatcherAnchorDeps {
   return {
     createWorkspace: over.createWorkspace ?? (async () => ({ workspaceId: 'wD', paneId: 'wD:p1' })),
@@ -785,6 +792,9 @@ function makeTabDeps(over: ResolverOverrides & {
     ...(over.listMachinePanes ? { listMachinePanes: over.listMachinePanes } : {}),
     ...(over.getPaneProcessInfo ? { getPaneProcessInfo: over.getPaneProcessInfo } : {}),
     ...(over.readProcEnviron ? { readProcEnviron: over.readProcEnviron } : {}),
+    // Adoption seam (WL-0MWHD0V41007ESWR): only the adoption tests wire it;
+    // every other test keeps the pre-adoption fresh-provisioning behaviour.
+    ...(over.listWorkspaces ? { listWorkspaces: over.listWorkspaces } : {}),
   } as DispatcherAnchorDeps;
 }
 
@@ -1760,6 +1770,238 @@ describe('stale workspace recovery — validate on read and re-provision (WL-0MW
     expect(createTab).not.toHaveBeenCalled();
     expect(isPaneAlive).toHaveBeenCalledTimes(1);
     expect(isPaneAlive).toHaveBeenCalledWith('wD:tWL:p1');
+  });
+});
+
+// ── Dormant-workspace adoption (WL-0MWHD0V41007ESWR) ───────────────────
+//
+// The recovery / fresh-provision path prefers an existing dormant
+// `Dispatcher` workspace over provisioning a fresh one, so a herdr restart
+// stops leaving one husk per restart behind. Every case seeds the recorded
+// stale anchor state (w6A gone) and injects the `listWorkspaces` adoption
+// seam; the workspace-list read and per-candidate pane reads are the
+// ambiguity rule under test.
+
+describe('dormant Dispatcher workspace adoption (WL-0MWHD0V41007ESWR)', () => {
+  const dispatcherWs = (workspaceId: string) => ({
+    workspaceId,
+    label: DISPATCHER_WORKSPACE_LABEL,
+  });
+
+  /** A live dispatch pane — must disqualify the candidate workspace. */
+  function liveDispatch(workspaceId: string): DispatcherPaneInfo {
+    return {
+      paneId: `${workspaceId}:pDispatch`,
+      tabId: `${workspaceId}:tWL`,
+      label: 'Downtime triggered implement Some item - WL-ABC',
+      agent: 'pi',
+      agentStatus: 'working',
+    };
+  }
+
+  function adoptionDeps(over: {
+    listWorkspaces?: DispatcherAnchorDeps['listWorkspaces'];
+    listPanes?: DispatcherAnchorDeps['listPanes'];
+    listTabs?: DispatcherAnchorDeps['listTabs'];
+    createWorkspace?: DispatcherAnchorDeps['createWorkspace'];
+    createTab?: DispatcherAnchorDeps['createTab'];
+  } = {}): DispatcherAnchorDeps {
+    return makeTabDeps({
+      createWorkspace:
+        over.createWorkspace ?? vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' })),
+      probeWorkspace: async () => 'missing',
+      // Only the recorded w6A panes are dead; anything in an adopted/fresh
+      // workspace is live.
+      isPaneAlive: async (paneId: string) => !paneId.startsWith('w6A'),
+      listWorkspaces: over.listWorkspaces,
+      listPanes: over.listPanes,
+      listTabs: over.listTabs,
+      createTab: over.createTab,
+    });
+  }
+
+  it('AC2: adopts the LOWEST-id dormant Dispatcher workspace (never provisions a fresh one)', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const listWorkspaces = vi.fn(async () => [
+      dispatcherWs('w76'), // highest id, reported first
+      dispatcherWs('w6H'),
+      dispatcherWs('w6C'), // deterministic pick
+    ]);
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces,
+      // A done dispatch pane is NOT a live dispatch: the husk is dormant.
+      listPanes: async (ws: string) => [
+        { paneId: `${ws}:pRoot`, tabId: `${ws}:t1`, label: 'Downtime', agentStatus: 'done' },
+      ],
+    });
+
+    const got = await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(got).toEqual({ workspaceId: 'w6C', tabId: 'w6C:tWL', paneId: 'w6C:tWL:p1' });
+    // The adopted workspace's persisted anchor is a freshly created LIVE
+    // `Downtime` root tab (the husk's own panes may all be dead).
+    expect(readPersisted()).toEqual({ paneId: 'w6C:tDowntime:p1', workspaceId: 'w6C' });
+    expect(readTabAnchorsPersisted()).toEqual({
+      workspaceId: 'w6C',
+      byPrefix: { WL: { tabId: 'w6C:tWL', paneId: 'w6C:tWL:p1' } },
+    });
+    // The scan is deterministic and read-only until the single adoption write.
+    expect(listWorkspaces).toHaveBeenCalledTimes(1);
+  });
+
+  it('AC2: excludes a candidate that hosts a LIVE dispatch pane and adopts the next dormant one', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces: async () => [dispatcherWs('w6C'), dispatcherWs('w6H')],
+      listPanes: async (ws: string) => (ws === 'w6C' ? [liveDispatch(ws)] : []),
+    });
+
+    const got = await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    // w6C is lower but live — never disturbed; w6H is adopted.
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(got).toEqual({ workspaceId: 'w6H', tabId: 'w6H:tWL', paneId: 'w6H:tWL:p1' });
+    expect(readPersisted()).toEqual({ paneId: 'w6H:tDowntime:p1', workspaceId: 'w6H' });
+  });
+
+  it('AC2: an unreadable pane probe excludes its candidate (and the next dormant one is adopted)', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces: async () => [dispatcherWs('w6C'), dispatcherWs('w6H')],
+      // w6C cannot be proven dormant (probe fails) → excluded, never guessed.
+      listPanes: async (ws: string) => (ws === 'w6C' ? null : []),
+    });
+
+    const got = await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(got).toEqual({ workspaceId: 'w6H', tabId: 'w6H:tWL', paneId: 'w6H:tWL:p1' });
+  });
+
+  it('AC2 fail-closed: unreadable workspace list provisions nothing (never guesses)', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const createTab = vi.fn(async (ws: string, label: string) => ({
+      tabId: `${ws}:t${label}`,
+      paneId: `${ws}:t${label}:p1`,
+    }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      createTab,
+      listWorkspaces: async () => null,
+    });
+
+    expect(await getDispatcherTabAnchor('/repo', deps, 'WL')).toBeNull();
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(createTab).not.toHaveBeenCalled();
+  });
+
+  it('AC2 fail-closed: every candidate unverifiable → provision nothing', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const createTab = vi.fn(async (ws: string, label: string) => ({
+      tabId: `${ws}:t${label}`,
+      paneId: `${ws}:t${label}:p1`,
+    }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      createTab,
+      listWorkspaces: async () => [dispatcherWs('w6C')],
+      listPanes: async () => null,
+    });
+
+    expect(await getDispatcherTabAnchor('/repo', deps, 'WL')).toBeNull();
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(createTab).not.toHaveBeenCalled();
+  });
+
+  it('AC2: no dormant candidate (all live) → fresh provisioning unchanged', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces: async () => [dispatcherWs('w6C')],
+      listPanes: async (ws: string) => [liveDispatch(ws)],
+    });
+
+    const got = await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
+    expect(got).toEqual({ workspaceId: 'wFresh', tabId: 'wFresh:tWL', paneId: 'wFresh:tWL:p1' });
+  });
+
+  it('AC2: no Dispatcher-labelled workspace at all → fresh provisioning unchanged', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces: async () => [
+        { workspaceId: 'w7D', label: 'Context Hub' },
+        { workspaceId: 'w8', label: 'Servers' },
+      ],
+    });
+
+    await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it('AC2: an adopted workspace is reused on the next resolution (no re-adoption, no fresh workspace)', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const listWorkspaces = vi.fn(async () => [dispatcherWs('w6C')]);
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces,
+      listPanes: async () => [],
+    });
+
+    const first = await getDispatcherTabAnchor('/repo', deps, 'WL');
+    const second = await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    expect(second).toEqual(first);
+    expect(createWorkspace).not.toHaveBeenCalled();
+    // The second resolution takes the healthy fast path: adoption is not
+    // consulted again.
+    expect(listWorkspaces).toHaveBeenCalledTimes(1);
+  });
+
+  it('AC2: the C0 fallback anchor (getDispatcherAnchor) also adopts a dormant workspace', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const deps = adoptionDeps({
+      createWorkspace,
+      listWorkspaces: async () => [dispatcherWs('w6C')],
+      listPanes: async () => [],
+    });
+
+    const got = await getDispatcherAnchor('/repo', deps);
+
+    expect(got).toEqual({ paneId: 'w6C:tDowntime:p1', workspaceId: 'w6C' });
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(readPersisted()).toEqual({ paneId: 'w6C:tDowntime:p1', workspaceId: 'w6C' });
+  });
+
+  it('AC2: an absent adoption seam keeps the pre-adoption fresh provisioning (legacy/test callers)', async () => {
+    seedStaleAnchorState(tmpDir);
+    const createWorkspace = vi.fn(async () => ({ workspaceId: 'wFresh', paneId: 'wFresh:p1' }));
+    const deps = makeTabDeps({
+      createWorkspace,
+      probeWorkspace: async () => 'missing',
+      isPaneAlive: async (paneId: string) => !paneId.startsWith('w6A'),
+    });
+
+    const got = await getDispatcherTabAnchor('/repo', deps, 'WL');
+
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
+    expect(got?.workspaceId).toBe('wFresh');
   });
 });
 

@@ -2,62 +2,40 @@
  * init register — command registration and the `wl init` flow for `wl init`.
  *
  * Single responsibility: register the `init` command with Commander, parse and
- * validate its options, and run the already-initialised or fresh-init flow by
- * delegating every provisioning step to the single-concern
- * `init.<concern>.ts` modules (`init.gitignore`, `init.hooks`,
- * `init.agent-template`, `init.workflow`, `init.stats-plugin`,
- * `init.scheduled-prompts`, `init.sync`). Holds no provisioning logic of its
- * own and defaults-exports `register` for the `init.ts` barrel
+ * validate its options, and orchestrate the already-initialised or fresh-init
+ * flow by delegating every provisioning step to `runProvisioning` in
+ * `init.provisioning.ts` and the config/sync primitives to `../config.js` and
+ * `init.sync.ts`. Defaults-exports `register` for the `init.ts` barrel
  * (WL-0MW0KE2DO000IK63).
  *
- * Dependency direction: every other `init.*.ts` concern module plus the
- * existing `../config.js` and `../theme.js` modules. This module never imports
- * `init.ts` at runtime.
+ * Both flows share one provisioning sequence; they differ only in the
+ * config/sync asymmetries documented at their call sites and in the
+ * presentation flags passed to `runProvisioning` (WL-0MW3MIAML005LSV3).
+ *
+ * Dependency direction: `../config.js`, `../theme.js`, `init.provisioning.ts`,
+ * `init.options.ts`, `init.paths.ts`, `init.sorra-agents.ts` and `init.sync.ts`.
+ * This module never imports `init.ts` at runtime.
  */
 
 import type { PluginContext } from '../plugin-types.js';
 import type { InitOptions } from '../cli-types.js';
 import { initConfig, loadConfig, configExists, isInitialized, readInitSemaphore, writeInitSemaphore, type InitConfigOptions } from '../config.js';
-import * as fs from 'fs';
-import * as path from 'path';
 import { theme } from '../theme.js';
-import {
-  DEFAULT_COMMITTED_HOOKS_DIR,
-  WORKFLOW_DESTINATION_FILENAME,
-} from './init.constants.js';
-import {
-  ensureAgentTemplateInstalled,
-  resolveAgentDestination,
-} from './init.agent-template.js';
-import { normalizeContent } from './init.content.js';
-import { ensureGitignore } from './init.gitignore.js';
-import {
-  installCommittedHooks,
-  installPostPullHooks,
-  installPrePushHook,
-} from './init.hooks.js';
 import {
   normalizeInitOptions,
   type NormalizedInitOptions,
 } from './init.options.js';
 import {
-  locateAgentTemplate,
-  locateWorkflowTemplate,
-  resolveProjectRoot,
-} from './init.paths.js';
-import { ensureScheduledPromptsInstalled } from './init.scheduled-prompts.js';
-import { ensureStatsPluginInstalled } from './init.stats-plugin.js';
+  buildInitJsonPayload,
+  printSummary,
+  runProvisioning,
+} from './init.provisioning.js';
 import { isSorraAgentsInstalled } from './init.sorra-agents.js';
 import { performInitSync } from './init.sync.js';
-import {
-  ensureWorkflowTemplateInstalled,
-  insertWorkflowLoaderIntoAgents,
-  promptWorkflowChoice,
-} from './init.workflow.js';
 
 export default function register(ctx: PluginContext): void {
   const { program, version, dataPath, output } = ctx;
-  
+
   program
     .command('init')
     .description('Initialize worklog configuration (delegates agent-guidance/workflow setup to the SorraAgents global install when detected)')
@@ -87,300 +65,76 @@ export default function register(ctx: PluginContext): void {
         process.exit(1);
         return;
       }
-      
+
       if (configExists()) {
+        // Asymmetry (WL-0MW3MIAML005LSV3 AC3): the already-initialised flow
+        // creates the semaphore for legacy configs and, in human mode,
+        // re-writes it after `initConfig`; the fresh-init flow writes it once.
         if (!isInitialized()) {
           writeInitSemaphore(version);
         }
-        
+
         const config = loadConfig();
         const initInfo = readInitSemaphore();
-        
+
         if (isJsonMode) {
-          const gitignoreResult = ensureGitignore({ silent: true });
-          const hookResult = installPrePushHook({ silent: true });
-          const postPullResult = installPostPullHooks({ silent: true });
-          const committedHooksResult = installCommittedHooks({ silent: true });
-          const agentTemplatePath = locateAgentTemplate();
-          if (!agentTemplatePath && isVerbose && !isJsonMode) {
-            console.log('Verbose: AGENTS template not found, skipping AGENTS.md update.');
-          }
-          const agentTemplateResult = await ensureAgentTemplateInstalled({ silent: true, action: normalizedOptions.agentsTemplateAction ?? 'skip' });
-          const workflowTemplatePath = locateWorkflowTemplate();
-          const workflowInlineAnswer = normalizedOptions.workflowInline ?? false;
-          if (!workflowTemplatePath && isVerbose && !isJsonMode) {
-            console.log('Verbose: workflow template not found, skipping workflow integration.');
-          }
-          if (workflowTemplatePath && !sorraAgentsDetected) {
-            const projectRoot = resolveProjectRoot();
-            const agentDestination = resolveAgentDestination(projectRoot);
-            if (fs.existsSync(agentDestination)) {
-              const agentContent = fs.readFileSync(agentDestination, 'utf-8');
-              if (!agentContent.includes('<!-- WORKFLOW: start -->') && workflowInlineAnswer) {
-                await ensureWorkflowTemplateInstalled({ silent: true, agentDestinationPath: agentDestination });
-              }
-            } else if (workflowInlineAnswer) {
-              await ensureWorkflowTemplateInstalled({ silent: true, agentDestinationPath: agentDestination });
-            }
-          }
-          const statsPluginResult = await ensureStatsPluginInstalled({ silent: true, overwrite: normalizedOptions.statsPluginOverwrite });
-          const scheduledPromptsResult = ensureScheduledPromptsInstalled({ silent: true });
-          output.json({
-            success: true,
-            message: 'Configuration already exists',
+          const results = await runProvisioning({
+            silent: true,
+            existing: true,
+            isVerbose,
             sorraAgentsDetected,
-            config: {
-              projectName: config?.projectName,
-              prefix: config?.prefix
-            },
+            workflowInlineProvided,
+            normalizedOptions,
+          });
+          output.json(buildInitJsonPayload({
+            message: 'Configuration already exists',
             version: initInfo?.version || version,
             initializedAt: initInfo?.initializedAt,
-            gitignore: gitignoreResult,
-            gitHook: hookResult,
-            postPullHooks: postPullResult,
-            committedHooks: committedHooksResult,
-            agentTemplate: agentTemplateResult,
-            statsPlugin: statsPluginResult,
-            scheduledPrompts: scheduledPromptsResult
-          });
+            config,
+            sorraAgentsDetected,
+            results,
+          }));
           return;
-        } else {
+        }
+
+        try {
+          const updatedConfig = await initConfig(config, {
+            projectName: normalizedOptions.projectName,
+            prefix: normalizedOptions.prefix,
+            autoSync: normalizedOptions.autoSync,
+          } satisfies InitConfigOptions);
+          writeInitSemaphore(version);
+
+          console.log('\n' + theme.text.heading('## Git Sync') + '\n');
+          console.log('Syncing database...');
+
           try {
-            const updatedConfig = await initConfig(config, {
-              projectName: normalizedOptions.projectName,
-              prefix: normalizedOptions.prefix,
-              autoSync: normalizedOptions.autoSync,
-            } satisfies InitConfigOptions);
-            writeInitSemaphore(version);
-            
-             console.log('\n' + theme.text.heading('## Git Sync') + '\n');
-            console.log('Syncing database...');
-            
-            try {
-              await performInitSync(dataPath, updatedConfig?.prefix, false);
-            } catch (syncError) {
-              console.log('\nSync failed (this is OK for new projects without remote data)');
-              console.log(`  ${(syncError as Error).message}`);
-            }
-
-             console.log('\n' + theme.text.heading('## Gitignore') + '\n');
-            const gitignoreResult = ensureGitignore({ silent: false });
-            if (gitignoreResult.updated) {
-              console.log(`.gitignore updated at ${gitignoreResult.gitignorePath} (added ${gitignoreResult.added?.length || 0} entries)`);
-            } else if (gitignoreResult.present) {
-              console.log('.gitignore is already up-to-date');
-            } else {
-              if (gitignoreResult.reason) {
-                console.log(`.gitignore not updated: ${gitignoreResult.reason}`);
-              } else {
-                console.log('.gitignore: no changes required');
-              }
-            }
-
-             console.log('\n' + theme.text.heading('## Git Hooks') + '\n');
-            const hookResult = installPrePushHook({ silent: false });
-            // Try to install post-pull hooks too, but don't fail init if they can't be installed
-            const postPullResult = installPostPullHooks({ silent: true });
-            // Also write a committed hooks directory (.githooks) the user may enable
-            const committedHooksResult = installCommittedHooks({ silent: true });
-            if (hookResult.present) {
-              // Use consistent phrasing with post-pull hooks
-              if (hookResult.hookPath) {
-                console.log(`Git pre-push hook: installed at ${hookResult.hookPath}`);
-              } else {
-                console.log('Git pre-push hook: present');
-              }
-            } else {
-              console.log('Git pre-push hook: not present');
-            }
-            if (!hookResult.installed && hookResult.reason && hookResult.reason !== 'hook already installed') {
-              console.log(`\ngit pre-push hook not installed: ${hookResult.reason}`);
-            }
-            if (postPullResult && postPullResult.installed) {
-              // Prefer to show the central script path when available
-              if ((postPullResult as any).centralScriptPath) {
-                console.log(`Git post-pull hooks: installed (central script at ${(postPullResult as any).centralScriptPath})`);
-              } else {
-                console.log(`Git post-pull hooks: installed at ${postPullResult.hookPaths?.join(', ')}`);
-              }
-            } else if (postPullResult && postPullResult.skipped) {
-              // don't spam the user when we silently skipped
-            } else if (postPullResult && postPullResult.reason) {
-              console.log(`Git post-pull hooks: not installed: ${postPullResult.reason}`);
-            }
-
-            if (committedHooksResult && committedHooksResult.installed) {
-              console.log(`Git committed hooks: written to ${committedHooksResult.dirPath}. To enable run: git config core.hooksPath ${DEFAULT_COMMITTED_HOOKS_DIR}`);
-            } else if (committedHooksResult && committedHooksResult.skipped && committedHooksResult.reason) {
-              // skip quietly
-            }
-
-             console.log('\n' + theme.text.heading('## Agent Template') + '\n');
-            const agentTemplatePath = locateAgentTemplate();
-            if (!agentTemplatePath && isVerbose) {
-              console.log('Verbose: AGENTS template not found, skipping AGENTS.md update.');
-            }
-            const agentTemplateResult = await ensureAgentTemplateInstalled({
-              silent: false,
-              action: normalizedOptions.agentsTemplateAction
-            });
-            if (!agentTemplateResult.installed && agentTemplateResult.reason === 'global reference already present') {
-              console.log('AGENTS.md already contains the global-agents reference.');
-            }
-            if (!agentTemplateResult.installed && agentTemplateResult.reason && agentTemplateResult.reason !== 'global reference already present') {
-              console.log(`Note: AGENTS template not installed: ${agentTemplateResult.reason}`);
-            }
-            console.log('');
-            // Offer workflow integration after AGENTS.md handling
-            const workflowTemplatePath = locateWorkflowTemplate();
-            if (!workflowTemplatePath && isVerbose) {
-              console.log('Verbose: workflow template not found, skipping workflow integration.');
-            }
-            if (workflowTemplatePath) {
-              if (sorraAgentsDetected) {
-                // When SorraAgents is installed, workflow setup is delegated to
-                // the canonical global install.  Report that fact and skip all
-                // workflow-inline prompts.  The --workflow-inline flag is a
-                // no-op in this path.
-                console.log('Workflow setup is delegated to the SorraAgents global install (global AGENTS.md is managed externally).');
-              } else {
-                const projectRoot = resolveProjectRoot();
-                const agentDestination = resolveAgentDestination(projectRoot);
-
-                if (fs.existsSync(agentDestination)) {
-                  const agentContent = fs.readFileSync(agentDestination, 'utf-8');
-                  // If loader already present, note it and still offer to install WORKFLOW.md
-                  if (agentContent.includes('<!-- WORKFLOW: start -->')) {
-                    // If loader present, report and do not prompt.
-                    console.log('Workflow already inlined in AGENTS.md.');
-                    // Report status of WORKFLOW.md (installed / exists but differs / missing) without prompting
-                    try {
-                      const projectRootCheck = resolveProjectRoot();
-                      const wfDest = path.join(projectRootCheck, WORKFLOW_DESTINATION_FILENAME);
-                      if (fs.existsSync(wfDest)) {
-                        const existingWf = normalizeContent(fs.readFileSync(wfDest, 'utf-8'));
-                        const templateWf = normalizeContent(fs.readFileSync(workflowTemplatePath, 'utf-8'));
-                        if (existingWf.includes(templateWf)) {
-                          // WORKFLOW.md already matches template — loader presence already communicates this intent, skip duplicate line
-                        } else {
-
-                        }
-                      } else {
-
-                      }
-                    } catch (e) {
-
-                    }
-                  } else {
-                    // Loader missing: offer to insert loader and install WORKFLOW.md
-                    const choice = await promptWorkflowChoice(
-                      workflowInlineProvided ? normalizedOptions.workflowInline : undefined
-                    );
-                    if (choice === 'basic') {
-                      await ensureWorkflowTemplateInstalled({ silent: false, agentDestinationPath: agentDestination });
-                      insertWorkflowLoaderIntoAgents(agentDestination);
-                    } else {
-                      // user skipped — do not add summary lines
-                    }
-                  }
-                } else {
-                  // No AGENTS.md present: offer to install only WORKFLOW.md
-                  const choice = await promptWorkflowChoice(
-                    workflowInlineProvided ? normalizedOptions.workflowInline : undefined
-                  );
-                  if (choice === 'basic') {
-                    await ensureWorkflowTemplateInstalled({ silent: false, agentDestinationPath: agentDestination });
-                  } else {
-                    // user skipped — no summary
-                  }
-                }
-
-                // We no longer print a workflowReport summary; helpers print output
-              }
-            }
-            // (note: reporting already emitted above)
-            // Offer to install example stats plugin
-             console.log('\n' + theme.text.heading('## Install plugins') + '\n');
-            const statsPluginResult = await ensureStatsPluginInstalled({ silent: false, overwrite: normalizedOptions.statsPluginOverwrite });
-            if (statsPluginResult.installed) {
-              console.log(`✓ Installed example stats plugin at ${statsPluginResult.destinationPath}`);
-            } else if (statsPluginResult.skipped && statsPluginResult.reason === 'already in place') {
-              console.log('Stats plugin already present.');
-            } else if (statsPluginResult.skipped && statsPluginResult.reason === 'user declined') {
-              console.log('Stats plugin installation skipped by user.');
-            } else if (statsPluginResult.skipped && statsPluginResult.reason) {
-              console.log(`Stats plugin: ${statsPluginResult.reason}`);
-            }
-
-            // Summary of actions
-             console.log('\n\n' + theme.text.heading('## Summary') + '\n');
-            // gitignore
-            if (gitignoreResult.updated) {
-              console.log(' - .gitignore: updated');
-            } else if (gitignoreResult.present) {
-              console.log(' - .gitignore: present (no changes)');
-            } else {
-              console.log(` - .gitignore: not updated${gitignoreResult.reason ? `: ${gitignoreResult.reason}` : ''}`);
-            }
-            // pre-push hook
-            if (hookResult.installed) {
-              console.log(' - Git pre-push hook: installed');
-            } else if (hookResult.skipped && hookResult.present) {
-              console.log(' - Git pre-push hook: present (not modified)');
-            } else {
-              console.log(` - Git pre-push hook: not installed${hookResult.reason ? `: ${hookResult.reason}` : ''}`);
-            }
-            // post-pull hooks
-            if (postPullResult && (postPullResult as any).installed) {
-              console.log(' - Git post-pull hooks: installed');
-            } else if (postPullResult && (postPullResult as any).skipped) {
-              console.log(' - Git post-pull hooks: skipped');
-            } else if (postPullResult && (postPullResult as any).reason) {
-              console.log(` - Git post-pull hooks: not installed: ${(postPullResult as any).reason}`);
-            }
-            // committed hooks
-            if (committedHooksResult && committedHooksResult.installed) {
-              console.log(' - Git committed hooks: written');
-            } else if (committedHooksResult && committedHooksResult.skipped) {
-              console.log(' - Git committed hooks: skipped');
-            }
-            // agent template
-            if (agentTemplateResult.installed) {
-              console.log(' - AGENTS.md: installed');
-            } else if (agentTemplateResult.skipped && agentTemplateResult.reason === 'global reference already present') {
-              console.log(' - AGENTS.md: global reference already present');
-            } else if (agentTemplateResult.skipped) {
-              console.log(` - AGENTS.md: skipped${agentTemplateResult.reason ? `: ${agentTemplateResult.reason}` : ''}`);
-            }
-            // stats plugin
-            if (statsPluginResult.installed) {
-              console.log(' - Stats plugin: installed');
-            } else if (statsPluginResult.skipped && statsPluginResult.reason === 'already in place') {
-              console.log(' - Stats plugin: already in place');
-            } else if (statsPluginResult.skipped && statsPluginResult.reason === 'user declined') {
-              console.log(' - Stats plugin: skipped by user');
-            } else if (statsPluginResult.skipped) {
-              console.log(` - Stats plugin: skipped${statsPluginResult.reason ? `: ${statsPluginResult.reason}` : ''}`);
-            }
-            // scheduled prompts (WL-0MSS1Q5ER007QDKX AC1)
-            const scheduledPromptsResult = ensureScheduledPromptsInstalled({ silent: true });
-            if (scheduledPromptsResult.installed) {
-              console.log(` - Scheduled prompts: provisioned at ${scheduledPromptsResult.destinationPath} (base set: /skill:refactor every 3 days)`);
-            } else if (scheduledPromptsResult.skipped && scheduledPromptsResult.reason === 'already in place') {
-              console.log(' - Scheduled prompts: already in place (not overwritten)');
-            } else if (scheduledPromptsResult.skipped) {
-              console.log(` - Scheduled prompts: skipped${scheduledPromptsResult.reason ? `: ${scheduledPromptsResult.reason}` : ''}`);
-            }
-
-            console.log('\nNote: `wl init` is idempotent and can safely be run again if any options need to be changed.');
-            return;
-          } catch (error) {
-            output.error('Error: ' + (error as Error).message, { success: false, error: (error as Error).message });
-            process.exit(1);
+            await performInitSync(dataPath, updatedConfig?.prefix, false);
+          } catch (syncError) {
+            console.log('\nSync failed (this is OK for new projects without remote data)');
+            console.log(`  ${(syncError as Error).message}`);
           }
+
+          const results = await runProvisioning({
+            silent: false,
+            existing: true,
+            isVerbose,
+            sorraAgentsDetected,
+            workflowInlineProvided,
+            normalizedOptions,
+          });
+
+          // Summary of actions
+          console.log('\n\n' + theme.text.heading('## Summary') + '\n');
+          printSummary(results);
+          console.log('\nNote: `wl init` is idempotent and can safely be run again if any options need to be changed.');
+          return;
+        } catch (error) {
+          output.error('Error: ' + (error as Error).message, { success: false, error: (error as Error).message });
+          process.exit(1);
         }
       }
-      
+
       try {
         await initConfig(undefined, {
           projectName: normalizedOptions.projectName,
@@ -390,231 +144,67 @@ export default function register(ctx: PluginContext): void {
         const config = loadConfig();
         writeInitSemaphore(version);
         const initInfo = readInitSemaphore();
-        
+
         if (isJsonMode) {
-          const gitignoreResult = ensureGitignore({ silent: true });
-          const hookResult = installPrePushHook({ silent: true });
-          const postPullResult = installPostPullHooks({ silent: true });
-          const committedHooksResult = installCommittedHooks({ silent: true });
-          const agentTemplatePath = locateAgentTemplate();
-          if (!agentTemplatePath && isVerbose && !isJsonMode) {
-            console.log('Verbose: AGENTS template not found, skipping AGENTS.md update.');
-          }
-          const agentTemplateResult = await ensureAgentTemplateInstalled({ silent: true, action: normalizedOptions.agentsTemplateAction ?? 'skip' });
-          const workflowTemplatePath = locateWorkflowTemplate();
-          const workflowInlineAnswer = normalizedOptions.workflowInline ?? false;
-          if (!workflowTemplatePath && isVerbose && !isJsonMode) {
-            console.log('Verbose: workflow template not found, skipping workflow integration.');
-          }
-          if (workflowTemplatePath && !sorraAgentsDetected) {
-            const projectRoot = resolveProjectRoot();
-            const agentDestination = resolveAgentDestination(projectRoot);
-            if (fs.existsSync(agentDestination)) {
-              const agentContent = fs.readFileSync(agentDestination, 'utf-8');
-              if (!agentContent.includes('<!-- WORKFLOW: start -->') && workflowInlineAnswer) {
-                await ensureWorkflowTemplateInstalled({ silent: true, agentDestinationPath: agentDestination });
-              }
-            } else if (workflowInlineAnswer) {
-              await ensureWorkflowTemplateInstalled({ silent: true, agentDestinationPath: agentDestination });
-            }
-          }
-          const statsPluginResult = await ensureStatsPluginInstalled({ silent: true, overwrite: normalizedOptions.statsPluginOverwrite });
-          const scheduledPromptsResult = ensureScheduledPromptsInstalled({ silent: true });
-          output.json({
-            success: true,
-            message: 'Configuration initialized',
+          const results = await runProvisioning({
+            silent: true,
+            existing: false,
+            isVerbose,
             sorraAgentsDetected,
-            config: {
-              projectName: config?.projectName,
-              prefix: config?.prefix
-            },
-            version: version,
-            initializedAt: initInfo?.initializedAt,
-            gitignore: gitignoreResult,
-            gitHook: hookResult,
-            postPullHooks: postPullResult,
-            committedHooks: committedHooksResult,
-            agentTemplate: agentTemplateResult,
-            statsPlugin: statsPluginResult,
-            scheduledPrompts: scheduledPromptsResult
+            workflowInlineProvided,
+            normalizedOptions,
           });
+          output.json(buildInitJsonPayload({
+            message: 'Configuration initialized',
+            version,
+            initializedAt: initInfo?.initializedAt,
+            config,
+            sorraAgentsDetected,
+            results,
+          }));
         }
-        
+
+        // Asymmetry (WL-0MW3MIAML005LSV3 AC3): the fresh-init flow syncs after
+        // emitting the JSON payload (and again in human mode), reporting a
+        // failed sync as a `syncWarning` second payload; the already-initialised
+        // flow never syncs in JSON mode.
         if (!isJsonMode) {
           console.log('\n' + theme.text.heading('## Git Sync') + '\n');
           console.log('Syncing database...');
         }
-        
+
         try {
           await performInitSync(dataPath, config?.prefix, isJsonMode);
         } catch (syncError) {
           if (isJsonMode) {
-            const outputData: any = {
+            output.json({
               success: true,
               message: 'Configuration initialized',
               sorraAgentsDetected,
               config: {
                 projectName: config?.projectName,
-                prefix: config?.prefix
+                prefix: config?.prefix,
               },
               syncWarning: {
                 message: 'Sync failed (this is OK for new projects without remote data)',
-                error: (syncError as Error).message
-              }
-            };
-            output.json(outputData);
+                error: (syncError as Error).message,
+              },
+            });
           } else {
             console.log('\nSync failed (this is OK for new projects without remote data)');
             console.log(`  ${(syncError as Error).message}`);
           }
         }
 
-          if (!isJsonMode) {
-            console.log('\n' + theme.text.heading('## Gitignore') + '\n');
-            const gitignoreResult = ensureGitignore({ silent: false });
-            if (gitignoreResult.updated) {
-              console.log(`.gitignore updated at ${gitignoreResult.gitignorePath} (added ${gitignoreResult.added?.length || 0} entries)`);
-            } else if (gitignoreResult.present) {
-              console.log('.gitignore is already up-to-date');
-            } else {
-              if (gitignoreResult.reason) {
-                console.log(`.gitignore not updated: ${gitignoreResult.reason}`);
-              } else {
-                console.log('.gitignore: no changes required');
-              }
-            }
-
-          console.log('\n' + theme.text.heading('## Git Hooks') + '\n');
-            const hookResult = installPrePushHook({ silent: false });
-            const postPullResult = installPostPullHooks({ silent: true });
-            const committedHooksResult = installCommittedHooks({ silent: true });
-            if (hookResult.present) {
-              if (hookResult.hookPath) {
-                console.log(`Git pre-push hook: installed at ${hookResult.hookPath}`);
-              } else {
-                console.log('Git pre-push hook: present');
-              }
-            } else {
-              console.log('Git pre-push hook: not present');
-            }
-            if (!hookResult.installed && hookResult.reason && hookResult.reason !== 'hook already installed') {
-              console.log(`\ngit pre-push hook not installed: ${hookResult.reason}`);
-            }
-            if (postPullResult && postPullResult.installed) {
-              console.log(`Git post-pull hooks: installed at ${postPullResult.hookPaths?.join(', ')}`);
-            } else if (postPullResult && postPullResult.skipped) {
-              // ok
-            } else if (postPullResult && postPullResult.reason) {
-              console.log(`Git post-pull hooks: not installed: ${postPullResult.reason}`);
-            }
-
-            if (committedHooksResult && committedHooksResult.installed) {
-              console.log(`Git committed hooks: written to ${committedHooksResult.dirPath}. To enable run: git config core.hooksPath ${DEFAULT_COMMITTED_HOOKS_DIR}`);
-            }
-
-          console.log('\n' + theme.text.heading('## Agent Template') + '\n');
-          const agentTemplateResult = await ensureAgentTemplateInstalled({ silent: false, action: normalizedOptions.agentsTemplateAction });
-          if (!agentTemplateResult.templatePath && isVerbose) {
-            console.log('Verbose: AGENTS template not found, skipping AGENTS.md update.');
-          }
-          // Offer workflow integration after AGENTS.md handling
-          const workflowTemplatePath = locateWorkflowTemplate();
-          if (!workflowTemplatePath && isVerbose) {
-            console.log('Verbose: workflow template not found, skipping workflow integration.');
-          }
-          if (workflowTemplatePath) {
-            if (sorraAgentsDetected) {
-              // When SorraAgents is installed, workflow setup is delegated to
-              // the canonical global install.  Report that fact and skip all
-              // workflow-inline prompts.  The --workflow-inline flag is a
-              // no-op in this path.
-              console.log('Workflow setup is delegated to the SorraAgents global install (global AGENTS.md is managed externally).');
-            } else {
-              const projectRoot = resolveProjectRoot();
-              const agentDestination = resolveAgentDestination(projectRoot);
-
-              if (fs.existsSync(agentDestination)) {
-                const agentContent = fs.readFileSync(agentDestination, 'utf-8');
-                // If loader already present, note it and still offer to install WORKFLOW.md
-                if (agentContent.includes('<!-- WORKFLOW: start -->')) {
-                  // If loader present, report and do not prompt.
-                  console.log('Workflow already inlined in AGENTS.md.');
-                  // Report status of WORKFLOW.md (installed / exists but differs / missing) without prompting
-                  try {
-                    const projectRootCheck = resolveProjectRoot();
-                    const wfDest = path.join(projectRootCheck, WORKFLOW_DESTINATION_FILENAME);
-                    if (fs.existsSync(wfDest)) {
-                      const existingWf = normalizeContent(fs.readFileSync(wfDest, 'utf-8'));
-                      const templateWf = normalizeContent(fs.readFileSync(workflowTemplatePath, 'utf-8'));
-                      if (existingWf.includes(templateWf)) {
-                        // WORKFLOW.md already matches template — loader presence already communicates this intent, skip duplicate line
-                      } else {
-
-                      }
-                    } else {
-
-                    }
-                  } catch (e) {
-
-                  }
-                } else {
-                  // Loader missing: offer to insert loader and install WORKFLOW.md
-                  const choice = await promptWorkflowChoice(
-                    workflowInlineProvided ? normalizedOptions.workflowInline : undefined
-                  );
-                  if (choice === 'basic') {
-                    await ensureWorkflowTemplateInstalled({ silent: false, agentDestinationPath: agentDestination });
-                    insertWorkflowLoaderIntoAgents(agentDestination);
-                  } else {
-                    // user skipped — no summary output
-                  }
-                }
-              } else {
-                // No AGENTS.md present: offer to install only WORKFLOW.md
-                const choice = await promptWorkflowChoice(
-                  workflowInlineProvided ? normalizedOptions.workflowInline : undefined
-                );
-                if (choice === 'basic') {
-                  await ensureWorkflowTemplateInstalled({ silent: false });
-                } else {
-                  // user skipped — no summary output
-                }
-              }
-
-              // We no longer print a workflowReport summary; helpers print output
-            }
-          }
-
-          if (!agentTemplateResult.installed && agentTemplateResult.reason === 'global reference already present') {
-            console.log('AGENTS.md already contains the global-agents reference.');
-          }
-          if (!agentTemplateResult.installed && agentTemplateResult.reason && agentTemplateResult.reason !== 'global reference already present') {
-            console.log(`Note: AGENTS template not installed: ${agentTemplateResult.reason}`);
-          }
-          // Offer to install example stats plugin
-          console.log('\n' + theme.text.heading('## Install plugins') + '\n');
-          const statsPluginResult = await ensureStatsPluginInstalled({ silent: false, overwrite: normalizedOptions.statsPluginOverwrite });
-          if (statsPluginResult.installed) {
-            console.log(`✓ Installed example stats plugin at ${statsPluginResult.destinationPath}`);
-          } else if (statsPluginResult.skipped && statsPluginResult.reason === 'already in place') {
-            console.log('Stats plugin already present.');
-          } else if (statsPluginResult.skipped && statsPluginResult.reason === 'user declined') {
-            console.log('Stats plugin installation skipped by user.');
-          } else if (statsPluginResult.skipped && statsPluginResult.reason) {
-            console.log(`Stats plugin: ${statsPluginResult.reason}`);
-          }
-
-          // Scheduled-prompts provisioning (WL-0MSS1Q5ER007QDKX AC1):
-          // create-if-absent — never clobber user edits or lastTriggeredAt
-          // state on re-init.
-          const scheduledPromptsResult = ensureScheduledPromptsInstalled({ silent: false });
-          if (scheduledPromptsResult.installed) {
-            console.log(`✓ Provisioned scheduled prompts at ${scheduledPromptsResult.destinationPath} (base set: /skill:refactor every 3 days)`);
-          } else if (scheduledPromptsResult.skipped && scheduledPromptsResult.reason === 'already in place') {
-            console.log('Scheduled prompts config already present (not overwritten).');
-          } else if (scheduledPromptsResult.skipped && scheduledPromptsResult.reason) {
-            console.log(`Scheduled prompts: ${scheduledPromptsResult.reason}`);
-          }
+        if (!isJsonMode) {
+          await runProvisioning({
+            silent: false,
+            existing: false,
+            isVerbose,
+            sorraAgentsDetected,
+            workflowInlineProvided,
+            normalizedOptions,
+          });
         }
       } catch (error) {
         output.error('Error: ' + (error as Error).message, { success: false, error: (error as Error).message });

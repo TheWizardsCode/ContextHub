@@ -25,17 +25,19 @@
  * The union rule's own vocabulary is already "LIVE dispatcher panes", so this
  * module makes the feed say what the rule means: a pane whose herdr agent
  * status is TERMINAL (`done`/`exited` — the shared
- * {@link isTerminalAgentStatus} vocabulary) has ended its session and is
- * excluded.
+ * {@link isTerminalAgentStatus} vocabulary), or whose session is FINISHED by
+ * the authoritative `</end_session>` marker, has ended its session and is
+ * excluded (WL-0MX7YDJUT006W9YI).
  *
- * A terminal status is the ONE signal the pane list already carries for "the
- * session has ended" (the `</end_session>` marker is handled by the reaper's
- * own release path, which *removes* the ledger entry; once the entry is gone
- * the pane is counted only through this projection, so excluding it here is
- * what actually drops the figure). Every other status — `working`, `idle`, an
- * empty/unknown value, or a record with no status at all — stays counted
- * (fail-open), so a herdr quirk can never over-admit and the pre-existing
- * "count the pane unless we know it finished" behaviour is preserved.
+ * Terminal status alone is not enough: a finished `implement` session that
+ * settles to herdr `idle` (pi alive at the prompt) is still open and still
+ * listed, so the union rule would re-add it as an unreserved pane and the tier
+ * would stay at its cap. The caller therefore passes the `finishedPaneIds`
+ * set (computed from the same records by `finishedSessionPaneIds`) so the
+ * marker-finished pane is excluded from the count too. Every other status —
+ * `working`, `idle`, an empty/unknown value, or a record with no status at
+ * all — stays counted unless it is marker-finished (fail-open: a herdr quirk
+ * can never over-admit).
  */
 
 import type { HostBudgetLivePane } from './host-dispatch-budget.js';
@@ -45,20 +47,32 @@ import { sessionIdFromSessionPath } from './downtime-worker.route-outcome.js';
 /**
  * Project the full pane-record set onto the budget's LIVE-pane list.
  *
- * A record is included unless its agent status is terminal
- * ({@link isTerminalAgentStatus}): a `done`/`exited` agent is a finished
- * session and must not hold a dispatch-budget slot. The `label` is forwarded as
- * the pane `title` so the ledger's repair/adoption path can still decode the
- * `(kind, itemId)` suffix.
+ * A record is INCLUDED only when it is genuinely in-flight work:
+ *
+ *  - its agent status is NOT terminal ({@link isTerminalAgentStatus}); and
+ *  - its pane id is NOT in the optional `finishedPaneIds` set (a session whose
+ *    final assistant message ends with the `</end_session>` marker, computed by
+ *    `finishedSessionPaneIds` from the SAME records). The marker is the
+ *    authoritative "session ended" contract: a finished `implement` pane that
+ *    settles to herdr status `idle`/`working` (pi alive at the prompt) would
+ *    otherwise still count against its tier even after its ledger entry was
+ *    released (WL-0MX7YDJUT006W9YI). Terminal status remains a fail-open
+ *    secondary signal, so a caller that omits `finishedPaneIds` keeps the
+ *    pre-existing behaviour.
+ *
+ * The `label` is forwarded as the pane `title` so the ledger's repair/adoption
+ * path can still decode the `(kind, itemId)` suffix.
  *
  * Pure and order-preserving; safe to call on every admission/display read.
  */
 export function liveBudgetPanesFromRecords(
   records: readonly HerdrPaneRecord[],
+  finishedPaneIds?: ReadonlySet<string>,
 ): HostBudgetLivePane[] {
   const panes: HostBudgetLivePane[] = [];
   for (const record of records) {
     if (isTerminalAgentStatus(record.agentStatus)) continue;
+    if (finishedPaneIds !== undefined && finishedPaneIds.has(record.paneId)) continue;
     panes.push({
       paneId: record.paneId,
       ...(typeof record.label === 'string' ? { title: record.label } : {}),

@@ -41,6 +41,7 @@
 import {
   readBudget,
   reap,
+  release,
   reserve,
   sweepClosedPanes,
   type HostBudgetEntry,
@@ -62,7 +63,7 @@ export const HOST_BUDGET_RECONCILE_INTERVAL_MS = 60_000;
 /** One reconciliation failure, reported (never thrown) to the caller. */
 export interface BudgetReconcileFailure {
   /** Which write failed. */
-  op: 'sweep' | 'reap' | 'adopt';
+  op: 'sweep' | 'reap' | 'adopt' | 'release';
   /** Human-readable cause (the ledger's own failure reason). */
   message: string;
 }
@@ -75,6 +76,12 @@ export interface BudgetReconcileOutcome {
   swept: number;
   /** Stale, pane-less entries dropped. */
   reaped: number;
+  /**
+   * Confirmed entries released because their pane's Pi session is FINISHED
+   * while the pane is still open (WL-0MX7TX1VN003O3OM). Independent of
+   * `paneCloseEnabled`; kind-general (implement and audit alike).
+   */
+  released: number;
   /** Panes written back onto pane-less entries (adoption). */
   adopted: { itemId: string; kind: HostBudgetKind; paneId: string }[];
   /** Writes that failed — surfaced by the caller, never fatal. */
@@ -99,20 +106,43 @@ export function budgetReconcileDue(lastPassAt: number, tickNow: number): boolean
  *  1. `sweepClosedPanes` — a confirmed entry whose pane is gone is dropped
  *     within one cadence, whatever its heartbeat age.
  *  2. `reap` — stale, pane-less entries are dropped.
- *  3. adoption — a pane-less implement/audit entry is re-confirmed with the
+ *  3. finished-session release — a confirmed entry whose pane's Pi session is
+ *     FINISHED (marker or terminal status) while the pane is still OPEN is
+ *     released, independent of `paneCloseEnabled` (WL-0MX7TX1VN003O3OM).
+ *     Identity-safe: keyed by the entry's own pane id, so a sibling dispatch
+ *     for the same item keeps its entry. Kind-general: the entry's own `kind`
+ *     keys it (implement and audit alike).
+ *  4. adoption — a pane-less implement/audit entry is re-confirmed with the
  *     pane id of a matching live dispatcher pane for the same `(kind, itemId)`,
  *     so the confirm is no longer a single racy attempt.
  *
  * Never throws.
+ *
+ * `finishedPaneIds` (optional) is the set of live pane ids whose session is
+ * authoritatively finished, computed from the trusted pane read. Omitting it
+ * (or passing an empty set) makes step 3 a no-op; callers that do not detect
+ * finished sessions are unaffected.
+ *
+ * `presentPaneIds` (optional) is the RAW set of pane ids present in the trusted
+ * read, regardless of agent status. When supplied, the sweep uses THIS set (a
+ * pane is "closed" only when its id is absent), never the status-filtered
+ * `livePanes` — otherwise a freshly-spawned pane that transiently reports
+ * `done`/`exited` (before pi registers `working`) is wrongly treated as closed
+ * and its just-confirmed entry is reaped (WL-0MX7YDJUT006W9YI). Omitting it
+ * keeps the historical sweep semantics (sweep against `livePanes`) for callers
+ * that pass an already-raw list.
  */
 export function reconcileBudgetLedger(
   livePanes: readonly HostBudgetLivePane[] | undefined,
   opts: HostBudgetOptions = {},
+  finishedPaneIds?: ReadonlySet<string>,
+  presentPaneIds?: ReadonlySet<string>,
 ): BudgetReconcileOutcome {
   const outcome: BudgetReconcileOutcome = {
     ran: false,
     swept: 0,
     reaped: 0,
+    released: 0,
     adopted: [],
     failures: [],
   };
@@ -121,13 +151,29 @@ export function reconcileBudgetLedger(
   if (livePanes === undefined) return outcome;
   outcome.ran = true;
 
-  const swept = sweepClosedPanes(livePanes, { ...opts, reason: 'reconcile-sweep' });
+  // The sweep's "pane closed" test uses the RAW presence set when the caller
+  // supplied one: a pane that is still listed (any status) has NOT closed, so
+  // its confirmed entry must survive the sweep. Only the finished-session
+  // release (identity-safe) frees a present-but-finished pane's entry.
+  const sweepPanes: readonly HostBudgetLivePane[] =
+    presentPaneIds === undefined
+      ? livePanes
+      : [...presentPaneIds].map((paneId) => ({ paneId }));
+  const swept = sweepClosedPanes(sweepPanes, { ...opts, reason: 'reconcile-sweep' });
   if (swept.ok) outcome.swept = swept.reaped;
   else outcome.failures.push({ op: 'sweep', message: describeFailure(swept) });
 
   const reaped = reap(livePanes, { ...opts, reason: 'reconcile-reap' });
   if (reaped.ok) outcome.reaped = reaped.reaped;
   else outcome.failures.push({ op: 'reap', message: describeFailure(reaped) });
+
+  // ── Finished-session release (WL-0MX7TX1VN003O3OM) ────────────────────
+  // Runs BEFORE adoption: a finished pane's entry must be freed, never
+  // re-confirmed onto the (still-open but finished) pane. Independent of
+  // `paneCloseEnabled` — the tick reconcile pass, not the reaper, drives it.
+  if (finishedPaneIds !== undefined && finishedPaneIds.size > 0) {
+    outcome.released = releaseFinishedEntries(finishedPaneIds, opts, outcome.failures);
+  }
 
   // ── Adoption ─────────────────────────────────────────────────────────
   // Read AFTER the sweep/reap so a just-removed entry is not re-adopted.
@@ -182,6 +228,49 @@ export function reconcileBudgetLedger(
 /** One-line description of a ledger failure, for the surfaced stderr line. */
 export function describeFailure(failure: { reason?: string }): string {
   return failure.reason ?? 'unknown';
+}
+
+/**
+ * Release every confirmed ledger entry whose pane id is in `finishedPaneIds`.
+ *
+ * Identity safety (WL-0MWFJD5T4003OM91): each release names the entry's OWN
+ * pane id (read from the ledger under the same lock via `release`), so a
+ * sibling dispatch for the same item — a different pane — keeps its entry. The
+ * entry's own `kind` is not passed, so `release` keys the removal off the
+ * entry's recorded kind: implement and audit (and any future capped kind) are
+ * covered without a per-kind branch.
+ *
+ * Best-effort per entry: a lock-contention/io failure is reported once and does
+ * not abort the remaining releases or the rest of the pass. Returns the number
+ * of entries actually removed.
+ */
+function releaseFinishedEntries(
+  finishedPaneIds: ReadonlySet<string>,
+  opts: HostBudgetOptions,
+  failures: BudgetReconcileFailure[],
+): number {
+  const read = readBudget(opts);
+  if (!read.ok) {
+    // A corrupt ledger is a repair problem, not a release one: report it once,
+    // leave the bytes untouched.
+    failures.push({ op: 'release', message: describeFailure(read) });
+    return 0;
+  }
+  let released = 0;
+  for (const entry of read.ledger.entries) {
+    if (typeof entry.paneId !== 'string' || entry.paneId === '') continue;
+    if (!finishedPaneIds.has(entry.paneId)) continue;
+    const result = release(
+      { itemId: entry.itemId, paneId: entry.paneId },
+      { ...opts, reason: 'session-finished' },
+    );
+    if (!result.ok) {
+      failures.push({ op: 'release', message: describeFailure(result) });
+      continue;
+    }
+    if (result.removed) released += 1;
+  }
+  return released;
 }
 
 /**

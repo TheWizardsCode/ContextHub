@@ -704,14 +704,20 @@ dispatches; the other herdr instances coordinate instead of polling:
     own expiry. See
     [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-lease-acquisition-and-release-discipline).
   - **A finished session frees its slot without closing its pane
-    (WL-0MWJVY6NR001E0FS).** The pane-close reaper releases a dispatch's
-    ledger entry when its Pi session is **finished** — the final assistant
-    message ends with the `</end_session>` marker, or the herdr agent status
-    is terminal (`done`/`exited`) — on its 60 s cadence and **independently of
-    any close**. This matters for the panes the close policy deliberately
-    leaves open: an `implement` pane is never auto-closed and a
-    terminal-status `audit` pane hits the dead-agent guard, so before this
-    they held their tier until the 2 h staleness window expired. Only the
+    (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI).** The
+    **tick budget reconciliation pass** releases a dispatch's ledger entry
+    when its Pi session is **finished** — the final assistant message ends with
+    the `</end_session>` marker, or the herdr agent status is **`exited`** (the
+    process is genuinely gone; `done` is NOT finished — it means "ready for
+    input", see below) — on its 60 s cadence and **independently of any
+    close** and **independently of `paneCloseEnabled`**. The pane-close reaper
+    performs the same release (idempotent) when it runs, but it is no longer
+    the only caller: an operator who keeps `paneCloseEnabled: false` (no
+    auto-close) still gets finished sessions' slots freed. This matters for the
+    panes the close policy deliberately leaves open: an `implement` pane is
+    never auto-closed and a terminal-status `audit` pane hits the dead-agent
+    guard, so before this they held their tier until the 2 h staleness window
+    expired. Both the **implement** and **audit** tiers are covered. Only the
     budget is freed; the pane stays open. The release is identity-safe (keyed
     by the finished **pane id**, so a sibling dispatch for the same item keeps
     its entry) and kind-generic (it omits `kind`, so the ledger entry's own
@@ -720,11 +726,24 @@ dispatches; the other herdr instances coordinate instead of polling:
     The release alone is not enough: the in-flight figure is a **union** of
     ledger entries and live dispatcher panes no entry accounts for, so the
     budget's pane feed also projects the full pane list onto the LIVE subset
-    (`host-dispatch-budget.live-panes.ts`, the shared `isPaneAgentLive`
-    definition). A `done`/`exited` agent therefore stops counting against its
-    tier in the admission **and** header paths within one cadence, even while
-    its finished pane remains open for inspection. Unknown/blank statuses stay
-    counted (fail-open — never over-admit on a herdr quirk).
+    (`host-dispatch-budget.live-panes.ts`). The projection excludes **terminal**
+    (`done`/`exited`) agents AND **marker-finished** panes (the
+    `finishedSessionPaneIds` set), so a finished implement session that settles
+    to herdr `idle` (pi alive at the prompt) stops counting too, and a `done`
+    agent stops counting — in the admission **and** header paths, within one
+    cadence, even while its finished pane remains open for inspection.
+    Unknown/blank statuses stay counted (fail-open — never over-admit on a
+    herdr quirk).
+    **"Closed" is pane-id absence, not agent status (WL-0MX7YDJUT006W9YI).**
+    The reconcile sweep keys its "pane closed" test off the RAW `herdr pane
+    list` id set, so a freshly-spawned pane that transiently reports
+    `done`/`exited` before pi registers `working` is never treated as closed and
+    its just-confirmed entry survives. **`done` is not "finished"** for the
+    release or the count: herdr documents it as "ready for input", and a
+    transient `done` used to free a just-confirmed audit's slot, dropping the
+    header to `0/1`. The audit **display** additionally unions a live,
+    non-finished audit pane no entry accounts for (`countAuditDisplayWork`), so
+    a running audit is shown `1/1` even if its ledger row was wrongly swept.
   - **A refusal is a continuable hold on that candidate, not a whole-tick
     stop.** Both head-scan paths record the refusal (reason + `live`/`max`
     evidence) and keep scanning, so `plan`/`intake` ranked behind a refused
@@ -876,7 +895,12 @@ Settings (all re-read each poll, so changes apply without a plugin restart):
 
 - `downtimeEnabled` — Enable the downtime worker (default: `true`)
 - `downtimeIdleThresholdMs` — Minimum continuous idle duration before a
-dispatch (default: `60000` = 60 seconds, floor 1s). When the proxy serves the
+dispatch (default: `60000` = 60 seconds, floor 1s). Deliberately the top of
+the measured 45–60 s knee from the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7):
+the mid-task share is flat across thresholds, so 75 s's extra 15 s bought only
+~1 pp of collision reduction while discarding ~half the quiet windows. The
+per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s
+comment (`downtime-worker.constants.ts`). When the proxy serves the
 authoritative `local_idle_seconds`, this threshold is compared against that
 idle age rather than the locally accumulated idle run (see
 *Proxy-authoritative idle age* below)

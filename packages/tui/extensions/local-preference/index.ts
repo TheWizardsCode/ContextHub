@@ -8,7 +8,11 @@
  *   - parses `X-Local-Route` / `X-Local-Fallback-Reason` from responses and
  *     appends one bounded JSONL line per response to
  *     `<cwd>/.worklog/local-route.log` (session id + reservation ticket
- *     included, so a dispatcher decision correlates with its turns).
+ *     included, so a dispatcher decision correlates with its turns);
+ *   - before each request from a `local-preferred` pane, asks the proxy's own
+ *     admission estimator (`POST /llama/local/reserve` with `dry_run: true`)
+ *     and waits out a refusal instead of letting the turn fail with a 429
+ *     (WL-0MX6O1BP6005LK8K).
  *
  * Fail-open: with no knob set (an interactive pane, or an older herdr) the
  * extension injects no header and writes no log — requests and behaviour are

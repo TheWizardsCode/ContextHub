@@ -63,10 +63,8 @@ import * as fs from 'node:fs';
 import {
   HOST_BUDGET_KINDS,
   HOST_BUDGET_STALE_WINDOW_MS,
-  auditDisplayCount,
   budgetLedgerPath,
   emptyHostBudgetCounts,
-  livePaneIdSet,
   readBudget,
   readBudgetConfig,
   type HostBudgetConfig,
@@ -75,7 +73,7 @@ import {
   type HostBudgetLivePane,
   type HostBudgetOptions,
 } from './host-dispatch-budget.js';
-import { countLiveWork } from './host-dispatch-budget.counting.js';
+import { countAuditDisplayWork, countLiveWork } from './host-dispatch-budget.counting.js';
 import {
   resolveEffectiveHostBudgetCap,
   resolveModelBlockedPanes,
@@ -288,13 +286,13 @@ export function readHostBudgetStatus(
   //    with the interactive over-quota dialog so the two surfaces cannot
   //    disagree (WL-0MW8IQNY7003JIOL). A confirmed entry whose pane is gone is
   //    a dead audit and must not render as in flight; `undefined` live panes
-  //    fall back to freshness rather than inventing a zero.
+  //    fall back to freshness rather than inventing a zero. A live audit pane
+  //    that no entry accounts for still counts (WL-0MX7YDJUT006W9YI), so a
+  //    running audit whose ledger row was wrongly swept is not lost.
   //
   // Uncapped kinds are skipped entirely: no count, no segment, and a render
   // never reaps or rewrites the ledger.
   const config = readBudgetConfig(ledgerOptions).config;
-  const livePaneIds =
-    opts.livePanes === undefined ? undefined : livePaneIdSet(opts.livePanes);
   const counts = emptyHostBudgetCounts();
   for (const kind of HOST_BUDGET_KINDS) {
     const max = config[kind];
@@ -305,7 +303,7 @@ export function readHostBudgetStatus(
     if (max === 0) continue;
     counts[kind] =
       kind === 'audit'
-        ? auditDisplayCount(read.ledger.entries, livePaneIds, now, windowMs)
+        ? countAuditDisplayWork(read.ledger.entries, opts.livePanes, now, windowMs)
         : countLiveWork(read.ledger.entries, opts.livePanes, kind, now, windowMs).live;
   }
   const effective = effectiveConfig(config, opts, now);

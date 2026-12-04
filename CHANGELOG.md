@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.4.0 (2026-12-04)
+> **Release focus:** This release focuses on making unattended and background work more reliable, with local tasks now waiting for capacity instead of failing, preferring the local model, and dispatching backlog without self-pausing. It also hardens sync and setup behavior, including safer custom git remotes, correct debug options, and git hook detection via wl doctor.
+### Features
+- Unattended local tasks now wait quietly for capacity instead of failing with errors. (WL-0MX6O1BP6005LK8K)
+- Unattended work now prefers the local model and starts sooner after you go idle. (WL-0MX4UR6LO009OIC1)
+- Audits created via CLI or API now stay valid until content actually changes. (WL-0MVYUJZBS0094OJJ)
+- Sync and foreign-item pushes now share one code path, so fixes apply to both. (WL-0MVPUCVXL0099TND)
+- Restarts now reuse an existing idle Dispatcher workspace instead of piling up new ones. (WL-0MWHD0V41007ESWR)
+- wl doctor now spots missing git hooks and can install them with --fix, restoring push safety checks. (WL-0MWIGQ6P0003SVSE)
+- Stale leftover worktrees with unknown owners are now reported so you can clear them. (WL-0MWQXEMY10055KK3)
+### Bug Fixes
+- Completed epics no longer get stuck in review when their finished tasks are wrongly reset. (WL-0MX58L8GA003HXM6)
+- The downtime dispatcher no longer pauses itself, so backlog work keeps getting dispatched. (WL-0MX6E4IO1008MJZM)
+- Local-preferred panes now wait out local contention instead of failing turns with a 429 error. (WL-0MX6PNM10003KJXE)
+- Finished sessions now free up their work slot right away, even with auto-close off. (WL-0MX7TX1VN003O3OM)
+- Finished sessions no longer count against your budget, and running audits now correctly show 1/1. (WL-0MX7YDJUT006W9YI)
+- `sync debug` now respects your `--file` and `--prefix` choices instead of silently using defaults. (WL-0MX6T4END002OJUL)
+- Sync debug now respects your chosen git remote and branch instead of silently using the default. (WL-0MX6OP9WQ0012P9H)
+- Fixed a type export so the worklist module works correctly in all development tools. (WL-0MVPC3K3V007ELS1)
+- Custom git remote names can no longer be exploited to run malicious commands during sync. (WL-0MW21M7Y0004TG9E)
+### Other
+- Downtime detection now uses the intended 60-second idle threshold instead of the old 75-second one. (WL-0MX68YDGD002O9F5)
+- Sync pushes now reliably skip pre-push hooks, so your worklog uploads stay fast and error-free. (WL-0MVPUD2S9003H08Z)
+- Setup now behaves consistently whether you're initialising fresh or re-running init. (WL-0MW3MIAML005LSV3)
+
 ## v1.3.0 (2026-12-02)
 > **Release focus:** This release focuses on improving worklist usability and reliability, with acceptance criteria now tracked as individual items, inline commenting, and a clearer view of work ready to start today. It also strengthens scheduling and audit stability, ensuring projects always have ready tasks, audits recover automatically from stuck slots, and idle workers pick up available work instead of stalling.
 ### Features
