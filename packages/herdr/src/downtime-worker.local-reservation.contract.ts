@@ -35,10 +35,32 @@ export interface LocalReservationRequest {
 }
 
 /**
- * Locality priority the dispatcher asks the proxy to schedule a turn with.
- * Advisory to the proxy; unknown values are the proxy's to reject.
+ * Request priority the dispatcher asks the proxy to schedule a turn with.
+ * This is the proxy's fixed `X-Priority` alphabet (`low|medium|high`), so the
+ * reserve request prices the SAME priority the dispatched pane will send on
+ * its first provider request (`mapDowntimeRequestPriority`).
+ *
+ * The pre-item `'interactive' | 'background'` vocabulary was wrong: the proxy's
+ * `parse_priority` does not recognise either word, so `'background'` silently
+ * degraded to its `medium` default — the handshake was neither the pane's
+ * priority nor the one it claimed to send.
  */
-export type LocalReservationPriority = 'interactive' | 'background';
+export type LocalReservationPriority = 'low' | 'medium' | 'high';
+
+/**
+ * Sizing evidence for one reserve/probe request (WL-0MXAH6HKX003DBQP): the
+ * reference prompt size the PROXY itself publishes on
+ * `GET /llama/local/status` (`prefill_eta_reference_tokens` — the median of
+ * its recent observed dispatch prompts).
+ *
+ * Absent/undefined (a legacy proxy that serves no reference field) means the
+ * caller falls back to the documented constant; that fallback is the ONLY
+ * number ContextHub invents.
+ */
+export interface LocalReservationSizing {
+  /** Proxy-published reference prompt size in tokens (cold-prefill bound). */
+  referenceTokens?: number | null;
+}
 
 /**
  * Prefix-cache expectation for the turn: `warm` (the proxy's cache should

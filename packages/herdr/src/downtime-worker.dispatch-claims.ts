@@ -25,6 +25,7 @@ import {
 import {
   DEFAULT_RESERVATION_TTL_SECONDS,
   buildLocalReservationRequest,
+  readLocalReservationSizing,
 } from './downtime-worker.local-reservation.js';
 import { evaluateAdmissionProbe } from './downtime-worker.admission-probe.js';
 import { buildDowntimePrompt } from './downtime-worker.prompts.js';
@@ -62,10 +63,8 @@ import type {
 } from './downtime-worker.types.js';
 
 /**
- * Roll back a failed dispatch's CAS claim (WL-0MT32F908002YFFA) without ever
- * crashing the worker: `deps.rollbackClaim` is contracted never to throw, but
- * a throwing stub/regression must be swallowed here too (fail-closed — the
- * item simply stays claimed, no worse than the pre-fix state).
+ * Roll back a failed dispatch's CAS claim (WL-0MT32F908002YFFA), swallowing a
+ * throwing stub (fail-closed: the item simply stays claimed).
  */
 export async function rollbackClaimForFailure(
   deps: DowntimeDispatchDeps,
@@ -270,7 +269,8 @@ export async function dispatchClaimedTier(
     opts.localPreferenceMode,
   );
   const localPreference = resolvedLocalPreference?.preference ?? opts.localPreference;
-  const probeGate = await evaluateAdmissionProbe(deps.probeLocalAdmission, localPreference);
+  const reservationSizing = readLocalReservationSizing(deps);
+  const probeGate = await evaluateAdmissionProbe(deps.probeLocalAdmission, localPreference, candidate, reservationSizing);
   if (probeGate.refusal !== undefined) return probeGate.refusal;
   // Cross-root claim (WL-0MTQ14W7L003II5A): opts.cwd is the item's worklog
   // root — the coordination leader passes the OFFER's root so the CAS claim
@@ -339,7 +339,7 @@ export async function dispatchClaimedTier(
     } else {
       let reserveResult: LocalReservationResult | null = null;
       try {
-        reserveResult = await deps.reserveLocalCapacity(buildLocalReservationRequest(candidate));
+        reserveResult = await deps.reserveLocalCapacity(buildLocalReservationRequest(candidate, reservationSizing));
       } catch {
         reserveResult = null; // fail-open: a throwing client never blocks dispatch
       }

@@ -103,6 +103,7 @@ export type {
   LlamaSlot,
   LlamaStatus,
   LocalReservationGrantedBody,
+  LocalReservationSizing,
   LocalReservationRefusedBody,
   LocalReserveFetcher,
   RunningPanesResult,
@@ -220,9 +221,13 @@ export {
   DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
   DEFAULT_LOCAL_RESERVATION_EXPECTED_TOKENS,
   DEFAULT_RESERVATION_TTL_SECONDS,
+  MEASURED_DISPATCH_PROMPT_TOKENS,
   buildLocalReservationRequest,
   createLocalReserver,
+  estimateReservationTokens,
+  localReservationSizingFromStatus,
   parseLocalReservationResponse,
+  readLocalReservationSizing,
 } from './downtime-worker.local-reservation.js';
 
 // ── Dry-run local admission probe (WL-0MXAH6G4V004B6GN) ────────────────

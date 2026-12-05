@@ -371,6 +371,12 @@ export function parseLlamaStatus(raw: unknown): LlamaStatus | null {
   const queueEtaOccupancySeconds = parseAdvisoryNumber(o.queue_eta_occupancy_seconds);
   const queueEtaBusySlots = parseAdvisoryNumber(o.queue_eta_busy_slots);
   const prefillEtaCalibrated = parseAdvisoryBoolean(o.prefill_eta_calibrated);
+  // The proxy's published REFERENCE prompt size (LP-0MVSD5RJW008F1IB,
+  // WL-0MXAH6HKX003DBQP): the median of its recent observed dispatch prompts,
+  // and the size its `prefill_eta_seconds` cold bound is priced from. ADVISORY
+  // wire-shape parsing only — the reserve handshake prices from it in
+  // `downtime-worker.local-reservation.ts`; nothing here re-derives a budget.
+  const prefillEtaReferenceTokens = parseAdvisoryInteger(o.prefill_eta_reference_tokens);
 
   return {
     llama_server_running: o.llama_server_running,
@@ -405,6 +411,7 @@ export function parseLlamaStatus(raw: unknown): LlamaStatus | null {
     queue_eta_occupancy_seconds: queueEtaOccupancySeconds,
     queue_eta_busy_slots: queueEtaBusySlots,
     prefill_eta_calibrated: prefillEtaCalibrated,
+    prefill_eta_reference_tokens: prefillEtaReferenceTokens,
     local_idle_seconds: localIdleSeconds,
     local_last_activity_at: localLastActivityAt,
     local_last_activity_source: localLastActivitySource,
@@ -455,18 +462,32 @@ export function createDowntimePoller(
   timeoutMs: number = DEFAULT_DOWNTIME_POLL_TIMEOUT_MS,
 ): DowntimePoller {
   let inFlight: Promise<LlamaStatus | null> | null = null;
+  // Last USABLE status (WL-0MXAH6HKX003DBQP): the reserve handshake prices the
+  // pane's prompt from the proxy's own published reference, and the dispatch
+  // happens in the same tick as the poll that admitted it. A failed poll keeps
+  // the last usable snapshot — the tick refuses to dispatch on an unusable poll
+  // anyway, so this can never make a broken proxy look healthy.
+  let lastUsableStatus: LlamaStatus | null = null;
   const url = `${proxyUrl.replace(/\/+$/, '')}${DOWNTIME_STATUS_PATH}`;
 
   return {
     poll(): Promise<LlamaStatus | null> {
       if (inFlight !== null) return inFlight;
-      inFlight = fetchLocalStatus(url, { timeoutMs, fetcher }).finally(() => {
-        inFlight = null;
-      });
+      inFlight = fetchLocalStatus(url, { timeoutMs, fetcher })
+        .then((status) => {
+          if (status !== null) lastUsableStatus = status;
+          return status;
+        })
+        .finally(() => {
+          inFlight = null;
+        });
       return inFlight;
     },
     isPolling(): boolean {
       return inFlight !== null;
+    },
+    lastStatus(): LlamaStatus | null {
+      return lastUsableStatus;
     },
   };
 }

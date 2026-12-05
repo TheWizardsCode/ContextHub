@@ -126,7 +126,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor) and the fail-safe placeholder root-pane cleanup | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
-| `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s) | `createLocalReserver`, `parseLocalReservationResponse` |
+| `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s, proxy-published sizing) | `createLocalReserver`, `parseLocalReservationResponse`, `buildLocalReservationRequest`, `estimateReservationTokens` |
 | `downtime-worker.audit-availability.contract.ts` | The proxy audit-availability read's WIRE types + fail-closed parser (shipped path + numeric `0`/`1` verdict, sibling proxy item `LP-0MW95FYMH006XYNK`) | `parseAuditAvailabilityResponse`, `AuditAvailability`, `AUDIT_BUDGET_SATURATED_REASON`, `AUDIT_BUDGET_UNKNOWN_REASON` |
 | `downtime-worker.audit-availability.ts` | The fail-closed audit-availability `GET` client — one bounded call, one typed outcome; consumed by the audit pre-check and admission (WL-0MWAMSDNW000SL0E) | `createAuditAvailabilityClient` |
 | `downtime-worker.stalled-resume.ts` | Prefer resuming a stalled pane in place over opening a new one | `resumeStalledWorkIfAble` |
@@ -2458,8 +2458,9 @@ records `slotsDetailStale` / `slotCountsStale` on its decision entry.
 >   `POST {proxyUrl}/llama/local/reserve` with `dry_run: true`; the proxy
 >   answers `200 {admit:true, dry_run:true, reason, …}` (no ticket) or
 >   `429 {admit:false, reason, retry_after_s, …}`. The probe body reuses the
->   reserve sizing (background priority, unknown cache, the documented
->   `estimated_tokens`) and adds no budget field.
+>   reserve sizing (the proxy-published reference size, the pane's actual
+>   priority, unknown cache, and the documented `estimated_tokens`) and adds no
+>   budget field.
 > - **Where it runs:** in the claim seam (`dispatchClaimedTier`), AFTER
 >   candidate eligibility (`classifyItemForDispatch`) and BEFORE the CAS
 >   claim. A refusal therefore costs no claim/rollback churn, and an
@@ -2642,12 +2643,36 @@ The proxy adds an atomic reservation handshake:
 
 ```
 POST {proxyUrl}/llama/local/reserve
-     { "expected_tokens": <n>, "priority": "interactive" | "background",
+     { "estimated_tokens": <n>, "priority": "low" | "medium" | "high",
        "cache_state": "warm" | "cold" | "unknown" }
 
-200  -> { "ticket_id": "<id>", "ttl_s": <seconds> }      # granted
+200  -> { "reservation_id": "<id>", "ttl_s": <seconds> }      # granted
 429  -> { "reason": "<open vocabulary>", "retry_after_s": <seconds> }  # refused
 ```
+
+**Sizing (WL-0MXAH6HKX003DBQP).** The request is priced from the prompt
+size the PROXY itself publishes, not a dispatcher-private constant. Every
+`/llama/local/status` poll carries `prefill_eta_reference_tokens` — the median
+of the proxy's recent observed dispatch prompts, and the size its published
+cold `prefill_eta_seconds` bound is computed from — and the dispatcher sends
+that value as `estimated_tokens` (via the poller's `lastStatus()` snapshot, so
+no second status request is made). The value is clamped into the band measured
+from 868 logged downtime-dispatched sessions (2026-09-05 → 2026-12-05):
+p10 5,431 / p90 9,625 tokens, rounded to **5,400–9,600**. The clamp keeps a
+reference drawn from interactive traffic (the live proxy published 19,330 on
+2026-12-05) or a fresh proxy's 32k configured default from over-pricing every
+dispatched pane, while the per-kind medians all sit inside the band. A legacy
+proxy that serves no reference field falls back to the documented
+`DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS` (8,192, also inside the band);
+the same sizing drives the dry-run admission probe, so the probe and the
+ticket price the identical request.
+
+**Priority (WL-0MXAH6HKX003DBQP).** `priority` is the pane's ACTUAL request
+priority (`mapDowntimeRequestPriority` of the work item's priority — the same
+mapping that feeds `HERDR_REQUEST_PRIORITY`), i.e. the proxy's `low|medium|high`
+alphabet. The old fixed `"background"` was not a proxy priority at all:
+`parse_priority` silently treated it as `medium`, so the handshake never priced
+the priority it claimed.
 
 **Dispatch gate.** After winning the CAS claim and **before** the success
 marker and the pane spawn, `dispatchClaimedTier` asks for ONE ticket:

@@ -47,11 +47,21 @@ describe('dry-run admission probe — wire contract (WL-0MXAH6G4V004B6GN)', () =
     const request = buildAdmissionProbeRequest();
     expect(request.dry_run).toBe(true);
     expect(request.estimated_tokens).toBeGreaterThan(0);
-    expect(request.priority).toBe('background');
+    expect(request.priority).toBe('medium');
     expect(request.cache_state).toBe('unknown');
     // AC3: no numeric capacity budget / floor is introduced on the request.
     expect(Object.keys(request)).not.toContain('budget_seconds');
     expect(Object.keys(request)).not.toContain('prefill_budget_seconds');
+  });
+
+  it('AC2/AC4/AC6: the probe prices the same candidate priority and published reference as the reserve ticket', () => {
+    const request = buildAdmissionProbeRequest(
+      { priority: 'critical' },
+      { referenceTokens: 7_000 },
+    );
+    expect(request.estimated_tokens).toBe(7_000);
+    expect(request.priority).toBe('high');
+    expect(request.dry_run).toBe(true);
   });
 
   it('AC1: parses the proxy ADMITTED dry-run body (dry_run echo, no ticket)', () => {
@@ -267,6 +277,27 @@ describe('dry-run admission probe — dispatch gate (WL-0MXAH6G4V004B6GN)', () =
     expect(outcome.dispatched).toBe(true);
     expect(deps.claimItem).toHaveBeenCalledTimes(1);
     expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+  });
+
+  it('AC2/AC4: the probe gate reads the proxy-published reference from the sizing dep', async () => {
+    const probeLocalAdmission = vi.fn().mockResolvedValue({ status: 'admitted', reason: 'within_budget' });
+    const deps = planDeps({
+      probeLocalAdmission,
+      getLocalReservationSizing: () => ({ referenceTokens: 7_000 }),
+    });
+    const outcome = await dispatchDowntimeWork(deps, {
+      model: 'plan',
+      cwd: '/repo',
+      freeSlots: 1,
+      effectiveFreeSlots: 1,
+    });
+    expect(outcome.dispatched).toBe(true);
+    expect(probeLocalAdmission).toHaveBeenCalledTimes(1);
+    expect(probeLocalAdmission.mock.calls[0][0]).toMatchObject({
+      estimated_tokens: 7_000,
+      priority: 'medium',
+      dry_run: true,
+    });
   });
 
   it.each([

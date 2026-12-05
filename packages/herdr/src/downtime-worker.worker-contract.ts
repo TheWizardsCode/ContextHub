@@ -64,6 +64,7 @@ import type {
   DowntimeStage,
   LocalReservationRequest,
   LocalReservationResult,
+  LocalReservationSizing,
   LongRunningPaneObservation,
   LongRunningScanOptions,
   RunningPanesResult,
@@ -341,15 +342,15 @@ export interface DowntimeWorkerDeps {
    * C2): `POST {proxyUrl}/llama/local/reserve`, called ONCE per dispatch
    * attempt (the existing single-flight poll cadence — never a new polling
    * loop) after the CAS claim and BEFORE the success marker/spawn.
-   *
    * - granted → the ticket is forwarded to the pane and the spawn proceeds;
    * - refused (`429`) → DEFER with `retry_after_s`, roll the claim back, never spawn;
    * - `null` (absent/500/timeout) → fail OPEN: today's dispatch, no ticket.
-   *
    * A throwing client is treated as `null` (fail-open). Optional: when ABSENT
    * no reservation is attempted (byte-identical to today).
    */
   reserveLocalCapacity?(request: LocalReservationRequest): Promise<LocalReservationResult | null>;
+  /** Proxy-published reserve/probe sizing (WL-0MXAH6HKX003DBQP); absent → fallback. */
+  getLocalReservationSizing?(): LocalReservationSizing | undefined;
   /** Dry-run local admission probe — see `AdmissionProbeOutcome` (WL-0MXAH6G4V004B6GN). */
   probeLocalAdmission?(request: AdmissionProbeRequest): Promise<AdmissionProbeOutcome>;
   /**

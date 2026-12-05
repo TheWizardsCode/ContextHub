@@ -47,7 +47,7 @@ import { LOCAL_RESERVE_PATH } from './downtime-worker.constants.js';
 import { DEFAULT_DOWNTIME_POLL_TIMEOUT_MS } from './downtime-worker.poller.js';
 import { buildLocalReservationRequest } from './downtime-worker.local-reservation.js';
 import { mapProxyRefusalReason } from './downtime-worker.proxy-refusal-tokens.js';
-import type { LocalReservationRequest } from './downtime-worker.types.js';
+import type { LocalReservationRequest, DowntimeCandidate, LocalReservationSizing } from './downtime-worker.types.js';
 
 // ── Wire types ────────────────────────────────────────────────────────
 
@@ -165,11 +165,15 @@ export interface AdmissionProbeGateResult {
 export async function evaluateAdmissionProbe(
   probe: AdmissionProbeClient | undefined,
   localPreference: string | undefined,
+  /** The candidate the probe is pricing (its priority reaches the proxy). */
+  candidate?: Pick<DowntimeCandidate, 'priority'>,
+  /** Proxy-published sizing, shared with the reserve ticket request. */
+  sizing?: LocalReservationSizing,
 ): Promise<AdmissionProbeGateResult> {
   if (probe === undefined || localPreference === 'remote-ok') return {};
   let outcome: AdmissionProbeOutcome;
   try {
-    outcome = await probe(buildAdmissionProbeRequest());
+    outcome = await probe(buildAdmissionProbeRequest(candidate, sizing));
   } catch {
     outcome = { status: 'unavailable', reason: 'network' }; // throwing client → fail open
   }
@@ -224,14 +228,17 @@ function firstFiniteNumber(
 }
 
 /**
- * Build the dry-run probe request. Sizing mirrors the reserve handshake
- * (`buildLocalReservationRequest`: background priority, unknown cache, the
- * documented estimate) — sizing from proxy-published dispatch numbers is a
- * separate sibling work item (WL-0MXAH6HKX003DBQP), never a number invented
- * here.
+ * Build the dry-run probe request. Sizing and priority mirror the reserve
+ * handshake EXACTLY (`buildLocalReservationRequest`), so the probe prices the
+ * same request the reserve ticket will: the proxy-published reference prompt
+ * size (WL-0MXAH6HKX003DBQP) and the pane's actual priority. No budget field is
+ * added — the proxy owns the verdict.
  */
-export function buildAdmissionProbeRequest(): AdmissionProbeRequest {
-  return { ...buildLocalReservationRequest({}), dry_run: true };
+export function buildAdmissionProbeRequest(
+  candidate?: Pick<DowntimeCandidate, 'priority'>,
+  sizing?: LocalReservationSizing,
+): AdmissionProbeRequest {
+  return { ...buildLocalReservationRequest(candidate ?? {}, sizing), dry_run: true };
 }
 
 /**

@@ -203,6 +203,22 @@ export interface LlamaStatus {
    */
   prefill_eta_calibrated?: boolean | null;
   /**
+   * The proxy's published REFERENCE prompt size in tokens
+   * (LP-0MVSD5RJW008F1IB, WL-0MXAH6HKX003DBQP): the median of its recent
+   * observed dispatch prompts, and the size its published
+   * `prefill_eta_seconds` cold bound is priced from. This is the principled
+   * input for a dispatcher that must send `estimated_tokens` before it knows
+   * the pane's prompt: it prices the same prompt class the proxy prices.
+   *
+   * ADVISORY wire-shape parsing only (never a ContextHub-side gate): absent
+   * on a legacy proxy → `undefined`; explicit `null` (the proxy's "not
+   * computable" marker) is preserved; a malformed (non-finite / negative /
+   * non-numeric) value degrades to `undefined` and never rejects the poll.
+   * `localReservationSizingFromStatus` only trusts a positive finite value and
+   * otherwise keeps the documented fallback constant.
+   */
+  prefill_eta_reference_tokens?: number | null;
+  /**
    * PROXY-AUTHORITATIVE local idle age in SECONDS (LP-0MVGD9Z8Z0055Y5J,
    * WL-0MVHSZR9C0012NQY): the monotonic idle age of the local backend,
    * updated by the proxy on dispatch start, on every forwarded SSE chunk and
@@ -346,6 +362,7 @@ export type {
   LocalReservationRefusedBody,
   LocalReservationRequest,
   LocalReservationResult,
+  LocalReservationSizing,
   LocalReservationTicket,
   LocalReservationUnavailable,
   LocalReserveClient,
@@ -399,6 +416,18 @@ export interface DowntimePoller {
   poll(): Promise<LlamaStatus | null>;
   /** True while a poll is in flight (single-flight guard for the loop). */
   isPolling(): boolean;
+  /**
+   * The most recent USABLE status this poller observed, or `null` before the
+   * first successful poll (WL-0MXAH6HKX003DBQP). Used to price the reserve
+   * handshake from proxy-published data without a second status request: a
+   * dispatch runs in the same tick as the poll that admitted it, so this is at
+   * most one poll interval old. A FAILED poll leaves the last usable status in
+   * place (the tick refuses to dispatch on an unusable poll anyway).
+   *
+   * Optional so existing poller doubles stay assignable; production
+   * `createDowntimePoller` implements it.
+   */
+  lastStatus?(): LlamaStatus | null;
 }
 export type DowntimeStage = 'intake_complete' | 'idea' | 'audit' | 'implement';
 /** Ordered Herdr list head item (canonical ranking: fetcher → smart-selection → grouping). */

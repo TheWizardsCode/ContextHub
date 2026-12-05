@@ -188,6 +188,7 @@ import {
   isSafeDowntimePaneToClose,
   createLocalReserver,
   createLocalAdmissionProbe,
+  localReservationSizingFromStatus,
 } from './downtime-worker.js';
 import { createRoundRobinRegistry, type RoundRobinRegistry } from './downtime-round-robin.js';
 import {
@@ -2156,6 +2157,16 @@ export async function main(): Promise<void> {
   // (no dry-run support) or an unreachable one fails OPEN exactly as the
   // reserve path already does.
   downtimeDeps.probeLocalAdmission = createLocalAdmissionProbe(runSettings.downtimeProxyUrl);
+  // Reserve sizing (WL-0MXAH6HKX003DBQP): price the dry-run probe and the
+  // reserve ticket from the proxy's OWN published reference prompt size
+  // (`prefill_eta_reference_tokens`) read off the last usable poll, instead of
+  // a dispatcher-private constant. The poller is constructed just below so the
+  // snapshot is the one this worker's tick just used; the dispatch runs in the
+  // same tick, so it is at most one poll interval old. A legacy proxy (no
+  // reference field) resolves `undefined` → the documented fallback constant.
+  const downtimePoller = createDowntimePoller(runSettings.downtimeProxyUrl);
+  downtimeDeps.getLocalReservationSizing = () =>
+    localReservationSizingFromStatus(downtimePoller.lastStatus?.() ?? null);
   // Proxy-derived audit admission (WL-0MWAMSDNW000SL0E): same wiring point as
   // the reserve client, so the audit gate reads the proxy URL from the SAME
   // `runSettings` snapshot. A missing/older proxy answers 404 → the client
@@ -2175,7 +2186,7 @@ export async function main(): Promise<void> {
   );
 
   const downtimeWorker: DowntimeWorker = createDowntimeWorker({
-    poller: createDowntimePoller(runSettings.downtimeProxyUrl),
+    poller: downtimePoller,
     deps: downtimeDeps,
     registry: createRoundRobinRegistry({
       worklogDir: join(targetCwd, '.worklog'),
