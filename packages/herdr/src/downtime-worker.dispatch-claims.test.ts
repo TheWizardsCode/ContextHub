@@ -20,17 +20,14 @@
  *    the admitted evidence — the proxy's `budget_s` / `projected_wait_s` are
  *    carried, never compared.
  *
- * ## RED WITNESS (AC6)
+ * ## Flipped witness (AC6)
  *
- * `evaluateAdmissionProbe` currently returns `{}` on an admitted outcome, so an
- * admission is invisible and `dispatchClaimedTier` forwards no `capacityProbe`
- * for it. The admitted-evidence bodies below therefore assert POST-CHANGE
- * behaviour and are committed with `it.fails` — the repo's documented
- * test-first pattern (see WL-0MVFE0T0M009ZCPM and
- * `docs/dev/downtime-dispatcher-post-fix-verification.md`). Each `it.fails`
- * body genuinely FAILS today, which is what keeps the suite GREEN; the
- * implementation child WL-0MXARIF250069VH4 flips each `it.fails` to `it` once
- * the admitted evidence lands.
+ * The admitted-evidence bodies below were committed by the test-first child
+ * as `it.fails` RED witnesses (the repo's documented test-first pattern, see
+ * WL-0MVFE0T0M009ZCPM and
+ * `docs/dev/downtime-dispatcher-post-fix-verification.md`). The implementation
+ * child WL-0MXARIF250069VH4 flipped each `it.fails` to `it` once the admitted
+ * evidence landed, so they now pin the shipped contract.
  *
  * The refusal / fail-open bodies use plain `it`: they must keep passing both
  * before and after, pinning the contracts the change must not disturb.
@@ -62,7 +59,7 @@ function dispatch(deps: ReturnType<typeof makeDeps>) {
 // ── AC1/AC2/AC5: admitted evidence reaches the outcome, evidence only ──
 
 describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)', () => {
-  it.fails(
+  it(
     'AC1: an ADMITTED probe outcome reaches the dispatch outcome as capacityProbe evidence',
     async () => {
       const probeLocalAdmission = vi.fn(async () => ({
@@ -84,7 +81,7 @@ describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)'
     },
   );
 
-  it.fails(
+  it(
     'AC2: admitted evidence is EVIDENCE ONLY — dispatched/reason/claim/spawn are unchanged',
     async () => {
       const probeLocalAdmission = vi.fn(async () => ({
@@ -115,7 +112,7 @@ describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)'
     },
   );
 
-  it.fails(
+  it(
     'AC5: a proxy budget/projected wait is carried, never compared — an extreme admitted verdict still dispatches',
     async () => {
       // A zero budget and an enormous projected wait would trip any

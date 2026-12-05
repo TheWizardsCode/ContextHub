@@ -31,6 +31,7 @@ import {
   type DecisionEntryFields,
 } from './downtime-worker.constants.js';
 import type { DowntimeDispatchOutcome } from './downtime-worker.dispatch-contract.js';
+import type { CapacityProbeEvidence } from './downtime-worker.admission-probe.js';
 import type { ProxyRefusalEvidence } from './downtime-worker.proxy-refusal-tokens.js';
 import type { FairnessDecisionEvidence } from './downtime-worker.fairness.js';
 import type { CapacityStarvationObservation } from './capacity-starvation.js';
@@ -105,6 +106,48 @@ export function refusalDecisionFields(
         }
       : {}),
   };
+}
+
+/**
+ * Compose the reason token and evidence fields of a dry-run probe
+ * OBSERVATION — `capacity-probe-unavailable` (WL-0MXAH6G4V004B6GN AC5) and
+ * `capacity-probe-admitted` (WL-0MXARIF250069VH4 AC3) — or `null` when the
+ * outcome carries no dispatch-time probe evidence.
+ *
+ * Extracted from `downtime-worker.orchestrator-dispatch.ts` so that module
+ * stays inside the split guard's 1,000-line ceiling. The `unavailable` fields
+ * are byte-for-byte the same as the inline block they replace: the verdict
+ * plus the failing exchange only. An admitted verdict additionally carries the
+ * proxy's own numbers verbatim — evidence only, never compared against a
+ * ContextHub-side budget. A refused verdict is a refusal entry, never a
+ * dispatch observation, so it resolves `null` here.
+ */
+export function capacityProbeObservation(
+  probe: CapacityProbeEvidence | undefined,
+): { reason: string; fields: Partial<DecisionEntryFields> } | null {
+  if (probe === undefined) return null;
+  if (probe.verdict === 'unavailable') {
+    return {
+      reason: 'capacity-probe-unavailable',
+      fields: {
+        capacityProbeVerdict: 'unavailable',
+        ...(probe.reason !== undefined ? { capacityProbeReason: probe.reason } : {}),
+      },
+    };
+  }
+  if (probe.verdict === 'admitted') {
+    return {
+      reason: 'capacity-probe-admitted',
+      fields: {
+        capacityProbeVerdict: 'admitted',
+        ...(probe.reason !== undefined ? { capacityProbeReason: probe.reason } : {}),
+        ...(probe.projectedWaitS !== undefined ? { projectedWaitS: probe.projectedWaitS } : {}),
+        ...(probe.budgetS !== undefined ? { capacityProbeBudgetS: probe.budgetS } : {}),
+        ...(probe.busySlots !== undefined ? { capacityProbeBusySlots: probe.busySlots } : {}),
+      },
+    };
+  }
+  return null;
 }
 
 /**

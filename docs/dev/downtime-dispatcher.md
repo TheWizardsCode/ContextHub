@@ -2483,6 +2483,17 @@ records `slotsDetailStale` / `slotCountsStale` on its decision entry.
 >   (`capacityProbeReason`: `timeout` / `network` / `bad-body` /
 >   `http-<status>` / `legacy`). A legacy proxy that minted a real ticket for
 >   the probe request has it best-effort cancelled (it is TTL-bound anyway).
+> - **Admitted evidence (WL-0MXARIF250069VH4):** an ADMITTED dry-run verdict
+>   is recorded as ordinary decision evidence too — a non-blocking
+>   `capacity-probe-admitted` observation carrying `capacityProbeVerdict:
+>   'admitted'`, the proxy's `reason` (`capacityProbeReason`) and its own
+>   `projected_wait_s` / `budget_s` / `busy_slots` numbers verbatim
+>   (`projectedWaitS` / `capacityProbeBudgetS` / `capacityProbeBusySlots`).
+>   The verdict is also carried on the dispatch outcome as `capacityProbe`.
+>   EVIDENCE ONLY — it never gates, refuses or alters the dispatch, and the
+>   numbers are never compared against a ContextHub-side budget. Both verdicts
+>   are therefore observable side by side over a documented window (the
+>   parent WL-0MXANPQKI002I9EY option 2'a resolution).
 > - **No numeric budget introduced:** an absent proxy field is simply absent
 >   evidence — the probe never substitutes a ContextHub default. The
 >   `budget_s`/`projected_wait_s` values the proxy returns are carried as

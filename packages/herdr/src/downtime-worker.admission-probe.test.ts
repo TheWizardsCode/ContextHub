@@ -122,19 +122,14 @@ describe('dry-run admission probe — wire contract (WL-0MXAH6G4V004B6GN)', () =
 
 // ── Admitted-verdict evidence contract (WL-0MXARIE8T009A6GN) ──────────
 //
-// RED WITNESS. `evaluateAdmissionProbe` currently returns `{}` on an admitted
-// outcome — evidence is set only for `unavailable` — so an admission is
-// invisible. The tests below pin the POST-CHANGE contract (verdict
-// `'admitted'` carried onto the dispatch outcome as `capacityProbe` evidence)
-// and are committed with `it.fails` (the repo's documented test-first pattern,
-// same as WL-0MVFE0T0M009ZCPM). The suite stays GREEN while the assertions
-// are RED; the implementation child WL-0MXARIF250069VH4 flips each `it.fails`
-// to `it` once the admitted evidence lands.
-//
-// The unchanged refusal / fail-open contracts are pinned with plain `it`:
-// they must keep passing before AND after the admitted evidence is added.
+// Flipped from the test-first `it.fails` witness by the implementation child
+// WL-0MXARIF250069VH4 once the admitted evidence landed. These now pin the
+// SHIPPED contract (verdict `'admitted'` carried onto the dispatch outcome as
+// `capacityProbe` evidence). The unchanged refusal / fail-open contracts are
+// pinned with plain `it`: they must keep passing before AND after the admitted
+// evidence is added.
 describe('dry-run admission probe — admitted verdict evidence (WL-0MXARIE8T009A6GN)', () => {
-  it.fails(
+  it(
     'AC1: an ADMITTED probe outcome resolves admitted evidence with the proxy reason and numbers verbatim',
     async () => {
       const probe = vi.fn(async () => ({
@@ -178,7 +173,7 @@ describe('dry-run admission probe — admitted verdict evidence (WL-0MXARIE8T009
     });
   });
 
-  it.fails(
+  it(
     'AC5: an admitted verdict with no proxy numbers yields admitted evidence and fabricates no budget',
     async () => {
       const probe = vi.fn(async () => ({ status: 'admitted' as const, reason: 'within_budget' }));
@@ -574,6 +569,40 @@ describe('dry-run admission probe — decision-log vocabulary (WL-0MXAH6G4V004B6
         reason: 'capacity-probe-unavailable',
         capacityProbeVerdict: 'unavailable',
         capacityProbeReason: 'timeout',
+      });
+    });
+  });
+
+  it('AC3: an admitted probe dispatches and records the admitted verdict and numbers verbatim', async () => {
+    const root = tempDirs.make('dt-probe-admitted-');
+    const { worker, deps } = makeProbeWorker({
+      status: prefillPacingStatus({ local_prefills_in_flight: 0 }),
+      root,
+      deps: {
+        probeLocalAdmission: vi.fn().mockResolvedValue({
+          status: 'admitted',
+          reason: 'within_budget',
+          projectedWaitS: 12.5,
+          budgetS: 180,
+          busySlots: 1,
+        }),
+        getNextImplementCandidate: vi.fn().mockResolvedValue(PLAN_CANDIDATE),
+      },
+    });
+    const outcome = await worker.tick();
+    // Admission is EVIDENCE ONLY: the dispatch proceeds exactly as before.
+    expect(outcome.dispatched).toBe(true);
+    expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
+    await vi.waitFor(async () => {
+      const entries = (await readCoordinationLogEntries(root)).filter((e) => e.kind === 'decision');
+      const observation = entries.find((e) => e.reason === 'capacity-probe-admitted');
+      expect(observation).toMatchObject({
+        reason: 'capacity-probe-admitted',
+        capacityProbeVerdict: 'admitted',
+        capacityProbeReason: 'within_budget',
+        projectedWaitS: 12.5,
+        capacityProbeBudgetS: 180,
+        capacityProbeBusySlots: 1,
       });
     });
   });

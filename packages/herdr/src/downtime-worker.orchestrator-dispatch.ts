@@ -49,6 +49,7 @@ import { hasPeerOffer, readCoordinationFile, upsertLeader } from './coordination
 import { countFreeUnownedSlots } from './downtime-worker.idle.js';
 import { dispatchDowntimeWork } from './downtime-worker.dispatch.js';
 import {
+  capacityProbeObservation,
   pauseAfterPersistentErrors,
   refusalDecisionFields,
   writeCapacityStarvationSignal,
@@ -718,20 +719,15 @@ export async function performDispatch(
       );
     }
     if (outcome.dispatched) {
-      // Fail-open observability (WL-0MXAH6G4V004B6GN AC5): record the unusable probe exchange.
-      if (outcome.capacityProbe?.verdict === 'unavailable') {
+      // Probe observations (WL-0MXAH6G4V004B6GN AC5 fail-open; WL-0MXARIF250069VH4
+      // AC3 admitted evidence). Non-blocking; evidence only.
+      const probe = capacityProbeObservation(outcome.capacityProbe);
+      if (probe !== null) {
         void recordDecision(
           ctx,
           cfg.cwd,
-          'capacity-probe-unavailable',
-          {
-            ...dispatchBaseFields,
-            ...admission.capacity,
-            capacityProbeVerdict: 'unavailable',
-            ...(outcome.capacityProbe.reason !== undefined
-              ? { capacityProbeReason: outcome.capacityProbe.reason }
-              : {}),
-          },
+          probe.reason,
+          { ...dispatchBaseFields, ...admission.capacity, ...probe.fields },
           { blocking: false },
         );
       }
