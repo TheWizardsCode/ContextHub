@@ -7279,9 +7279,10 @@ settings file (`~/.config/herdr/worklog-plugin.json`,
 `downtimePollIntervalMs` / `downtimeIdleThresholdMs`) and are clamped on
 load (see `clampDowntimePollInterval` / `clampDowntimeIdleThresholdMs` in
 `downtime-worker.clamps.ts`). The **superseded** rationale for the old 75 s
-threshold — that it exceeded the 1-minute slot-exhaustion cooldown so existing
-sessions could reclaim the slot before a new work item was dispatched — was
-refuted by the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7): the 45–60 s knee is
+threshold (raised to 75 s by WL-0MUV0VEFW007ZBB7) — that it exceeded the
+1-minute slot-exhaustion cooldown so existing sessions could reclaim the slot
+before a new work item was dispatched — was refuted by the 48 h local-Qwen
+study (WL-0MX4UR6LO009OIC1): the 45–60 s knee is
 flat, so 75 s's extra 15 s bought only ~1 pp of collision reduction while
 discarding ~half the quiet windows. The shipped 60 s threshold sits at the top
 of that measured knee; the per-threshold numbers are the hazard table in

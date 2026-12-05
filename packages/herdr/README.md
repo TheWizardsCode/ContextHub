@@ -913,8 +913,9 @@ Settings (all re-read each poll, so changes apply without a plugin restart):
 - `downtimeEnabled` — Enable the downtime worker (default: `true`)
 - `downtimeIdleThresholdMs` — Minimum continuous idle duration before a
 dispatch (default: `60000` = 60 seconds, floor 1s). Deliberately the top of
-the measured 45–60 s knee from the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7):
-the mid-task share is flat across thresholds, so 75 s's extra 15 s bought only
+the measured 45–60 s knee from the 48 h local-Qwen study (WL-0MX4UR6LO009OIC1):
+the mid-task share is flat across thresholds, so 75 s's extra 15 s (the
+superseded WL-0MUV0VEFW007ZBB7 ratifier) bought only
 ~1 pp of collision reduction while discarding ~half the quiet windows. The
 per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s
 comment (`downtime-worker.constants.ts`). When the proxy serves the
