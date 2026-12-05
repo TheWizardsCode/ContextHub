@@ -26,6 +26,8 @@ import { describe, it, expect } from 'vitest';
 import * as auditLifecycleModule from '../../src/audit-lifecycle.js';
 import {
   applyAuditLifecycle,
+  mergeGateDeliveredFromReport,
+  allDirectChildrenDelivered,
   type AuditLifecycleInput,
   type AuditLifecycleStore,
 } from '../../src/audit-lifecycle.js';
@@ -421,5 +423,58 @@ describe('applyAuditLifecycle — delivered-evidence gate', () => {
     expect(calls.revert).toBe(0);
     expect(outcome.reverted).toBeNull();
     expect(outcome.lifecyclePreserved).toBe(true);
+  });
+});
+
+describe('delivered-evidence helpers', () => {
+  describe('mergeGateDeliveredFromReport', () => {
+    it('treats a missing or empty report as no evidence (fail-safe)', () => {
+      expect(mergeGateDeliveredFromReport(null)).toBe(false);
+      expect(mergeGateDeliveredFromReport('')).toBe(false);
+    });
+
+    it('matches the verified-merged marker', () => {
+      expect(mergeGateDeliveredFromReport(DELIVERED_MERGE_GATE)).toBe(true);
+    });
+
+    it('matches the integration-completed marker', () => {
+      expect(mergeGateDeliveredFromReport(DELIVERED_VIA_INTEGRATION)).toBe(true);
+    });
+
+    it('ignores a negative merge-gate section (no positive marker)', () => {
+      expect(mergeGateDeliveredFromReport(UNDELIVERED_MERGE_GATE)).toBe(false);
+    });
+
+    it('tolerates re-wrapped whitespace around a positive marker', () => {
+      expect(
+        mergeGateDeliveredFromReport(
+          'Merge gate: integration completed; item work now present\n in origin/dev (post-merge verification above).',
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe('allDirectChildrenDelivered', () => {
+    it('is false for an empty child list (no delivered chain)', () => {
+      expect(allDirectChildrenDelivered([])).toBe(false);
+    });
+
+    it('is true when every child is completed/in_review or done', () => {
+      expect(
+        allDirectChildrenDelivered([
+          { status: 'completed', stage: 'in_review' },
+          { status: 'in-progress', stage: 'done' },
+        ]),
+      ).toBe(true);
+    });
+
+    it('is false when one child is still undelivered', () => {
+      expect(
+        allDirectChildrenDelivered([
+          { status: 'completed', stage: 'in_review' },
+          { status: 'open', stage: 'plan_complete' },
+        ]),
+      ).toBe(false);
+    });
   });
 });
