@@ -50,6 +50,7 @@ import type {
 } from './downtime-worker.dispatch-contract.js';
 import type { AuditAvailabilityClient } from './downtime-worker.audit-availability.js';
 import type { AuditLeaseClient } from './downtime-worker.audit-lease.js';
+import type { AdmissionProbeOutcome, AdmissionProbeRequest } from './downtime-worker.admission-probe.js';
 import type {
   DowntimeActiveAuditResult,
   DowntimeCandidate,
@@ -342,17 +343,15 @@ export interface DowntimeWorkerDeps {
    * loop) after the CAS claim and BEFORE the success marker/spawn.
    *
    * - granted → the ticket is forwarded to the pane and the spawn proceeds;
-   * - refused (`429`) → the dispatch DEFERS with the proxy's `retry_after_s`,
-   *   the claim is rolled back and the spawn path never runs;
-   * - `null` (absent endpoint / 500 / timeout) → fail OPEN: dispatch
-   *   proceeds exactly as today, with no reservation header.
+   * - refused (`429`) → DEFER with `retry_after_s`, roll the claim back, never spawn;
+   * - `null` (absent/500/timeout) → fail OPEN: today's dispatch, no ticket.
    *
-   * A throwing client is treated as `null` (fail-open) at the call site.
-   * Optional for backward compatibility: when ABSENT no reservation is
-   * attempted and behaviour is byte-identical to today (older proxies are
-   * fully supported). Production wiring (`index.ts`) always provides it.
+   * A throwing client is treated as `null` (fail-open). Optional: when ABSENT
+   * no reservation is attempted (byte-identical to today).
    */
   reserveLocalCapacity?(request: LocalReservationRequest): Promise<LocalReservationResult | null>;
+  /** Dry-run local admission probe — see `AdmissionProbeOutcome` (WL-0MXAH6G4V004B6GN). */
+  probeLocalAdmission?(request: AdmissionProbeRequest): Promise<AdmissionProbeOutcome>;
   /**
    * Proxy audit-availability read (WL-0MWAMSDNW000SL0E, parent AC1/AC3): the
    * audit tier's capacity decision is the proxy-managed shared resource, so

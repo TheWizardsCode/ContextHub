@@ -189,13 +189,15 @@ export async function dispatchDowntimeWork(
      */
     freeSlots?: number;
     /**
-     * The PREFILL-PACED budget: `min(freeSlots, prefillCapacityBudget)`. Only
-     * the single-pane tiers' >= 1 slot minimum is evaluated against it, so a
-     * reduced prefill headroom still paces single-pane dispatch. Optional —
-     * absent falls back to `freeSlots` (today's behaviour for direct API
-     * callers). The audit minimum deliberately uses `freeSlots`, never this
-     * value: conflating the two made the audit tier unreachable under the
-     * default serialised prefill cap (WL-0MVR8FI4Q0007CGR).
+     * The local dispatch budget the single-pane tiers' >= 1 slot minimum is
+     * evaluated against. Since WL-0MXAH6G4V004B6GN the proxy owns the
+     * capacity verdict (a dry-run admission probe in the claim seam), so the
+     * tick passes the trusted free-unowned-slot count here — there is no
+     * ContextHub-side prefill-concurrency arithmetic left to reduce it.
+     * Optional — absent falls back to `freeSlots` (direct API callers). The
+     * audit minimum deliberately uses `freeSlots`, never this value: the audit
+     * tier's >= 2 requirement is a SLOT-COUNT rule, not a capacity verdict
+     * (WL-0MVR8FI4Q0007CGR).
      */
     effectiveFreeSlots?: number;
     browseItemCount?: number;

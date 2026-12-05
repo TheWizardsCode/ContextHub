@@ -160,7 +160,6 @@ export {
   createIdleTracker,
   createPerSlotIdleTracker,
   evaluateIdle,
-  evaluatePrefillPacing,
   isIdleStatus,
   isSlotAvailableForDispatch,
   isSlotOwned,
@@ -225,6 +224,25 @@ export {
   createLocalReserver,
   parseLocalReservationResponse,
 } from './downtime-worker.local-reservation.js';
+
+// ── Dry-run local admission probe (WL-0MXAH6G4V004B6GN) ────────────────
+// The proxy's OWN admission verdict, asked without minting a ticket. Replaces
+// the dispatcher's re-derived prefill-ETA / capacity arithmetic.
+export {
+  buildAdmissionProbeRequest,
+  createLocalAdmissionProbe,
+  parseAdmissionProbeResponse,
+} from './downtime-worker.admission-probe.js';
+export type {
+  AdmissionProbeAdmitted,
+  AdmissionProbeClient,
+  AdmissionProbeFetcher,
+  AdmissionProbeOutcome,
+  AdmissionProbeRefused,
+  AdmissionProbeRequest,
+  AdmissionProbeUnavailable,
+  CapacityProbeEvidence,
+} from './downtime-worker.admission-probe.js';
 
 // ── Proxy audit-availability wire contract (WL-0MWAMS1PW000O3OS) ───────
 // Pinned BEFORE the proxy endpoint exists (sibling LP-0MW95FYMH006XYNK, still

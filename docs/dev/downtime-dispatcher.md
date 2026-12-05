@@ -108,8 +108,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.proxy-refusal-tokens.ts` | The ONE proxy refusal-reason → decision-log token mapping (the log's vocabulary of record never moves; the proxy's open reason is preserved verbatim in `proxyReason`) | `PROXY_REFUSAL_TOKEN_MAP`, `mapProxyRefusalReason`, `NEUTRAL_PROXY_REFUSAL_TOKEN`, `DOCUMENTED_PROXY_ADMIT_REASONS` |
 | `downtime-worker.types.ts` | Pure-data type surface (status/slot/poller, candidates, claim/result, config/worker) | `LlamaStatus`, `DowntimeCandidate`, `DowntimeStage`, `RunningPanesResult`, `HerdrPaneRecord` |
 | `downtime-worker.clamps.ts` | The ten `clampDowntime*` settings normalisers (floors/ceilings) | `clampDowntimePollInterval`, `clampDowntimeAuditBatchMax`, … |
-| `downtime-worker.idle.ts` | Idle evaluation, idle-duration tracker, per-slot tracker, prefill pacing | `evaluateIdle`, `isIdleStatus`, `createIdleTracker`, `createPerSlotIdleTracker`, `evaluatePrefillPacing` |
+| `downtime-worker.idle.ts` | Idle evaluation, idle-duration tracker, per-slot tracker | `evaluateIdle`, `isIdleStatus`, `createIdleTracker`, `createPerSlotIdleTracker` |
 | `downtime-worker.poller.ts` | One `GET {proxyUrl}/llama/local/status` poll (fail-closed parse) | `parseLlamaStatus`, `fetchLocalStatus`, `createDowntimePoller` |
+| `downtime-worker.admission-probe.ts` | The DRY-RUN local admission probe: ask the proxy for its OWN verdict (`POST /llama/local/reserve` + `dry_run: true`) without claiming a ticket; fail-open, no ContextHub-side capacity arithmetic | `createLocalAdmissionProbe`, `buildAdmissionProbeRequest`, `parseAdmissionProbeResponse`, `AdmissionProbeOutcome` |
 | `downtime-worker.parsers.ts` | Raw `wl` CLI stdout → typed candidates/results | `parseNextCandidatesOutput`, `parseAuditCandidatesOutput`, `parseShowItemOutput`, `skillKindFromPrompt` |
 | `downtime-worker.selection.ts` | Per-tier candidate selection, rotation, critical-first, dependency frontier | `selectNextCandidate`, `selectAuditCandidate`, `selectWithRotation`, `resolveDependencyFrontier` |
 | `downtime-worker.pane.ts` | Pane identity, in-flight resolution, spawn invocation, pane-lifecycle monitor | `buildDowntimePaneArgs`, `spawnDowntimePane`, `monitorDispatchedPanes`, `parseHerdrPaneListOutput` |
@@ -2444,6 +2445,60 @@ payload both report `blockReason === 'no-slots'`, while only the stale one
 records `slotsDetailStale` / `slotCountsStale` on its decision entry.
 
 ### Prefill serialisation pacing (LP-0MVGDUUV3001XFRJ, WL-0MVHSZRZQ00482QX)
+
+> **Superseded decision seam (WL-0MXAH6G4V004B6GN).** The dispatcher no longer
+> re-derives a prefill-ETA / capacity verdict from the advisory
+> `/llama/local/status` fields below. The proxy OWNS the local-capacity
+> verdict, so the dispatcher asks it directly with a **dry-run admission
+> probe** and NEVER compares a status number against a ContextHub-side budget.
+>
+> - **Probe module:** `downtime-worker.admission-probe.ts`
+>   (`createLocalAdmissionProbe`, `buildAdmissionProbeRequest`,
+>   `parseAdmissionProbeResponse`). One call = one
+>   `POST {proxyUrl}/llama/local/reserve` with `dry_run: true`; the proxy
+>   answers `200 {admit:true, dry_run:true, reason, …}` (no ticket) or
+>   `429 {admit:false, reason, retry_after_s, …}`. The probe body reuses the
+>   reserve sizing (background priority, unknown cache, the documented
+>   `estimated_tokens`) and adds no budget field.
+> - **Where it runs:** in the claim seam (`dispatchClaimedTier`), AFTER
+>   candidate eligibility (`classifyItemForDispatch`) and BEFORE the CAS
+>   claim. A refusal therefore costs no claim/rollback churn, and an
+>   eligibility-only refusal (assignee hold, `needsProducerReview`) makes
+>   **no** proxy call at all. A `remote-ok` dispatch never probes (it cannot
+>   consume local capacity).
+> - **Pre-filter, not authority:** the existing reserve ticket remains the
+>   authority at spawn time. The probe answers for NOW, while the pane's first
+>   request lands 20–60 s later, so it can never replace the ticket.
+> - **Reason vocabulary is preserved:** the probe's refusal reason is the
+>   proxy's own (`prefill-budget`/`eta`/`queue-full`/…). It is mapped onto the
+>   decision-log token of record (`prefill-gate` / `prefill-cap` /
+>   `prefill-eta` / `capacity-saturated`) by
+>   `downtime-worker.proxy-refusal-tokens.ts`, with the proxy reason preserved
+>   verbatim in `proxyReason`, so operator tooling keeps the same tokens.
+> - **Fail-open:** `timeout`, `network`, a non-2xx status, an unparseable body
+>   or a **legacy** proxy without dry-run support (a `2xx` that does not echo
+>   `dry_run: true`) all dispatch exactly as today, with a non-blocking
+>   `capacity-probe-unavailable` observation naming the failing exchange
+>   (`capacityProbeReason`: `timeout` / `network` / `bad-body` /
+>   `http-<status>` / `legacy`). A legacy proxy that minted a real ticket for
+>   the probe request has it best-effort cancelled (it is TTL-bound anyway).
+> - **No numeric budget introduced:** an absent proxy field is simply absent
+>   evidence — the probe never substitutes a ContextHub default. The
+>   `budget_s`/`projected_wait_s` values the proxy returns are carried as
+>   evidence only.
+> - **Deleted modules/functions:** `evaluatePrefillPacing`, `queueEtaTerm`,
+>   `hasOccupancyEvidence` and `isSlotBusyWithPrefill` (and the `PrefillPacing`
+>   type) are gone; the `prefill_budget_seconds` / `queue_eta*` status fields
+>   remain WIRE-SHAPE PARSING only (`parseLlamaStatus`) with no comparison
+>   against a budget anywhere in ContextHub.
+> - **Tier minimums stay local (eligibility, not capacity):** the audit
+>   tier's ≥ 2 slot rule and the single-pane ≥ 1 rule are SLOT-COUNT
+>   requirements evaluated against the trusted `countFreeUnownedSlots` budget
+>   — they are not a capacity verdict and are never delegated to the proxy.
+>   `downtime-worker.audit-tier.test.ts` pins that choice.
+
+_The historical prefill-pacing rationale below is retained for context; its
+arithmetic is no longer executed._
 
 **Problem:** the proxy serialises local prefills (`local_max_concurrent_prefills`,
 default `1`), but the dispatcher used the free-slot count as its only

@@ -288,64 +288,6 @@ export type LlamaSlotPhase = 'prefill' | 'decode';
  * `saturated` = no free slot and every occupied slot is decoding.
  */
 export type LlamaCapacityHint = 'idle' | 'prefill_bound' | 'saturated';
-/**
- * Per-tick prefill pacing decision derived from the proxy's serialisation
- * gate (LP-0MVGDUUV3001XFRJ) and prefill-ETA guard (LP-0MVGDUV5E005UWBQ).
- *
- * Every field is optional and absent on a pre-feature proxy, so an absent
- * gate restores today's free-slot-only budget exactly (`capacityBudget`
- * `undefined`, `deferReason` `undefined`).
- */
-export interface PrefillPacing {
-  /** `local_prefills_in_flight` when served. */
-  inFlight?: number;
-  /** `local_max_concurrent_prefills` when served (`0` = gate disabled). */
-  cap?: number;
-  /** `prefill_gate_waiters` when served (live gate queue depth). */
-  gateWaiters?: number;
-  /** `prefill_budget_seconds` when served (the admission wait budget). */
-  budgetSeconds?: number;
-  /**
-   * `queue_eta_seconds` when served: the projected wait before a newcomer's
-   * first byte, i.e. occupancy PLUS the newcomer's own cold prefill.
-   */
-  queueEtaSeconds?: number;
-  /**
-   * `queue_eta_occupancy_seconds` when served: the projected wait behind
-   * OTHER in-flight prefills, excluding the newcomer's own prefill. This is
-   * the only queue term that expresses genuine contention; absent on a
-   * legacy proxy (treated as zero occupancy — never "unknown ⇒ defer").
-   */
-  queueEtaOccupancySeconds?: number;
-  /**
-   * `queue_eta_busy_slots` when served: how many slots the occupancy wait is
-   * composed of. Evidence/diagnosability only, never a gate.
-   */
-  queueEtaBusySlots?: number;
-  /**
-   * `prefill_eta_calibrated` when served: `false` means the proxy's estimate
-   * is below its `MIN_CALIBRATION_SAMPLES` threshold and therefore not
-   * actionable (the proxy's own admission guard is inert). ABSENT on a
-   * legacy proxy → no calibration signal, so the ETA term keeps today's
-   * behaviour.
-   */
-  prefillEtaCalibrated?: boolean;
-  /** Highest per-slot `prefill_eta_seconds` observed in flight. */
-  maxSlotPrefillEtaSeconds?: number;
-  /**
-   * Remaining prefill concurrency headroom: `0` while the cap is reached,
-   * otherwise `cap - inFlight` (at least 1). `undefined` = unbounded — the
-   * cap is absent or `0`, or the in-flight count is not served, so pacing
-   * must not reduce today's free-slot budget.
-   */
-  capacityBudget?: number;
-  /**
-   * Distinct reason a dispatch is paced this tick, in precedence order:
-   * gate waiters (contention evidence) → cap saturated → projected wait
-   * above the admission budget. `undefined` = no prefill pacing.
-   */
-  deferReason?: 'prefill-gate' | 'prefill-cap' | 'prefill-eta';
-}
 export interface IdleTracker {
   /** Idle-since timestamp (ms), or null when not currently in an idle run. */
   readonly idleSince: number | null;

@@ -187,6 +187,7 @@ import {
   parseHerdrPaneListOutput,
   isSafeDowntimePaneToClose,
   createLocalReserver,
+  createLocalAdmissionProbe,
 } from './downtime-worker.js';
 import { createRoundRobinRegistry, type RoundRobinRegistry } from './downtime-round-robin.js';
 import {
@@ -2148,6 +2149,13 @@ export async function main(): Promise<void> {
   (downtimeDeps as { diagnostics?: DispatcherDiagnosticSink }).diagnostics =
     createBoundedLogSink(join(targetCwd, '.worklog', 'downtime-console.log'));
   downtimeDeps.reserveLocalCapacity = createLocalReserver(runSettings.downtimeProxyUrl);
+  // Dry-run local admission probe (WL-0MXAH6G4V004B6GN): same wiring point
+  // and proxy URL as the reserve client, so the dispatcher's capacity verdict
+  // is the proxy's OWN (`POST /llama/local/reserve` with `dry_run: true`)
+  // rather than re-derived prefill-ETA / capacity arithmetic. A legacy proxy
+  // (no dry-run support) or an unreachable one fails OPEN exactly as the
+  // reserve path already does.
+  downtimeDeps.probeLocalAdmission = createLocalAdmissionProbe(runSettings.downtimeProxyUrl);
   // Proxy-derived audit admission (WL-0MWAMSDNW000SL0E): same wiring point as
   // the reserve client, so the audit gate reads the proxy URL from the SAME
   // `runSettings` snapshot. A missing/older proxy answers 404 → the client

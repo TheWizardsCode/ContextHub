@@ -23,7 +23,6 @@ import { runCoordinationCheckIn } from './downtime-worker.coordination-checkin.j
 import {
   countFreeUnownedSlots,
   evaluateIdle,
-  evaluatePrefillPacing,
   perSlotGlobalIdleChecks,
   pollShowsLocalActivity,
   usablePerSlotSlots,
@@ -847,12 +846,11 @@ async function admitLeafAuditBand(
     if (evidence.thresholdMetCount >= cfg.requiredFreeSlots) return null;
     if (evidence.freeSlots < DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS) return null;
   }
-  // Contention and the prefill serialisation gate are refusals: never relax
-  // past them (the admission gates would refuse the dispatch anyway).
+  // Contention is a refusal: never relax past it (the admission gate would
+  // refuse the dispatch anyway). Local-capacity admission is the proxy's
+  // call (a dry-run probe in the claim seam, WL-0MXAH6G4V004B6GN), so this
+  // eligibility band no longer re-derives a prefill-pacing verdict here.
   if (evidence.contentionQueueDepth > 0 || evidence.prefillGateWaiters > 0) return null;
-  if (evaluatePrefillPacing(evidence.status, evidence.perSlotSlots).deferReason !== undefined) {
-    return null;
-  }
   // Coordination mode peeks the SHARED OFFER list (never the leader's own
   // worklog): only an offered item can be dispatched by the leader, so the
   // relaxed slot is pinned to an offer the dispatch scan will actually see
@@ -989,7 +987,6 @@ export async function runOrchestratorTick(
         ownerPresent: admitted.ownerPresent,
         runningPanes: admitted.runningPanes,
         contentionDepth: admitted.contentionQueueDepth,
-        capacityBudget: admitted.prefillCapacityBudget,
         effectiveFreeSlots: admitted.effectiveFreeSlots,
         skippedTier: 'audit',
       },

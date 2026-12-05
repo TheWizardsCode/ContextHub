@@ -26,6 +26,7 @@ import {
   DEFAULT_RESERVATION_TTL_SECONDS,
   buildLocalReservationRequest,
 } from './downtime-worker.local-reservation.js';
+import { evaluateAdmissionProbe } from './downtime-worker.admission-probe.js';
 import { buildDowntimePrompt } from './downtime-worker.prompts.js';
 import { TIER_EXPECTED } from './downtime-worker.gates.js';
 import {
@@ -269,6 +270,8 @@ export async function dispatchClaimedTier(
     opts.localPreferenceMode,
   );
   const localPreference = resolvedLocalPreference?.preference ?? opts.localPreference;
+  const probeGate = await evaluateAdmissionProbe(deps.probeLocalAdmission, localPreference);
+  if (probeGate.refusal !== undefined) return probeGate.refusal;
   // Cross-root claim (WL-0MTQ14W7L003II5A): opts.cwd is the item's worklog
   // root — the coordination leader passes the OFFER's root so the CAS claim
   // lands in the item's own database (never the leader's module override).
@@ -321,9 +324,7 @@ export async function dispatchClaimedTier(
   //     today, with no ticket, but record WHICH exchange failed (AC4) so a
   //     broken contract can never look like an old proxy (AC3 preserved).
   //
-  // A granted ticket is single-use: when it cannot be forwarded (a later
-  // marker/spawn failure) it is recorded as released/expired and the next
-  // idle period asks for a fresh one — it is never reused or leaked.
+  // A granted ticket is single-use: a marker/spawn failure releases it; the next idle period asks afresh.
   let reservation: DowntimeReservationEvidence | undefined;
   let reservationTicketId: string | undefined;
   let reservationUnavailableReason: string | undefined;
@@ -762,7 +763,7 @@ export async function dispatchClaimedTier(
       : {}),
   }));
 
-  return { dispatched: true, candidate, kind, ...(budgetReliefEvidence !== undefined ? { budgetRelief: budgetReliefEvidence } : {}) };
+  return { dispatched: true, candidate, kind, ...(budgetReliefEvidence !== undefined ? { budgetRelief: budgetReliefEvidence } : {}), ...(probeGate.evidence !== undefined ? { capacityProbe: probeGate.evidence } : {}) };
 }
 
 /**

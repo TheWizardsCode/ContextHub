@@ -344,12 +344,18 @@ export function parseLlamaStatus(raw: unknown): LlamaStatus | null {
   const contentionQueuedCount = parseOptionalCount(o.contention_queued_count);
   if (contentionQueuedCount === null) return null;
 
-  // Prefill serialisation gate (LP-0MVGDUUV3001XFRJ, WL-0MVHSZRZQ00482QX):
-  // the three gate counters are AVAILABILITY-affecting — a malformed value is
-  // ambiguous → null (busy, fail-closed), exactly like
-  // `contention_queue_depth`. ABSENT on pre-feature proxies → undefined (no
-  // pacing, today's behaviour). `queue_eta_seconds` is an ETA and therefore
-  // ADVISORY: a malformed value degrades to undefined and never blocks.
+  // Prefill serialisation gate counters (LP-0MVGDUUV3001XFRJ,
+  // WL-0MVHSZRZQ00482QX) and the prefill-ETA advisories
+  // (LP-0MVGDUV5E005UWBQ): the three gate counters are AVAILABILITY-affecting
+  // — a malformed value is ambiguous → null (busy, fail-closed). The ETA /
+  // budget / occupancy / calibration fields are ADVISORY — absent →
+  // undefined, malformed → undefined, explicit null preserved — so a bad
+  // advisory never rejects an otherwise usable poll.
+  //
+  // WL-0MXAH6G4V004B6GN: these fields are WIRE-SHAPE PARSING ONLY. The proxy
+  // owns the local-capacity verdict (a dry-run admission probe in the claim
+  // seam), so nothing here is compared against a ContextHub-side budget any
+  // more; the values are served for evidence/compatibility.
   const localPrefillsInFlight = parseOptionalCount(o.local_prefills_in_flight);
   if (localPrefillsInFlight === null) return null;
   const localMaxConcurrentPrefills = parseOptionalCount(o.local_max_concurrent_prefills);
@@ -360,12 +366,8 @@ export function parseLlamaStatus(raw: unknown): LlamaStatus | null {
 
   // Prefill-ETA occupancy/calibration advisories
   // (LP-0MVGDUV5E005UWBQ, WL-0MVPUE4SE004QYUT): the occupancy terms and the
-  // calibration flag published alongside `queue_eta_seconds`. All three are
-  // ADVISORY exactly like `queue_eta_seconds` — absent → undefined (legacy
-  // proxy), malformed (non-finite / negative / wrong type) → undefined, and
-  // an explicit null ("not computable") is preserved — so a bad advisory
-  // value never rejects an otherwise usable poll. Contrast the gate counters
-  // above, which keep failing closed.
+  // calibration flag published alongside `queue_eta_seconds` (wire-shape
+  // parsing only since WL-0MXAH6G4V004B6GN).
   const queueEtaOccupancySeconds = parseAdvisoryNumber(o.queue_eta_occupancy_seconds);
   const queueEtaBusySlots = parseAdvisoryNumber(o.queue_eta_busy_slots);
   const prefillEtaCalibrated = parseAdvisoryBoolean(o.prefill_eta_calibrated);

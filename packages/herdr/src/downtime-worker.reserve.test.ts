@@ -1089,13 +1089,18 @@ describe('dispatch reserve gate — call-count bounds (AC5)', () => {
   });
 });
 
-describe('dispatch reserve gate — pacing preserved (AC6)', () => {
-  it('AC6: prefill-cap pacing refuses before any reserve request (no budget raised)', async () => {
+describe('dispatch reserve gate — capacity refusal precedes the reserve (AC6)', () => {
+  it('AC6: a proxy capacity refusal stops before any reserve request (no budget raised)', async () => {
     const fetchStub = fixtureFetcher(reserveGranted());
     const recordDecision = vi.fn().mockResolvedValue(undefined);
     const deps = makeDeps({
       getHerdrListHead: vi.fn().mockResolvedValue({ ok: true, items: [planCandidate()] }),
       recordDecision,
+      // WL-0MXAH6G4V004B6GN: the proxy owns the capacity verdict (dry-run
+      // probe); a saturated prefill budget refuses BEFORE the claim/reserve.
+      probeLocalAdmission: vi
+        .fn()
+        .mockResolvedValue({ status: 'refused', reason: 'prefill_budget_exceeded', retryAfterS: 30 }),
       reserveLocalCapacity: createLocalReserver(
         'http://proxy:8000',
         fetchStub as unknown as LocalReserveFetcher,
@@ -1108,7 +1113,7 @@ describe('dispatch reserve gate — pacing preserved (AC6)', () => {
     });
 
     expect(outcome.dispatched).toBe(false);
-    // The fail-closed pacing gate runs BEFORE the reservation: no ticket is
+    // The fail-closed capacity probe runs BEFORE the reservation: no ticket is
     // requested and no spawn happens.
     expect(fetchStub).not.toHaveBeenCalled();
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();

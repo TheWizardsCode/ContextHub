@@ -35,6 +35,7 @@ import type { ScheduledPrompt } from './scheduled-prompts.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
 import type { PaneLifecycleKind } from './downtime-log.js';
 import type { DispatcherDiagnosticSink } from './downtime-worker.diagnostic-sink.js';
+import type { AdmissionProbeOutcome, AdmissionProbeRequest, CapacityProbeEvidence } from './downtime-worker.admission-probe.js';
 import type {
   DispatcherAnchor,
   DispatcherPrefixTabAnchor,
@@ -202,6 +203,8 @@ export interface DowntimeDispatchDeps {
   ): Promise<DowntimeSpawnResult>;
   /** Local capacity reservation (see `DowntimeWorkerDeps`). */
   reserveLocalCapacity?(request: LocalReservationRequest): Promise<LocalReservationResult | null>;
+  /** Dry-run local admission probe (see `DowntimeWorkerDeps`). */
+  probeLocalAdmission?(request: AdmissionProbeRequest): Promise<AdmissionProbeOutcome>;
   /** Machine-wide Dispatcher anchor (see `DowntimeWorkerDeps`). */
   getDispatcherAnchor?(cwd: string, report?: AnchorFailureReport): Promise<DispatcherAnchor | null>;
   /** Project workspace resolution (see `DowntimeWorkerDeps`).
@@ -817,6 +820,9 @@ export interface DowntimeDispatchOutcome {
    * decision entry so the log answers "why did we not launch?".
    */
   reservation?: DowntimeReservationEvidence;
+
+  /** Dry-run admission-probe evidence (see `CapacityProbeEvidence`). */
+  capacityProbe?: CapacityProbeEvidence;
 
   /**
    * Host-CPU gate evidence (WL-0MVK0UO3Q002TXW6 AC4): present on a

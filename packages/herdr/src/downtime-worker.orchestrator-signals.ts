@@ -31,6 +31,7 @@ import {
   type DecisionEntryFields,
 } from './downtime-worker.constants.js';
 import type { DowntimeDispatchOutcome } from './downtime-worker.dispatch-contract.js';
+import type { ProxyRefusalEvidence } from './downtime-worker.proxy-refusal-tokens.js';
 import type { FairnessDecisionEvidence } from './downtime-worker.fairness.js';
 import type { CapacityStarvationObservation } from './capacity-starvation.js';
 import type {
@@ -56,7 +57,7 @@ export function refusalDecisionFields(
   base: DecisionEntryFields,
   fairness: Partial<FairnessDecisionEvidence>,
   reservationRefused: boolean,
-): DecisionEntryFields {
+): DecisionEntryFields & ProxyRefusalEvidence {
   return {
     ...base,
     ...fairness,
@@ -75,7 +76,27 @@ export function refusalDecisionFields(
       ? { projectWorkspaceMismatch: outcome.projectWorkspaceMismatch }
       : {}),
     ...(outcome.retryAfterS !== undefined ? { retryAfterS: outcome.retryAfterS } : {}),
-    ...outcome.reservation,
+    ...(outcome.reservation),
+    ...(outcome.capacityProbe !== undefined
+      ? {
+          capacityProbeVerdict: outcome.capacityProbe.verdict,
+          ...(outcome.capacityProbe.reason !== undefined
+            ? { capacityProbeReason: outcome.capacityProbe.reason }
+            : {}),
+          ...(outcome.capacityProbe.proxyReason !== undefined
+            ? { proxyReason: outcome.capacityProbe.proxyReason }
+            : {}),
+          ...(outcome.capacityProbe.proxyReasonUnmapped === true
+            ? { proxyReasonUnmapped: true }
+            : {}),
+        }
+      : {}),
+    ...(outcome.capacityProbe?.retryAfterS !== undefined
+      ? { retryAfterS: outcome.capacityProbe.retryAfterS }
+      : {}),
+    ...(outcome.capacityProbe?.projectedWaitS !== undefined
+      ? { projectedWaitS: outcome.capacityProbe.projectedWaitS }
+      : {}),
     ...(outcome.hostCpuPercent !== undefined
       ? {
           hostCpuPercent: outcome.hostCpuPercent,
