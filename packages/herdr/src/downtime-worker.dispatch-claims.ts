@@ -38,6 +38,7 @@ import {
 } from './pane-label.js';
 import { resolveScheduledPromptPriority, type ScheduledPrompt } from './scheduled-prompts.js';
 import { withHostIdentity } from './host-identity.js';
+import { sinkFromDeps } from './downtime-worker.diagnostic-sink.js';
 import type { DispatcherAnchor } from './dispatcher-anchor.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
 import {
@@ -669,9 +670,7 @@ export async function dispatchClaimedTier(
       try {
         const fresh = await deps.hasFreshAudit(candidate.id, opts.cwd);
         if (fresh) {
-          process.stderr.write(
-            `[worklog-plugin] Downtime spawn-failed skip: fresh audit recorded during interim (item ${candidate.id})\n`,
-          );
+          sinkFromDeps(deps)(`Downtime spawn-failed skip: fresh audit recorded during interim (item ${candidate.id})`);
           // Skip the failure trace — the pane was dispatched against a stale
           // candidate; do NOT log as a failure.
           return {

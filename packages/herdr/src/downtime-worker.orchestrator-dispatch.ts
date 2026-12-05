@@ -54,7 +54,7 @@ import {
   writeCapacityStarvationSignal,
 } from './downtime-worker.orchestrator-signals.js';
 import type { LeafAuditAdmission } from './downtime-worker.gates.js';
-import { hostBudgetSkipLine } from './host-budget-status.js';
+import { emitHostBudgetSkipLine } from './host-budget-status.js';
 import { withHostIdentity } from './host-identity.js';
 import type {
   IdleTracker,
@@ -270,15 +270,10 @@ export async function recordDecision(
       ? ctx.starvationTracker.observe(options.starvationReason ?? reason, now)
       : null;
   // Host-budget observability (WL-0MVXY0ZYW009NEJD AC3): the existing
-  // `Downtime … tier skipped: <reason>` stderr line, now carrying the live
-  // count and the cap. Fail-closed: logging must never crash the worker.
+  // `Downtime … tier skipped: <reason>` line, carrying the live count and the
+  // cap. Routed through the diagnostic sink (parent WL-0MX7YMCBH002L1LQ).
   if (budgetRefusal) {
-    try {
-      const line = hostBudgetSkipLine(reason, fields.budget);
-      if (line !== null) process.stderr.write(`${line}\n`);
-    } catch {
-      // fail-closed: the skip line must never crash the worker
-    }
+    emitHostBudgetSkipLine(reason, fields.budget, ctx.opts.deps);
   }
   if (
     options.rateLimit !== false &&

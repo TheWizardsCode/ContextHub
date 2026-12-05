@@ -34,6 +34,7 @@ import type {
 import type { ScheduledPrompt } from './scheduled-prompts.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
 import type { PaneLifecycleKind } from './downtime-log.js';
+import type { DispatcherDiagnosticSink } from './downtime-worker.diagnostic-sink.js';
 import type {
   DispatcherAnchor,
   DispatcherPrefixTabAnchor,
@@ -130,6 +131,11 @@ import type {
  * call. See the module doc for why this is a structural copy.
  */
 export interface DowntimeDispatchDeps {
+  /**
+   * Injectable dispatcher diagnostic sink (parent WL-0MX7YMCBH002L1LQ): see
+   * `DowntimeWorkerDeps.diagnostics`. ABSENT ⇒ default stderr output.
+   */
+  diagnostics?: DispatcherDiagnosticSink;
   /** Herdr list head — the sole ranking source (see `DowntimeWorkerDeps`). */
   getHerdrListHead(cwd: string, limit?: number): Promise<DowntimeHerdrListResult>;
   /** `wl next --stage <stage>` lookup (see `DowntimeWorkerDeps.getNextItem`). */

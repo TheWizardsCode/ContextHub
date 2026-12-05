@@ -421,7 +421,7 @@ export function runPaneMaintenance(
     ctx.lastPaneMonitorAt = tickNow;
     void monitorDispatchedPanes(ctx.opts.deps, cfg.cwd).catch((err) => {
       // fail-closed: pane-lifecycle monitoring must never crash the worker
-      paneLifecycleWarn(`monitor pass threw: ${paneLifecycleErrMsg(err)}`);
+      paneLifecycleWarn(`monitor pass threw: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
     });
   }
 
@@ -435,7 +435,7 @@ export function runPaneMaintenance(
   // monitor above is skipped by the reaper (shared classifier +
   // already-closed set), so the two mechanisms never double-close.
   // Host-budget ledger reconciliation pass (WL-0MWFJDEY5002FBRE). 
-  maybeRunBudgetReconcilePass(ctx, cfg, tickNow, paneLifecycleWarn);
+  maybeRunBudgetReconcilePass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   if (paneCloseReaperDue(cfg.paneClose, ctx.lastPaneCloseReaperAt, tickNow)) {
     ctx.lastPaneCloseReaperAt = tickNow;
     const paneClose = cfg.paneClose!;
@@ -448,11 +448,11 @@ export function runPaneMaintenance(
           })
           .catch((err) => {
             // fail-closed: the reaper must never crash the worker
-            paneLifecycleWarn(`pane-close reaper pass threw: ${paneLifecycleErrMsg(err)}`);
+            paneLifecycleWarn(`pane-close reaper pass threw: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
           });
       } catch (err) {
         // Synchronous throw from the injected runner — swallow and log.
-        paneLifecycleWarn(`pane-close reaper pass threw synchronously: ${paneLifecycleErrMsg(err)}`);
+        paneLifecycleWarn(`pane-close reaper pass threw synchronously: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
       }
     }
   }

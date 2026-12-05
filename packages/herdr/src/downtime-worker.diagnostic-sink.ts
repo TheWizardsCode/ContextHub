@@ -40,3 +40,15 @@ export function defaultDispatcherDiagnosticLog(message: string): void {
     // fail-closed: a broken stderr must never crash the dispatcher
   }
 }
+
+/**
+ * Resolve the sink for a dependency bag that MAY carry a `diagnostics` seam
+ * (`DowntimeDispatchDeps` / `DowntimeWorkerDeps`). Absent ⇒ the default stderr
+ * sink, so standalone/CLI callers keep today's behaviour with no change at the
+ * call site. Typed structurally (all-optional) so a deps form that does not yet
+ * declare `diagnostics` still resolves.
+ */
+export function sinkFromDeps(deps: object): DispatcherDiagnosticSink {
+  const seam = (deps as { diagnostics?: DispatcherDiagnosticSink }).diagnostics;
+  return seam ?? defaultDispatcherDiagnosticLog;
+}

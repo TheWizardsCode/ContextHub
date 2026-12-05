@@ -57,6 +57,11 @@ import {
   REQUEST_PRIORITY_ENV_VAR,
   mapDowntimeRequestPriority,
 } from './request-priority.js';
+import {
+  defaultDispatcherDiagnosticLog,
+  sinkFromDeps,
+  type DispatcherDiagnosticSink,
+} from './downtime-worker.diagnostic-sink.js';
 
 /**
  * The pane-facing slice of `DowntimeWorkerDeps` — the only dependency
@@ -370,10 +375,16 @@ export async function spawnDowntimePane(
      * cannot race the default window (WL-0MVOTIJ2U000JI44).
      */
     probeMs?: number;
+    /**
+     * Injectable diagnostic sink (parent WL-0MX7YMCBH002L1LQ); ABSENT ⇒ the
+     * default `[worklog-plugin]` stderr line. The TUI path injects a
+     * non-terminal sink so spawn failures never land on the pane.
+     */
+    diagnostics?: DispatcherDiagnosticSink;
   },
   spawnFn: DowntimeSpawn = defaultDowntimeSpawn,
 ): Promise<DowntimeSpawnResult> {
-  const { probeMs = DOWNTIME_SPAWN_PROBE_MS, ...spawnOpts } = opts;
+  const { probeMs = DOWNTIME_SPAWN_PROBE_MS, diagnostics = defaultDispatcherDiagnosticLog, ...spawnOpts } = opts;
   const child = spawnFn(scriptPath, args, spawnOpts);
   child.unref();
   return new Promise<DowntimeSpawnResult>((resolve) => {
@@ -387,8 +398,8 @@ export async function spawnDowntimePane(
     };
     timer = setTimeout(() => settle({ ok: true }), probeMs);
     child.once('error', (err: Error) => {
-      process.stderr.write(
-        `[worklog-plugin] Downtime pane spawn failed: ${err.message}\n`,
+      diagnostics(
+        `Downtime pane spawn failed: ${err.message}`,
       );
       settle({ ok: false, error: err.message });
     });
@@ -397,9 +408,9 @@ export async function spawnDowntimePane(
       // window means the script failed to open the pane (e.g. send-to-pi.sh
       // errored); exit 0 means it ran to completion — the pane opened.
       if (code !== 0) {
-        process.stderr.write(
-          `[worklog-plugin] Downtime pane script exited non-zero ` +
-            `(code ${String(code)}) before the probe window elapsed\n`,
+        diagnostics(
+          `Downtime pane script exited non-zero ` +
+            `(code ${String(code)}) before the probe window elapsed`,
         );
         settle({ ok: false, exitCode: code });
       } else {
@@ -445,9 +456,12 @@ export interface PaneLifecycleMonitorResult {
  * (WL-0MU4USJ07009JYL8 AC2). Fail-closed: a stderr write failure is
  * swallowed — observability must never crash the worker.
  */
-export function paneLifecycleWarn(message: string): void {
+export function paneLifecycleWarn(
+  message: string,
+  deps: object = {},
+): void {
   try {
-    process.stderr.write(`[worklog-plugin] Downtime pane-lifecycle: ${message}\n`);
+    sinkFromDeps(deps)(`Downtime pane-lifecycle: ${message}`);
   } catch {
     // fail-closed: logging must never crash the worker
   }

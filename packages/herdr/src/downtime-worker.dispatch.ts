@@ -60,6 +60,10 @@ import {
   dispatchScheduledPrompt,
 } from './downtime-worker.dispatch-claims.js';
 import { dispatchFromHerdrList } from './downtime-worker.dispatch-filter.js';
+import {
+  defaultDispatcherDiagnosticLog,
+} from './downtime-worker.diagnostic-sink.js';
+import { logHostAuditSaturation } from './host-budget-status.js';
 import type {
   DowntimeDispatchDeps,
   DowntimeDispatchOutcome,
@@ -78,47 +82,6 @@ import type {
  * item out of `wl next`'s selection set for other panes.
  */
 let dispatchInFlightCount = 0;
-
-/**
- * Observability for host-wide audit saturation (WL-0MUIVE0YG000UVIA AC3):
- * emit a clear skip/defer line that names the condition and includes the
- * audit-runner queue state and free-slot contention so an operator can tell
- * infrastructure saturation from content problems. The machine-wide marker
- * guarantees at most one active audit per host, so the concurrent-audit
- * count is 1 by construction; the free-slot and contention figures are the
- * live slot state captured at the poll.
- *
- * Fail-closed: logging must never crash the worker.
- */
-function logHostAuditSaturation(
-  freeSlots: number | undefined,
-  contentionQueueDepth: number | undefined,
-  budget?: { live: number; max: number },
-  reason: string = HOST_BUDGET_AUDIT_REASON,
-  detail?: string,
-): void {
-  try {
-    const slots = typeof freeSlots === 'number' ? freeSlots : 'unknown';
-    const contention = typeof contentionQueueDepth === 'number' ? contentionQueueDepth : 'unknown';
-    // The audit tier's admission is proxy-derived (WL-0MWAMSDNW000SL0E) or, on
-    // the retained legacy source, counts the machine-scoped ledger: report the
-    // observed concurrent audits and cap when the caller has them, falling back
-    // to single-flight figures so the line shape is unchanged for callers
-    // without ledger evidence. `reason` is the token the caller actually
-    // refused with (the unified `host-budget-audit` when none was supplied).
-    // `detail` names the failing proxy exchange when the read failed closed
-    // (`audit-budget-unknown`).
-    const concurrent = budget !== undefined ? budget.live : 1;
-    const cap = budget !== undefined ? `, maxAudit=${budget.max}` : '';
-    const errorDetail = detail !== undefined ? `, detail=${detail}` : '';
-    process.stderr.write(
-      `[worklog-plugin] Downtime audit tier skipped: ${reason} ` +
-        `(concurrentAudits=${concurrent}${cap}, freeSlots=${slots}, contentionQueueDepth=${contention}${errorDetail})\n`,
-    );
-  } catch {
-    // fail-closed: logging must never crash the worker
-  }
-}
 
 /**
  * dispatch one downtime work item. Selection priority: FIRST the
@@ -609,6 +572,7 @@ export async function dispatchDowntimeWork(
               auditHostBudget,
               auditHostBudgetReason ?? HOST_BUDGET_AUDIT_REASON,
               auditHostBudgetDetail,
+              deps.diagnostics,
             );
             return finalize({
               dispatched: false,
@@ -734,10 +698,11 @@ export async function dispatchDowntimeWork(
                 auditHostBudget,
                 skipReason,
                 auditHostBudgetDetail,
+                deps.diagnostics,
               );
             } else {
-              process.stderr.write(
-                `[worklog-plugin] Downtime audit tier skipped: ${skipReason}\n`,
+              (deps.diagnostics ?? defaultDispatcherDiagnosticLog)(
+                `Downtime audit tier skipped: ${skipReason}`,
               );
             }
           } else {
@@ -780,8 +745,8 @@ export async function dispatchDowntimeWork(
                     const fresh = await deps.hasFreshAudit(audit.candidate.id, opts.cwd);
                     if (fresh) {
                       freshnessSkip = true;
-                      process.stderr.write(
-                        `[worklog-plugin] Downtime audit tier skip: fresh audit recorded during interim (item ${audit.candidate.id})\n`,
+                      (deps.diagnostics ?? defaultDispatcherDiagnosticLog)(
+                        `Downtime audit tier skip: fresh audit recorded during interim (item ${audit.candidate.id})`,
                       );
                       // Fall through to the next tier (implement/plan/intake).
                     } else {
