@@ -714,16 +714,19 @@ per-turn capacity claim against the llama-proxy:
   remote fallback); `remote-ok` lets background work go remote.
 - **Response** — parses `X-Local-Route` / `X-Local-Fallback-Reason` on
   `after_provider_response` and appends one bounded JSONL line per
-  **admitted** response to `<cwd>/.worklog/local-route.log` (rolling, capped at
-  2000 entries;
+  **route-bearing** response to `<cwd>/.worklog/local-route.log` (rolling,
+  capped at 2000 entries;
   `{ at, sessionId, preference, route, fallbackReason, model, ticket? }`). The
   session id and reservation ticket let a dispatcher decision be correlated
-  with the turns it produced. A refused attempt (retryable 429) never reaches
-  `after_provider_response`, so it writes nothing — and a **headless**
-  (`pi -p`) session behaves identically: a completed headless turn writes the
-  same line as an interactive pane (WL-0MVTN5M3E007DU9Z), so a missing line
-  means "no admitted provider response in that process", never "headless does
-  not log".
+  with the turns it produced. `after_provider_response` fires for every HTTP
+  response, including 4xx/5xx errors and retried attempts, so a **refused**
+  attempt (`route:"refused"` + `fallbackReason`, e.g.
+  `prefill_eta_exceeds_deadline`) is written too — a line exists whenever the
+  response carries the route headers. A response with neither header writes
+  nothing. A **headless** (`pi -p`) session behaves identically: a completed
+  headless turn writes the same line as an interactive pane
+  (WL-0MVTN5M3E007DU9Z), so a missing line means "no route-bearing provider
+  response in that process", never "headless does not log".
 - **Fail-open** — with no knob set (an interactive pane), no header is sent and
   no log is written; an older proxy with no route headers writes no entry; a
   capture or write failure never throws into a turn. An **invalid** value —

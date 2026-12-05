@@ -4854,9 +4854,17 @@ what surfaces the `429` class to the pane. To reproduce a deferral:
    `"preference":"local-preferred"` and `"route":"local"` with no
    `fallbackReason`.
 
-The refused attempts have **no** route-log line — `after_provider_response`
-does not fire when the provider throws on a non-2xx — so the proxy log is the
-only record of the deferral itself; the route log records the admitted turn.
+A refused attempt **does** write a route-log line — `after_provider_response`
+fires for every HTTP response, including 4xx/5xx — **when the response carries**
+`X-Local-Route` / `X-Local-Fallback-Reason`. The proxy emits `X-Local-Route:
+refused` (with `X-Local-Fallback-Reason` such as
+`prefill_eta_exceeds_deadline`) on a 429 refusal, so the hook parses the
+headers and appends a `route:"refused"` line to the log. The observed 2026-12-02
+capture confirms this, recording
+`{"route":"refused","fallbackReason":"prefill_eta_exceeds_deadline"}`.
+A refused line **is not part of the local/remote split**: `isLocalRoute` and
+`isRemoteRoute` both ignore `route:"refused"`, so it does not affect the
+computed split.
 
 > **Headless is not exempt.** The route log is written from the extension's
 > `after_provider_response` hook in whichever pi mode is running: a headless
@@ -4865,8 +4873,9 @@ only record of the deferral itself; the route log records the admitted turn.
 > mode, in `--mode json` — the `spawnBackgroundPi` shape — and with a
 > `.worklog/worktrees/…` session cwd; WL-0MVTN5M3E007DU9Z). Two absences are
 > expected and must **not** be read as a headless limitation: a run whose
-> attempts were all refused writes no line (no admitted response, so the hook
-> never fires — see the paragraph above), and a run terminated during its
+> responses carry no route headers writes no line (the hook writes only when
+> `X-Local-Route` or `X-Local-Fallback-Reason` is present — pi reports empty
+> headers for some providers/transports), and a run terminated during its
 > deferral wait writes none for the abandoned turn. When a dispatched
 > (headless) turn shows no line, check its session JSONL: a last message with
 > `stopReason: "error"` / `429` means the turn never completed, rather than

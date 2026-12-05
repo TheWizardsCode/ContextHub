@@ -4,9 +4,11 @@
  *
  * The dispatch record must carry the OBSERVED local/remote split of the work
  * a dispatched session actually did — sourced from the bounded route log
- * (`.worklog/local-route.log`, written ONE line per admitted provider
- * response by the Worklog pi extension at
- * `packages/tui/extensions/local-preference/local-preference.ts`), NEVER
+ * (`.worklog/local-route.log`, written by the Worklog pi extension at
+ * `packages/tui/extensions/local-preference/local-preference.ts` — one line
+ * per provider response that carries route headers, whether admitted
+ * (`route:local` / `remote:<provider>`) or refused (`route:refused`), since
+ * `after_provider_response` also fires on 4xx/5xx responses), NEVER
  * inferred from the reservation ticket (a granted ticket says nothing about
  * where the turns ran).
  *
@@ -53,7 +55,11 @@ export interface RouteLogLine {
   sessionId?: string;
   /** Preference actually sent (`local-preferred` / `remote-ok`). */
   preference?: string;
-  /** Route reported by the proxy (`X-Local-Route`): `local` / `remote:<provider>`. */
+  /**
+   * Route reported by the proxy (`X-Local-Route`): `local`,
+   * `remote:<provider>`, or `refused` (a deferred attempt; not part of the
+   * local/remote split — `isLocalRoute`/`isRemoteRoute` both ignore it).
+   */
   route?: string;
   /** Why the request left the local route (`X-Local-Fallback-Reason`). */
   fallbackReason?: string;
