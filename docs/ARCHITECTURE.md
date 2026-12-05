@@ -579,7 +579,7 @@ The CLI-agnostic validators under `src/doctor/` (`status-stage-check.ts`,
 `dependency-check.ts`, `file-paths-check.ts`, `hook-upgrade.ts`,
 `hooks-installed-check.ts`, `foreign-items-check.ts`, `audit-gaps-check.ts`,
 `parent-check.ts`, `podcast-scripts-check.ts`, `prefix-check.ts`,
-`audit-fingerprint-skew-check.ts`, `fix.ts`) are a **different**
+`audit-fingerprint-skew-check.ts`, `hybrid-rows-check.ts`, `fix.ts`) are a **different**
 family: they are pure, `PluginContext`-free logic consumed as-is by the command
 modules.
 
@@ -601,6 +601,7 @@ modules.
 | `src/commands/doctor/priority.ts` | `doctor priority`: detect non-canonical priorities and (`--apply`) map the mappable ones. |
 | `src/commands/doctor/file-paths.ts` | `doctor file-paths`: check intake-stage items for `**Key Files:**` sections and add placeholders. |
 | `src/commands/doctor/migrate.ts` | `doctor migrate`: import a persistent JSONL snapshot into SQLite, optionally deleting the file. |
+| `src/commands/doctor/repair.ts` | `doctor repair`: report live+attribution hybrid rows and, with `--apply`, clear the stale `deletedBy`/`deleteReason` attribution (a normal `db.update` write; never a hard delete). Detection and the heal live in `src/doctor/hybrid-rows-check.ts`. |
 | `src/commands/doctor/validate.ts` | Root `doctor` action: findings aggregation, the interactive `--fix` flow and notice appending. |
 
 ### Cycle-safe layering

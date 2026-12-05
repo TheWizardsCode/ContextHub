@@ -180,6 +180,12 @@ The merge rule mirrors the delete-side protection above:
   full **and** delta sync and repeated multi-peer cycles; without it the
   hybrid "live status + leftover attribution" stuck forever and made the
   item un-updatable again days later.
+
+  A store that already holds hybrid rows from before that fix is healed with
+  `wl doctor repair` (report by default, `--apply` to clear the stale
+  attribution through the same `db.update` path, re-stamping `updatedAt` so the
+  clear wins the next merge). See
+  [DOCTOR_AND_MIGRATIONS.md](DOCTOR_AND_MIGRATIONS.md#healing-hybrid-rows-wl-doctor-repair).
 - **A later delete still wins.** A tombstone newer than the restore re-applies
   normally; a restore never makes deletion impossible.
 - **Unattributed deletes are still ignored.** `deletedBy`/`deleteReason` that
