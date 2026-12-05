@@ -105,6 +105,7 @@ below; each one carries a doc comment stating its single responsibility.
 |---|---|---|
 | `downtime-worker.constants.ts` | Tuning constants, floors/maxima, tier ordering and decision helpers | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, `DOWNTIME_AUDIT_STALE_WINDOW_MS`, `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` (+ `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` override), `withTransientRetry`; re-exports `decisionHeaderToken` |
 | `downtime-worker.decision-token.ts` | The short, stable header token for a no-dispatch reason (extracted from `downtime-worker.constants.ts` to stay under the split family's 1,000-line ceiling) | `decisionHeaderToken` |
+| `downtime-worker.proxy-refusal-tokens.ts` | The ONE proxy refusal-reason → decision-log token mapping (the log's vocabulary of record never moves; the proxy's open reason is preserved verbatim in `proxyReason`) | `PROXY_REFUSAL_TOKEN_MAP`, `mapProxyRefusalReason`, `NEUTRAL_PROXY_REFUSAL_TOKEN`, `DOCUMENTED_PROXY_ADMIT_REASONS` |
 | `downtime-worker.types.ts` | Pure-data type surface (status/slot/poller, candidates, claim/result, config/worker) | `LlamaStatus`, `DowntimeCandidate`, `DowntimeStage`, `RunningPanesResult`, `HerdrPaneRecord` |
 | `downtime-worker.clamps.ts` | The ten `clampDowntime*` settings normalisers (floors/ceilings) | `clampDowntimePollInterval`, `clampDowntimeAuditBatchMax`, … |
 | `downtime-worker.idle.ts` | Idle evaluation, idle-duration tracker, per-slot tracker, prefill pacing | `evaluateIdle`, `isIdleStatus`, `createIdleTracker`, `createPerSlotIdleTracker`, `evaluatePrefillPacing` |
@@ -7584,10 +7585,15 @@ fields:
 | `retryAfterS` | The refusal's `retry_after_s` deferral advice (refusals only). |
 | `reservationReleased` | `true` when a granted ticket could not be forwarded to a pane (marker/spawn failure) — the ticket is treated as released/expired and never reused. |
 
-A refusal uses the proxy's own reason as the entry `reason` (and therefore as
-the header blocking token): `reserved-fallback`, `prefill-gate` (shared with
-the pacing stop — the same underlying gate), `queue-full`, or any future
-reason the proxy introduces (the vocabulary is open and never branched on).
+A refusal records the proxy's own reason VERBATIM in `reservationReason`
+while the entry's `reason` is the grouped `reservation-refused` token (header
+`reservation-lost`), so a lost reservation race is never confused with
+herdr's own pacing. The proxy's reason vocabulary is open
+(`reserved-fallback`, `prefill-gate` — shared with the pacing stop, the same
+underlying gate — `queue-full`, and any future reason); it is mapped onto the
+decision log's token of record by
+[the refusal-reason mapping](#decision-log-vocabulary-proxy-refusal-reasons-wl-0mxah6guu001fixl),
+never branched on.
 Fail-open dispatches (older proxy: 404/500/timeout) record none of these
 fields, so the log shape is unchanged for a pre-feature proxy.
 
@@ -7597,6 +7603,89 @@ fields, so the log shape is unchanged for a pre-feature proxy.
  "ownerPresent":false,"runningPanes":1,"contentionDepth":0,
  "admit":false,"retryAfterS":12,"projectedWaitS":12,
  "at":"2026-10-24T02:00:00.000Z"}
+```
+
+### Decision-log vocabulary: proxy refusal reasons (WL-0MXAH6GUU001FIXL)
+
+The dispatcher is moving its capacity verdict onto the proxy (parent epic
+WL-0MXAH6CKM009F96K), so proxy admission refusals now reach the decision log.
+Two vocabularies answer "why was this dispatch not admitted?" and only ONE of
+them may be authoritative for tooling:
+
+- the **decision log's vocabulary of record** — the short, stable tokens in
+  this document (`prefill-gate`, `prefill-cap`, `prefill-eta`,
+  `capacity-saturated`, `queue-full`, `reserved-fallback`, …). Operator
+  tooling, the audit worked example, the capacity-starvation tracker and
+  `packages/herdr/scripts/leaf-audit-decision-log-scenario.ts` read it, and
+  historical comparisons depend on it not moving. **This is the authoritative
+  vocabulary for the log.**
+- the **proxy's OPEN refusal vocabulary** (`eta_exceeds_budget`,
+  `prefill_eta_exceeds_deadline`, `prefill_eta_exceeds_safety_budget`,
+  `prefill_eta_exceeds_capacity`, `prefill_budget_exceeded`,
+  `context_too_large`, …). It is allowed to grow version to version, so it is
+  **authoritative only for diagnosis**: it is preserved verbatim in the
+  adjacent `proxyReason` evidence field and never becomes the entry's
+  `reason`.
+
+The single mapping table lives in one module
+(`packages/herdr/src/downtime-worker.proxy-refusal-tokens.ts`,
+`PROXY_REFUSAL_TOKEN_MAP`); `recordDecision` applies it, so no seam can leak a
+proxy token into the log.
+
+| Proxy refusal reason | Decision-log token | Why that token |
+|---|---|---|
+| `prefill-gate` | `prefill-gate` | Identity: the proxy's gate and the pacing stop are the same underlying gate |
+| `queue-full` | `queue-full` | Identity: an existing reserve-handshake refusal |
+| `reserved-fallback` | `reserved-fallback` | Identity: an existing reserve-handshake refusal |
+| `eta_exceeds_budget` | `prefill-eta` | Temporal: the projected wait does not fit the admission bound |
+| `eta_exceeds_budget_direct` | `prefill-eta` | Temporal: the same bound, labelled on the free-slot path |
+| `prefill_eta_exceeds_deadline` | `prefill-eta` | Temporal: projected time-to-first-byte reaches the prefill deadline |
+| `prefill_eta_exceeds_safety_budget` | `prefill-eta` | Temporal: the deadline-relative safety budget bound |
+| `prefill_budget_exceeded` | `prefill-cap` | Capacity: the proxy's own flat cap on the prefill it would run |
+| `prefill_eta_exceeds_capacity` | `capacity-saturated` | Capacity: the prompt cannot finish inside the deadline's token capacity |
+| `context_too_large` | `capacity-saturated` | Capacity: the physical KV-slot / per-entry context ceiling |
+| *(any other reason)* | `proxy-refused` | Documented neutral fallback — a vocabulary gap, reported at WARN |
+
+The proxy's ADMIT-side reasons (`within_budget`, `insufficient_samples`,
+`no_budget`, `policy_off`) have no row on purpose: they can never accompany a
+`429`, so seeing one as a decision reason is a contract surprise and is
+reported as an unmapped gap rather than mapped to a refusal token.
+
+**What the log line looks like.** An identity mapping is byte-shape-identical
+to today — the entry's `reason` is the proxy's reason, with **no** new field,
+so historical queries for `prefill-gate` / `prefill-cap` / `prefill-eta` keep
+matching. A rewritten mapping adds `proxyReason` (the proxy's reason,
+verbatim) and keeps the mapped token as `reason`; an unmapped reason adds
+`proxyReasonUnmapped: true` and records `reason: "proxy-refused"`.
+
+```json
+{"kind":"decision","operation":"no-dispatch","instanceId":"…",
+ "reason":"prefill-eta","proxyReason":"prefill_eta_exceeds_deadline",
+ "freeSlots":1,"totalSlots":4,"at":"2026-12-05T02:00:00.000Z"}
+```
+
+**Adding a new proxy reason.** When the proxy introduces a refusal reason:
+
+1. add a row to `PROXY_REFUSAL_TOKEN_MAP` (the module's doc comment groups the
+   rows as identity / temporal / capacity and states the rationale),
+2. add the row to this table,
+3. add it to the documented-set fixture in
+   `packages/herdr/src/downtime-worker.proxy-refusal-tokens.test.ts` (that test
+   fails until the table and the documented set agree), and
+4. do **not** invent a new decision-log token: reuse the token that names the
+   same operator-visible situation, or the neutral `proxy-refused` fallback if
+   there is genuinely no equivalent yet.
+
+Until step 1 happens, the reason is still safe: it is logged under
+`proxy-refused` with its verbatim value and a WARN naming the file to extend,
+and it is deliberately NOT a member of `CAPACITY_REFUSAL_REASONS`, so an
+unknown reason can never fake a capacity-starvation episode.
+
+```json
+{"kind":"decision","operation":"no-dispatch","instanceId":"…",
+ "reason":"proxy-refused","proxyReason":"a_reason_invented_tomorrow",
+ "proxyReasonUnmapped":true,"freeSlots":1,"totalSlots":4,
+ "at":"2026-12-05T02:00:00.000Z"}
 ```
 
 ### `DowntimeErrorEvent` fields (per-strike error log entries)

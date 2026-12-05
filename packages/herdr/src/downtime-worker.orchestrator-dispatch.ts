@@ -55,6 +55,7 @@ import {
 } from './downtime-worker.orchestrator-signals.js';
 import type { LeafAuditAdmission } from './downtime-worker.gates.js';
 import { emitHostBudgetSkipLine } from './host-budget-status.js';
+import { pinKnownProxyRefusalReason, pinProxyRefusalReason } from './downtime-worker.proxy-refusal-tokens.js';
 import { withHostIdentity } from './host-identity.js';
 import type {
   IdleTracker,
@@ -242,8 +243,11 @@ export async function recordDecision(
     operation?: 'dispatch' | 'no-dispatch';
   } = {},
 ): Promise<void> {
+  // Vocabulary pinning (WL-0MXAH6GUU001FIXL): see `downtime-worker.proxy-refusal-tokens.ts`.
+  const pinned = pinKnownProxyRefusalReason(reason, fields);
+  const decisionReason = pinned.reason;
   const operation = options.operation ?? 'no-dispatch';
-  if (options.blocking !== false) ctx.blockReason = decisionHeaderToken(reason);
+  if (options.blocking !== false) ctx.blockReason = decisionHeaderToken(decisionReason);
   const now = Date.now();
   // ── Continuous capacity-starvation signal (WL-0MVKNC2N50025HXE AC3) ──
   // The episode tracker is fed with EVERY blocking refusal BEFORE the rate
@@ -264,10 +268,10 @@ export async function recordDecision(
   // a non-capacity reason, which would silently mask a genuine starvation
   // stretch. Skipping the feed leaves the tracker state exactly unchanged;
   // `capacity-starvation.ts` itself is untouched.
-  const budgetRefusal = isHostBudgetDecisionReason(reason);
+  const budgetRefusal = isHostBudgetDecisionReason(decisionReason);
   const starvation =
     options.blocking !== false && !budgetRefusal
-      ? ctx.starvationTracker.observe(options.starvationReason ?? reason, now)
+      ? ctx.starvationTracker.observe(options.starvationReason ?? decisionReason, now)
       : null;
   // Host-budget observability (WL-0MVXY0ZYW009NEJD AC3): the existing
   // `Downtime … tier skipped: <reason>` line, carrying the live count and the
@@ -277,7 +281,7 @@ export async function recordDecision(
   }
   if (
     options.rateLimit !== false &&
-    ctx.lastDecisionReason === reason &&
+    ctx.lastDecisionReason === decisionReason &&
     now - ctx.lastDecisionAt < DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS
   ) {
     // Rate-limited refusal: skip the refusal line, but never the signal.
@@ -286,7 +290,7 @@ export async function recordDecision(
     }
     return; // identical refusal within the window
   }
-  ctx.lastDecisionReason = reason;
+  ctx.lastDecisionReason = decisionReason;
   ctx.lastDecisionAt = now;
   // Leader-block outcome refresh (WL-0MW1VINII003IL7R): keep the shared
   // coordination state's `leader.lastDecisionReason`/`lastDecisionAt` in step
@@ -299,7 +303,7 @@ export async function recordDecision(
     upsertLeader(ctx.opts.coordinationDir, {
       instanceId: ctx.instanceId,
       worklogRoot: cwd,
-      lastDecisionReason: reason,
+      lastDecisionReason: decisionReason,
       lastDecisionAt: new Date(now).toISOString(),
       lastUpdated: new Date(now).toISOString(),
     });
@@ -309,8 +313,8 @@ export async function recordDecision(
     operation,
     outcome: operation === 'dispatch' ? 'dispatched' : 'no-dispatch',
     instanceId: ctx.instanceId,
-    reason,
-    ...fields,
+    reason: decisionReason,
+    ...pinned.fields,
     at: new Date(now).toISOString(),
   });
   try {
@@ -725,8 +729,9 @@ export async function performDispatch(
         refusalDecisionFields(outcome, baseFields, fairness, reservationRefused),
         // The grouped token must not change the starvation signal: the
         // tracker keeps judging the PROXY's own reason, exactly as it did
-        // when that reason was the entry reason (slice C3).
-        reservationRefused ? { starvationReason: outcome.reason } : {},
+        // when that reason was the entry reason (slice C3), mapped onto the
+        // decision-log vocabulary first (WL-0MXAH6GUU001FIXL).
+        reservationRefused ? { starvationReason: pinProxyRefusalReason(outcome.reason, {}, ctx.opts.deps).reason } : {},
       );
     }
     if (outcome.dispatched) {
