@@ -326,32 +326,32 @@ describe('loadShortcutConfig — production shortcuts.json', () => {
     );
   });
 
-  it('a-r (audit reject) resets status/stage but preserves priority (WL-0MUUAEDAU001GT1L)', () => {
+  it('a-r (audit reject) sets priority to critical so rejected items stay visible (WL-0MX95BX7J002XPQS)', () => {
     const registry = loadShortcutConfig();
     const entry = registry.lookupChordEntry(['a', 'r'], 'list', undefined, false);
     expect(entry).toBeDefined();
     expect(entry?.command).toContain('wl reviewed <id> false');
-    expect(entry?.command).toContain('wl update <id> --status open --stage plan_complete');
-    // Rejection must not downgrade the producer's priority signal.
-    expect(entry?.command).not.toContain('--priority');
+    // Rejection sets critical priority so the item lands in the mandatory set.
+    expect(entry?.command).toContain('wl update <id> --priority critical');
+    expect(entry?.command).toContain('--status open --stage plan_complete');
     expect(entry?.command).toContain("wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'");
     expect(entry?.label).toBe('audit reject');
     expect(entry?.stages).toEqual(['in_review']);
-    expect(entry?.description).toBe('Reject the in_review item and reset it to open/plan_complete for rework.');
+    expect(entry?.description).toBe('Reject the in_review item, set priority to critical, and reset to open/plan_complete for rework.');
   });
 
-  it('a-y (audit approve) and a-r (audit reject) differ only in the audit-set flag (WL-0MSM72QXN008GUP2)', () => {
+  it('a-y (audit approve) and a-r (audit reject) differ in the audit-set flag and critical priority (WL-0MSM72QXN008GUP2, WL-0MX95BX7J002XPQS)', () => {
     const registry = loadShortcutConfig();
     const approve = registry.lookupChordEntry(['a', 'y'], 'list', undefined, false);
     const reject = registry.lookupChordEntry(['a', 'r'], 'list', undefined, false);
     // Both share the reviewed reset + audit-set chain.
     expect(approve?.command).toContain('wl reviewed <id> false');
     expect(reject?.command).toContain('wl reviewed <id> false');
-    // Approve sets ready-to-close yes; reject sets it no plus the reset.
+    // Approve sets ready-to-close yes; reject sets it no plus the reset and critical priority.
     expect(approve?.command).toContain('--ready-to-close yes');
     expect(reject?.command).toContain('--ready-to-close no');
     expect(reject?.command).toContain('--status open --stage plan_complete');
-    expect(reject?.command).not.toContain('--priority');
+    expect(reject?.command).toContain('--priority critical');
   });
 
 // ── c chord split: c-n (create intake) and c-q (create quick) (WL-0MTCLB50D0026YA7) ──

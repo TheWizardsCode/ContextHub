@@ -77,6 +77,8 @@ wl show SA-123 --json
 
 When an item in `in_review` (status `completed`) receives a **not-ready-to-close** verdict, it is automatically reverted to status `open` / stage `plan_complete` so it drops out of the ready-to-close queue (release tooling) and returns to the planning queue for further work. The item's priority is preserved.
 
+> **Note — herdr `a-r` shortcut:** the automatic reversion above (triggered by `wl update --audit-text` / `wl audit-set`) never changes priority. The bundled herdr `a-r` (audit reject) chord is a *separate* compound command that additionally runs `wl update <id> --priority critical`, so a producer rejection promotes the item to `critical` and keeps it in the worklist's mandatory set (WL-0MX95BX7J002XPQS). This was a deliberate reversal of WL-0MUUAEDAU001GT1L, motivated by rejected items silently dropping out of the browse window.
+
 Triggers (both produce the same behavior):
 
 - `wl update <id> --audit-text "Ready to close: No\n..."`

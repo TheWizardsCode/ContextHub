@@ -169,7 +169,10 @@ The plugin pane will then be available via the Herdr plugin system.
 9. Audit chords (in_review stage only, press `a` then a key):
    - Press `a`, `a` — Run automatic audit on the selected item
    - Press `a`, `y` — Approve the selected item (mark ready to close)
-   - Press `a`, `r` — Reject the selected item (mark not ready to close)
+   - Press `a`, `r` — Reject the selected item (mark not ready to close): reset to
+     `open`/`plan_complete`, cleared review flag, and **priority forced to `critical`**
+     so the rejected item stays visible at the top of the selection list for rework
+     (WL-0MX95BX7J002XPQS)
 
    The `a` leader is reserved for the audit command family (`a a` / `a y` / `a r`).
 

@@ -45,6 +45,13 @@ const blocked = (id: string, overrides: Partial<WorkItem> = {}): WorkItem => mak
 const other = (id: string): WorkItem => makeItem(id, { priority: 'medium', status: 'open', stage: 'idea' });
 /** Item whose stage is 'done' (fully closed — must never appear in the default list). */
 const done = (id: string, overrides: Partial<WorkItem> = {}): WorkItem => makeItem(id, { stage: 'done', status: 'completed', ...overrides });
+/**
+ * Item rejected by a producer audit (`a-r`): reset to open/plan_complete but
+ * forced to critical priority so it stays in the mandatory set
+ * (WL-0MX95BX7J002XPQS).
+ */
+const rejected = (id: string): WorkItem =>
+  makeItem(id, { priority: 'critical', status: 'open', stage: 'plan_complete' });
 
 describe('selectWorkItems — smart selection algorithm', () => {
   it('returns a new array and does not mutate the input (pure & deterministic)', () => {
@@ -254,6 +261,26 @@ describe('selectWorkItems — smart selection algorithm', () => {
     it('is false for an untouched open item', () => {
       expect(isMandatoryItem(makeItem('O', { status: 'open', stage: 'idea' }))).toBe(false);
       expect(isMandatoryItem(makeItem('O2', { status: 'open', stage: 'plan_complete' }))).toBe(false);
+    });
+  });
+
+  describe('rejected (audit a-r) items — mandatory via critical priority (WL-0MX95BX7J002XPQS)', () => {
+    it('treats a rejected open/plan_complete critical item as mandatory', () => {
+      // The a-r shortcut sets status=open/stage=plan_complete but priority=critical.
+      expect(isMandatoryItem(rejected('REJ1'))).toBe(true);
+    });
+
+    it('keeps a rejected item visible even when the other backlog exceeds browseItemCount', () => {
+      // 25 medium "other" items compete for a tiny browseItemCount window; the
+      // rejected critical item must still be rendered because it is mandatory.
+      const items = [
+        ...Array.from({ length: 25 }, (_, i) => other(`O${i + 1}`)),
+        rejected('REJ1'),
+      ];
+
+      const result = selectWorkItems(items, 3);
+
+      expect(result.map(i => i.id)).toContain('REJ1');
     });
   });
 
