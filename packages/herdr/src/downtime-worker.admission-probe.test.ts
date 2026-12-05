@@ -21,6 +21,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   buildAdmissionProbeRequest,
   createLocalAdmissionProbe,
+  evaluateAdmissionProbe,
   parseAdmissionProbeResponse,
   type AdmissionProbeFetcher,
 } from './downtime-worker.admission-probe.js';
@@ -117,6 +118,78 @@ describe('dry-run admission probe — wire contract (WL-0MXAH6G4V004B6GN)', () =
     );
     expect(parsed).toEqual({ status: 'unavailable', reason: 'legacy' });
   });
+});
+
+// ── Admitted-verdict evidence contract (WL-0MXARIE8T009A6GN) ──────────
+//
+// RED WITNESS. `evaluateAdmissionProbe` currently returns `{}` on an admitted
+// outcome — evidence is set only for `unavailable` — so an admission is
+// invisible. The tests below pin the POST-CHANGE contract (verdict
+// `'admitted'` carried onto the dispatch outcome as `capacityProbe` evidence)
+// and are committed with `it.fails` (the repo's documented test-first pattern,
+// same as WL-0MVFE0T0M009ZCPM). The suite stays GREEN while the assertions
+// are RED; the implementation child WL-0MXARIF250069VH4 flips each `it.fails`
+// to `it` once the admitted evidence lands.
+//
+// The unchanged refusal / fail-open contracts are pinned with plain `it`:
+// they must keep passing before AND after the admitted evidence is added.
+describe('dry-run admission probe — admitted verdict evidence (WL-0MXARIE8T009A6GN)', () => {
+  it.fails(
+    'AC1: an ADMITTED probe outcome resolves admitted evidence with the proxy reason and numbers verbatim',
+    async () => {
+      const probe = vi.fn(async () => ({
+        status: 'admitted' as const,
+        reason: 'within_budget',
+        projectedWaitS: 12.5,
+        budgetS: 180,
+        busySlots: 1,
+      }));
+      const gate = await evaluateAdmissionProbe(probe, undefined);
+      // EVIDENCE ONLY: an admission is never a refusal.
+      expect(gate.refusal).toBeUndefined();
+      expect(gate.evidence).toMatchObject({
+        verdict: 'admitted',
+        reason: 'within_budget',
+        projectedWaitS: 12.5,
+        budgetS: 180,
+        busySlots: 1,
+      });
+    },
+  );
+
+  it('AC1: parses an ADMITTED dry-run body carrying the proxy numbers verbatim', () => {
+    const parsed = parseAdmissionProbeResponse(
+      {
+        admit: true,
+        dry_run: true,
+        reason: 'within_budget',
+        projected_wait_s: 12.5,
+        budget_s: 180,
+        busy_slots: 1,
+      },
+      200,
+    );
+    expect(parsed).toEqual({
+      status: 'admitted',
+      reason: 'within_budget',
+      projectedWaitS: 12.5,
+      budgetS: 180,
+      busySlots: 1,
+    });
+  });
+
+  it.fails(
+    'AC5: an admitted verdict with no proxy numbers yields admitted evidence and fabricates no budget',
+    async () => {
+      const probe = vi.fn(async () => ({ status: 'admitted' as const, reason: 'within_budget' }));
+      const gate = await evaluateAdmissionProbe(probe, undefined);
+      expect(gate.evidence).toMatchObject({ verdict: 'admitted', reason: 'within_budget' });
+      // No ContextHub-side default/floor is invented when the proxy omits them.
+      expect(gate.evidence).not.toHaveProperty('budgetS');
+      expect(gate.evidence).not.toHaveProperty('projectedWaitS');
+      expect(gate.evidence).not.toHaveProperty('busySlots');
+    },
+  );
 });
 
 // ── Client fail-open paths ────────────────────────────────────────────
