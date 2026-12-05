@@ -184,7 +184,7 @@ function demotionCommentBody(
   ];
   if (deliberate) {
     lines.push(
-      'This demotion was deliberate: the item carries delivered evidence, but `demoteDelivered` (the escape hatch) was set, so it was moved anyway.',
+      `This demotion was deliberate: ${input.author} explicitly set \`demoteDelivered\` (the escape hatch) even though the item carries delivered evidence, so it was moved anyway.`,
     );
   }
   if (acRows === 0) {

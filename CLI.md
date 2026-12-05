@@ -294,13 +294,15 @@ Automatic re-sort:
 
 ### `update` [options] <id...>
 
-Update fields on one or more existing work items. Accepts multiple IDs. Options mirror `create` for updatable fields, plus `--description-file <file>` (read description from a file), `--if-status <status>`/`--if-stage <stage>`/`--if-assignee <assignee>` (atomic compare-and-swap guards; see *Conditional updates* below), `--audit-text <text>` and `--audit-file <file>` (read audit text from a file; writes to the `audit_results` table), `--audit-fingerprint <fingerprint>` (content fingerprint for the freshness gate; an explicit value wins over an embedded `Audit content fingerprint: <hex>` line), `--start-on <ISO-8601>` (set the earliest start instant — same validation as `create`; `--start-on ""` clears it back to the item's `createdAt`), `--force-start-on <reason>` (audited override of the `startOn` claim guard; see *Claiming a not-yet-started item* below), `--needs-producer-review <true|false>` (set needsProducerReview flag).
+Update fields on one or more existing work items. Accepts multiple IDs. Options mirror `create` for updatable fields, plus `--description-file <file>` (read description from a file), `--if-status <status>`/`--if-stage <stage>`/`--if-assignee <assignee>` (atomic compare-and-swap guards; see *Conditional updates* below), `--audit-text <text>` and `--audit-file <file>` (read audit text from a file; writes to the `audit_results` table), `--audit-fingerprint <fingerprint>` (content fingerprint for the freshness gate; an explicit value wins over an embedded `Audit content fingerprint: <hex>` line), `--start-on <ISO-8601>` (set the earliest start instant — same validation as `create`; `--start-on ""` clears it back to the item's `createdAt`), `--force-start-on <reason>` (audited override of the `startOn` claim guard; see *Claiming a not-yet-started item* below), `--needs-producer-review <true|false>` (set needsProducerReview flag), `--preserve-lifecycle` (persist the audit verdict without reverting the item's lifecycle; cascade audits only), `--demote-delivered` (deliberately demote a delivered item on a `Ready to close: No` verdict — the explicit escape hatch past the delivered-evidence gate; no-op for `Yes`).
 
 > **`--start-on` validation is global (WL-0MWMGEREG002L2YA):** the value is parsed once, before any id is written, so an invalid value fails the whole command with a non-zero exit and leaves **every** id in a batch update untouched. The rejection is a JSON object with `error: "invalid-start-on"` and a `message` that names the flag, the received value and an accepted example.
 
 > **Soft-delete guard (SA-0MUJBLZC60085DI9):** a soft-deleted item (non-empty `deletedBy`) cannot be updated — `wl update` rejects it per-id with error `deleted-item` and a message naming the item, and exits non-zero. This prevents a stale status/stage update from resurrecting a deleted item for the dispatcher to re-select. An explicit change to the delete-attribution fields themselves (`--deleted-by` / `--delete-reason`) is still permitted.
 
 > **Auto-revert:** when `--audit-text`/`--audit-file` carries a `Ready to close: No` verdict for an item in `in_review` (status `completed`), the item is automatically reverted to `open`/`plan_complete` (priority preserved) and the output reports the transition (`reverted` field in JSON, `[ID reverted from completed/in_review to open/plan_complete]` in human mode). See docs/AUDIT_STATUS.md.
+>
+> **Delivered-evidence gate:** the auto-revert is withheld when the item is demonstrably delivered (a positive merge-gate marker in the persisted `rawOutput`, or a fully delivered direct-child chain); JSON reports `lifecyclePreserved: true` / `lifecyclePreservedReason: "delivered"`. Pass `--demote-delivered` to override deliberately — the demotion comment then records that the override was intentional and names the operator. The flag has no effect on a `Yes` verdict.
 
 > **Reparenting demotion:** when `--parent <id>` attaches an item to a `completed`/`in_review` parent, the parent is demoted to `open`/`plan_complete` so a finished parent never silently gains uncompleted work. Automation-authored telemetry children (tagged `test-failure`, titled `[test-failure]…`, or created by a known bot identity) are exempt and do not rewind the parent (WL-0MTWU4XUD0001ALR). A demotion records an audit-trail comment on the parent naming the attached child, the actor, and the transition (WL-0MTWU4Y82001B3UH).
 
@@ -571,7 +573,7 @@ Behavior:
 - Automatically sets `audited_at` to the current ISO 8601 timestamp.
 - Derives `author` from `WL_USER` / `USER` / `USERNAME` environment variables unless overridden by `--author`.
 
-> **Auto-revert:** when `--ready-to-close no` is set on an item in `in_review` (status `completed`), the item is automatically reverted to `open`/`plan_complete` (priority preserved) and the output reports the transition (`reverted` field in JSON, `[ID reverted from completed/in_review to open/plan_complete]` in human mode). See docs/AUDIT_STATUS.md.
+> **Auto-revert:** when `--ready-to-close no` is set on an item in `in_review` (status `completed`), the item is automatically reverted to `open`/`plan_complete` (priority preserved) and the output reports the transition (`reverted` field in JSON, `[ID reverted from completed/in_review to open/plan_complete]` in human mode). See docs/AUDIT_STATUS.md. The revert is withheld for demonstrably delivered work (delivered-evidence gate); `--demote-delivered` is the explicit override.
 
 Options:
 
@@ -581,6 +583,8 @@ Options:
 - `--audit-file <file>` — Read audit raw output from a file (takes precedence over `--raw-output`).
 - `--author <author>` — Author of the audit (defaults to current user).
 - `--fingerprint <fingerprint>` — Content fingerprint for the freshness gate (WL-0MUBVH5S0008NQ9K). When omitted, an `Audit content fingerprint: <hex>` line in `--summary` or `--raw-output` is used automatically.
+- `--preserve-lifecycle` — Persist the verdict without reverting the item's lifecycle (cascade audits: a parent audit persisting a child audit must never move the child). No-op for `yes`.
+- `--demote-delivered` — Deliberately demote a delivered item on a `no` verdict. The delivered-evidence gate withholds the automatic demotion for work that has demonstrably shipped; this flag is the explicit escape hatch and the demotion comment records that the override was intentional and names the operator. No-op for `yes`.
 - `--prefix <prefix>` — Override default ID prefix (optional).
 - `--json` — Output in JSON format.
 

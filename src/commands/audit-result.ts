@@ -107,6 +107,10 @@ export default function register(ctx: PluginContext): void {
       '--preserve-lifecycle',
       'Persist the verdict without reverting the item\'s lifecycle (cascade audits: a parent audit persisting a child audit must never move the child)',
     )
+    .option(
+      '--demote-delivered',
+      'Deliberately demote a delivered item on a `no` verdict. The delivered-evidence gate withholds the demotion for work that has demonstrably shipped; this flag is the explicit escape hatch and records that the override was intentional. No-op for a `yes` verdict.',
+    )
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--json', 'Output in JSON format')
     .action(async (id: string, options: {
@@ -117,6 +121,7 @@ export default function register(ctx: PluginContext): void {
       author?: string;
       fingerprint?: string;
       preserveLifecycle?: boolean;
+      demoteDelivered?: boolean;
       prefix?: string;
       json?: boolean;
     }) => withStoreMutationLock(ctx.dataPath, async () => {
@@ -249,6 +254,7 @@ export default function register(ctx: PluginContext): void {
         priorStage: item.stage,
         readyToClose,
         preserveLifecycle: options.preserveLifecycle === true,
+        demoteDelivered: options.demoteDelivered === true,
         deliveredEvidence: {
           mergeGateReport: rawOutput,
           children: db.getChildren(normalizedId),

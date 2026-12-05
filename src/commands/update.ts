@@ -62,6 +62,7 @@ export default function register(ctx: PluginContext): void {
     .option('--audit-file <file>', 'Read audit text from a file')
     .option('--audit-fingerprint <fingerprint>', 'Content fingerprint for freshness gate when persisting audit (WL-0MUBVH5S0008NQ9K)')
     .option('--preserve-lifecycle', 'Persist the audit verdict without reverting the item\'s lifecycle (cascade audits: a parent audit persisting a child audit must never move the child)')
+    .option('--demote-delivered', 'Deliberately demote a delivered item on a `Ready to close: No` verdict. The delivered-evidence gate withholds the demotion for work that has demonstrably shipped; this flag is the explicit escape hatch and records that the override was intentional. No-op for a `Yes` verdict.')
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--no-re-sort', 'Skip automatic re-sort after the update')
     .option('--re-sort-sync', 'Force a synchronous re-sort after the update', false)
@@ -70,14 +71,14 @@ export default function register(ctx: PluginContext): void {
       // --no-re-sort: skip auto re-sort
       // --re-sort-sync: force synchronous re-sort (blocking)
       // Normalize re-sort flags from commander/options
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','prefix','noReSort','reSortSync']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync']);
       // Robust detection of --no-re-sort that accepts multiple forms Commander
       // may expose (`noReSort`, `reSort: false`) and also checks raw argv.
       const cliNoReSort = process.argv.includes('--no-re-sort') || process.argv.includes('--noReSort');
       const reSortNo = (((normalized.options as any)?.noReSort === true) || ((normalized.options as any)?.reSort === false) || cliNoReSort);
       const reSortSync = Boolean((normalized.options as any)?.reSortSync);
       const knownOptionKeys = [
-        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','prefix','noReSort','reSortSync'
+        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync'
       ];
       const argsHint = rawArgs.map(a => Array.isArray(a) ? `array(${a.length})` : `${typeof a}:${String(a).slice(0,100)}`);
       if (process.env.WL_DEBUG_UPDATE_ACTION) {
@@ -463,6 +464,7 @@ export default function register(ctx: PluginContext): void {
               priorStage: current.stage,
               readyToClose: false,
               preserveLifecycle: (options as { preserveLifecycle?: boolean }).preserveLifecycle === true,
+              demoteDelivered: (options as { demoteDelivered?: boolean }).demoteDelivered === true,
               // Delivered-evidence gate (WL-0MX9EEA5B008IWU6): `--audit-text`
               // has no merge-gate section of its own, so the evidence is the
               // `rawOutput` preserved from the audit table plus the item's
