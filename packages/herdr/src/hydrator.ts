@@ -871,7 +871,9 @@ function claimAgeMs(item: HydratorItem, nowMs: number): number | null {
  * audit-tier `in_review → completed` or the dependency `blocked`
  * transition: `not in-progress → null` · `hasActivePane → null` · `stage
  * in_review → completed` · `blocked → blocked` · `held → null` ·
- * `withinGraceWindow → null` · `else → open/intake_complete`.
+ * `withinGraceWindow → null` · `else → open/<highest compatible stage>`
+ * (WL-0MX3UUY4N009PRJP — preserves plan_complete instead of demoting to
+ * intake_complete so a pane-less release does not re-run the plan tier).
  */
 export function decideDemotion(
   item: HydratorItem,
@@ -905,10 +907,11 @@ export function decideDemotion(
   // live claim). Same precedence slot as `held` above — it suppresses ONLY
   // the release to `open`.
   if (ctx.withinGraceWindow) return null;
-  // AC3 else-branch as written: release to `open` at `intake_complete`
-  // (per WL-0MTF5WO2Q008B8US AC3; the stage is valid for `open` in
-  // ALLOWED_STAGES_BY_STATUS / config.defaults.yaml).
-  return { status: 'open', stage: 'intake_complete' };
+  // AC3 else-branch: release to `open` while preserving the highest
+  // compatible stage (WL-0MX3UUY4N009PRJP — plan_complete lost between
+  // herdr dispatches).  `compatibleStage` selects plan_complete when it is
+  // allowed for `open`, otherwise falls back to idea.
+  return { status: 'open', stage: compatibleStage(stage, 'open') };
 }
 
 // ── Orchestration ─────────────────────────────────────────────────────

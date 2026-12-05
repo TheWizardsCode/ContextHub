@@ -50,10 +50,15 @@ like the downtime worker:
    - an active outbound dependency blocker → `status=blocked` (stage
      repaired to a compatible value, e.g. `plan_complete` when the claim
      sat at `in_progress`)
-   - otherwise → `status=open` at the claimed stage (the folded-in
-     no-activity/claim-age timeout release: a no-pane claim is released
-     regardless of activity age, reusing the existing 2 h dispatch stale
-     window `DOWNTIME_AUDIT_STALE_WINDOW_MS` as the activity bound)
+   - otherwise → `status=open` at the claimed stage, repaired with
+     `compatibleStage(stage, 'open')` only when the claimed stage is not
+     valid for `open` (WL-0MX3UUY4N009PRJP: a `plan_complete` claim stays
+     `plan_complete` on release instead of being forced back to
+     `intake_complete`, so the dispatcher resumes the next tier rather than
+     re-running the plan tier). This is the folded-in no-activity/claim-age
+     timeout release: a no-pane claim is released regardless of activity
+     age, reusing the existing 2 h dispatch stale window
+     `DOWNTIME_AUDIT_STALE_WINDOW_MS` as the activity bound)
 
    Every release clears the scheduling hold and leaves a trail — see
    [Release trail](#release-trail-wl-0mvwdb7f2003sori).
