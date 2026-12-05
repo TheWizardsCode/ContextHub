@@ -189,6 +189,10 @@ import {
   createLocalReserver,
 } from './downtime-worker.js';
 import { createRoundRobinRegistry, type RoundRobinRegistry } from './downtime-round-robin.js';
+import {
+  createBoundedLogSink,
+  type DispatcherDiagnosticSink,
+} from './downtime-worker.diagnostic-sink.js';
 import type { AuditCandidateScopeResult } from './downtime-worker.gates.js';
 import type { AuditAvailabilityOutcome } from './downtime-worker.audit-availability.js';
 import {
@@ -2133,6 +2137,16 @@ export async function main(): Promise<void> {
   // (WL-0MW51OB1Y0073TLG). Interactive agent commands keep claiming `Map`
   // via `claimItemForAgentCommand`.
   const downtimeDeps = createDowntimeDeps(SEND_TO_PI_SCRIPT, DISPATCHER_ASSIGNEE);
+  // TUI-owned diagnostic sink (parent WL-0MX7YMCBH002L1LQ child 3): main() is
+  // the interactive worklist entry (herdr launches `src/start.ts` → main() →
+  // runWorklistTui below), so the dispatcher shares this process's pty. Route
+  // every dispatcher diagnostic to a BOUNDED durable log instead of that pty,
+  // so stray lines never corrupt the rendered frame while the pane is hidden.
+  // CLI/standalone entrypoints never reach main() and keep the default stderr
+  // sink (createBoundedLogSink is fail-closed: an unwritable log never blocks a
+  // dispatch, and the decision/dispatch logs remain the record of record).
+  (downtimeDeps as { diagnostics?: DispatcherDiagnosticSink }).diagnostics =
+    createBoundedLogSink(join(targetCwd, '.worklog', 'downtime-console.log'));
   downtimeDeps.reserveLocalCapacity = createLocalReserver(runSettings.downtimeProxyUrl);
   // Proxy-derived audit admission (WL-0MWAMSDNW000SL0E): same wiring point as
   // the reserve client, so the audit gate reads the proxy URL from the SAME

@@ -9,9 +9,14 @@
  * Parent constraint (fail-closed): a throwing stderr never escapes the default.
  */
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  createBoundedLogSink,
   defaultDispatcherDiagnosticLog,
+  sinkFromDeps,
   type DispatcherDiagnosticSink,
 } from './downtime-worker.diagnostic-sink.js';
 
@@ -77,5 +82,59 @@ describe('seam is importable by every downtime-worker module (AC3)', () => {
     // Compile-time witness: the type export is usable as a value signature.
     const sink: DispatcherDiagnosticSink = mod.defaultDispatcherDiagnosticLog;
     expect(sink).toBe(defaultDispatcherDiagnosticLog);
+  });
+});
+
+describe('createBoundedLogSink — TUI durable log (WL-0MX9J8OPX003Y0NK)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'wl-diagnostic-sink-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('appends the prefixed line to the log file and writes nothing to stderr', () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const path = join(dir, 'nested', 'downtime-console.log');
+
+    const sink = createBoundedLogSink(path);
+    sink('Downtime audit tier skipped: host-budget-audit');
+    sink('Downtime pane spawn failed: boom');
+
+    expect(readFileSync(path, 'utf8')).toBe(
+      '[worklog-plugin] Downtime audit tier skipped: host-budget-audit\n' +
+        '[worklog-plugin] Downtime pane spawn failed: boom\n',
+    );
+    expect(stderr).not.toHaveBeenCalled();
+  });
+
+  it('keeps the file bounded when it would otherwise grow unbounded', () => {
+    const path = join(dir, 'downtime-console.log');
+    const maxBytes = 200;
+    const sink = createBoundedLogSink(path, { maxBytes });
+
+    // ~100 messages × ~30 bytes ≈ 3 KB: vastly more than the cap.
+    for (let i = 0; i < 100; i += 1) sink(`message number ${i}`);
+
+    expect(statSync(path).size).toBeLessThanOrEqual(maxBytes * 2);
+  });
+
+  it('is fail-closed: an unwritable path never throws', () => {
+    const path = join(dir, 'as-a-directory');
+    mkdirSync(path); // a directory at the file path makes appendFileSync throw
+    const sink = createBoundedLogSink(path);
+
+    expect(() => sink('boom')).not.toThrow();
+  });
+
+  it('sinkFromDeps resolves the injected log sink (no stderr)', () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const path = join(dir, 'downtime-console.log');
+
+    sinkFromDeps({ diagnostics: createBoundedLogSink(path) })('from deps');
+
+    expect(readFileSync(path, 'utf8')).toBe('[worklog-plugin] from deps\n');
+    expect(stderr).not.toHaveBeenCalled();
   });
 });
