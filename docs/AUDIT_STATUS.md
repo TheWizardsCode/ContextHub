@@ -95,9 +95,9 @@ Reporting (mirrors the priority-downgrade cascade / `demotedParent` convention):
 
 - **JSON output** of `wl update` / `wl audit-set` includes a `reverted` field: `{ item, from: { status, stage }, to: { status, stage } }`, e.g. `{ "from": { "status": "completed", "stage": "in_review" }, "to": { "status": "open", "stage": "plan_complete" } }`. When no reversion occurs the field is absent.
 - **Human output** prints a summary line: `[WL-XXX reverted from completed/in_review to open/plan_complete]`.
-- **REST API** `PUT` responses include the same `reverted` field when the update caused a reversion.
+- **REST API** `PUT` responses include the same `reverted` field when the update caused a reversion, and report `lifecyclePreserved: true` / `lifecyclePreservedReason: "delivered"` when the delivered-evidence gate withheld it.
 
-The reversion is **best-effort**: if the lifecycle write fails (e.g. database lock), the audit write still succeeds and a warning is surfaced — the command never crashes.
+The reversion is **best-effort**: if the lifecycle write fails (e.g. database lock), the audit write still succeeds and a warning is surfaced — the command never crashes. The REST response surfaces the failure as `lifecycleFailure` without failing the request.
 
 **Every demotion is recorded (WL-0MX58L8GA003HXM6).** A demotion writes a comment on the item, authored `wl-audit-set`, naming the prior lifecycle, the reason and the audit author, the acceptance-criteria row count (0 rows is flagged as a spurious-demotion risk) and the exact recovery command. A demotion that *fails* is recorded the same way, so it is never only ephemeral stderr.
 
@@ -105,7 +105,16 @@ The reversion is **best-effort**: if the lifecycle write fails (e.g. database lo
 
 A parent audit persisting a **child** audit must not move the child: the verdict is a read-only side effect of the parent run. `wl audit-set <child> --ready-to-close no --preserve-lifecycle` persists the verdict and skips the reversion entirely — no demote-then-restore window to race. JSON output reports `lifecyclePreserved: true`; the flag is a no-op for a `yes` verdict. Full contract and the producer recovery runbook: [audit-child-lifecycle.md](./dev/audit-child-lifecycle.md).
 
-The REST API path applies the same reversion for consistency with the CLI (decision recorded in WL-0MT0T1EQJ009DHO8). The `audit` field in a `PUT` body is routed to the `audit_results` table (the sole source of truth); a not-ready verdict then triggers the same reversion as the CLI commands.
+The REST API path applies the same reversion for consistency with the CLI (decision recorded in WL-0MT0T1EQJ009DHO8). The `audit` field in a `PUT` body is routed to the `audit_results` table (the sole source of truth); a not-ready verdict then triggers the same reversion as the CLI commands — through the same shared helper, so the delivered-evidence gate below applies over HTTP too (WL-0MX9EEG0G003VIXV).
+
+### Delivered-evidence gate: a `No` verdict never demotes shipped work
+
+A not-ready verdict must not erase the lifecycle of work that has demonstrably shipped (WL-0MX8WKH1S0068QZ9, helper WL-0MX9EE6SA0078FCP). Every audit write path — `wl update --audit-text`, `wl audit-set` and the REST `PUT` endpoints — calls the shared `applyAuditLifecycle` helper, which withholds the demotion when **either** form of delivered evidence is present:
+
+- **Merge gate:** the persisted audit `rawOutput` contains a positive merge-gate marker (`item work verified merged into origin/dev` or `integration completed; item work now present in origin/dev`). A missing or unparsable report is *no evidence* (fail-safe → demotion).
+- **Delivered chain:** the item has at least one direct child and every direct child is already `completed` or staged `in_review`/`done`. A mixed chain is not a delivered chain and still demotes (the parent scope rule).
+
+When the gate preserves the lifecycle the verdict is still persisted, JSON reports `lifecyclePreserved: true` with `lifecyclePreservedReason: "delivered"`, and a provenance comment names the verdict, the prior lifecycle and the evidence that withheld the demotion. Delivered work can only be demoted deliberately, with `--demote-delivered` on the CLI or `demoteDelivered: true` in a REST body; the demotion comment then records that the override was intentional.
 
 ## Valid Examples
 
