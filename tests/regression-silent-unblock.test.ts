@@ -36,15 +36,15 @@
  *    comment, `WL-0MVWDB7F2003SORI`; a `WL_DEBUG`-only log line is rejected
  *    because the trail dies with the process).
  *
- * ## RED-pin convention (test-first chain)
+ * ## RED -> GREEN (test-first chain)
  *
- * These specs are landed **RED-pinned** with `it.fails(...)` by the test-first
- * child (WL-0MX8YZW710078DFG): on current code the pinned assertion fails, so
- * the pin passes and the suite stays green. The fix child
- * (WL-0MX8YZWVA004QGEP) turns each pin green and flips it to plain `it(...)`,
+ * These specs were landed **RED-pinned** with `it.fails(...)` by the test-first
+ * child (WL-0MX8YZW710078DFG): on the pre-fix code the pinned assertion failed,
+ * so the pin passed and the suite stayed green. The fix child
+ * (WL-0MX8YZWVA004QGEP) turned each pin green and flipped it to plain `it(...)`,
  * so a future regression fails the suite instead of passing as an expected
  * failure. The always-green harness controls at the bottom keep a broken
- * fixture from hiding behind a RED pin.
+ * fixture from hiding behind a pin.
  *
  * British English throughout.
  */
@@ -201,7 +201,7 @@ describe('a live blocker never disappears silently (WL-0MX8YZB7W001OAS3)', () =>
 
   // ── Variant A: active foreign blocker, project undiscoverable ──────────
 
-  it.fails(
+  it(
     'does not silently clear a blocked item whose only remaining blocker is an undiscoverable active foreign item (Variant A)',
     () => {
       const { db, dependentId, foreignItemId } = setupUndiscoverableForeignBlocker();
@@ -222,7 +222,7 @@ describe('a live blocker never disappears silently (WL-0MX8YZB7W001OAS3)', () =>
     },
   );
 
-  it.fails(
+  it(
     'clears a blocked item only after the undiscoverable foreign edge is deliberately acknowledged (removed), and audits the clear (Variant A acknowledgement)',
     () => {
       const { db, dependentId, foreignItemId } = setupUndiscoverableForeignBlocker();
@@ -246,7 +246,7 @@ describe('a live blocker never disappears silently (WL-0MX8YZB7W001OAS3)', () =>
 
   // ── Variant B: plain local blocker completes ──────────────────────────
 
-  it.fails(
+  it(
     'writes an audit trail naming the reason and the actor when a local blocker completes and clears the dependent (Variant B)',
     () => {
       fixture = makeProjectsRoot({ standard: false });

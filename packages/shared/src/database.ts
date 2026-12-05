@@ -180,11 +180,11 @@ export class WorklogDatabase {
         listDependencyEdgesTo: (toId) => this.listDependencyEdgesTo(toId),
         reconcileDependentsForTarget: (targetId) => this.reconcileDependentsForTarget(targetId),
       },
+      writeComment: (input) => this.createComment(input),
     };
     Object.assign(this, acceptanceCriteriaModule.createAcceptanceCriteriaFacade(this.ctx, this.ctx.writeHooks));
-    // Refresh from JSONL only if SQLite is empty (ephemeral JSONL pattern)
-    // In the ephemeral pattern, SQLite is the sole runtime source of truth.
-    // JSONL only exists transiently during sync operations.
+    // Refresh from JSONL only if SQLite is empty (ephemeral JSONL pattern): SQLite
+    // is the sole runtime source of truth; JSONL exists only transiently during sync.
     // A read-only handle must NEVER write, so the JSONL refresh (an import
     // into SQLite) is skipped for it (F6): the store is opened as-is.
     // The file existence check comes first: with no JSONL present the refresh is
@@ -927,18 +927,18 @@ export class WorklogDatabase {
   }
 
   /** Set or clear `blocked` for an item purely from its active blockers. Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C). */
-  reconcileBlockedStatus(itemId: string): boolean {
-    return dependenciesModule.reconcileBlockedStatus(this.ctx, itemId);
+  reconcileBlockedStatus(itemId: string, options?: dependenciesModule.ReconcileOptions): boolean {
+    return dependenciesModule.reconcileBlockedStatus(this.ctx, itemId, options);
   }
 
   /** Reconcile one item's own `blocked`/`open` status from its blockers. Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C). */
-  reconcileDependentStatus(itemId: string): boolean {
-    return dependenciesModule.reconcileDependentStatus(this.ctx, itemId);
+  reconcileDependentStatus(itemId: string, options?: dependenciesModule.ReconcileOptions): boolean {
+    return dependenciesModule.reconcileDependentStatus(this.ctx, itemId, options);
   }
 
   /** Reconcile every item that depends on `targetId`. Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C). */
-  reconcileDependentsForTarget(targetId: string): number {
-    return dependenciesModule.reconcileDependentsForTarget(this.ctx, targetId);
+  reconcileDependentsForTarget(targetId: string, options?: dependenciesModule.ReconcileOptions): number {
+    return dependenciesModule.reconcileDependentsForTarget(this.ctx, targetId, options);
   }
 
   /** Create a new comment. Implementation in `./database/comments.js` (WL-0MVOBP6K0007574C). */
