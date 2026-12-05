@@ -4328,6 +4328,14 @@ export async function runWorklistTui(
         paneGate.setVisibleFromEvent(true);
         panePaused = false;
         stopResumePoll();
+        // Immediate synchronous repaint (parent WL-0MX7YMCBH002L1LQ child 4):
+        // paint the last-known frame NOW, before the async `wl` fetch. While
+        // the pane was hidden its auto-refresh was gated, so stray dispatcher
+        // text (now routed away by the sink) or any other stale output would
+        // otherwise linger for the duration of the fetch. doRefresh then
+        // re-renders with fresh data. A stale-but-clean frame beats staring at
+        // stale text; render() is a no-op when there is nothing to draw yet.
+        render();
         doRefresh(true);
         // Hydrator focus-resume (AC4): the tab became visible, so re-check
         // `in_progress` claims immediately — the same runner the 30 s hydrate
