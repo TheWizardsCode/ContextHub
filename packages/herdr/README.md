@@ -437,6 +437,20 @@ full module → responsibility → key-exports table is in the
 [downtime dispatcher module layout](../../docs/dev/downtime-dispatcher.md#module-layout)
 (parent WL-0MVF3F9A7000HKP7).
 
+**Dispatcher diagnostics (TUI vs CLI, WL-0MX7YMCBH002L1LQ):** every
+modern dispatcher diagnostic is emitted through an injectable
+`DispatcherDiagnosticSink` (`downtime-worker.diagnostic-sink.ts`) rather than
+writing straight to `process.stderr`. The default sink keeps the historical
+`[worklog-plugin] …\n` stderr output, so **CLI/standalone** entrypoints are
+unchanged. The **interactive worklist** (`index.ts main()`) injects a
+TUI-owned sink that appends to a **bounded** `.worklog/downtime-console.log`
+(512 KiB soft cap, rotated in place; fail-closed) so stray dispatcher lines
+never contaminate the pane's terminal while it is hidden. The decision/dispatch
+logs remain the record of record. On hidden → visible focus regain the worklist
+repaints the last-known frame **synchronously** before the async refresh, so a
+clean list appears immediately. See
+[Dispatcher diagnostics](../../docs/dev/downtime-dispatcher.md#dispatcher-diagnostics-tui-vs-cli-wl-0mx7ymcbh002l1lq).
+
 **Leader-election + shared coordination list (parent WL-0MST3OJ8S0001ROL):**
 since the refactor, ONE elected leader handles all llama-proxy polling and
 dispatches; the other herdr instances coordinate instead of polling:

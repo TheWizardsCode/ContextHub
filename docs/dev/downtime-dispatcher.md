@@ -25,6 +25,74 @@ do to a child's status/stage, and how a producer recovers a demoted child — is
 documented in [audit-child-lifecycle.md](./audit-child-lifecycle.md)
 (WL-0MX58L8GA003HXM6).
 
+## Dispatcher diagnostics: TUI vs CLI (WL-0MX7YMCBH002L1LQ)
+
+The downtime dispatcher runs **in the same process and pty as the interactive
+worklist pane** (`src/start.ts` → `index.ts main()` → `runWorklistTui`). Its
+diagnostic lines (host-budget skips, audit-tier skips, budget-reconciliation
+failures, pane spawn/lifecycle warnings, local-starved warnings) therefore must
+**not** be written straight to `process.stderr` while the TUI owns the
+terminal: a hidden pane's auto-refresh is visibility-gated, so stray stderr
+writes would sit on screen instead of being repainted away.
+
+### The `DispatcherDiagnosticSink` seam
+
+Every dispatcher diagnostic is emitted through an injectable sink
+(`packages/herdr/src/downtime-worker.diagnostic-sink.ts`):
+
+```ts
+export type DispatcherDiagnosticSink = (message: string) => void;
+```
+
+- **Message contract:** the sink receives the diagnostic **body only** — no
+  `[worklog-plugin] ` prefix and no trailing newline. The default sink adds both.
+- **Default sink:** `defaultDispatcherDiagnosticLog` writes
+  `[worklog-plugin] <message>\n` to `process.stderr` (byte-identical to the
+  historical direct writes), so standalone/CLI callers are unchanged.
+- **Resolution:** modules with a deps bag use `sinkFromDeps(deps)` (reads
+  `deps.diagnostics`, else the default). Standalone helpers
+  (`logHostAuditSaturation`, `emitHostBudgetSkipLine`, `paneLifecycleWarn`,
+  `observeDispatchedPaneOutcome`) take the sink (or the deps bag) as an optional
+  argument defaulting to the stderr sink.
+
+The sites routed through the seam live in the six dispatch modules
+(`downtime-worker.orchestrator-dispatch.ts`, `.dispatch.ts`,
+`.dispatch-claims.ts`, `.budget-reconcile.ts`, `.route-outcome.ts`, `.pane.ts`);
+no `process.stderr.write` remains in them.
+
+### TUI-owned sink → bounded durable log
+
+`index.ts main()` (the interactive path only) injects a TUI-owned sink built by
+`createBoundedLogSink(<cwd>/.worklog/downtime-console.log)`:
+
+- Diagnostics are **appended** to `.worklog/downtime-console.log` in the same
+  `[worklog-plugin] …\n` form, **not** to the pane's pty.
+- The file is **bounded**: past a 512 KiB soft cap it is rotated in place to its
+  most recent ~half, so it can never grow without bound.
+- **Fail-closed:** any filesystem error is swallowed — a broken log never crashes
+  the dispatcher or blocks a dispatch.
+
+CLI/standalone entrypoints never reach `main()`, so they keep the default stderr
+sink.
+
+### Observability of record is unchanged
+
+The seeded decision/dispatch logs remain the source of truth:
+`.worklog/downtime-coordination.log` (decision entries, including the
+`host-budget-*` refusals) and `.worklog/downtime-dispatches.log` (dispatch
+markers). `downtime-console.log` is an **additional** human-facing channel for
+the dispatcher's stderr-style diagnostics; suppressing the pty copy discards
+nothing indispensable.
+
+### Immediate repaint on focus regain
+
+While a pane is hidden its auto-refresh/sync are visibility-gated
+(`createGatedTick`), so a stale frame can linger. On the hidden → visible
+transition, `worklist.ts` `onPaneFocused` now calls `render()` **synchronously**
+to paint the last-known (clean) frame **before** `doRefresh(true)` kicks the
+async `wl` fetch — so the operator sees a clean list immediately instead of
+waiting seconds for the fetch to land. The refresh then repaints with fresh data.
+
 ## Module layout (WL-0MVF3F9A7000HKP7)
 
 `packages/herdr/src/downtime-worker.ts` is a **thin barrel** — a module-level
