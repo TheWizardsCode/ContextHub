@@ -18,10 +18,12 @@
  * The fail-safe half of the contract — an item with no positive merge-gate
  * evidence still demotes — runs today and must stay green.
  *
- * The delivered specs are RED-pinned with `it.fails(...)` by the test-first
- * child; the plumbing child (WL-0MX9EEA5B008IWU6) flips them to `it(` once
+ * The delivered specs were RED-pinned with `it.fails(...)` by the test-first
+ * child; the plumbing child (WL-0MX9EEA5B008IWU6) flipped them to `it(` once
  * `wl audit-set` feeds the merge-gate evidence and the direct child state from
- * the just-saved report into the shared lifecycle helper. The existing
+ * the just-saved report into the shared lifecycle helper. The same evidence is
+ * plumbed through `wl update --audit-text`, which preserves the persisted
+ * `rawOutput` and must follow the same gate (WL-0MX9EEA5B008IWU6). The existing
  * `audit-lifecycle-preserve.test.ts` is left intact for the cascade contract.
  */
 
@@ -134,12 +136,14 @@ describe('audit lifecycle delivered-evidence gate', () => {
     expect(lifecycleComments(shown)[0].comment).toContain('completed/in_review');
   });
 
-  it.fails('does not demote a delivered top-level item (positive merge-gate evidence)', async () => {
+  it('does not demote a delivered top-level item (positive merge-gate evidence)', async () => {
     const itemId = await createItem('--status completed --stage in_review', 'Delivered');
 
     const result = await auditNo(itemId, '', deliveredReportPath);
     expect(result.success).toBe(true);
     expect(result.reverted).toBeUndefined();
+    expect(result.lifecyclePreserved).toBe(true);
+    expect(result.lifecyclePreservedReason).toBe('delivered');
 
     const shown = await showItem(itemId);
     expect(shown.workItem.status).toBe('completed');
@@ -157,7 +161,7 @@ describe('audit lifecycle delivered-evidence gate', () => {
     expect(JSON.parse(audit.stdout).audit.readyToClose).toBe(false);
   });
 
-  it.fails('does not demote a parent whose direct children are delivered', async () => {
+  it('does not demote a parent whose direct children are delivered', async () => {
     const parentId = await createItem('', 'Epic');
     const childA = await createItem(
       `--parent ${parentId} --status completed --stage in_review`,
@@ -172,6 +176,8 @@ describe('audit lifecycle delivered-evidence gate', () => {
     const result = await auditNo(parentId);
     expect(result.success).toBe(true);
     expect(result.reverted).toBeUndefined();
+    expect(result.lifecyclePreserved).toBe(true);
+    expect(result.lifecyclePreservedReason).toBe('delivered');
 
     const shown = await showItem(parentId);
     expect(shown.workItem.status).toBe('completed');
@@ -204,5 +210,94 @@ describe('audit lifecycle delivered-evidence gate', () => {
     const shown = await showItem(parentId);
     expect(shown.workItem.status).toBe('open');
     expect(shown.workItem.stage).toBe('plan_complete');
+  });
+
+  describe('wl update --audit-text follows the same delivered-evidence gate', () => {
+    /** Seed the persisted rawOutput the way a real audit run would. */
+    async function seedRawOutput(id: string, reportPath: string): Promise<void> {
+      await execAsync(
+        `tsx ${cliPath} --json audit-set ${id} --ready-to-close yes --audit-file "${reportPath}"`,
+      );
+    }
+
+    async function auditTextNo(id: string): Promise<any> {
+      const { stdout } = await execAsync(
+        `tsx ${cliPath} --json update ${id} --audit-text "Ready to close: No\nStill needs work"`,
+      );
+      return JSON.parse(stdout);
+    }
+
+    it('preserves a delivered top-level item read from the persisted rawOutput', async () => {
+      const itemId = await createItem('--status completed --stage in_review', 'Delivered update');
+      await seedRawOutput(itemId, deliveredReportPath);
+
+      const result = await auditTextNo(itemId);
+
+      expect(result.success).toBe(true);
+      expect(result.reverted).toBeUndefined();
+      expect(result.lifecyclePreserved).toBe(true);
+      expect(result.lifecyclePreservedReason).toBe('delivered');
+
+      const shown = await showItem(itemId);
+      expect(shown.workItem.status).toBe('completed');
+      expect(shown.workItem.stage).toBe('in_review');
+      const comments = lifecycleComments(shown);
+      expect(comments).toHaveLength(1);
+      expect(comments[0].comment).toMatch(/delivered/i);
+      expect(comments[0].comment).toMatch(/merge gate/i);
+
+      // The verdict itself is still recorded.
+      const audit = await execAsync(`tsx ${cliPath} --json audit-show ${itemId}`);
+      const stored = JSON.parse(audit.stdout).audit;
+      expect(stored.readyToClose).toBe(false);
+      expect(stored.rawOutput).toContain('Merge Gate Evidence');
+    });
+
+    it('still demotes an undelivered item when the persisted rawOutput has no merge-gate evidence', async () => {
+      const itemId = await createItem('--status completed --stage in_review', 'Undelivered update');
+      await seedRawOutput(itemId, undeliveredReportPath);
+
+      const result = await auditTextNo(itemId);
+
+      expect(result.success).toBe(true);
+      expect(result.lifecyclePreserved).toBeUndefined();
+      expect(result.reverted?.from).toEqual({ status: 'completed', stage: 'in_review' });
+      expect(result.reverted?.to).toEqual({ status: 'open', stage: 'plan_complete' });
+
+      const shown = await showItem(itemId);
+      expect(shown.workItem.status).toBe('open');
+      expect(shown.workItem.stage).toBe('plan_complete');
+      expect(lifecycleComments(shown)).toHaveLength(1);
+      expect(lifecycleComments(shown)[0].comment).toContain('completed/in_review');
+    });
+
+    it('preserves a parent whose direct children are delivered', async () => {
+      const parentId = await createItem('', 'Delivered epic');
+      const childA = await createItem(
+        `--parent ${parentId} --status completed --stage in_review`,
+        'Delivered child A',
+      );
+      const childB = await createItem(
+        `--parent ${parentId} --status completed --stage in_review`,
+        'Delivered child B',
+      );
+      await setLifecycle(parentId, 'completed', 'in_review');
+
+      const result = await auditTextNo(parentId);
+
+      expect(result.success).toBe(true);
+      expect(result.reverted).toBeUndefined();
+      expect(result.lifecyclePreservedReason).toBe('delivered');
+
+      const shown = await showItemWithChildren(parentId);
+      expect(shown.workItem.status).toBe('completed');
+      expect(shown.workItem.stage).toBe('in_review');
+      const children = shown.children ?? [];
+      expect(children.map((c: any) => c.id).sort()).toEqual([childA, childB].sort());
+      for (const child of children) {
+        expect(child.status).toBe('completed');
+        expect(child.stage).toBe('in_review');
+      }
+    });
   });
 });

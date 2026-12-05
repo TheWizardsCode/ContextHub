@@ -234,6 +234,10 @@ export default function register(ctx: PluginContext): void {
       //   child is recoverable instead of vanishing from the review queue.
       // The verdict itself always persists: a lifecycle side effect never
       // aborts the command.
+      // Delivered-evidence gate (WL-0MX9EEA5B008IWU6): hand the gate the
+      // evidence this write site already holds — the report just persisted and
+      // the item's direct children — so a `No` verdict never demotes work that
+      // has demonstrably shipped. No repository search or git subprocess.
       const lifecycle = applyAuditLifecycle({
         store: {
           revertToPlanComplete: (itemId: string) => db.revertToPlanComplete(itemId),
@@ -245,6 +249,10 @@ export default function register(ctx: PluginContext): void {
         priorStage: item.stage,
         readyToClose,
         preserveLifecycle: options.preserveLifecycle === true,
+        deliveredEvidence: {
+          mergeGateReport: rawOutput,
+          children: db.getChildren(normalizedId),
+        },
         author,
         onWarning: (message) => console.error(`Warning: ${message}`),
       });
@@ -255,6 +263,9 @@ export default function register(ctx: PluginContext): void {
           success: true,
           workItemId: normalizedId,
           ...(lifecycle.lifecyclePreserved ? { lifecyclePreserved: true } : {}),
+          ...(lifecycle.lifecyclePreserved
+            ? { lifecyclePreservedReason: lifecycle.preservedReason }
+            : {}),
           ...(lifecycle.failure ? { lifecycleFailure: lifecycle.failure } : {}),
           ...(reverted ? { reverted } : {}),
           audit: {
@@ -280,7 +291,11 @@ export default function register(ctx: PluginContext): void {
         console.log(`  Lifecycle note: ${lifecycle.comment ? 'recorded on the item' : 'NOT recorded (comment write failed)'}`);
       }
       if (lifecycle.lifecyclePreserved) {
-        console.log(`  Lifecycle preserved: ${item.status}/${item.stage}`);
+        const reason =
+          lifecycle.preservedReason === 'delivered'
+            ? 'because the work is already delivered'
+            : 'because lifecycle preservation was requested';
+        console.log(`  Lifecycle preserved: ${item.status}/${item.stage} (${reason})`);
       }
       if (lifecycle.failure) {
         console.log(`  Lifecycle reversion issue: ${lifecycle.failure}`);
