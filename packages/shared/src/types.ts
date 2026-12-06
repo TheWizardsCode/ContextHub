@@ -390,6 +390,18 @@ export interface WorklogConfig {
    */
   syncDeltaSizeThreshold?: number;
   /**
+   * Wall-clock bound, in milliseconds, for the `git fetch` / `git ls-remote`
+   * calls that materialise the worklog ref during `wl sync`
+   * (WL-0MXB2H10H006BYTQ). A stalled fetch is killed (its whole process tree)
+   * once the bound expires so the store mutation lock is released instead of
+   * being wedged indefinitely. This is a *stall* bound, not a throughput
+   * ceiling — a slow but progressing fetch is not killed.
+   *
+   * Resolution: this config value > `WL_SYNC_FETCH_TIMEOUT_MS` env var >
+   * default 300000 ms (5 minutes). Must be a positive finite number.
+   */
+  syncFetchTimeoutMs?: number;
+  /**
    * Allow `wl sync` to merge commits authored by a different identity than
    * the store's configured `user.email` (identity gate WL-0MSOYWWS4009HTCB).
    * Default false — the sync refuses foreign-author commits. The CLI flag

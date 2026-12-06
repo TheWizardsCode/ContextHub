@@ -16,7 +16,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { execAsync, gitExecAsync, escapeShellArg } from './git-exec.js';
+import { execAsync, gitExecAsync, escapeShellArg, boundedGitExecAsync, GitTimeoutError } from './git-exec.js';
 import type { GitTarget } from './types.js';
 
 /**
@@ -68,7 +68,7 @@ export async function getRemoteTrackingRefSha(remoteTrackingRef: string): Promis
 }
 
 async function fetchRemote(remote: string): Promise<void> {
-  await execAsync(`git fetch ${escapeShellArg(remote)}`);
+  await boundedGitExecAsync(`git fetch ${escapeShellArg(remote)}`);
 }
 
 export function getRemoteTrackingRef(remote: string, branchOrRef: string): string {
@@ -105,20 +105,25 @@ export async function fetchTargetRef(target: GitTarget): Promise<{ hasRemote: bo
     // Default git fetch refspec does not include custom refs/*, so fetch it explicitly.
     // If it doesn't exist yet, treat as "no remote".
     try {
-      await execAsync(
+      await boundedGitExecAsync(
         // Force-update the local tracking ref so stale/colliding local refs don't block sync.
         `git fetch ${escapeShellArg(target.remote)} ${escapeShellArg(`+${target.branch}:${remoteTrackingRef}`)}`
       );
-    } catch {
+    } catch (err) {
+      // A bounded-fetch timeout must reach the CLI unchanged: converting it to
+      // `hasRemote:false` would hide the stall and let sync carry on against a
+      // stale ref (WL-0MXB2H10H006BYTQ AC3).
+      if (err instanceof GitTimeoutError) throw err;
       // Avoid silently treating fetch failures as "ref missing"; that can lead to overwriting
       // an existing remote data ref from an orphan branch.
       let remoteExists = false;
       try {
-        const { stdout } = await execAsync(
+        const { stdout } = await boundedGitExecAsync(
           `git ls-remote --exit-code ${escapeShellArg(target.remote)} ${escapeShellArg(target.branch)}`
         );
         remoteExists = !!stdout.trim();
-      } catch {
+      } catch (lsErr) {
+        if (lsErr instanceof GitTimeoutError) throw lsErr;
         remoteExists = false;
       }
 
@@ -135,11 +140,12 @@ export async function fetchTargetRef(target: GitTarget): Promise<{ hasRemote: bo
       // treat it as an error to avoid overwriting the remote from an orphan branch.
       let remoteExists = false;
       try {
-        const { stdout } = await execAsync(
+        const { stdout } = await boundedGitExecAsync(
           `git ls-remote --exit-code ${escapeShellArg(target.remote)} ${escapeShellArg(target.branch)}`
         );
         remoteExists = !!stdout.trim();
-      } catch {
+      } catch (lsErr) {
+        if (lsErr instanceof GitTimeoutError) throw lsErr;
         remoteExists = false;
       }
 
@@ -152,6 +158,6 @@ export async function fetchTargetRef(target: GitTarget): Promise<{ hasRemote: bo
   }
 
   // Standard branch fetch. This will populate refs/remotes/<remote>/<branch>.
-  await execAsync(`git fetch ${escapeShellArg(target.remote)} ${escapeShellArg(target.branch)}`);
+  await boundedGitExecAsync(`git fetch ${escapeShellArg(target.remote)} ${escapeShellArg(target.branch)}`);
   return { hasRemote: await refExists(remoteTrackingRef), remoteTrackingRef };
 }

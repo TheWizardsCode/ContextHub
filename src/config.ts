@@ -9,6 +9,7 @@ import { WorklogConfig, LlmConfig } from './types.js';
 import * as readline from 'readline';
 import { resolveWorklogDir } from './worklog-paths.js';
 import { theme } from './theme.js';
+import { DEFAULT_SYNC_FETCH_TIMEOUT_MS } from './sync-defaults.js';
 
 const CONFIG_DIR = '.worklog';
 const CONFIG_FILE = 'config.yaml';
@@ -328,6 +329,13 @@ function parseValidatedConfig(files: ConfigFileContents): WorklogConfig | null {
   const syncAllowedAuthorsError = validateSyncAllowedAuthors(config);
   if (syncAllowedAuthorsError) {
     console.error(syncAllowedAuthorsError);
+    return null;
+  }
+
+  // Validate syncFetchTimeoutMs (WL-0MXB2H10H006BYTQ): positive finite ms.
+  const syncFetchTimeoutError = validateSyncFetchTimeoutMs(config);
+  if (syncFetchTimeoutError) {
+    console.error(syncFetchTimeoutError);
     return null;
   }
 
@@ -675,6 +683,43 @@ export function resolveProjectCta(
   const cta = (config as { cta?: unknown } | null | undefined)?.cta;
   if (typeof cta !== 'string' || cta.trim() === '') return null;
   return cta;
+}
+
+/**
+ * Validate the optional `syncFetchTimeoutMs` config value.
+ *
+ * Returns an error message when the value is present but not a positive finite
+ * number (milliseconds), or `null` when it is absent or valid. Guards the
+ * `/bin/sh`-visible fetch bound against `0`, negatives, `NaN` and strings.
+ */
+export function validateSyncFetchTimeoutMs(config: WorklogConfig): string | null {
+  const value = (config as { syncFetchTimeoutMs?: unknown }).syncFetchTimeoutMs;
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 'Invalid config: syncFetchTimeoutMs must be a positive finite number of milliseconds';
+  }
+  return null;
+}
+
+/**
+ * Resolve the wall-clock bound for a worklog ref fetch, in milliseconds.
+ *
+ * Priority mirrors {@link resolveLlmConfig}: (1) the validated
+ * `syncFetchTimeoutMs` config field, (2) the `WL_SYNC_FETCH_TIMEOUT_MS`
+ * environment variable, (3) the built-in default
+ * {@link DEFAULT_SYNC_FETCH_TIMEOUT_MS} (5 minutes). Invalid env values
+ * (non-numeric, zero, negative) are ignored so a typo cannot disable the
+ * bound. The config value is re-checked defensively because callers may pass
+ * a config from `loadConfigRelaxed()`, which skips validation.
+ */
+export function resolveSyncFetchTimeoutMs(config?: WorklogConfig | null): number {
+  const fromConfig = config?.syncFetchTimeoutMs;
+  if (typeof fromConfig === 'number' && Number.isFinite(fromConfig) && fromConfig > 0) {
+    return fromConfig;
+  }
+  const fromEnv = parsePositiveNumber(process.env.WL_SYNC_FETCH_TIMEOUT_MS);
+  if (fromEnv !== undefined) return fromEnv;
+  return DEFAULT_SYNC_FETCH_TIMEOUT_MS;
 }
 
 /**
