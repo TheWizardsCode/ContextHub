@@ -1,36 +1,24 @@
 /**
  * packages/herdr/src/downtime-worker.dispatch-claims.test.ts — the admission
  * probe's verdict evidence at the claim → spawn pipeline boundary
- * (WL-0MXARIE8T009A6GN, test-first child of WL-0MXANPQKI002I9EY).
+ * (WL-0MXARIE8T009A6GN, child of WL-0MXANPQKI002I9EY; evidence retired by
+ * WL-0MXARIGRV009VZBV).
  *
  * ## What this pins
  *
- *  - AC1: an ADMITTED probe outcome reaches the dispatch outcome as typed
- *    `capacityProbe` evidence — `verdict: 'admitted'` with the proxy's own
- *    `reason` and numbers carried verbatim.
- *  - AC2: admitted evidence is EVIDENCE ONLY — it never refuses a dispatch and
- *    never changes `dispatched`, `reason`, the claim or the spawn path.
+ *  - the one-off ADMITTED-verdict evidence was RETIRED: an admitted probe
+ *    outcome reaches the dispatch outcome with NO `capacityProbe` and still
+ *    dispatches, but it never refuses or changes `dispatched`, `reason`, the
+ *    claim or the spawn path (shadow mode was a one-off migration step, not a
+ *    standing requirement — parent option 2'a, Q2=A).
  *  - AC3: the existing REFUSAL contract is unchanged — a `429` still refuses
  *    with the mapped decision-log token, still sets
  *    `capacityProbe.verdict === 'refused'` and still preserves `proxyReason`.
  *  - AC4: the existing FAIL-OPEN contract is unchanged — `timeout` / `network`
  *    / `bad-body` / `http-<status>` / `legacy` still resolve
  *    `verdict: 'unavailable'` and still dispatch.
- *  - AC5: NO ContextHub-side numeric budget, floor or default is introduced by
- *    the admitted evidence — the proxy's `budget_s` / `projected_wait_s` are
- *    carried, never compared.
- *
- * ## Flipped witness (AC6)
- *
- * The admitted-evidence bodies below were committed by the test-first child
- * as `it.fails` RED witnesses (the repo's documented test-first pattern, see
- * WL-0MVFE0T0M009ZCPM and
- * `docs/dev/downtime-dispatcher-post-fix-verification.md`). The implementation
- * child WL-0MXARIF250069VH4 flipped each `it.fails` to `it` once the admitted
- * evidence landed, so they now pin the shipped contract.
- *
- * The refusal / fail-open bodies use plain `it`: they must keep passing both
- * before and after, pinning the contracts the change must not disturb.
+ *  - AC5: NO ContextHub-side numeric budget, floor or default is introduced —
+ *    an extreme admitted verdict still dispatches.
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -56,11 +44,11 @@ function dispatch(deps: ReturnType<typeof makeDeps>) {
   return dispatchClaimedTier(deps, 'implement', CANDIDATE, { model: 'plan', cwd: '/repo' });
 }
 
-// ── AC1/AC2/AC5: admitted evidence reaches the outcome, evidence only ──
+// ── Admitted verdict: evidence RETIRED, dispatch unchanged ──
 
-describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)', () => {
+describe('dispatchClaimedTier — admitted verdict records no evidence (WL-0MXARIGRV009VZBV)', () => {
   it(
-    'AC1: an ADMITTED probe outcome reaches the dispatch outcome as capacityProbe evidence',
+    'an ADMITTED probe outcome reaches the dispatch outcome with NO capacityProbe, and still dispatches',
     async () => {
       const probeLocalAdmission = vi.fn(async () => ({
         status: 'admitted' as const,
@@ -71,18 +59,12 @@ describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)'
       }));
       const outcome = await dispatch(makeDeps({ probeLocalAdmission }));
       expect(outcome.dispatched).toBe(true);
-      expect(outcome.capacityProbe).toMatchObject({
-        verdict: 'admitted',
-        reason: 'within_budget',
-        projectedWaitS: 12.5,
-        budgetS: 180,
-        busySlots: 1,
-      });
+      expect(outcome.capacityProbe).toBeUndefined();
     },
   );
 
   it(
-    'AC2: admitted evidence is EVIDENCE ONLY — dispatched/reason/claim/spawn are unchanged',
+    'an admitted verdict is NOT a gate — dispatched/reason/claim/spawn match a no-probe control',
     async () => {
       const probeLocalAdmission = vi.fn(async () => ({
         status: 'admitted' as const,
@@ -104,19 +86,14 @@ describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)'
       expect(withProbe.claimItem).toHaveBeenCalledTimes(1);
       expect(withProbe.spawnAgentPane).toHaveBeenCalledTimes(1);
       expect(withProbe.rollbackClaim).not.toHaveBeenCalled();
-      // …and the admitted verdict is carried as evidence, never as a gate.
-      expect(admitted.capacityProbe).toMatchObject({
-        verdict: 'admitted',
-        reason: 'within_budget',
-      });
+      // …and no admitted evidence is carried (it was a one-off instrument).
+      expect(admitted.capacityProbe).toBeUndefined();
     },
   );
 
   it(
-    'AC5: a proxy budget/projected wait is carried, never compared — an extreme admitted verdict still dispatches',
+    'an extreme admitted verdict (zero budget, enormous wait) still dispatches — no ContextHub-side comparison',
     async () => {
-      // A zero budget and an enormous projected wait would trip any
-      // ContextHub-side comparison. They are carried verbatim instead.
       const probeLocalAdmission = vi.fn(async () => ({
         status: 'admitted' as const,
         reason: 'within_budget',
@@ -125,11 +102,7 @@ describe('dispatchClaimedTier — admitted probe evidence (WL-0MXARIE8T009A6GN)'
       }));
       const outcome = await dispatch(makeDeps({ probeLocalAdmission }));
       expect(outcome.dispatched).toBe(true);
-      expect(outcome.capacityProbe).toMatchObject({
-        verdict: 'admitted',
-        budgetS: 0,
-        projectedWaitS: 1_000_000,
-      });
+      expect(outcome.capacityProbe).toBeUndefined();
     },
   );
 });

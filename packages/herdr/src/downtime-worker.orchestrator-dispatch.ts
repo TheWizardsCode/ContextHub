@@ -719,8 +719,9 @@ export async function performDispatch(
       );
     }
     if (outcome.dispatched) {
-      // Probe observations (WL-0MXAH6G4V004B6GN AC5 fail-open; WL-0MXARIF250069VH4
-      // AC3 admitted evidence). Non-blocking; evidence only.
+      // Probe observations (WL-0MXAH6G4V004B6GN AC5 fail-open only). The
+      // one-off admitted-verdict observation was retired (WL-0MXARIGRV009VZBV).
+      // Non-blocking; evidence only.
       const probe = capacityProbeObservation(outcome.capacityProbe);
       if (probe !== null) {
         void recordDecision(

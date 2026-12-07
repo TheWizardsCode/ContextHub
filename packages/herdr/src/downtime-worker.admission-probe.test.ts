@@ -120,17 +120,17 @@ describe('dry-run admission probe — wire contract (WL-0MXAH6G4V004B6GN)', () =
   });
 });
 
-// ── Admitted-verdict evidence contract (WL-0MXARIE8T009A6GN) ──────────
+// ── Admitted verdict: evidence RETIRED (WL-0MXARIGRV009VZBV) ─────────
 //
-// Flipped from the test-first `it.fails` witness by the implementation child
-// WL-0MXARIF250069VH4 once the admitted evidence landed. These now pin the
-// SHIPPED contract (verdict `'admitted'` carried onto the dispatch outcome as
-// `capacityProbe` evidence). The unchanged refusal / fail-open contracts are
-// pinned with plain `it`: they must keep passing before AND after the admitted
-// evidence is added.
-describe('dry-run admission probe — admitted verdict evidence (WL-0MXARIE8T009A6GN)', () => {
+// The one-off shadow instrument that recorded an ADMITTED dry-run verdict as
+// decision evidence (WL-0MXARIF250069VH4) was a migration step, not a standing
+// requirement (parent option 2'a, Q2=A). It was retired once the documented
+// window's count was recorded (`WL-0MXARIFVC008BVDF`): an ordinary admission
+// now records NO probe evidence. These pin the post-retirement contract; the
+// refusal and fail-open contracts are unchanged and pinned below/above.
+describe('dry-run admission probe — admitted verdict records no evidence (WL-0MXARIGRV009VZBV)', () => {
   it(
-    'AC1: an ADMITTED probe outcome resolves admitted evidence with the proxy reason and numbers verbatim',
+    'an ADMITTED probe outcome resolves NO evidence and NO refusal — the dispatch proceeds',
     async () => {
       const probe = vi.fn(async () => ({
         status: 'admitted' as const,
@@ -140,19 +140,13 @@ describe('dry-run admission probe — admitted verdict evidence (WL-0MXARIE8T009
         busySlots: 1,
       }));
       const gate = await evaluateAdmissionProbe(probe, undefined);
-      // EVIDENCE ONLY: an admission is never a refusal.
+      // An admission is never a refusal, and it is no longer evidence.
       expect(gate.refusal).toBeUndefined();
-      expect(gate.evidence).toMatchObject({
-        verdict: 'admitted',
-        reason: 'within_budget',
-        projectedWaitS: 12.5,
-        budgetS: 180,
-        busySlots: 1,
-      });
+      expect(gate.evidence).toBeUndefined();
     },
   );
 
-  it('AC1: parses an ADMITTED dry-run body carrying the proxy numbers verbatim', () => {
+  it('parses an ADMITTED dry-run body verbatim (the proxy contract is unchanged)', () => {
     const parsed = parseAdmissionProbeResponse(
       {
         admit: true,
@@ -164,25 +158,21 @@ describe('dry-run admission probe — admitted verdict evidence (WL-0MXARIE8T009
       },
       200,
     );
-    expect(parsed).toEqual({
+    // The parser still reads the proxy body; the gate simply discards an
+    // admission instead of turning it into decision evidence.
+    expect(parsed).toMatchObject({
       status: 'admitted',
       reason: 'within_budget',
       projectedWaitS: 12.5,
-      budgetS: 180,
-      busySlots: 1,
     });
   });
 
   it(
-    'AC5: an admitted verdict with no proxy numbers yields admitted evidence and fabricates no budget',
+    'an admitted verdict with no proxy numbers fabricates no evidence and no budget',
     async () => {
       const probe = vi.fn(async () => ({ status: 'admitted' as const, reason: 'within_budget' }));
       const gate = await evaluateAdmissionProbe(probe, undefined);
-      expect(gate.evidence).toMatchObject({ verdict: 'admitted', reason: 'within_budget' });
-      // No ContextHub-side default/floor is invented when the proxy omits them.
-      expect(gate.evidence).not.toHaveProperty('budgetS');
-      expect(gate.evidence).not.toHaveProperty('projectedWaitS');
-      expect(gate.evidence).not.toHaveProperty('busySlots');
+      expect(gate.evidence).toBeUndefined();
     },
   );
 });
@@ -573,7 +563,7 @@ describe('dry-run admission probe — decision-log vocabulary (WL-0MXAH6G4V004B6
     });
   });
 
-  it('AC3: an admitted probe dispatches and records the admitted verdict and numbers verbatim', async () => {
+  it('AC3 (retired): an admitted probe dispatches and records NO probe evidence', async () => {
     const root = tempDirs.make('dt-probe-admitted-');
     const { worker, deps } = makeProbeWorker({
       status: prefillPacingStatus({ local_prefills_in_flight: 0 }),
@@ -590,20 +580,13 @@ describe('dry-run admission probe — decision-log vocabulary (WL-0MXAH6G4V004B6
       },
     });
     const outcome = await worker.tick();
-    // Admission is EVIDENCE ONLY: the dispatch proceeds exactly as before.
+    // The dispatch proceeds exactly as before; the one-off instrument is gone.
     expect(outcome.dispatched).toBe(true);
     expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
     await vi.waitFor(async () => {
       const entries = (await readCoordinationLogEntries(root)).filter((e) => e.kind === 'decision');
-      const observation = entries.find((e) => e.reason === 'capacity-probe-admitted');
-      expect(observation).toMatchObject({
-        reason: 'capacity-probe-admitted',
-        capacityProbeVerdict: 'admitted',
-        capacityProbeReason: 'within_budget',
-        projectedWaitS: 12.5,
-        capacityProbeBudgetS: 180,
-        capacityProbeBusySlots: 1,
-      });
+      // The retired observation must never be written again.
+      expect(entries.find((e) => e.reason === 'capacity-probe-admitted')).toBeUndefined();
     });
   });
 });

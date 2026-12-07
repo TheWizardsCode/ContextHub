@@ -123,26 +123,26 @@ export type AdmissionProbeClient = (
 
 /**
  * Probe evidence carried onto the dispatch outcome and the decision entry
- * (WL-0MXAH6G4V004B6GN, extended by WL-0MXARIF250069VH4). `proxyReason` is
- * the proxy's own refusal reason verbatim; `reason` names the admitted reason
- * or an unusable exchange. Purely observational — no gate reads it and no
- * numeric field is ever compared against a ContextHub-side budget.
+ * (WL-0MXAH6G4V004B6GN). `proxyReason` is the proxy's own refusal reason
+ * verbatim; `reason` names an unusable exchange. Purely observational — no
+ * gate reads it.
+ *
+ * Retired admit-side evidence (WL-0MXARIGRV009VZBV): the one-off shadow
+ * instrument that recorded an ADMITTED verdict as decision evidence was a
+ * migration step, not a standing requirement, and is gone. Only the refusal
+ * and fail-open (`unavailable`) evidence remain.
  */
 export interface CapacityProbeEvidence {
-  verdict: 'admitted' | 'refused' | 'unavailable';
+  verdict: 'refused' | 'unavailable';
   /** The proxy's own refusal reason (refused only), verbatim. */
   proxyReason?: string;
   /** True when the refusal reason had no decision-log mapping row. */
   proxyReasonUnmapped?: boolean;
-  /** The admitted reason (admitted) or the failing exchange (unavailable). */
+  /** The failing exchange (unavailable only). */
   reason?: string;
   retryAfterS?: number;
-  /** The proxy's own projected wait (admitted/refused), verbatim. */
+  /** The proxy's own projected wait (refused only), verbatim. */
   projectedWaitS?: number;
-  /** The proxy's own budget (admitted), verbatim — never compared. */
-  budgetS?: number | null;
-  /** The proxy's own busy-slot count (admitted), verbatim. */
-  busySlots?: number;
 }
 
 /** The result of the pre-claim probe gate. */
@@ -154,20 +154,15 @@ export interface AdmissionProbeGateResult {
    * proxy reason verbatim for diagnosis.
    */
   refusal?: { dispatched: false; reason: string; capacityProbe: CapacityProbeEvidence };
-  /**
-   * Set when the probe ADMITTED (evidence only — the dispatch proceeds) or
-   * could not answer (fail-open evidence). Absent on a refusal (which carries
-   * `refusal.capacityProbe` instead) and when no probe ran.
-   */
+  /** Set when the probe could not answer (fail-open evidence only). */
   evidence?: CapacityProbeEvidence;
 }
 
 /**
  * The single pre-claim probe gate: ask the proxy for its own capacity verdict,
- * map a refusal onto the decision-log vocabulary of record, carry an ADMITTED
- * verdict as evidence only, and fail OPEN on every unusable exchange. Kept
- * here (not in the dispatch seam) so the 1,000-line split ceiling on the
- * dispatch modules is not breached.
+ * map a refusal onto the decision-log vocabulary of record, and fail OPEN on
+ * every unusable exchange. Kept here (not in the dispatch seam) so the
+ * 1,000-line split ceiling on the dispatch modules is not breached.
  *
  * `remote-ok` dispatches never probe (their first request goes remote, so they
  * cannot consume the local capacity the probe measures), and an absent client
@@ -209,20 +204,10 @@ export async function evaluateAdmissionProbe(
   if (outcome.status === 'unavailable') {
     return { evidence: { verdict: 'unavailable', reason: outcome.reason } };
   }
-  // ADMITTED: carry the proxy's own verdict and numbers as evidence only. The
-  // dispatch proceeds exactly as before; nothing here gates, compares or
-  // substitutes a default.
-  return {
-    evidence: {
-      verdict: 'admitted',
-      reason: outcome.reason,
-      ...(outcome.projectedWaitS !== undefined
-        ? { projectedWaitS: outcome.projectedWaitS }
-        : {}),
-      ...(outcome.budgetS !== undefined ? { budgetS: outcome.budgetS } : {}),
-      ...(outcome.busySlots !== undefined ? { busySlots: outcome.busySlots } : {}),
-    },
-  };
+  // ADMITTED: no evidence. The one-off shadow instrument that recorded the
+  // admitted verdict was retired (WL-0MXARIGRV009VZBV, the parent's option
+  // 2'a Q2=A one-off migration step); the dispatch proceeds exactly as before.
+  return {};
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────

@@ -417,9 +417,6 @@ export interface DecisionEntryFields extends CapacityEvidence {
   /** Dry-run probe evidence (WL-0MXAH6G4V004B6GN): verdict + fail-open exchange. */
   capacityProbeVerdict?: string;
   capacityProbeReason?: string;
-  /** Proxy's own admitted numbers, carried verbatim — evidence only (WL-0MXARIF250069VH4). */
-  capacityProbeBudgetS?: number | null;
-  capacityProbeBusySlots?: number;
   /**
    * Leaf-audit tick-admission evidence (WL-0MVV1F0HK009JQAP C4). On the
    * non-blocking `leaf-audit-admission` observation: the pinned audit item and
