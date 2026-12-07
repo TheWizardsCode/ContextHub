@@ -2483,21 +2483,44 @@ records `slotsDetailStale` / `slotCountsStale` on its decision entry.
 >   (`capacityProbeReason`: `timeout` / `network` / `bad-body` /
 >   `http-<status>` / `legacy`). A legacy proxy that minted a real ticket for
 >   the probe request has it best-effort cancelled (it is TTL-bound anyway).
-> - **Admitted evidence (WL-0MXARIF250069VH4):** an ADMITTED dry-run verdict
->   is recorded as ordinary decision evidence too — a non-blocking
->   `capacity-probe-admitted` observation carrying `capacityProbeVerdict:
->   'admitted'`, the proxy's `reason` (`capacityProbeReason`) and its own
->   `projected_wait_s` / `budget_s` / `busy_slots` numbers verbatim
->   (`projectedWaitS` / `capacityProbeBudgetS` / `capacityProbeBusySlots`).
->   The verdict is also carried on the dispatch outcome as `capacityProbe`.
->   EVIDENCE ONLY — it never gates, refuses or alters the dispatch, and the
->   numbers are never compared against a ContextHub-side budget. Both verdicts
->   are therefore observable side by side over a documented window (the
->   parent WL-0MXANPQKI002I9EY option 2'a resolution).
+> - **Shadow evidence was a ONE-OFF migration step, not a standing
+>   requirement** (WL-0MXANPQKI002I9EY option 2'a, producer answer Q2=A;
+>   retired by WL-0MXARIGRV009VZBV). To validate the flip, the dry-run probe's
+>   ADMITTED verdict was briefly recorded as ordinary decision evidence (a
+>   non-blocking `capacity-probe-admitted` observation carrying the proxy's
+>   `projected_wait_s` / `budget_s` / `busy_slots` verbatim), so both verdicts
+>   could be compared side by side over a documented window. That comparison
+>   existed to **validate the flip**, not to run forever: the shipped dry-run
+>   probe already answers both verdicts, so once the window's count was
+>   recorded the instrument was removed. **Steady state records NO admitted
+>   verdict** — an ordinary admission carries no `capacityProbe` field and no
+>   `capacity-probe-admitted` observation.
+>
+>   The documented window and its observed count (evidence for the flip):
+>   `2026-12-06T01:09:48Z` → `2026-12-06T13:52:33Z` (12.71 h continuous) on
+>   build `d30d33ab5`, **85 comparable decisions, 52 agreements, 33
+>   disagreements** (10 *dispatcher-refused-but-proxy-admitted*, 23
+>   *dispatcher-admitted-but-proxy-refused*). Full accounting and method:
+>   WL-0MXARIFVC008BVDF. The epic AC3 record is on WL-0MXAH6CKM009F96K.
+>
+>   **Final evidence contract:** refusal evidence
+>   (`capacityProbe.verdict: 'refused'` + `proxyReason` + `projectedWaitS`) and
+>   fail-open evidence (`capacity-probe-unavailable` + `capacityProbeReason`)
+>   are recorded permanently; an admitted verdict is **not**.
+>
+>   **Re-running a one-off window next time.** A future migration can repeat
+>   the measurement without re-deriving it: `scripts/downtime-shadow-window.ts`
+>   replays the legacy prefill-pacing gate over the retained
+>   `.worklog/downtime-coordination.log*` files and classifies every decision
+>   carrying a `capacityProbeVerdict`, asserting
+>   `agreements + disagreements == comparable`. Run
+>   `npx tsx scripts/downtime-shadow-window.ts <worklog-root>`. Re-enable the
+>   admitted-verdict evidence only for the duration of such a window, then
+>   retire it again.
 > - **No numeric budget introduced:** an absent proxy field is simply absent
->   evidence — the probe never substitutes a ContextHub default. The
->   `budget_s`/`projected_wait_s` values the proxy returns are carried as
->   evidence only.
+>   evidence — the probe never substitutes a ContextHub default. A refusal's
+>   `projected_wait_s` is carried as evidence only; no admitted-side number is
+>   recorded or compared.
 > - **Deleted modules/functions:** `evaluatePrefillPacing`, `queueEtaTerm`,
 >   `hasOccupancyEvidence` and `isSlotBusyWithPrefill` (and the `PrefillPacing`
 >   type) are gone; the `prefill_budget_seconds` / `queue_eta*` status fields
