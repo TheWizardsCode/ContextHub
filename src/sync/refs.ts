@@ -67,6 +67,53 @@ export async function getRemoteTrackingRefSha(remoteTrackingRef: string): Promis
   }
 }
 
+/** Wall-clock bound for the local ancestry probe (a local `merge-base`). */
+const ANCESTRY_CHECK_TIMEOUT_MS = 10_000;
+
+/**
+ * Verdict of {@link isAncestorOf}.
+ *
+ * - `ancestor` — `descendantRef` still contains `ancestorRef` in its history.
+ * - `not-ancestor` — the chain was rewritten (force push / foreign snapshot).
+ * - `unknown` — the refs could not be resolved (missing state, bad object,
+ *   timeout); callers must fail open rather than assume the worst.
+ */
+export type AncestryVerdict = 'ancestor' | 'not-ancestor' | 'unknown';
+
+/**
+ * Is `ancestorRef` an ancestor of `descendantRef`?
+ *
+ * Used by the delta-tip divergence check (WL-0MXF5GLUX000E8HY AC4b): a delta
+ * tip cannot be compared by record counts (it is a partial subset by
+ * construction), so genuine divergence on a delta tip is detected from the
+ * remote chain no longer descending from the ref we last synced. One local git
+ * call — no history walk, no JSONL parse — so it stays cheap on every sync.
+ *
+ * The command is bounded even though it is a local call: it runs inside the
+ * sync's mutation lock, so a pathological repository must not hold the lock
+ * indefinitely. A timeout (or any unresolvable object) yields `unknown`, which
+ * callers treat as "no judgement" — a sync must never force a full snapshot it
+ * cannot justify.
+ */
+export async function isAncestorOf(
+  ancestorRef: string,
+  descendantRef: string
+): Promise<AncestryVerdict> {
+  try {
+    await boundedGitExecAsync(
+      `git merge-base --is-ancestor ${escapeShellArg(ancestorRef)} ${escapeShellArg(descendantRef)}`,
+      { timeoutMs: ANCESTRY_CHECK_TIMEOUT_MS }
+    );
+    return 'ancestor';
+  } catch (err) {
+    if (err instanceof GitTimeoutError) return 'unknown';
+    // `git merge-base --is-ancestor` exits 0 (ancestor), 1 (not an ancestor)
+    // and >1 when a ref cannot be resolved (e.g. 128 for a bad object).
+    const code = (err as { code?: number | null }).code;
+    return code === 1 ? 'not-ancestor' : 'unknown';
+  }
+}
+
 async function fetchRemote(remote: string): Promise<void> {
   await boundedGitExecAsync(`git fetch ${escapeShellArg(remote)}`);
 }

@@ -38,6 +38,12 @@ Worklog stores work items and comments in `.worklog/worklog-data.jsonl` (the mos
 > base automatically fall back to a full snapshot. See
 > [docs/design/incremental-sync.md](docs/design/incremental-sync.md) for the
 > full architecture.
+>
+> **Divergence repair:** the repair that re-publishes local records the remote
+> is missing compares record counts only for `full`/legacy tips. A `delta` tip
+> carries just the records changed by that push, so it is judged by whether it
+> still descends from the last synced ref — a delta tip never forces a full
+> snapshot by itself, and the steady state stays delta-only.
 
 ### Typical Flow
 

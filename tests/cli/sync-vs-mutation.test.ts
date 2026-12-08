@@ -110,7 +110,7 @@ async function waitForFile(file: string, timeoutMs = 15000): Promise<void> {
 
 /** Shape of the subset of `wl show --json` this suite asserts on. */
 interface ShowResult {
-  workItem: { id: string; status: string; stage: string; title?: string; description?: string; assignee?: string; auditWaiver?: { reason: string; author?: string } | null; sortIndex?: number };
+  workItem: { id: string; status: string; stage: string; title?: string; description?: string; assignee?: string; auditWaiver?: { reason: string; author?: string } | null; sortIndex?: number; priority?: string };
   comments: Array<{ id?: string; author: string; comment: string }>;
 }
 
@@ -924,4 +924,81 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
     const after = showItem(s.local, id);
     expect(after.workItem.status, 'mutation must survive the long sync').toBe('in-progress');
   }, 90000);
+
+  /**
+   * WL-0MXF5GLUX000E8HY AC5: the steady state is delta-only, so the lock is
+   * held for a delta-sized window — never long enough to starve an ordinary
+   * mutation for the whole 30 s acquire timeout.
+   *
+   * Before the fix, a delta remote tip made the divergence heuristic force a
+   * full snapshot on EVERY cycle; that export+push under the lock is what
+   * timed out concurrent `wl update` calls. The assertions below pin the
+   * post-fix steady state: the delta-tip sync neither diverges nor pushes, and
+   * a mutation issued while it runs lands well inside the timeout window.
+   */
+  it('WL-0MXF5GLUX000E8HY AC5: a steady-state delta sync does not starve a concurrent wl update', async () => {
+    const ids = [
+      createItem(s.local, 'Steady one'),
+      createItem(s.local, 'Steady two'),
+      createItem(s.local, 'Steady three'),
+    ];
+
+    // Seed: first sync publishes a FULL snapshot (no baseline).
+    const seed = runCli(s.local, ['--json', 'sync']);
+    expect(seed.status, seed.stderr).toBe(0);
+
+    // One dirty item → the next sync publishes a DELTA tip carrying 1 item
+    // and 0 comments while the local store holds 3 items.
+    const touch = runCli(s.local, ['--json', 'update', ids[0], '--priority', 'high']);
+    expect(touch.status, touch.stderr).toBe(0);
+    const delta = runCli(s.local, ['--json', 'sync']);
+    expect(delta.status, delta.stderr).toBe(0);
+    git(s.local, 'fetch', '-q', 'origin', '+refs/worklog/data:refs/worklog/remotes/origin/worklog/data');
+    const deltaContent = git(
+      s.local,
+      'show',
+      'refs/worklog/remotes/origin/worklog/data:.worklog/worklog-data.jsonl',
+    );
+    expect(deltaContent).toContain('"kind":"delta"');
+
+    const remoteBefore = git(s.local, 'rev-parse', 'refs/worklog/remotes/origin/worklog/data');
+    const logPath = path.join(s.local, '.worklog', 'logs', 'sync.log');
+    const logBefore = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').length : 0;
+
+    // Park the next (delta-tip) sync inside `git fetch`; it holds the store
+    // lock, exactly like a real background auto-sync cycle.
+    const sync = spawnCli(s.local, ['--json', 'sync'], shimEnv(s));
+    await waitForFile(s.marker, 20000);
+
+    // A mutation fired while the sync holds the lock. It may only wait for
+    // the sync to finish — never fail on the 30 s acquire timeout.
+    const mutationStarted = Date.now();
+    const mutation = spawnCli(
+      s.local,
+      ['--json', 'update', ids[1], '--priority', 'critical'],
+      fixtureGitEnv(),
+    );
+
+    await new Promise(r => setTimeout(r, 1500));
+    fs.writeFileSync(s.release, 'go');
+    const mutationRes = await mutation.done;
+    const mutationElapsed = Date.now() - mutationStarted;
+    const syncRes = await sync.done;
+
+    expect(syncRes.status, syncRes.stderr).toBe(0);
+    expect(mutationRes.status, mutationRes.stderr).toBe(0);
+    expect(mutationRes.stderr).not.toContain('Failed to acquire file lock');
+    expect(mutationElapsed).toBeLessThan(30000);
+
+    // Delta-only steady state: no divergence, and no snapshot pushed at all.
+    const logAfter = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+    expect(logAfter.slice(logBefore)).not.toContain('Divergence detected');
+    expect(syncRes.stderr).not.toContain('Sync divergence detected');
+    git(s.local, 'fetch', '-q', 'origin', '+refs/worklog/data:refs/worklog/remotes/origin/worklog/data');
+    expect(git(s.local, 'rev-parse', 'refs/worklog/remotes/origin/worklog/data')).toBe(remoteBefore);
+
+    // The mutation landed (it was not starved or clobbered).
+    const after = showItem(s.local, ids[1]);
+    expect(after.workItem.priority).toBe('critical');
+  }, 120000);
 });

@@ -140,6 +140,29 @@ carries only *changes*). The pull side replays the remote ref history
 and re-anchors the remote with a full push. An unrepairable chain fails
 closed — no merge, no push, no data loss.
 
+### Divergence repair (which tips may be compared)
+
+The self-healing repair for a remote that lost local records compares counts of
+the **full local store** against the remote tip, so it never compares a delta
+tip's partial counts (a delta carries only the records that changed in that
+push, often zero comments — comparing would report divergence on every cycle
+and force a full snapshot each time, WL-0MXF5GLUX000E8HY):
+
+- **Full, or legacy headerless, tip** — item/comment counts are compared with
+  the local store, and force a full snapshot only when the matching dirty count
+  is zero (a pending delta push legitimately leaves local ahead of remote).
+  Legacy remotes keep this repair, which is why the gate is
+  `kind !== 'delta'` rather than `kind === 'full'`.
+- **Delta tip** — judged by **lineage** instead: a bounded
+  `git merge-base --is-ancestor <last-synced-ref> <remote-tip>`. A tip that no
+  longer descends from the ref we last synced means the remote chain was
+  rewritten (force push or a foreign full snapshot), so the missing records are
+  only recoverable with a full snapshot. An absent/unresolvable
+  `last-synced-ref` fails **open** (no judgement, never a forced snapshot).
+
+Steady state is therefore delta-only: no full/delta alternation, and the
+mutation lock is held for a delta-sized window rather than a full-store export.
+
 ### Backward compatibility
 
 - Old readers see a delta as a valid (partial) JSONL subset, not corruption.
