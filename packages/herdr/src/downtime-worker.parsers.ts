@@ -377,6 +377,28 @@ export function parseCriticalCandidatesOutput(stdout: string): CriticalCandidate
 }
 
 /**
+ * One outbound `wl dep list` blocker edge.
+ *
+ * A LOCAL edge carries only id/title/status/priority; the caller enriches it
+ * via `wl show` for the full stage/risk/effort/sortIndex the frontier walk
+ * needs. A FOREIGN (cross-project) edge additionally carries its target's
+ * `stage` plus the resolution state, because `wl show` against THIS store
+ * cannot see a sibling project's item (WL-0MXFE9LYA0064APG).
+ */
+export interface DepListBlockerEdge {
+  id: string;
+  title: string;
+  status: string;
+  priority?: string;
+  /** Target stage — carried on FOREIGN edges only. */
+  stage?: string;
+  /** True when the target lives in another project's store. */
+  foreign?: boolean;
+  /** Foreign resolution state: `resolved` | `unresolved` | `unavailable`. */
+  foreign_dependency?: string;
+}
+
+/**
  * Parse the stdout of `wl dep list <id> --json` into the blocker refs of
  * the queried item: the outbound edges with direction `depends-on` (items
  * the queried item depends on — its blockers). Edge entries carry only
@@ -385,10 +407,15 @@ export function parseCriticalCandidatesOutput(stdout: string): CriticalCandidate
  * check, Q2). Malformed JSON or output without an outbound edge list
  * yields null (fail-closed); an item with no outbound depends-on edges
  * yields `[]` (unblocked).
+ *
+ * A FOREIGN edge also carries `stage`, `foreign` and `foreign_dependency`,
+ * which are copied through so the blocker can be built WITHOUT a second
+ * (cross-store-blind) lookup. The fields are additive and optional: a local
+ * edge leaves them absent, so every existing consumer is unchanged.
  */
 export function parseDepListBlockersOutput(
   stdout: string,
-): Array<{ id: string; title: string; status: string; priority?: string }> | null {
+): DepListBlockerEdge[] | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -403,7 +430,7 @@ export function parseDepListBlockersOutput(
       : null;
   if (outbound === null) return null;
 
-  const blockers: Array<{ id: string; title: string; status: string; priority?: string }> = [];
+  const blockers: DepListBlockerEdge[] = [];
   for (const raw of outbound as unknown[]) {
     if (typeof raw !== 'object' || raw === null) continue;
     const o = raw as Record<string, unknown>;
@@ -411,12 +438,20 @@ export function parseDepListBlockersOutput(
     // and is therefore blocked by them).
     if (o.direction !== 'depends-on') continue;
     if (typeof o.id !== 'string' || o.id.length === 0) continue;
-    blockers.push({
+    const edge: DepListBlockerEdge = {
       id: o.id,
       title: typeof o.title === 'string' ? o.title : '',
       status: typeof o.status === 'string' ? o.status : '',
       priority: typeof o.priority === 'string' ? o.priority : undefined,
-    });
+    };
+    // Foreign markers are additive: only set them when the edge actually
+    // carries them, so a LOCAL edge's shape stays byte-identical.
+    if (typeof o.stage === 'string') edge.stage = o.stage;
+    if (typeof o.foreign === 'boolean') edge.foreign = o.foreign;
+    if (typeof o.foreign_dependency === 'string') {
+      edge.foreign_dependency = o.foreign_dependency;
+    }
+    blockers.push(edge);
   }
   return blockers;
 }

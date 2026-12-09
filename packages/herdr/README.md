@@ -1552,6 +1552,19 @@ waiting), but dispatch never targets one — on every path.** A `wl dep list`
 failure fails closed (no dispatch this tick) with the stable
 `dependency-lookup-failed` reason, never a silent wrong target.
 
+A blocker whose id belongs to a **sibling project's** store (a foreign /
+cross-project edge) is read from the `wl dep list` edge itself, never from
+`wl show` (WL-0MXFE9LYA0064APG): the sibling item is invisible to this store,
+so a `wl show` could only fail and would wrongly report
+`dependency-lookup-failed` for a perfectly resolvable edge. `wl dep list`
+already reports the foreign target's own `status`/`stage`, so a
+`foreign: true` edge with `foreign_dependency: resolved` (or `unresolved`,
+reported `deleted` — treated as terminal) is answered from those fields:
+terminal → dispatch proceeds, live → `dependency-blocked`. Only an
+`unavailable` (or absent) foreign resolution — the resolution itself is
+untrustworthy, not merely foreign — still fails closed with
+`dependency-lookup-failed`. Local edges keep the `wl show` enrichment.
+
 The critical dispatch flows through the same `dispatchClaimedTier` pipeline
 as every other tier — CAS claim (with the stage-appropriate `TIER_EXPECTED`
 entry, stale-claim aborts), dispatched-marker write before spawn, then the

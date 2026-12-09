@@ -6453,6 +6453,28 @@ silent wrong target. The offer path surfaces the same token as its
 `EmptyOfferAttribution.reason`. A chain that legitimately bottoms in closed /
 non-dispatchable items simply dispatches nothing at that candidate.
 
+**Foreign (cross-project) blockers are read from the edge, not from
+`wl show`** (WL-0MXFE9LYA0064APG). A blocker whose id belongs to a sibling
+project's store never appears in THIS store, so a `wl show` against the
+local store can only report "not found" — the old read turned every foreign
+blocker into `dependency-lookup-failed` and starved the whole schedule.
+`wl dep list <id> --json` already resolves a foreign target and reports its
+own `status` and `stage`, so `fetchCriticalBlockers` builds the
+`CriticalCandidate` from those edge fields and runs **no `wl show`** for a
+`foreign: true` edge. The distinction that matters:
+
+| Foreign edge | Read | Outcome |
+| --- | --- | --- |
+| `foreign_dependency: resolved`, terminal `status`/`stage` | answered by the edge | not an active blocker → dispatch proceeds |
+| `foreign_dependency: resolved`, live `status`/`stage` | answered by the edge | `isActiveBlocker` → `dependency-blocked` |
+| `foreign_dependency: unresolved` (sibling store read, item absent — reported `deleted`) | answered by the edge | terminal → dispatch proceeds |
+| `foreign_dependency: unavailable` or absent | **not trustworthy** | `dependency-lookup-failed` (fail closed) |
+
+A foreign-edge read is therefore only ever "failed" when the resolution
+itself is untrustworthy — never merely because the item is foreign. Local
+edges keep the `wl show` enrichment (the frontier walk needs
+risk/effort/sortIndex), and a local `wl show` parse failure still throws.
+
 **Display is untouched.** No candidate is removed from the Herdr head or the
 worklist: the guard only decides whether a *dispatch/offer* happens, so the
 operator still sees every blocked item (and can clear its blocker).

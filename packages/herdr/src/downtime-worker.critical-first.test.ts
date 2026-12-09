@@ -413,12 +413,9 @@ describe('parseDepListBlockersOutput', () => {
   // aborted the whole dispatch tick. The parser must pass the edge fields
   // through so the blocker can be built without a second lookup.
   //
-  // The foreign case is committed RED as vitest `it.fails(...)` — the repo's
-  // documented TDD pattern (see `downtime-worker.head-dependency-blocked.test.ts`)
-  // — so the suite stays green while the fix is outstanding;
-  // WL-0MXFE9LYA0064APG flips it to `it(` as the widening lands. The RED state
-  // is recorded in this item's worklog comment.
-  it.fails('carries stage, foreign and foreign_dependency from a foreign depends-on edge', () => {
+  // Authored RED as vitest `it.fails(...)` while the widening was outstanding;
+  // WL-0MXFE9LYA0064APG flipped it to `it(` as the parser widening landed.
+  it('carries stage, foreign and foreign_dependency from a foreign depends-on edge', () => {
     // A widened view of the edge so the assertion compiles both before and
     // after the parser widening (the fields are additive and optional).
     type EdgeView = {
