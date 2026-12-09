@@ -90,6 +90,14 @@ export type DispatchGateToken =
    * (F2, WL-0MWWMPBL8003X59M.)
    */
   | 'dependency-blocked'
+  /**
+   * A candidate's outbound `depends-on` read failed (`wl dep list` threw or
+   * answered unparseably), so the candidate was refused — fail closed — but
+   * the read failure was scoped to it. Recorded on the decision entry as a
+   * continuable hold; the tick steps to the next offer/root and reports this
+   * token only when nothing else dispatches (WL-0MXFE9MVF002AX4Y).
+   */
+  | 'dependency-lookup-failed'
   /** No slot can host a pane this cycle (single-pane tier minimum unmet). */
   | 'slots-unavailable'
   /**

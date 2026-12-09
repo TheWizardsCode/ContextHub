@@ -45,6 +45,7 @@ import type {
 import type { DowntimeSpawnResult } from './downtime-worker.pane.js';
 import type { DowntimeAuditBatchStatus, AuditCandidateScopeResult } from './downtime-worker.gates.js';
 import type { AuditAvailabilityOutcome } from './downtime-worker.audit-availability.js';
+import { DEPENDENCY_LOOKUP_FAILED_REASON } from './downtime-worker.claim-dependency-guard.js';
 
 /**
  * Placement-failure detail vocabulary (WL-0MWHCUZ5C000I7S6): naming the
@@ -974,14 +975,14 @@ export function isLostClaimReason(reason: string | undefined): boolean {
 
 /**
  * The single continuable-hold predicate every head-scan path consults
- * (WL-0MWBT76WY00298AY AC1). `true` for exactly the allow-listed neutral
- * holds — lost claims and host-budget refusals — and `false` for every other
- * non-dispatch outcome (`wl-error`, `spawn-failed`, `marker-write-failed`,
- * `anchor-unavailable`, `no-candidate`, …), which must keep returning
- * immediately so the caller's strike/skip semantics are preserved.
+ * (WL-0MWBT76WY00298AY AC1, extended by WL-0MXFE9MVF002AX4Y AC1). `true` for
+ * exactly the allow-listed neutral holds — lost claims, host-budget refusals
+ * and a failed dependency READ — and `false` for every other non-dispatch
+ * outcome (`wl-error`, `spawn-failed`, `marker-write-failed`,
+ * `anchor-unavailable`, `dependency-blocked`, `no-candidate`, …).
  */
 export function isContinuableHoldOutcome(outcome: { reason?: string }): boolean {
-  return isHostBudgetHoldReason(outcome.reason) || isLostClaimReason(outcome.reason);
+  return isHostBudgetHoldReason(outcome.reason) || isLostClaimReason(outcome.reason) || outcome.reason === DEPENDENCY_LOOKUP_FAILED_REASON;
 }
 
 /**

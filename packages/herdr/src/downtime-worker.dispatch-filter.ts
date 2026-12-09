@@ -18,21 +18,23 @@
  * Continuable holds (WL-0MWBT76WY00298AY): both loops of
  * `dispatchFromHerdrList` (normal and critical-first) continue past exactly
  * the outcomes `isContinuableHoldOutcome` allow-lists — lost claims
- * (`claim-failed` / `claim-rolled-back`) and neutral host-budget refusals
+ * (`claim-failed` / `claim-rolled-back`), neutral host-budget refusals
  * (`host-budget-implement` / `host-budget-audit` / `host-budget-unknown` /
- * `audit-budget-saturated` / `audit-budget-unknown`). A budget refusal is recorded on
- * `flags.hostBudgetReason` / `flags.hostBudget` (reason + `{live, max}`
- * evidence) plus `flags.hostBudgetDetail` (the failing proxy exchange on a
- * fail-closed audit read, WL-0MWDDHVF2004PTYX AC3) and the scan steps to the
- * next candidate, so prep work ranked
- * behind the refused budgeted candidate still dispatches and the caller can
- * report the neutral terminal reason when nothing else does. A pre-check
- * refusal derived from a held lease records its cooldown on
+ * `audit-budget-saturated` / `audit-budget-unknown`) and a failed dependency
+ * READ (`dependency-lookup-failed`, WL-0MXFE9MVF002AX4Y). A budget refusal is
+ * recorded on `flags.hostBudgetReason` / `flags.hostBudget` (reason +
+ * `{live, max}` evidence) plus `flags.hostBudgetDetail` (the failing proxy
+ * exchange on a fail-closed audit read, WL-0MWDDHVF2004PTYX AC3); a failed
+ * dependency read is recorded on `flags.dependencyLookupReason` (the item
+ * still fails closed). In both cases the scan steps to the next candidate, so
+ * prep work ranked behind the refused/broken candidate still dispatches and
+ * the caller can report the neutral terminal reason when nothing else does. A
+ * pre-check refusal derived from a held lease records its cooldown on
  * `flags.hostBudgetRetryAfterS` (WL-0MWJE9N7L001V6XI), so the terminal
  * decision names it exactly like an admission `429`. Every other
  * non-dispatched outcome (`wl-error`, `spawn-failed`, `marker-write-failed`,
- * `anchor-unavailable`, …) returns immediately, preserving the strike/skip
- * semantics.
+ * `anchor-unavailable`, `dependency-blocked`, …) returns immediately,
+ * preserving the strike/skip semantics.
  */
 
 import {
@@ -61,6 +63,7 @@ import {
 } from './downtime-worker.dispatch-contract.js';
 import { dispatchClaimedTier } from './downtime-worker.dispatch-claims.js';
 import {
+  DEPENDENCY_LOOKUP_FAILED_REASON,
   createDependencyRecheckMemo,
   memoizeBlockerFetcher,
 } from './downtime-worker.claim-dependency-guard.js';
@@ -274,6 +277,14 @@ export async function dispatchFromHerdrList(
     auditHostSaturated: boolean; hostBudgetReason?: string;
     hostBudget?: { live: number; max: number }; hostBudgetDetail?: string;
     /**
+     * First `dependency-lookup-failed` hold this scan recorded
+     * (WL-0MXFE9MVF002AX4Y AC4). The candidate is refused (fail closed), but
+     * the failure is scoped to it, so the scan keeps going and the caller
+     * reports this token instead of `no-candidate` when nothing else
+     * dispatches.
+     */
+    dependencyLookupReason?: string;
+    /**
      * The cooldown the audit pre-check derived from the availability payload's
      * held lease (WL-0MWJE9N7L001V6XI): carried so the terminal decision names
      * when the tier re-checks, exactly like the admission `429` arm's
@@ -329,14 +340,19 @@ export async function dispatchFromHerdrList(
     // Dependency-frontier guard (F2): a dependency-blocked critical item is
     // NEVER dispatched at itself. The nearest open dispatchable blocker is the
     // target (with ITS stage-appropriate skill) or nothing is dispatched. A
-    // broken `wl dep list` fails CLOSED for the whole tick (AC3) and is
-    // recorded as the stable `dependency-lookup-failed` decision-log reason.
+    // broken `wl dep list` fails CLOSED for the item and is recorded as the
+    // stable `dependency-lookup-failed` decision-log hold; the scan then tries
+    // the next critical candidate rather than aborting the tick
+    // (WL-0MXFE9MVF002AX4Y AC4).
     const guarded = await resolveHeadDependencyFrontier(
       rawCriticalFirst,
       fetchBlockers,
       ctx.cwd,
     );
-    if (!guarded.ok) return { dispatched: false, reason: guarded.reason };
+    if (!guarded.ok) {
+      flags.dependencyLookupReason ??= guarded.reason;
+      continue;
+    }
     // Chain bottoms in non-dispatchable/closed blockers → this candidate is
     // never a dispatch target; try the next critical candidate.
     if (guarded.target === null) continue;
@@ -407,6 +423,10 @@ export async function dispatchFromHerdrList(
     // other terminal outcome (wl-error, spawn-failed, anchor-unavailable) is
     // returned unchanged so the caller's strike/skip semantics are kept.
     if (!isContinuableHoldOutcome(outcome)) return outcome;
+    if (outcome.reason === DEPENDENCY_LOOKUP_FAILED_REASON) {
+      flags.dependencyLookupReason ??= outcome.reason;
+      continue;
+    }
     if (isHostBudgetHoldReason(outcome.reason)) {
       flags.hostBudgetReason ??= outcome.reason;
       if (outcome.budget !== undefined) flags.hostBudget ??= outcome.budget;
@@ -448,15 +468,20 @@ export async function dispatchFromHerdrList(
     // Dependency-frontier guard (F2) on the normal scan: the critical-first
     // scan above owns the REDIRECT to the nearest blocker, so a
     // dependency-blocked critical item is skipped here (never dispatched at
-    // itself). A lookup failure fails closed for the tick. Non-critical items
-    // keep today's unchanged behaviour.
+    // itself). A broken read fails the ITEM closed and is recorded as a
+    // continuable hold; the scan steps to the next candidate
+    // (WL-0MXFE9MVF002AX4Y AC4). Non-critical items keep today's unchanged
+    // behaviour.
     if (item.priority === 'critical' && fetchBlockers !== undefined) {
       const guarded = await resolveHeadDependencyFrontier(
         { item, kind: k },
         fetchBlockers,
         ctx.cwd,
       );
-      if (!guarded.ok) return { dispatched: false, reason: guarded.reason };
+      if (!guarded.ok) {
+        flags.dependencyLookupReason ??= guarded.reason;
+        continue;
+      }
       if (guarded.target === null || guarded.target.item.id !== item.id) continue;
     }
     // Active-audit single-flight check (WL-0MT3PHW4I002SNOV): runs BEFORE
@@ -596,6 +621,10 @@ export async function dispatchFromHerdrList(
     // budget-gated and must still dispatch. Lost claims continue as before;
     // every other terminal outcome is returned unchanged.
     if (!isContinuableHoldOutcome(outcome)) return outcome;
+    if (outcome.reason === DEPENDENCY_LOOKUP_FAILED_REASON) {
+      flags.dependencyLookupReason ??= outcome.reason;
+      continue;
+    }
     if (isHostBudgetHoldReason(outcome.reason)) {
       flags.hostBudgetReason ??= outcome.reason;
       if (outcome.budget !== undefined) flags.hostBudget ??= outcome.budget;

@@ -484,7 +484,7 @@ export async function dispatchDowntimeWork(
     // work exists, so the fallback is unreachable there and will be removed
     // once the suite is fully on Herdr-head stubs.
     {
-      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS };
+      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
       const head = await deps.getHerdrListHead(opts.cwd, sprintWindow);
       if (!head.ok) return { dispatched: false, reason: 'wl-error', error: (head as { error?: string }).error };
       if (head.items.length > 0) {
@@ -614,6 +614,14 @@ export async function dispatchDowntimeWork(
             ...(auditHostBudgetDetail !== undefined ? { detail: auditHostBudgetDetail } : {}),
             ...(auditHostRetryAfterS !== undefined ? { retryAfterS: auditHostRetryAfterS } : {}),
           });
+        }
+        // A failed dependency READ for one candidate is a continuable hold
+        // (WL-0MXFE9MVF002AX4Y AC3): the candidate was refused (fail closed)
+        // and the scan stepped on, so with nothing else dispatched the tick
+        // reports the stable token — never `no-candidate`, which would arm the
+        // empty-backlog cooldown for a broken read.
+        if (flags.dependencyLookupReason !== undefined) {
+          return finalize({ dispatched: false, reason: flags.dependencyLookupReason });
         }
         return finalize({ dispatched: false, reason: pinnedAuditItemId !== undefined ? LEAF_AUDIT_PIN_HOLD_REASON : 'no-candidate' });
       }

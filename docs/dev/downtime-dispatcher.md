@@ -1611,8 +1611,9 @@ What does **not** change (parent constraints, pinned by
 recorded on its own rung (`auditBudgetHold`), and `resolveTerminalOutcome`
 (`downtime-worker.terminal-reason.ts`) folds the holds in the fixed precedence
 `code-freeze → CPU → review-queue → non-terminal cooldown → attempt budget →
-in-flight → leaf-audit pin → **audit budget** → host budget →
-lease-capability-absent → no-candidate`. A tick whose only surviving hold is
+in-flight → leaf-audit pin → **audit budget** → host budget → dependency
+lookup → lease-capability-absent → no-candidate`. A tick whose only surviving
+hold is
 the audit refusal therefore reports **`audit-budget-saturated`** (or the
 fail-closed `audit-budget-unknown`, with the failing exchange on `detail`) —
 never `no-candidate`, never a strike, cooldown or attempt-budget charge.
@@ -5196,14 +5197,29 @@ to the next candidate ONLY for an allow-listed **continuable hold**:
   whose audit budget refused (`audit-budget-unknown` + `detail: 'http-404'`)
   must say so, never `host-budget-implement` (a broken proxy contract is not
   an ambient implement-cap statement).
+- **failed dependency read** — `dependency-lookup-failed`
+  (WL-0MXFE9MVF002AX4Y): the one candidate whose outbound `depends-on`
+  edges could not be READ (`wl dep list` threw or answered unparseably) is
+  still refused — fail closed, it is never dispatched on an untrustworthy
+  read — but the failure is scoped to that item, so the scan records the hold
+  on `HeadScanHolds.dependencyLookup` (and the leader records it as a
+  per-offer `offerRejections` token) and steps to the next candidate/root. A
+  failed read for one item must never abort the tick (the motivating
+  regression: one foreign blocker starved the whole schedule).
+  `dependency-blocked` — a LIVE edge — stays terminal for the tick exactly as
+  before: it is a fact about the item, not a broken read.
 
 Everything else is **terminal/strike-worthy** and returns immediately, ending
 the tick exactly as before: `wl-error`, `spawn-failed`, `marker-write-failed`,
-`anchor-unavailable`, … The rule lives in ONE allow-list predicate
-(`isContinuableHoldOutcome`, `downtime-worker.dispatch-contract.ts`) used
-identically by `dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It
-is deliberately an allow-list, not a deny-list, so a new refusal class must be
-added explicitly and can never be swallowed into a silent retry loop.
+`anchor-unavailable`, `dependency-blocked`, … The rule lives in ONE allow-list
+predicate (`isContinuableHoldOutcome`,
+`downtime-worker.dispatch-contract.ts`) used identically by
+`dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It is
+deliberately an allow-list, not a deny-list, so a new refusal class must be
+added explicitly and can never be swallowed into a silent retry loop. When
+nothing else dispatches, each recorded hold keeps its own neutral terminal
+reason — a failed dependency read reports `dependency-lookup-failed`, never
+`no-candidate`, so no empty-backlog cooldown is armed for a broken read.
 
 The audit-batch continuation is the one exception to "keep scanning": while a
 batch is armed, a budget refusal records the hold and **ends the batch** — it
@@ -6446,12 +6462,21 @@ caller resolves through that helper — they cannot drift:
 | Offer computation — normal pass | `computeMostImportantItem` | rejects a dependency-blocked critical item with the `dependency-blocked` gate token |
 | Own-backlog fallback / audit-batch continuation / registered-root sweep | `dispatchFromOwnHead` (`downtime-worker.head-scan.ts`) | skips a dependency-blocked critical item; the blocker is dispatched from its own root's head |
 
-**Fail closed.** A `wl dep list` failure (thrown lookup or the legacy `null`
-signal) produces **no dispatch** and is recorded with the stable
-`dependency-lookup-failed` reason — the dispatcher never falls through to a
-silent wrong target. The offer path surfaces the same token as its
-`EmptyOfferAttribution.reason`. A chain that legitimately bottoms in closed /
-non-dispatchable items simply dispatches nothing at that candidate.
+**Fail closed for the item, continuable for the tick**
+(WL-0MXFE9MVF002AX4Y). A `wl dep list` failure (thrown lookup or the legacy
+`null` signal) produces **no dispatch of that item** and is recorded with the
+stable `dependency-lookup-failed` reason — the dispatcher never falls through
+to a silent wrong target. Because the failure is scoped to ONE candidate, it is
+a **continuable hold**, not a tick abort: the scan records it
+(`HeadScanHolds.dependencyLookup` on a head scan, a per-offer
+`offerRejections` token in the leader's offer loop) and steps to the next
+candidate/root, so one broken item can never starve the fleet. When nothing
+else dispatches, the tick still reports `dependency-lookup-failed` — never
+`no-candidate`, so no empty-backlog cooldown is armed for a broken read. The
+offer path surfaces the same token as its `EmptyOfferAttribution.reason`. A
+chain that legitimately bottoms in closed / non-dispatchable items simply
+dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) stays
+terminal for the tick exactly as before.
 
 **Foreign (cross-project) blockers are read from the edge, not from
 `wl show`** (WL-0MXFE9LYA0064APG). A blocker whose id belongs to a sibling
@@ -6497,9 +6522,12 @@ candidate's outbound `depends-on` edges through the new
 | AUDIT kind | exempt — it re-checks freshness (`hasFreshAudit`) and audits terminal items | — |
 
 Both refusals are **neutral**: no CAS claim, no marker, no pane, no
-try-strike and no non-terminal cooldown. The leader's offer loop returns the
-token instead of falling through to `no-candidate` (which would arm the
-no-candidate cooldown), so the next idle tick simply re-checks.
+try-strike and no non-terminal cooldown. `dependency-blocked` ends the tick on
+its token; `dependency-lookup-failed` is a **continuable hold** — the leader
+records it on the decision entry, steps to the next offer/root and only
+reports the token when nothing else dispatches (never `no-candidate`, which
+would arm the empty-backlog cooldown). Either way the next idle tick simply
+re-checks.
 
 **One read per candidate per tick.** Each dispatch entry point creates ONE
 `DependencyRecheckMemo` and passes it to `dispatchClaimedTier`; the F2

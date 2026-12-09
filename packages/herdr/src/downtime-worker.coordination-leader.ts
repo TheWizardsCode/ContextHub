@@ -50,7 +50,11 @@ import {
   type AdmissibleOffer,
 } from './downtime-worker.offer-selection.js';
 import { resolveTerminalOutcome } from './downtime-worker.terminal-reason.js';
-import { createDependencyRecheckMemo, isDependencyHoldOutcome } from './downtime-worker.claim-dependency-guard.js';
+import {
+  DEPENDENCY_LOOKUP_FAILED_REASON,
+  createDependencyRecheckMemo,
+  isDependencyHoldOutcome,
+} from './downtime-worker.claim-dependency-guard.js';
 import {
   DEFAULT_DOWNTIME_AUDIT_BATCH_MAX,
   DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS,
@@ -184,22 +188,14 @@ export type CoordinationLeaderDeps = CoordinationDeps & {
  *
  * ## Continuable holds and terminal-reason precedence
  *
- * A budget refusal is a CONTINUABLE HOLD (WL-0MWBT76WY00298AY): the offer
- * loop records the first refusal and keeps trying the remaining offers, and
- * the own-head scan records it on `HeadScanHolds.hostBudget` /
- * `HeadScanHolds.auditBudget` and steps to the next candidate, so prep work
- * ranked behind a budget-refused candidate still dispatches. The terminal
- * chain folds those holds in with a fixed precedence (WL-0MWDDHVF2004PTYX AC2:
- * the AUDIT rung sits ABOVE the host rung, so an audit refusal with
- * `detail: 'http-404'` is never masked by an implement-cap statement):
- *
- *     code-freeze → CPU → review-queue → non-terminal cooldown →
- *     attempt budget → in-flight → leaf-audit pin → audit budget →
- *     host budget → no-candidate
- *
- * so a budget hold reports the neutral refusal (never `no-candidate`) with
- * its `{live, max}` evidence — and, on an audit-budget refusal, the failing
- * exchange on `detail` — no strike, no cooldown, no attempt-budget charge.
+ * A budget or dependency-READ refusal is a CONTINUABLE HOLD
+ * (WL-0MWBT76WY00298AY, WL-0MXFE9MVF002AX4Y): the offer loop records the
+ * first hold and tries the remaining offers; the own-head scan records it on
+ * `HeadScanHolds` and steps on, so prep work ranked behind the refused/broken
+ * candidate still dispatches. A `dependency-blocked` offer stays terminal. The
+ * terminal chain folds the holds in with a fixed precedence
+ * (WL-0MWDDHVF2004PTYX AC2), reporting the neutral reason — never
+ * `no-candidate`, no strike, no cooldown, no attempt-budget charge.
  */
 export async function dispatchFromCoordination(
   deps: CoordinationLeaderDeps,
@@ -746,11 +742,15 @@ async function dispatchFromCoordinationGated(
         continue;
       }
       if (isDependencyHoldOutcome(outcome)) {
-        // Claim-boundary dependency refusal (F3, WL-0MWWMPCD2008HSSP): NEUTRAL
-        // and terminal for the tick — report the token so the loop never falls
-        // through to `no-candidate` (which would arm the cooldown) for a
-        // dependency-blocked offer the leader did not compute itself.
-        return outcome;
+        // `dependency-blocked` is a fact about the item: NEUTRAL and terminal
+        // for the tick — report the token, never fall through to no-candidate.
+        // A failed READ is scoped to ONE offer (WL-0MXFE9MVF002AX4Y AC2): the
+        // offer fails closed, but the tick continues, recording the per-offer
+        // hold (decision entry) and the terminal hold (AC3).
+        if (outcome.reason !== DEPENDENCY_LOOKUP_FAILED_REASON) return outcome;
+        ownHeadHolds.dependencyLookup ??= { reason: outcome.reason };
+        rejectOffer(chosen.offer, worklogRoot, 'dependency-lookup-failed');
+        continue;
       }
       if (outcome.reason === 'claim-rolled-back') {
         // Marker write failed and claim was rolled back (WL-0MT32F908002YFFA);
