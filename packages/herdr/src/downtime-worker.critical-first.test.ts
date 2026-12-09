@@ -401,6 +401,88 @@ describe('parseDepListBlockersOutput', () => {
     expect(parseDepListBlockersOutput('not json')).toBeNull();
     expect(parseDepListBlockersOutput(JSON.stringify({ success: true, item: 'WL-CRIT-C' }))).toBeNull();
   });
+
+  // ── Foreign (cross-project) edge fields (WL-0MXFE9L2C003OSTR AC1) ────
+  //
+  // Parent WL-0MXEYU9EW005P9GI: `wl dep list` ALREADY resolves a foreign
+  // `depends-on` edge and reports its status/stage, but only a foreign edge
+  // carries `stage`, `foreign` and `foreign_dependency` (a local edge carries
+  // neither). `fetchCriticalBlockers` threw for every foreign blocker because
+  // it ignored those fields and called `wl show` against the WRONG store — a
+  // terminal foreign blocker then read as `dependency-lookup-failed` and
+  // aborted the whole dispatch tick. The parser must pass the edge fields
+  // through so the blocker can be built without a second lookup.
+  //
+  // The foreign case is committed RED as vitest `it.fails(...)` — the repo's
+  // documented TDD pattern (see `downtime-worker.head-dependency-blocked.test.ts`)
+  // — so the suite stays green while the fix is outstanding;
+  // WL-0MXFE9LYA0064APG flips it to `it(` as the widening lands. The RED state
+  // is recorded in this item's worklog comment.
+  it.fails('carries stage, foreign and foreign_dependency from a foreign depends-on edge', () => {
+    // A widened view of the edge so the assertion compiles both before and
+    // after the parser widening (the fields are additive and optional).
+    type EdgeView = {
+      id: string;
+      title: string;
+      status: string;
+      priority?: string;
+      stage?: string;
+      foreign?: boolean;
+      foreign_dependency?: string;
+    };
+    const blockers = parseDepListBlockersOutput(
+      JSON.stringify({
+        success: true,
+        item: 'WL-DEP',
+        inbound: [],
+        outbound: [
+          {
+            id: 'SA-DONOR',
+            title: 'Foreign blocker (other project)',
+            status: 'completed',
+            stage: 'done',
+            priority: 'high',
+            startOn: '2026-12-01T00:00:00.000Z',
+            direction: 'depends-on',
+            foreign: true,
+            foreign_dependency: 'resolved',
+          },
+        ],
+      }),
+    ) as EdgeView[] | null;
+
+    expect(blockers).toEqual([
+      {
+        id: 'SA-DONOR',
+        title: 'Foreign blocker (other project)',
+        status: 'completed',
+        priority: 'high',
+        stage: 'done',
+        foreign: true,
+        foreign_dependency: 'resolved',
+      },
+    ]);
+  });
+
+  it('does not fabricate foreign markers on a local edge (it keeps the wl show enrichment)', () => {
+    // A local blocker must NOT look foreign: the local path still enriches via
+    // `wl show` for the risk/effort/sortIndex the frontier walk needs.
+    type EdgeView = { id: string; foreign?: boolean; stage?: string };
+    const blockers = parseDepListBlockersOutput(
+      JSON.stringify({
+        success: true,
+        item: 'WL-CRIT-C',
+        inbound: [],
+        outbound: [
+          { id: 'WL-LOCAL', title: 'Local blocker', status: 'open', direction: 'depends-on' },
+        ],
+      }),
+    ) as EdgeView[] | null;
+
+    expect(blockers).toHaveLength(1);
+    expect(blockers?.[0].foreign).toBeUndefined();
+    expect(blockers?.[0].stage).toBeUndefined();
+  });
 });
 
 describe('parseShownWorkItem', () => {
