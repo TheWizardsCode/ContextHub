@@ -6,10 +6,11 @@
  * (`TermSize`, `ViewMode`, `DisplayHeadingRow`, `NavigationStackEntry`,
  * `HelpIconRow`, `KeyAction`, `ChordState`, the mouse types
  * `ParsedMouseEvent`/`MouseDragState`/`MouseClickState`/`MouseAction`,
- * `NoteEditAction`, `ReviewQueueBannerState`, `PodcastNotice`, `ExecuteResult`,
- * `PodcastTargetResolution`). Leaf module: type-only, imports nothing from the
- * rest of the worklist family (parent AC4 — this is what keeps sibling modules
- * cycle-free). Moved verbatim out of `worklist.ts` (parent
+ * `NoteEditAction`, `ReviewQueueBannerState`, `PodcastNotice`,
+ * `BackgroundFailureNotice`, `ExecuteResult`, `PodcastTargetResolution`).
+ * Leaf module: type-only, imports nothing from the rest of the worklist family
+ * (parent AC4 — this is what keeps sibling modules cycle-free). Moved verbatim
+ * out of `worklist.ts` (parent
  * WL-0MVGKGD2Y0038S6B; extraction WL-0MVND6DHH008R3LG). No behaviour change.
  */
 
@@ -214,6 +215,31 @@ export interface ReviewQueueBannerState {
 export interface PodcastNotice {
   kind: 'dispatched' | 'error';
   body: string;
+}
+
+/**
+ * Durable, dismissable in-pane notice for a background (`open_pane: false`)
+ * dispatch that failed (WL-0MXF5H3OE00106SL).
+ *
+ * A no-pane shortcut has no pane to show the failure in; the only previous
+ * surface was a transient toast plus a log file under
+ * `/tmp/herdr-background-logs/`, so a lock-timeout failure looked exactly like
+ * a dropped keypress (observed 2026-12-08 on a `u p c` priority update). The
+ * notice stays on screen until the operator dismisses it.
+ */
+export interface BackgroundFailureNotice {
+  /** Mirrors `BackgroundFailureKind` in `background-failure.ts`. */
+  kind: 'lock-timeout' | 'generic';
+  /** Stable identity (the per-run log path) used for dismissal bookkeeping. */
+  key: string;
+  /** Box title, e.g. `⚠ WORKLOG BUSY — CHANGE NOT APPLIED`. */
+  title: string;
+  /** Multi-line body: what happened, the command and the full log path. */
+  body: string;
+  /** The command that failed (kept for tests/inspection). */
+  command: string;
+  /** Full-output log file for this dispatch. */
+  logPath: string;
 }
 
 export type ExecuteResult = 'dispatched' | 'callback' | 'noop' | 'blocked';

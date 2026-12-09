@@ -2,8 +2,8 @@
   "version": 1,
   "provenance": {
     "generatedBy": "npx tsx packages/herdr/test/split-guard/worklist-family.ts --write-baseline",
-    "sourceCommit": "de70577756950b9448895cdebe4bfc6b97e1a87f",
-    "generatedAt": "2026-12-02T14:21:13.704Z",
+    "sourceCommit": "b18d3001df4f50d42e2bf847580e0bfe3a6c6ae1",
+    "generatedAt": "2026-12-09T19:09:29.252Z",
     "barrel": "packages/herdr/src/worklist.ts",
     "consumerGlobs": [
       "src/**/*.ts",
@@ -47,6 +47,7 @@
     "executeResolvedCommand",
     "fetchItemsForView",
     "firstMarkdownKeyFile",
+    "formatBackgroundFailureNotice",
     "formatBlockedShipDialog",
     "formatChordHintsForHelp",
     "formatCodeFreezeDialog",

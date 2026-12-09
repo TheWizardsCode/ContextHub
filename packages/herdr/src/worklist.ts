@@ -123,6 +123,7 @@ import {
 } from './worklist.constants.js';
 import { computeMetadataPanelHeight, getTermSize } from './worklist.layout.js';
 import type {
+  BackgroundFailureNotice,
   ChordState,
   DisplayHeadingRow,
   ExecuteResult,
@@ -162,6 +163,7 @@ export type { Stage } from './worklist.constants.js';
 export type { WorkItem } from './fetcher.js';
 export { computeMetadataPanelHeight, getTermSize } from './worklist.layout.js';
 export type {
+  BackgroundFailureNotice,
   ChordState,
   DisplayHeadingRow,
   ExecuteResult,
@@ -3154,6 +3156,25 @@ export function formatPodcastNotice(
 }
 
 /**
+ * Render the durable, dismissable notice for a failed background
+ * (`open_pane: false`) dispatch (WL-0MXF5H3OE00106SL).
+ *
+ * A no-pane shortcut's only failure surface used to be a transient toast the
+ * operator could miss plus a log file under `/tmp/herdr-background-logs/`; a
+ * lock-timeout failure then looked exactly like a dropped keypress (observed
+ * 2026-12-08 on `u p c`). The notice is modal and stays until dismissed, so a
+ * refused background mutation can never be mistaken for a silent no-op.
+ */
+export function formatBackgroundFailureNotice(
+  maxCols: number,
+  maxRows: number,
+  notice: BackgroundFailureNotice,
+): string {
+  const accent = notice.kind === 'lock-timeout' ? 214 : 196;
+  return formatNoticeDialog(maxCols, maxRows, notice.title, notice.body, accent);
+}
+
+/**
  * Full-pane "Ship mode blocked" notice (WL-0MUD6DDZC007ZSIW). Renders the
  * guard's plain-text blocked notice inside the same box style as the Code
  * Freeze dialog, so the blocked state reuses the established in-pane modal
@@ -3825,7 +3846,7 @@ export async function runWorklistTui(
   fetcher: () => Promise<WorkItem[]>,
   initialItems?: WorkItem[],
   shortcutRegistry?: { lookupChord: Function; getChordByLeader: Function; getChordByPrefix: Function; getChordEntries: Function } | ShortcutRegistry | undefined,
-  options?: { autoRefresh?: boolean; refreshIntervalMs?: number; autoSync?: boolean; syncIntervalMs?: number; browseItemCount?: number; showHelpText?: boolean; getShowHelpText?: () => boolean; showIcons?: boolean; getShowIcons?: () => boolean; onCommand?: (command: string, model?: string, openPane?: boolean, onRefresh?: () => Promise<void>, paneTitle?: string) => void; downtimeWorker?: DowntimeWorker; downtimePollIntervalMs?: number; applyActivePaneMarkers?: (items: WorkItem[]) => Promise<void>; subscriber?: HerdrEventSubscriber | null; agentTracker?: AgentTracker | null; onDowntimeToggle?: () => void; maxSyncStalenessMs?: number; onRefresh?: () => Promise<void>; cwd?: string; shipGuardQuery?: () => Promise<ShipGuardQueryResult>; hostBudgetPrompt?: HostBudgetPromptHost; readHostBudgetStatus?: () => Promise<HostBudgetStatus | null>; dbWatch?: typeof watchDbChanges; dbWatchOptions?: WatchDbChangesOptions; getUninitialisedNotice?: () => string | null; uninitialisedNotice?: string | null },
+  options?: { autoRefresh?: boolean; refreshIntervalMs?: number; autoSync?: boolean; syncIntervalMs?: number; browseItemCount?: number; showHelpText?: boolean; getShowHelpText?: () => boolean; showIcons?: boolean; getShowIcons?: () => boolean; onCommand?: (command: string, model?: string, openPane?: boolean, onRefresh?: () => Promise<void>, paneTitle?: string) => void; downtimeWorker?: DowntimeWorker; downtimePollIntervalMs?: number; applyActivePaneMarkers?: (items: WorkItem[]) => Promise<void>; subscriber?: HerdrEventSubscriber | null; agentTracker?: AgentTracker | null; onDowntimeToggle?: () => void; maxSyncStalenessMs?: number; onRefresh?: () => Promise<void>; cwd?: string; shipGuardQuery?: () => Promise<ShipGuardQueryResult>; hostBudgetPrompt?: HostBudgetPromptHost; readHostBudgetStatus?: () => Promise<HostBudgetStatus | null>; dbWatch?: typeof watchDbChanges; dbWatchOptions?: WatchDbChangesOptions; getUninitialisedNotice?: () => string | null; uninitialisedNotice?: string | null; getBackgroundFailureNotice?: () => BackgroundFailureNotice | null; onDismissBackgroundFailureNotice?: () => void },
 ): Promise<WorkItem | undefined> {
   const opts = {
     autoRefresh: options?.autoRefresh ?? true,
@@ -3845,7 +3866,13 @@ export async function runWorklistTui(
     agentTracker: options?.agentTracker ?? null,
     onDowntimeToggle: options?.onDowntimeToggle,
     maxSyncStalenessMs: options?.maxSyncStalenessMs ?? 60_000,
-    onRefresh: options?.onRefresh,
+    // Completion-refresh handle for background (`open_pane: false`) dispatches
+    // (WL-0MXF5H3OE00106SL AC4): the dispatch path calls it from the child's
+    // exit callback. Callers that do not inject one (the plugin's `index.ts`
+    // TUI path) get the view's own refresh, so a successful background update
+    // repaints without a manual refresh and a failed one paints its durable
+    // notice immediately instead of waiting for the next scheduler tick.
+    onRefresh: options?.onRefresh ?? (async () => { await doRefresh(); }),
     cwd: options?.cwd,
     shipGuardQuery: options?.shipGuardQuery ?? createProductionShipGuardQuery(options?.cwd, resolveInteractiveWorkspaceId() ?? undefined),
     hostBudgetPrompt: options?.hostBudgetPrompt,
@@ -3859,6 +3886,10 @@ export async function runWorklistTui(
     // closure returns null); the static value is a fallback for callers/tests.
     getUninitialisedNotice: options?.getUninitialisedNotice,
     uninitialisedNotice: options?.uninitialisedNotice ?? null,
+    // Durable background-failure notice (WL-0MXF5H3OE00106SL): the TUI
+    // dispatch path owns the state, the view only paints and dismisses it.
+    getBackgroundFailureNotice: options?.getBackgroundFailureNotice,
+    onDismissBackgroundFailureNotice: options?.onDismissBackgroundFailureNotice,
   };
 
   let termSize = getTermSize();
@@ -4093,12 +4124,37 @@ export async function runWorklistTui(
   let podcastNotice: PodcastNotice | null = null;
 
   /**
+   * Identity of the background-failure notice the operator has dismissed
+   * (WL-0MXF5H3OE00106SL). The notice itself lives in the dispatch path (it is
+   * set from a child-process exit callback); this view-level marker keeps a
+   * dismissed notice from re-appearing on the next refresh while still
+   * showing a *newer* failure, whose key (per-run log path) differs.
+   */
+  let dismissedBackgroundFailureKey: string | null = null;
+
+  /**
+   * The background-failure notice to paint right now, or null. Read through
+   * the injected getter on every render/dismissal check so one paint can never
+   * cache a stale notice.
+   */
+  const currentBackgroundFailureNotice = (): BackgroundFailureNotice | null => {
+    const notice = opts.getBackgroundFailureNotice?.() ?? null;
+    if (notice === null || notice.key === dismissedBackgroundFailureKey) return null;
+    return notice;
+  };
+
+  /**
    * Single source of truth for "the user is typing" (WL-0MTV67MZU003H7SH):
    * true while any text-input overlay (`formState`, `shipItDialog`, or the
    * modal `blockedNotice`) is open. Background refresh/sync paths consult this
    * so no re-render or `wl` spawn contends with typing — whichever path
    * triggers the work (scheduler tick, focus-resume, event subscriber, or the
    * command-completion hook). See {@link isInputActive}.
+   *
+   * Deliberately EXCLUDES the background-failure notice
+   * (WL-0MXF5H3OE00106SL): it is informational, not text input, and it is
+   * painted *by* the refresh the dispatch path triggers on the child's exit —
+   * gating that refresh would leave the notice unpainted until the next tick.
    */
   const inputActive = (): boolean =>
     isInputActive(
@@ -4928,7 +4984,7 @@ export async function runWorklistTui(
     // modal state (code-freeze notice, form, ship-it dialog, help overlay),
     // matching the keyboard path. Mouse input is ignored during those modal
     // states.
-    if (!codeFreezeNotice && blockedNotice === null && podcastNotice === null && formState === null && shipItDialog === null && state.mode !== 'help') {
+    if (!codeFreezeNotice && blockedNotice === null && podcastNotice === null && currentBackgroundFailureNotice() === null && formState === null && shipItDialog === null && state.mode !== 'help') {
       if (dispatchMouse(key)) {
         render();
         return;
@@ -4968,6 +5024,21 @@ export async function runWorklistTui(
     if (podcastNotice !== null) {
       if (key === '\x1b' || key === '\r' || key === '\n' || key === 'q') {
         podcastNotice = null;
+      }
+      render();
+      return;
+    }
+
+    // ── Background-failure notice handling (WL-0MXF5H3OE00106SL) ──
+    // Durable surfacing of a failed `open_pane: false` dispatch (e.g. a
+    // mutation-lock timeout on `u p c`). Esc/Enter/q dismiss it — telling the
+    // dispatch path to clear its state — and every other key is consumed so a
+    // silently-dropped-looking keypress can never scroll away unnoticed.
+    const backgroundFailure = currentBackgroundFailureNotice();
+    if (backgroundFailure !== null) {
+      if (key === '\x1b' || key === '\r' || key === '\n' || key === 'q') {
+        dismissedBackgroundFailureKey = backgroundFailure.key;
+        opts.onDismissBackgroundFailureNotice?.();
       }
       render();
       return;
@@ -5779,6 +5850,24 @@ export async function runWorklistTui(
     // is impossible to miss; the operator dismisses it with Esc/Enter/q.
     if (podcastNotice !== null) {
       const dialogOutput = formatPodcastNotice(termSize.cols, termSize.rows, podcastNotice);
+      process.stdout.write(ANSI.clear);
+      process.stdout.write(ANSI.cursorHome);
+      process.stdout.write(dialogOutput);
+      return;
+    }
+
+    // ── Background-failure notice overlay rendering ───────────
+    // Durable modal for a failed no-pane dispatch (WL-0MXF5H3OE00106SL).
+    // Rendered above the list in the same precedence slot as the podcast
+    // notice so a failure that left state unchanged is impossible to miss;
+    // the operator dismisses it with Esc/Enter/q.
+    const backgroundFailureForRender = currentBackgroundFailureNotice();
+    if (backgroundFailureForRender !== null) {
+      const dialogOutput = formatBackgroundFailureNotice(
+        termSize.cols,
+        termSize.rows,
+        backgroundFailureForRender,
+      );
       process.stdout.write(ANSI.clear);
       process.stdout.write(ANSI.cursorHome);
       process.stdout.write(dialogOutput);
