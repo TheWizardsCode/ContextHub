@@ -302,7 +302,7 @@ describe('nested expansion (WL-0MSQ3FH1K000MMJW)', () => {
     await quit(p);
   });
 
-  it('Enter on a child with children toggles expansion instead of opening the detail view', async () => {
+  it('Enter on a child with children opens the detail view (Tab owns expansion)', async () => {
     vi.useFakeTimers();
     process.env.HERDR_PANE_ID = 'w1:pCM';
     setExecFileAsync(makeNestedExecMock().mock as any);
@@ -329,15 +329,119 @@ describe('nested expansion (WL-0MSQ3FH1K000MMJW)', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(writes.join('')).toContain('TASK-1');
 
-    // Enter on FEATURE (children now loaded): toggles collapse — the detail
-    // view must NOT open (matching top-level Enter behavior).
+    // Enter on FEATURE (children now loaded): opens its detail view. Enter
+    // ALWAYS opens the detail view — Tab is the sole expand/collapse key
+    // (WL-0MXGKW6Z9008S9K9, superseding WL-0MSQ3FH1K000MMJW AC2).
     writes.length = 0;
     dataHandler?.(Buffer.from('\r'));
     await vi.advanceTimersByTimeAsync(0);
     const output = writes.join('');
-    expect(output).not.toContain('TASK-1');
+    expect(output).toContain('Item FEATURE'); // detail view shows the item
+    expect(output).not.toContain('TASK-1'); // list rows replaced by the detail
     expect(output).not.toContain('TASK-2');
-    expect(output).toContain('FEATURE');
+
+    await quit(p);
+  });
+
+  it('Tab on a parent fetches children; Enter on the same parent never fetches', async () => {
+    vi.useFakeTimers();
+    process.env.HERDR_PANE_ID = 'w1:pCM';
+    const { mock, parentFetches } = makeNestedExecMock();
+    setExecFileAsync(mock as any);
+
+    const fetcher = vi.fn().mockResolvedValue([makeItem('P', undefined, 1)]);
+    const p = runWorklistTui(fetcher, undefined, undefined, {
+      autoRefresh: true,
+      refreshIntervalMs: 30_000,
+      autoSync: false,
+      showHelpText: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Enter on the unexpanded parent P opens its detail view — no child fetch.
+    dataHandler?.(Buffer.from('\r'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(parentFetches).toEqual([]);
+
+    // Esc returns to the list; Tab then fetches children as usual.
+    dataHandler?.(Buffer.from('\x1b'));
+    await vi.advanceTimersByTimeAsync(0);
+    writes.length = 0;
+    dataHandler?.(Buffer.from('\t'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(parentFetches).toEqual([{ parentId: 'P' }]);
+    expect(writes.join('')).toContain('FEATURE');
+
+    await quit(p);
+  });
+
+  it('clicking the expand icon toggles expansion and fetches children on demand', async () => {
+    vi.useFakeTimers();
+    process.env.HERDR_PANE_ID = 'w1:pCM';
+    const { mock, parentFetches } = makeNestedExecMock();
+    setExecFileAsync(mock as any);
+
+    const fetcher = vi.fn().mockResolvedValue([makeItem('P', undefined, 1)]);
+    const p = runWorklistTui(fetcher, undefined, undefined, {
+      autoRefresh: true,
+      refreshIntervalMs: 30_000,
+      autoSync: false,
+      showHelpText: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Click the ▶ icon cell of the depth-0 row (display columns 3-4, list
+    // row 2): press selects the row, release toggles and fetches children
+    // exactly as Tab does (WL-0MXGKW6Z9008S9K9).
+    dataHandler?.(Buffer.from('\x1b[<0;3;2M'));
+    await vi.advanceTimersByTimeAsync(0);
+    dataHandler?.(Buffer.from('\x1b[<0;3;2m'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(parentFetches).toEqual([{ parentId: 'P' }]);
+    expect(writes.join('')).toContain('FEATURE');
+
+    // A second icon click collapses it — the detail view never opens.
+    writes.length = 0;
+    dataHandler?.(Buffer.from('\x1b[<0;3;2M'));
+    await vi.advanceTimersByTimeAsync(0);
+    dataHandler?.(Buffer.from('\x1b[<0;3;2m'));
+    await vi.advanceTimersByTimeAsync(0);
+    const collapsed = writes.join('');
+    expect(collapsed).not.toContain('FEATURE');
+    expect(collapsed).toContain('Item P');
+
+    await quit(p);
+  });
+
+  it('double-clicking a parent opens its detail view instead of expanding it', async () => {
+    vi.useFakeTimers();
+    process.env.HERDR_PANE_ID = 'w1:pCM';
+    const { mock, parentFetches } = makeNestedExecMock();
+    setExecFileAsync(mock as any);
+
+    const fetcher = vi.fn().mockResolvedValue([makeItem('P', undefined, 1)]);
+    const p = runWorklistTui(fetcher, undefined, undefined, {
+      autoRefresh: true,
+      refreshIntervalMs: 30_000,
+      autoSync: false,
+      showHelpText: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Two presses on the same row within the double-click window on the
+    // title area (not the icon cell) open the detail view, children or not.
+    writes.length = 0;
+    dataHandler?.(Buffer.from('\x1b[<0;40;2M'));
+    await vi.advanceTimersByTimeAsync(0);
+    dataHandler?.(Buffer.from('\x1b[<0;40;2m'));
+    await vi.advanceTimersByTimeAsync(0);
+    dataHandler?.(Buffer.from('\x1b[<0;40;2M'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes.join('')).toContain('Item P');
+    expect(parentFetches).toEqual([]); // never expanded, never fetched
+    // Still on the list before the double-click renders, now in detail mode:
+    // the list-only rows are gone from the rendered detail view.
+    expect(writes.join('')).not.toContain('FEATURE');
 
     await quit(p);
   });

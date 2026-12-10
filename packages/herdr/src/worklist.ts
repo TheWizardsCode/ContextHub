@@ -131,6 +131,7 @@ import type {
   KeyAction,
   MouseAction,
   MouseClickState,
+  MouseDispatchOutcome,
   MouseDragState,
   NavigationStackEntry,
   NoteEditAction,
@@ -171,6 +172,7 @@ export type {
   KeyAction,
   MouseAction,
   MouseClickState,
+  MouseDispatchOutcome,
   MouseDragState,
   NavigationStackEntry,
   NoteEditAction,
@@ -274,6 +276,19 @@ export function computeDynamicLayout(
 
 // ── Formatting functions ──────────────────────────────────────────────
 
+// ── List row layout constants (WL-0MXGKW6Z9008S9K9) ──────────────────
+// formatItemLine renders `${depthIndent}${prefix}${expandIcon}${iconStr}…`.
+// The expand-icon hit-test below is derived from these SAME constants, so the
+// clickable cell can never drift from what is drawn.
+
+/** Selection prefix — the cursor glyph on the selected row, blanks otherwise.
+ * Always 2 display cells wide. */
+const SELECTION_PREFIX = { selected: '▸ ', unselected: '  ' } as const;
+
+/** Expand/collapse icon cell — always 2 display cells wide; rows without
+ * children render `none` (two spaces) so the icon prefix stays aligned. */
+const EXPAND_ICON = { expanded: '▼ ', collapsed: '▶ ', none: '  ' } as const;
+
 /**
  * Format a single item line for the list display.
  *
@@ -296,10 +311,10 @@ export function formatItemLine(
   // Items without children get 2 spaces so the icon prefix starts at the
   // same column regardless of whether the expand arrow is present.
   const expandIcon = item.childCount && item.childCount > 0
-    ? (item._expanded ? '▼ ' : '▶ ')
-    : '  ';
+    ? (item._expanded ? EXPAND_ICON.expanded : EXPAND_ICON.collapsed)
+    : EXPAND_ICON.none;
 
-  const prefix = isSelected ? '▸ ' : '  ';
+  const prefix = isSelected ? SELECTION_PREFIX.selected : SELECTION_PREFIX.unselected;
   // Derived child coverage (WL-0MUBVH8QG0020H9L): a child whose direct parent
   // has a fresh audit shows the parent's audit-result symbol. The shared,
   // dependency-free icon helper returns the plain glyph; the ANSI dim styling
@@ -1429,6 +1444,28 @@ export function keyToAction(key: string): KeyAction {
 }
 
 /**
+ * Toggle expand/collapse bookkeeping for an item row: keep the navigation
+ * stack consistent (push on expand so Escape can return, drop the entry on
+ * collapse) and toggle already-loaded children.
+ *
+ * Shared by the keyboard Tab path (WL-0MSQ3FH1K000MMJW) and the expand-icon
+ * click path (WL-0MXGKW6Z9008S9K9). Callers that must fetch children on
+ * demand handle the not-yet-loaded case after asking for the toggle; the
+ * on-demand fetch itself lives in one place, `fetchAndExpandSelected`.
+ */
+function toggleItemExpansionSync(state: WorkItemListState, item: WorkItem): void {
+  if (state.isExpanded(item.id)) {
+    state.clearNavigationStateFor(item.id);
+  } else {
+    state.pushNavigationState(item.id);
+  }
+  // If children data is already loaded, toggle inline.
+  if (item.children && item.children.length > 0) {
+    state.toggleExpand(item.id);
+  }
+}
+
+/**
  * Handle a keypress in the current state. Returns the action performed
  * (or null if unrecognized).
  *
@@ -1570,27 +1607,11 @@ export function handleKeypress(
       state.pageDown();
       break;
     case 'select':
-      if (state.mode === 'list' && state.selectedIndex >= 0) {
-        const selected = state.getSelectedItem();
-        // Toggle expand/collapse for items with actual children data at
-        // ANY depth (WL-0MSQ3FH1K000MMJW): Enter on a child with children
-        // expands it like a top-level parent, instead of opening the
-        // detail view. Heading rows have no item (null) and fall through
-        // to selectItem(), which is a no-op for headings.
-        if (selected && selected.children && selected.children.length > 0) {
-          if (state.isExpanded(selected.id)) {
-            // Collapsing — remove the matching navigation-stack entry so
-            // a later Escape does not pop back into a collapsed parent.
-            state.clearNavigationStateFor(selected.id);
-          } else {
-            // Drilling down — save the current (parent) scroll/selection
-            // state so Escape can return to it.
-            state.pushNavigationState(selected.id);
-          }
-          state.toggleExpand(selected.id);
-          return 'toggle-expand';
-        }
-      }
+      // Enter ALWAYS opens the detail view — including on parents whose
+      // children are loaded, at any depth (WL-0MXGKW6Z9008S9K9). Tab is the
+      // sole keyboard expand/collapse control, so Enter never toggles
+      // expansion and never triggers an on-demand child fetch. Heading rows
+      // have no item (null) and selectItem() is a no-op for them.
       state.selectItem();
       return 'select';
     case 'back':
@@ -1635,17 +1656,7 @@ export function handleKeypress(
           // collapsed with Tab (WL-0MSQ3FH1K000MMJW). Children data is
           // fetched on demand by the caller when not yet loaded.
           if (selected.childCount && selected.childCount > 0) {
-            // Track hierarchy: push parent state before expanding so Escape
-            // can return to it; drop the entry when collapsing.
-            if (state.isExpanded(selected.id)) {
-              state.clearNavigationStateFor(selected.id);
-            } else {
-              state.pushNavigationState(selected.id);
-            }
-            // If children data already loaded, toggle inline
-            if (selected.children && selected.children.length > 0) {
-              state.toggleExpand(selected.id);
-            }
+            toggleItemExpansionSync(state, selected);
             // Return action so caller can fetch children on demand
             return 'toggle-expand';
           }
@@ -1828,6 +1839,36 @@ function mapListRowToIndex(state: WorkItemListState, y: number, termSize: TermSi
   return null; // '▼ more' or blank fill
 }
 
+/**
+ * First display column (1-based) of a row's expand-icon cell.
+ *
+ * Derived from the exact layout `formatItemLine` renders — `depth * 2` cells
+ * of indentation, then the 2-cell selection prefix, then the icon cell — so
+ * the clickable cell can never drift from what is drawn (WL-0MXGKW6Z9008S9K9).
+ * The icon prefix that follows the expand cell does not affect this: it comes
+ * AFTER the cell, and `noIcons` mode leaves the cell's 2 spaces in place.
+ */
+export function expandIconCellStart(item: WorkItem): number {
+  return (item.depth ?? 0) * 2 + SELECTION_PREFIX.unselected.length + 1;
+}
+
+/**
+ * True when a 1-based display column lands inside the 2-cell `▶`/`▼` expand
+ * icon cell of `row` (WL-0MXGKW6Z9008S9K9).
+ *
+ * Only item rows whose `childCount > 0` have a clickable arrow: rows without
+ * children render two spaces and keep a plain row select, and group heading
+ * rows have no selectable item (making heading arrows clickable is out of
+ * scope).
+ */
+export function isExpandIconHit(row: DisplayRow, x: number): boolean {
+  if (isHeadingRow(row)) return false;
+  const item = row;
+  if (!item.childCount || item.childCount <= 0) return false;
+  const start = expandIconCellStart(item);
+  return x >= start && x < start + EXPAND_ICON.collapsed.length;
+}
+
 /** Map a tapped column on the filter-prompt options row (y=3) to a stage
  * index — the option spans '[i] name' (AC5). */
 function filterStageIndexForColumn(x: number): number | null {
@@ -1912,7 +1953,15 @@ export function mapMouseToAction(
     return index !== null ? { type: 'filter-stage', index } : null;
   }
   const index = mapListRowToIndex(state, ev.y, termSize);
-  return index !== null ? { type: 'select-row', index } : null;
+  if (index === null) return null;
+  // Clicking the ▶/▼ expand-icon cell of a row WITH children toggles
+  // expand/collapse (selecting the row first) instead of only selecting it
+  // (WL-0MXGKW6Z9008S9K9). Everywhere else on the row keeps today's
+  // select-only behaviour, and a double-click still opens the detail view
+  // above regardless of the column.
+  const row = state.getDisplayRows()[index];
+  if (row && isExpandIconHit(row, ev.x)) return { type: 'toggle-expand', index };
+  return { type: 'select-row', index };
 }
 
 /** Pure function that maps a drag candidate SGR mouse event to a drag
@@ -2036,6 +2085,13 @@ export function mapMouseDrag(
  * self-match as a double-click (now - at === 0), opening detail instead of
  * selecting. Only left-button presses (not releases, wheel, or motion)
  * advance the tracker.
+ *
+ * Expand-icon clicks (WL-0MXGKW6Z9008S9K9): a press on the ▶/▼ cell only
+ * selects the row and records the pending toggle; the matching release
+ * applies it. Deferring keeps a press-and-drag that starts on the arrow a
+ * pure scroll gesture — a drag never toggles. When `outcome` is supplied it
+ * records the dispatched action so the caller can run the shared on-demand
+ * child fetch after an icon toggle.
  */
 export function handleMouseInput(
   state: WorkItemListState,
@@ -2043,6 +2099,7 @@ export function handleMouseInput(
   termSize: TermSize,
   clickState: MouseClickState,
   dragState?: MouseDragState,
+  outcome?: MouseDispatchOutcome,
 ): boolean {
   const bufferBefore = mouseChunkBuffer;
   const mouseEvent = consumeMouseChunk(key);
@@ -2070,15 +2127,40 @@ export function handleMouseInput(
 
   // Advance the double-click tracker AFTER the double-click check — the next
   // event's window compares against THIS press (fix WL-0MSZBWT500034E74).
+  // A new left press also supersedes any pending icon toggle from a prior
+  // gesture (the icon-toggle press re-arms it in the dispatch below).
   if (!mouseEvent.release && mouseEvent.button === 0) {
     clickState.lastClick = { x: mouseEvent.x, y: mouseEvent.y, at: now };
+    clickState.pendingExpandIndex = null;
   }
+
+  // Snapshot whether a drag is active BEFORE mapMouseDrag, which resets the
+  // flag on release — the deferred icon toggle is cancelled by a drag.
+  const dragWasActive = ds.active;
 
   // Update the drag-state tracker on every mouse event (press / motion /
   // release).  mapMouseDrag captures the pre-press selection and returns
   // the appropriate drag action (drag-start / drag-list / drag-detail) or
   // null for inert events.
   const dragAction = mapMouseDrag(state, mouseEvent, ds, termSize);
+
+  // ── Deferred expand-icon toggle (WL-0MXGKW6Z9008S9K9) ─────────────
+  // The matching release of an icon-cell press applies the toggle, unless
+  // the gesture turned into a drag (then it scrolled instead). Releases are
+  // otherwise inert, so this runs before the all-inert early return.
+  if (mouseEvent.release) {
+    const pendingIndex = clickState.pendingExpandIndex ?? null;
+    clickState.pendingExpandIndex = null;
+    if (pendingIndex !== null && !dragWasActive) {
+      const rows = state.getDisplayRows();
+      const row = pendingIndex >= 0 && pendingIndex < rows.length ? rows[pendingIndex] : null;
+      if (row !== null && !isHeadingRow(row) && row.childCount && row.childCount > 0) {
+        toggleItemExpansionSync(state, row);
+        if (outcome) outcome.action = { type: 'toggle-expand', index: pendingIndex };
+        return true;
+      }
+    }
+  }
 
   if (action === null && dragAction === null) return true; // consumed but inert
 
@@ -2130,23 +2212,22 @@ export function handleMouseInput(
       }
       break;
     }
-    case 'open-detail': {
-      const selected = state.getSelectedItem();
-      if (selected) {
-        // Toggle expand/collapse for items with actual children data.
-        if (selected.children && selected.children.length > 0) {
-          if (state.isExpanded(selected.id)) {
-            state.clearNavigationStateFor(selected.id);
-          } else {
-            state.pushNavigationState(selected.id);
-          }
-          state.toggleExpand(selected.id);
-        } else {
-          state.selectItem();
-        }
+    case 'toggle-expand': {
+      // Icon-cell press: select the row now, defer the toggle to the
+      // matching release so a press-and-drag never toggles.
+      const rows = state.getDisplayRows();
+      if (action.index >= 0 && action.index < rows.length) {
+        state.selectedIndex = action.index;
+        clickState.pendingExpandIndex = action.index;
       }
       break;
     }
+    case 'open-detail':
+      // Double-click ALWAYS opens the detail view — including for parents
+      // whose children are loaded (WL-0MXGKW6Z9008S9K9). Expansion moved to
+      // Tab (keyboard) and the ▶/▼ icon cell (mouse).
+      state.selectItem();
+      break;
     case 'back':
       state.back();
       break;
@@ -4966,8 +5047,54 @@ export async function runWorklistTui(
   // keyboard handler untouched (AC6). See the fix note in handleMouseInput
   // for the single-click-select vs double-click-open ordering
   // (WL-0MSZBWT500034E74).
-  const dispatchMouse = (key: string): boolean =>
-    handleMouseInput(state, key, termSize, clickState, dragState);
+  // Records the mouse action the last dispatch produced so the loop can run
+  // follow-up work — the shared on-demand child fetch after an expand-icon
+  // click (WL-0MXGKW6Z9008S9K9).
+  const mouseOutcome: MouseDispatchOutcome = { action: null };
+  const dispatchMouse = (key: string): boolean => {
+    mouseOutcome.action = null;
+    return handleMouseInput(state, key, termSize, clickState, dragState, mouseOutcome);
+  };
+
+  /**
+   * Fetch children on demand for a toggle-expand request whose item has not
+   * loaded them yet, then expand it (WL-0MSQ3FH1K000MMJW). Shared by the
+   * keyboard Tab path and the expand-icon click path so the on-demand fetch
+   * exists once (WL-0MXGKW6Z9008S9K9).
+   *
+   * Returns true when a fetch was performed (and the list re-rendered) — the
+   * caller then skips its own trailing render. A no-op when the item's
+   * children are already loaded (the toggle already happened) or the selection
+   * is not an expandable item.
+   */
+  const fetchAndExpandSelected = async (): Promise<boolean> => {
+    const selected = state.getSelectedItem();
+    if (!selected) return false;
+    if (!(selected.childCount && selected.childCount > 0)) return false;
+    if (selected.children && selected.children.length > 0) return false;
+
+    render(); // immediate render while fetch is pending
+    // Depth derived from the selected item's hierarchy position so
+    // grandchildren of a nested item fetch at depth N+1, not 1
+    // (WL-0MSQ3FH1K000MMJW).
+    const children = await fetchChildrenForItem(
+      selected.id,
+      (selected.depth ?? 0) + 1,
+      undefined,
+      { startOnView: state.activeFutureFilter ? 'future' : 'started' },
+    );
+    // Attach to the live tree object so the fetched grandchildren survive
+    // the flatten (which may hold a copy with a corrected depth) — see
+    // WorkItemListState.attachChildren.
+    state.attachChildren(selected.id, children);
+    // The pane-existence marker recurses into children, so newly expanded
+    // children pick up their green-circle / in-progress markers on the next
+    // pane-marker pass (the 30 s cadence or the next refresh) — same
+    // behaviour as the status marker (WL-0MV1BWETT005GSUJ).
+    state.toggleExpand(selected.id);
+    render();
+    return true;
+  };
 
   const handleKeyInput = async (key: string): Promise<void> => {
 
@@ -4986,6 +5113,12 @@ export async function runWorklistTui(
     // states.
     if (!codeFreezeNotice && blockedNotice === null && podcastNotice === null && currentBackgroundFailureNotice() === null && formState === null && shipItDialog === null && state.mode !== 'help') {
       if (dispatchMouse(key)) {
+        // An expand-icon click defers its toggle to the release; when the
+        // parent's children are not loaded yet, run the SAME on-demand fetch
+        // as the keyboard Tab path (WL-0MXGKW6Z9008S9K9).
+        if (mouseOutcome.action?.type === 'toggle-expand' && state.mode === 'list') {
+          if (await fetchAndExpandSelected()) return;
+        }
         render();
         return;
       }
@@ -5667,34 +5800,9 @@ export async function runWorklistTui(
     }
 
     if (action === 'toggle-expand' && state.mode === 'list') {
-      const selected = state.getSelectedItem();
-      if (selected) {
-        // If children data not yet loaded, fetch them on demand
-        if (selected.childCount && selected.childCount > 0 && (!selected.children || selected.children.length === 0)) {
-          render(); // immediate render while fetch is pending
-          // Depth derived from the selected item's hierarchy position so
-          // grandchildren of a nested item fetch at depth N+1, not 1
-          // (WL-0MSQ3FH1K000MMJW).
-          const children = await fetchChildrenForItem(
-            selected.id,
-            (selected.depth ?? 0) + 1,
-            undefined,
-            { startOnView: state.activeFutureFilter ? 'future' : 'started' },
-          );
-          // Attach to the live tree object so the fetched grandchildren
-          // survive the flatten (which may hold a copy with a corrected
-          // depth) — see WorkItemListState.attachChildren.
-          state.attachChildren(selected.id, children);
-          // The pane-existence marker recurses into children, so newly
-          // expanded children pick up their green-circle / in-progress
-          // markers on the next pane-marker pass (the 30 s cadence or the
-          // next refresh) — same behaviour as the status marker
-          // (WL-0MV1BWETT005GSUJ).
-          state.toggleExpand(selected.id);
-          render();
-          return;
-        }
-      }
+      // Children not yet loaded → fetch them on demand (shared with the
+      // expand-icon click path, WL-0MXGKW6Z9008S9K9).
+      if (await fetchAndExpandSelected()) return;
     }
 
     // Re-render

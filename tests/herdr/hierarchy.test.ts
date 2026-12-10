@@ -130,16 +130,18 @@ describe('formatItemLine with hierarchy', () => {
 });
 
 describe('handleKeypress hierarchy', () => {
-  it('toggles expand/collapse on enter for items with children', () => {
+  it('opens the detail view on enter even for items with children (never expands)', () => {
     const child = makeChildItem('WL-001', 1);
     const items = [makeItem('WL-001', { childCount: 1, children: [child] })];
     const state = new WorkItemListState(items, defaultTermSize);
     state.setSelectedIndex(0);
     const action = handleKeypress(state, '\r', defaultTermSize);
-    // Should toggle expand (not go to detail mode)
-    expect(state.isExpanded('WL-001')).toBe(true);
-    expect(state.mode).toBe('list');
-    expect(action).toBe('toggle-expand');
+    // Enter ALWAYS opens the detail view; Tab owns expand/collapse
+    // (WL-0MXGKW6Z9008S9K9, superseding the earlier Enter-as-expand rule).
+    expect(state.isExpanded('WL-001')).toBe(false);
+    expect(state.mode).toBe('detail');
+    expect(state.detailItem?.id).toBe('WL-001');
+    expect(action).toBe('select');
   });
 
   it('enters detail mode for items without children', () => {
@@ -178,13 +180,14 @@ describe('handleKeypress hierarchy', () => {
     expect(action).toBe('toggle-expand');
   });
 
-  it('expanding via Enter pushes navigation state; Escape returns to parent', () => {
+  it('expanding via Tab pushes navigation state; Escape returns to parent', () => {
     const child = makeChildItem('WL-001', 1);
     const items = [makeItem('WL-001', { childCount: 1, children: [child] }) ];
     const state = new WorkItemListState(items, defaultTermSize);
     state.setSelectedIndex(0);
-    // Enter expands the parent and records the parent context
-    const expandAction = handleKeypress(state, '\r', defaultTermSize);
+    // Tab expands the parent and records the parent context (Enter would
+    // open the detail view — WL-0MXGKW6Z9008S9K9).
+    const expandAction = handleKeypress(state, '\t', defaultTermSize);
     expect(expandAction).toBe('toggle-expand');
     expect(state.isExpanded('WL-001')).toBe(true);
     expect(state.navigationStack.depth).toBe(1);

@@ -162,6 +162,19 @@ export interface MouseClickState {
   lastClick: { x: number; y: number; at: number } | null;
   /** Current clock (ms) — injected for deterministic tests. */
   now: number;
+  /** Display-row index of a press on an expand-icon cell whose toggle is
+   * deferred to the matching release (WL-0MXGKW6Z9008S9K9), or null/absent
+   * when no icon toggle is pending. Deferring keeps a press-and-drag that
+   * starts on the arrow a pure scroll gesture. */
+  pendingExpandIndex?: number | null;
+}
+
+/** Optional out-parameter for `handleMouseInput`: records the mouse action the
+ * call dispatched (null when it dispatched none), so the TUI loop can run
+ * follow-up work — e.g. the on-demand child fetch after an expand-icon
+ * click — without duplicating the hit-test. (WL-0MXGKW6Z9008S9K9) */
+export interface MouseDispatchOutcome {
+  action: MouseAction | null;
 }
 
 /** Internal drag bookkeeping action — emitted on the first press and
@@ -178,6 +191,7 @@ type DragAction =
  * `open-detail`, so a drag-release can never click.  (WL-0MSI72S0Y0060BRK) */
 export type MouseAction =
   | { type: 'select-row'; index: number } // list: click/tap an item row
+  | { type: 'toggle-expand'; index: number } // list: expand-icon cell click (applied on release)
   | { type: 'open-detail' } // list: double-click (Enter-equivalent)
   | { type: 'back' } // detail: double-click (to the list)
   | { type: 'wheel-up' } // list: wheel/touch-scroll up
