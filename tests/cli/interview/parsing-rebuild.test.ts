@@ -326,6 +326,103 @@ describe('parseQAPairs (canonical bullet appendix)', () => {
   });
 });
 
+// ── Inline answers without a dash separator (WL-0MXDS3PUK007J699) ────────
+
+describe('parseQAPairs (no-dash inline answers)', () => {
+  it('parses a whitespace-separated full-word "Answer:" on the question line (AC1)', () => {
+    const pairs = parseQAPairs('Q1: Is the retry limit 3? Answer: Yes, it is 3.');
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Is the retry limit 3?');
+    expect(pairs[0].answer).toBe('Yes, it is 3.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('parses a no-dash "Answer:" trailing a continuation line (AC1)', () => {
+    const content = `- **Q:** Should the retry limit apply to
+  background jobs as well? Answer: Yes, to both.`;
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe(
+      'Should the retry limit apply to background jobs as well?',
+    );
+    expect(pairs[0].answer).toBe('Yes, to both.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('parses a no-dash single-letter "A:" after sentence punctuation (AC2)', () => {
+    const pairs = parseQAPairs('Q2: Do we log? A: No');
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Do we log?');
+    expect(pairs[0].answer).toBe('No');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('parses a no-dash single-letter "A:" after two or more spaces (AC2)', () => {
+    const pairs = parseQAPairs('Q2: Do we log?  A: No');
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Do we log?');
+    expect(pairs[0].answer).toBe('No');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('does not treat "Option A: foo" prose as an inline answer (AC3)', () => {
+    const pairs = parseQAPairs('Q1: Which deployment option fits? Option A: foo');
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe(
+      'Which deployment option fits? Option A: foo',
+    );
+    expect(pairs[0].answer).toBe('');
+    expect(pairs[0].unanswered).toBe(true);
+  });
+
+  it('does not treat the bare word "Answer" in prose as an inline answer (AC3)', () => {
+    const pairs = parseQAPairs('Q1: What does the Answer field mean?');
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('What does the Answer field mean?');
+    expect(pairs[0].answer).toBe('');
+    expect(pairs[0].unanswered).toBe(true);
+  });
+
+  it('does not treat a backticked `Answer:` quoted in question prose as a marker (AC3)', () => {
+    const content = `- Q: "Is the \`Answer:\` form in scope?"
+  - Answer: In scope.`;
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Is the `Answer:` form in scope?');
+    expect(pairs[0].answer).toBe('In scope.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it.each([
+    ['em dash', 'Q1: Is the retry limit 3? — Answer: Yes'],
+    ['en dash', 'Q1: Is the retry limit 3? – Answer: Yes'],
+    ['hyphen', 'Q1: Is the retry limit 3? - Answer: Yes'],
+    ['em dash with a single-letter marker', 'Q1: Is the retry limit 3? — A: Yes'],
+  ])('still parses the %s dash-separated form (AC4)', (_label, content) => {
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Is the retry limit 3?');
+    expect(pairs[0].answer).toBe('Yes');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('round-trips no-dash inline answers losslessly and rewrites only the value (AC5)', () => {
+    const content = `# Clarifying questions
+- Q: Is the retry limit 3? Answer: Yes, it is 3.
+- Q: Do we log? A: No`;
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(2);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+
+    pairs[0].answer = 'No, it is 5.';
+    const rebuilt = rebuildQAPairs(pairs);
+    expect(rebuilt).toContain('Is the retry limit 3?');
+    expect(rebuilt).toContain('No, it is 5.');
+    expect(rebuilt).toContain('Do we log? A: No');
+    expect(rebuilt).not.toContain('Yes, it is 3.');
+  });
+});
+
 // ── Q/A pair rebuilding ──────────────────────────────────────────────────
 
 describe('rebuildQAPairs', () => {
