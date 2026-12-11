@@ -28,6 +28,24 @@ import { isAuditFresh } from '@worklog/shared/icons';
  * groups; only a material change (key files, priority, stage/status, or the
  * item set itself) can.
  *
+ * Placement stickiness (WL-0MXHUOV2K0018RZI): content-determinism still made
+ * placement a function of the whole *selected set* — greedy first-fit packing
+ * and the per-band renumbering shift whenever the `wl next` browse window
+ * rotates, an item enters/leaves `In Review` or a blocker pin appears. The
+ * selection list therefore reshuffled under the operator on almost every
+ * refresh. Callers may now pass the PREVIOUS placement of each item
+ * (`PriorPlacements`, held in-process by
+ * `./grouping.placement-store.js`); an item keeps its `group`/`groupLabel`
+ * verbatim while its Key Files list (hashed, see {@link hashKeyFiles}) and its
+ * stage section (`<Band> Group N` / `<Band> Idea` / `<Band> Other` /
+ * `In Review`) are unchanged. Only genuinely changed items are re-placed, and
+ * a re-placed item joins the lowest-numbered conflict-free existing group or
+ * opens a new group number — existing groups are never renumbered or compacted
+ * (an emptied group's number is reused by the next new group), so set churn
+ * cannot move an unaffected item and `collapsedGroups` keeps addressing the
+ * same work. Absent/empty prior placements ⇒ today's set-derived grouping,
+ * byte for byte (fail-open).
+ *
  * Blocker pinning (WL-0MW7YJYS5009H7WC) — DEFAULT VIEW ONLY: the optional
  * pin map passed to `regroupWorkItems` overrides a pinned blocker's group to
  * the blocked item's group (same label, immediately after it; first/lowest
@@ -170,6 +188,28 @@ export interface GroupAssignment {
   group: number;
   groupLabel: string;
 }
+
+/**
+ * A placement plus the material inputs it was derived from, so a later refresh
+ * can tell whether the item still belongs where it was placed
+ * (WL-0MXHUOV2K0018RZI).
+ *
+ * `keyFilesHash` is the hash of the item's Key Files list
+ * ({@link hashKeyFiles}); `sectionKey` identifies the item's stage section
+ * ({@link sectionKeyFor}). Both are pure functions of item content, so a prior
+ * placement is reusable exactly while neither changed.
+ */
+export interface Placement extends GroupAssignment {
+  keyFilesHash: string;
+  sectionKey: string;
+}
+
+/**
+ * Previous placement per item id, as returned by
+ * {@link regroupWorkItemsWithPlacements} and handed back on the next refresh.
+ * Held per Herdr process by `./grouping.placement-store.js`; never persisted.
+ */
+export type PriorPlacements = ReadonlyMap<string, Placement>;
 
 // ── Content-derived ordering keys ─────────────────────────────────────
 
@@ -463,7 +503,7 @@ function bandForPriority(priority: string | undefined): PriorityBand {
  * and `intake_complete`. `in_progress` is no longer a CLI stage; "actively
  * worked" is derived from `status` (WL-0MUY1CSQG007TCYX).
  */
-function isActivelyWorkedOrPlanned(item: GroupableItem): boolean {
+function isActivelyWorkedOrPlanned(item: { stage?: string; status?: string }): boolean {
   return item.status === 'in-progress' || item.stage === 'plan_complete' || item.stage === 'intake_complete';
 }
 
@@ -476,6 +516,251 @@ function buildLabelCounter(fileGroups: Map<string, number>): Map<number, number>
   const map = new Map<number, number>();
   unique.forEach((g, i) => map.set(g, i + 1));
   return map;
+}
+
+// ── Sticky placement (WL-0MXHUOV2K0018RZI) ────────────────────────────
+
+/** Section key of the single global review section (pinned last). */
+const IN_REVIEW_SECTION = 'in_review';
+
+/**
+ * The stage section an item belongs to, as a stable key:
+ *
+ * - `critical:group` — every critical item (critical keeps today's plain
+ *   file-path partitioning, no Idea/Other split);
+ * - `<band>:group` — the band's actively-worked / `plan_complete` /
+ *   `intake_complete` items (`<Band> Group N`);
+ * - `<band>:idea` — the band's `idea` items (`<Band> Idea`);
+ * - `<band>:other` — the band's remaining items (`<Band> Other`);
+ * - `in_review` — everything in the single global `In Review` section.
+ *
+ * An item may keep its previous placement only while this key is unchanged:
+ * a priority-band change or a stage-section change is a material move.
+ */
+export function sectionKeyFor(item: { stage?: string; status?: string; priority?: string }): string {
+  if (item.stage === 'in_review') return IN_REVIEW_SECTION;
+  const band = bandForPriority(item.priority);
+  if (band === 'critical') return 'critical:group';
+  if (isActivelyWorkedOrPlanned(item)) return `${band}:group`;
+  if (item.stage === 'idea') return `${band}:idea`;
+  return `${band}:other`;
+}
+
+/**
+ * Stable hash of an item's Key Files list.
+ *
+ * Order- and duplicate-insensitive (FNV-1a over the sorted, deduplicated path
+ * list), so rewriting the same paths in a different order or repeating one is
+ * not a material change — only adding/removing a path is. The hash is what
+ * makes "placement changes only when the Key Files list changes" checkable
+ * without holding the whole description in the store.
+ */
+export function hashKeyFiles(filePaths: readonly string[]): string {
+  const unique = [...new Set(filePaths)].sort();
+  let hash = 0x811c9dc5;
+  for (const filePath of unique) {
+    for (let i = 0; i < filePath.length; i += 1) {
+      hash ^= filePath.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    // Path separator so ['ab', 'c'] and ['a', 'bc'] differ.
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${unique.length}:${hash.toString(16).padStart(8, '0')}`;
+}
+
+/** One section's group, accumulated during sticky placement. */
+interface SectionGroup {
+  group: number;
+  label: string;
+  sectionKey: string;
+  /** Union of the members' Key Files paths (conflict detection). */
+  paths: Set<string>;
+  members: number;
+  /** Members with no Key Files — a group made only of those never accepts one. */
+  unknownPathMembers: number;
+}
+
+/** An item plus the material inputs the placement decision reads. */
+interface PlacementDescriptor {
+  item: GroupableItem;
+  keyFilesHash: string;
+  sectionKey: string;
+}
+
+/** Section key → its display label prefix (`High` for `high:group`, ...). */
+function bandOfSection(sectionKey: string): PriorityBand {
+  const band = sectionKey.split(':')[0];
+  return (PRIORITY_BANDS as readonly string[]).includes(band) ? (band as PriorityBand) : 'medium';
+}
+
+/**
+ * Place items with the previous placement as the starting point
+ * (WL-0MXHUOV2K0018RZI).
+ *
+ * 1. Every item whose Key Files hash and section key are unchanged keeps its
+ *    previous `group`/`groupLabel` verbatim — including its group number, so
+ *    existing sections are never renumbered or compacted.
+ * 2. Every other item is re-placed in canonical content order: the lowest
+ *    numbered existing group of its section that has no Key-Files conflict
+ *    (only the first `maxFilePathGroups` are packing candidates, mirroring
+ *    {@link groupItemsByFilePaths}), otherwise the smallest free group number
+ *    — which is also how an emptied group's number is reused.
+ * 3. `In Review` is applied last as the single global section pinned after
+ *    every band section.
+ *
+ * Pure: the result depends only on the items, `maxFilePathGroups` and `prior`.
+ */
+function stickyPlacements(
+  items: GroupableItem[],
+  maxFilePathGroups: number,
+  prior: PriorPlacements,
+): Map<string, Placement> {
+  const placements = new Map<string, Placement>();
+  const groups = new Map<number, SectionGroup>();
+
+  const descriptors: PlacementDescriptor[] = items
+    .map(item => ({ item, keyFilesHash: hashKeyFiles(item.filePaths), sectionKey: sectionKeyFor(item) }))
+    .sort((a, b) => compareGroupingContentKey(a.item, b.item));
+
+  const inReview = descriptors.filter(d => d.sectionKey === IN_REVIEW_SECTION);
+  const bandDescriptors = descriptors.filter(d => d.sectionKey !== IN_REVIEW_SECTION);
+
+  // The review section's previous group number, kept when it is still the
+  // highest so the pinned-last section does not move on an unrelated change.
+  const previousReviewGroup = inReview.reduce<number | undefined>((lowest, d) => {
+    const previous = prior.get(d.item.id);
+    if (!previous || previous.sectionKey !== IN_REVIEW_SECTION || previous.group < 1) return lowest;
+    return lowest === undefined || previous.group < lowest ? previous.group : lowest;
+  }, undefined);
+
+  /** Smallest group number no section currently holds (an emptied number is reused). */
+  const nextGroupNumber = (): number => {
+    let candidate = 1;
+    while (groups.has(candidate)) candidate += 1;
+    return candidate;
+  };
+
+  /** Next `<Band> Group N` label number within one band section. */
+  const nextGroupLabelNumber = (sectionKey: string): number => {
+    let highest = 0;
+    for (const group of groups.values()) {
+      if (group.sectionKey !== sectionKey) continue;
+      const matched = /Group (\d+)$/.exec(group.label);
+      if (matched) highest = Math.max(highest, Number(matched[1]));
+    }
+    return highest + 1;
+  };
+
+  const sectionGroups = (sectionKey: string): SectionGroup[] =>
+    [...groups.values()]
+      .filter(group => group.sectionKey === sectionKey)
+      .sort((a, b) => a.group - b.group);
+
+  const openGroup = (
+    descriptor: PlacementDescriptor,
+    group: number,
+    label: string,
+  ): SectionGroup => {
+    const created: SectionGroup = {
+      group,
+      label,
+      sectionKey: descriptor.sectionKey,
+      paths: new Set(),
+      members: 0,
+      unknownPathMembers: 0,
+    };
+    groups.set(group, created);
+    return created;
+  };
+
+  const adopt = (group: SectionGroup, descriptor: PlacementDescriptor): void => {
+    group.members += 1;
+    if (descriptor.item.filePaths.length === 0) group.unknownPathMembers += 1;
+    for (const filePath of descriptor.item.filePaths) group.paths.add(filePath);
+    placements.set(descriptor.item.id, {
+      group: group.group,
+      groupLabel: group.label,
+      keyFilesHash: descriptor.keyFilesHash,
+      sectionKey: descriptor.sectionKey,
+    });
+  };
+
+  // ── 1. Sticky: unchanged material inputs keep the previous placement ──
+  const pending: PlacementDescriptor[] = [];
+  for (const descriptor of bandDescriptors) {
+    const previous = prior.get(descriptor.item.id);
+    if (
+      !previous ||
+      previous.keyFilesHash !== descriptor.keyFilesHash ||
+      previous.sectionKey !== descriptor.sectionKey
+    ) {
+      pending.push(descriptor);
+      continue;
+    }
+    const existing = groups.get(previous.group);
+    if (existing && existing.sectionKey !== descriptor.sectionKey) {
+      // Incoherent prior (two sections claiming one group number): re-place
+      // instead of merging unrelated sections. Fail-open, never a crash.
+      pending.push(descriptor);
+      continue;
+    }
+    adopt(
+      existing ?? openGroup(descriptor, previous.group, previous.groupLabel),
+      descriptor,
+    );
+  }
+
+  // ── 2. Re-place the items whose material inputs changed (or that are new) ──
+  for (const descriptor of pending) {
+    const kind = descriptor.sectionKey.split(':')[1];
+    if (kind === 'idea' || kind === 'other') {
+      // `Idea` / `Other` are single sections per band: join the existing one
+      // (they never split on Key Files) or open it with the band's fixed label.
+      const existing = sectionGroups(descriptor.sectionKey)[0];
+      const label = `${BAND_LABELS[bandOfSection(descriptor.sectionKey)]} ${kind === 'idea' ? 'Idea' : 'Other'}`;
+      adopt(existing ?? openGroup(descriptor, nextGroupNumber(), label), descriptor);
+      continue;
+    }
+
+    // `<Band> Group N` / `Critical Group N`: first-fit against the section's
+    // lowest-numbered groups, exactly like `groupItemsByFilePaths`.
+    const candidates = sectionGroups(descriptor.sectionKey)
+      .slice(0, maxFilePathGroups)
+      // A restricted (unknown-path) group never accepts a member.
+      .filter(group => group.unknownPathMembers === 0);
+    const joinable = descriptor.item.filePaths.length === 0
+      ? undefined
+      : candidates.find(group => descriptor.item.filePaths.every(filePath => !group.paths.has(filePath)));
+    if (joinable) {
+      adopt(joinable, descriptor);
+      continue;
+    }
+    const label = `${BAND_LABELS[bandOfSection(descriptor.sectionKey)]} Group ${nextGroupLabelNumber(descriptor.sectionKey)}`;
+    adopt(openGroup(descriptor, nextGroupNumber(), label), descriptor);
+  }
+
+  // ── 3. In Review: one global section, pinned after every band ──
+  if (inReview.length > 0) {
+    const highestBandGroup = Math.max(0, ...groups.keys());
+    // Keep the previous number when it is still the highest (nothing to
+    // renumber); otherwise the section necessarily moves up to stay last.
+    const reviewGroup =
+      previousReviewGroup !== undefined && previousReviewGroup > highestBandGroup
+        ? previousReviewGroup
+        : highestBandGroup + 1;
+    for (const descriptor of inReview) {
+      placements.set(descriptor.item.id, {
+        group: reviewGroup,
+        groupLabel: 'In Review',
+        keyFilesHash: descriptor.keyFilesHash,
+        sectionKey: descriptor.sectionKey,
+      });
+    }
+  }
+
+  return placements;
 }
 
 // ── Within-group ordering ─────────────────────────────────────────────
@@ -644,6 +929,14 @@ export type BlockerPins = ReadonlyMap<string, string | string[]>;
  * exactly once. An absent/empty pin map leaves the output byte-identical to
  * today's (AC5). The override is a deliberate exception to the file-path
  * conflict invariant for the blocker/blocked pair ONLY (AC12).
+ *
+ * The optional `priorPlacements` map makes placement **sticky**
+ * (WL-0MXHUOV2K0018RZI): an item whose Key Files list and stage section are
+ * unchanged keeps its previous `group`/`groupLabel`, so set churn (the
+ * rotating `wl next` browse window, review-queue entries, blocker pins) never
+ * moves an unaffected item. Absent/empty ⇒ today's set-derived grouping.
+ * See {@link regroupWorkItemsWithPlacements} for the variant that also
+ * returns the placements to carry into the next refresh.
  */
 export function regroupWorkItems<T extends {
   id: string;
@@ -667,7 +960,56 @@ export function regroupWorkItems<T extends {
   items: T[],
   maxFilePathGroups: number = 3,
   pins?: BlockerPins,
+  priorPlacements?: PriorPlacements,
 ): T[] {
+  return regroupWorkItemsWithPlacements(items, maxFilePathGroups, pins, priorPlacements).items;
+}
+
+/**
+ * Result of {@link regroupWorkItemsWithPlacements}: the stamped/ordered items
+ * plus the placement state (`id → { group, groupLabel, keyFilesHash,
+ * sectionKey }`) the caller carries into the next refresh.
+ */
+export interface RegroupResult<T> {
+  items: T[];
+  /**
+   * Natural (pre-pin) placement of every stamped item. Pins are re-derived on
+   * every refresh, so a pinned blocker is stored at the group its own content
+   * earns — never at the group a one-off pin forced it into.
+   */
+  placements: Map<string, Placement>;
+}
+
+/**
+ * {@link regroupWorkItems}, also returning the placements for the next
+ * refresh (WL-0MXHUOV2K0018RZI).
+ *
+ * `priorPlacements` is the placement map this function returned on the
+ * previous refresh (held per Herdr process by
+ * `./grouping.placement-store.js`). Passing it makes placement sticky; omitting
+ * it (or passing an empty map) re-derives the placement from the set exactly
+ * as before.
+ */
+export function regroupWorkItemsWithPlacements<T extends {
+  id: string;
+  stage?: string;
+  status?: string;
+  priority?: string;
+  description?: string;
+  group?: number;
+  groupLabel?: string;
+  needsProducerReview?: boolean;
+  auditResult?: boolean | null;
+  auditedAt?: string | null;
+  updatedAt?: string | null;
+  fingerprint?: string | null;
+  currentFingerprint?: string | null;
+}>(
+  items: T[],
+  maxFilePathGroups: number = 3,
+  pins?: BlockerPins,
+  priorPlacements?: PriorPlacements,
+): RegroupResult<T> {
   const groupable = items.map(item => ({
     id: item.id,
     stage: item.stage,
@@ -681,7 +1023,34 @@ export function regroupWorkItems<T extends {
     fingerprint: item.fingerprint,
     currentFingerprint: item.currentFingerprint,
   }));
-  const groupMap = assignItemGroups(groupable, maxFilePathGroups);
+
+  // Placement. With no prior placement this is `assignItemGroups` — the
+  // set-derived grouping, byte-identical to the pre-stickiness output. With a
+  // prior placement, unchanged items keep their group verbatim and only
+  // genuinely changed items are re-placed (WL-0MXHUOV2K0018RZI).
+  let placements: Map<string, Placement>;
+  const groupMap = new Map<string, GroupAssignment>();
+  if (priorPlacements && priorPlacements.size > 0) {
+    placements = stickyPlacements(groupable, maxFilePathGroups, priorPlacements);
+    for (const [id, placement] of placements) {
+      groupMap.set(id, { group: placement.group, groupLabel: placement.groupLabel });
+    }
+  } else {
+    const fresh = assignItemGroups(groupable, maxFilePathGroups);
+    placements = new Map<string, Placement>();
+    for (const [id, assignment] of fresh) {
+      groupMap.set(id, assignment);
+    }
+    for (const item of groupable) {
+      const assignment = fresh.get(item.id);
+      if (!assignment) continue;
+      placements.set(item.id, {
+        ...assignment,
+        keyFilesHash: hashKeyFiles(item.filePaths),
+        sectionKey: sectionKeyFor(item),
+      });
+    }
+  }
 
   // ── Blocker-pin override (WL-0MW7YJYS5009H7WC AC2/AC3) ────────────────
   //
@@ -796,7 +1165,22 @@ export function regroupWorkItems<T extends {
       }
       result.push(...out);
     }
-    return result.map(item => {
+    return {
+      items: result.map(item => {
+        const assignment = groupMap.get(item.id);
+        if (!assignment) return item;
+        return {
+          ...item,
+          group: assignment.group,
+          groupLabel: assignment.groupLabel,
+        };
+      }),
+      placements,
+    };
+  }
+
+  return {
+    items: sorted.map(item => {
       const assignment = groupMap.get(item.id);
       if (!assignment) return item;
       return {
@@ -804,16 +1188,7 @@ export function regroupWorkItems<T extends {
         group: assignment.group,
         groupLabel: assignment.groupLabel,
       };
-    });
-  }
-
-  return sorted.map(item => {
-    const assignment = groupMap.get(item.id);
-    if (!assignment) return item;
-    return {
-      ...item,
-      group: assignment.group,
-      groupLabel: assignment.groupLabel,
-    };
-  });
+    }),
+    placements,
+  };
 }

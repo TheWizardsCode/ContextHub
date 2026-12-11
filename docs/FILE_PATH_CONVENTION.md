@@ -143,7 +143,33 @@ The grouping is **content-deterministic** (WL-0MVVLBTTP003Y4XO): before the gree
 | The `**Key Files:**` section | `updatedAt` (comments, audit runs) |
 | `priority` | The order the database returns items in |
 | `stage` / `status` | Description prose outside the Key Files section |
-| The item set (item added/removed) | Audit result fields (`auditResult`, `auditedAt`) |
+| The selected item set (`wl next --groups` only — see below) | Audit result fields (`auditResult`, `auditedAt`) |
+
+### Placement is sticky (WL-0MXHUOV2K0018RZI)
+
+In the Herdr selection list, group placement is **sticky**: an item keeps its
+group number, label and position across refreshes, and is placed again only
+when it materially changes. A change to the item's `**Key Files:**` list is the
+one *content* trigger — it is the only way the file-path conflict invariant can
+be broken or repaired — together with a change of priority band or stage
+section, which necessarily moves the item to another section. Everything else,
+in particular **which other items are visible in this refresh**, is not a
+placement input: adding or removing an unrelated item, a rotating `wl next`
+browse window, an item entering or leaving the review queue, or a blocker pin
+appearing/disappearing leaves every other item where it was, and never
+renumbers an existing section.
+
+The practical consequence for Key Files: keep the section accurate and stable.
+Editing it re-places the item (that is the intended, deliberate effect);
+rewriting the same paths in a different order or repeating a path does not.
+When a changed Key Files list conflicts with the group the item occupies, it
+moves to the lowest-numbered conflict-free group of its section, or to a new
+group number if every candidate conflicts. `In Review` remains a single global
+section pinned last.
+
+The guarantee covers the default selection list. The stage / priority / future
+filtered views and expanded child reads render disjoint subsets and stay
+set-derived.
 
 ### Programmatic Access
 

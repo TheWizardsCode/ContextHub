@@ -288,6 +288,15 @@ export class WorkItemListState {
    * navigation.  Collapsed state survives list refreshes (keyed by group
    * number, mirroring `expandedItems` handling) and does NOT persist across
    * pane restarts.
+   *
+   * The key is meaningful across refreshes only because placement is sticky
+   * (WL-0MXHUOV2K0018RZI): the default view carries each item's previous group
+   * number forward while its Key Files list and stage section are unchanged, so
+   * set churn (a rotating `wl next` browse window, review-queue entries, blocker
+   * pins) no longer renumbers sections and collapse state can never end up on a
+   * different group. A section that genuinely empties gives its number to the
+   * next new group — a collapsed number may then address that new section, which
+   * is the documented, narrow trade-off of keying collapse state by number.
    */
   collapsedGroups: Set<number> = new Set();
 

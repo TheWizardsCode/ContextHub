@@ -27,6 +27,7 @@ A Herdr plugin that provides a keyboard-navigable work item selection list for b
 - **Metadata panel** — The selected item's metadata (ID, title, status, stage, priority, type, risk, effort, **assignee**, tags, audit info, its **active dependency blockers**, and more, plus a **description preview** — first up-to-3 lines of the item's description) is shown in a panel below the list. The list takes as much vertical space as its content needs, up to the full pane height; the metadata panel fills whatever space remains — expanding when the list is short, and sitting at the bottom (minimum 3 rows) when the list is long. The panel scrolls independently with `m`/`M` (down/up) so long metadata never affects list navigation. See [Metadata panel](#metadata-panel).
 - **Command log** — Every plugin-dispatched command that targets a work item (via `<id>` substitution or an explicit item ID) is recorded to a local JSON log. For `in_progress` items the panel shows the **last command** at the bottom, so you can see exactly what was last dispatched against the item. See [Command log](#command-log).
 - **Priority-band grouping** — Work items are bucketed by **priority band first** (`critical` → `high` → `medium` → `low`), with `In Review` pinned last as a single global section; stage only sub-divides inside a band (`in-progress` → `plan_complete` → `intake_complete` → `idea` → other), so a high-priority `idea` item always renders above a medium-priority `plan_complete` item (WL-0MWMQ6AV6007ZUNK). Grouping uses the standard lifecycle stages only (`idea`, `intake_complete`, `plan_complete`, `in_review`, `done` — no custom stage values); actively-worked items are identified by `status = in-progress`, not by a stage. Podcast episode items group exactly as their frontmatter stages map 1:1 (PRD §7.2). See [Priority-band grouping](#priority-band-grouping).
+- **Stable placement across refreshes** — An item keeps its group, label and position in the selection list while its `**Key Files:**` list and stage section are unchanged; the previous placement is carried forward in process memory, only genuinely changed items are re-placed, and existing sections are never renumbered (WL-0MXHUOV2K0018RZI). See [Placement stickiness](#placement-stickiness-wl-0mxhuov2k0018rzi).
 - **Generic md viewer** — When a work item's description carries a `Key Files:` path to a markdown document (e.g. a podcast episode `.podcast.md`), the detail view renders the file with a generic markdown viewer (frontmatter skipped, full GFM rendering: headings, lists, tables, blockquotes, code, links) as a preview. The description section is rendered with the same markdown renderer. A persistent **Related Docs** table of contents at the top of the detail view lists every `.md` Key File (`↑↓/j:k` to navigate, `Enter` to open in the viewer), and the metadata panel shows a display-only `Related Docs` row. See [Markdown viewer](#markdown-viewer).
 - **Inline note links** — Inline `[NOTE <id>: ...]` markers (PRD §7.1) render as clickable links to the note work items: the marker is displayed as `<id>↗`, and the note text is never shown in the viewer. Any markdown document opened in the viewer can also be annotated in place (`n,e` add/edit, `n,d` delete); podcast scripts sync notes to the worklog as child work items (PRD §7.3). See [Inline note links](#inline-note-links).
 - **Code Freeze awareness** — While a ship-it release is in progress the project is in *Code Freeze*: the worklist shows a prominent banner and blocks all implement commands (`/skill:implement*`) with a notice dialog until the release finishes. See [Code Freeze](#code-freeze).
@@ -2897,8 +2898,43 @@ stage sub-order (`in-progress` → `plan_complete` → `intake_complete` →
 `idea` → remaining) → id. Timestamps are never part of the key, so a
 comment, an audit run or any
 other `updatedAt` churn cannot move an item between groups; only a material
-change can (its `**Key Files:**` section, its priority, its stage/status, or
-the item set itself).
+change can (its `**Key Files:**` section, its priority, its stage/status).
+
+### Placement stickiness (WL-0MXHUOV2K0018RZI)
+
+Content-determinism alone still let placement depend on **which** items the
+refresh selected: greedy first-fit packing, the per-band `N` counter and the
+sequential section numbering all shifted when the `wl next` browse window
+rotated, an item entered or left `In Review`, or a blocker pin appeared — so
+unchanged work jumped groups under the operator, and `collapsedGroups` (keyed
+by group number) collapsed the wrong heading.
+
+Placement is therefore **sticky**. The default view keeps the placement it
+rendered last in process memory (keyed by worklog root, beside the worklist
+bundle cache — `grouping.placement-store.ts`) and hands it back on the next
+refresh. An item keeps its `group`/`groupLabel` **verbatim** while
+
+- its `**Key Files:**` list is unchanged (compared by a hash of the sorted
+  path set), and
+- its stage section is unchanged (`<Band> Group N` / `<Band> Idea` /
+  `<Band> Other` / `In Review`, i.e. the same priority band and sub-section).
+
+Everything else is a material move and re-places the item: it joins the
+**lowest-numbered conflict-free existing group** of its section, else opens a
+new group number. Existing groups are never renumbered or compacted — an
+emptied group's number is simply the next free one, reused by the next new
+group — and `In Review` stays the single global section pinned last. So set
+churn moves nobody else, and only a real change to the item itself can move
+it. `updatedAt`, comments, audits, assignee changes and description prose
+outside the Key Files section never move it.
+
+Scope and fallbacks: the guarantee applies to the **default selection list**;
+the stage / priority / future filtered views and the expanded child reads are
+dispatched from disjoint subsets and stay set-derived (`regroupWorkItems`
+without a prior placement). The placement store is per Herdr process, is
+cleared when the pane restarts, and is keyed by worklog root so one root's
+placement is never applied to another; a missing or stale entry just re-derives
+today's set-based grouping (fail-open, no crash, no worklog schema change).
 
 Within every group (including `Critical Group N` and each band's
 `<Band> Group N`) the sort is **priority first** — every high-priority item ranks ahead of every
