@@ -899,7 +899,7 @@ export async function performDispatch(
       //    and reset the idle tracker (fresh full idle period required
       //    after the pause).
       if (ctx.opts.coordinationDir && typeof ctx.opts.deps.fetchItem === 'function') {
-        const probe = await computeMostImportantItem(ctx.opts.deps, cfg.cwd, Date.now(), cfg.browseItemCount, cfg.markerStaleWindowMs, cfg.nonTerminalCooldownMs, cfg.maxAttempts, cfg.stallScanEnabled, cfg.stallScanThresholdMs, cfg.cpuGatePercent);
+        const probe = await computeMostImportantItem(ctx.opts.deps, cfg.cwd, Date.now(), cfg.browseItemCount, cfg.markerStaleWindowMs, cfg.nonTerminalCooldownMs, cfg.maxAttempts, cfg.stallScanEnabled, cfg.stallScanThresholdMs, cfg.cpuGatePercent, ctx.opts.coordinationDir);
         if (probe.ok && 'noCandidate' in probe && probe.noCandidate) {
           ctx.errorStrikes = 0; // the CLI answered — it is healthy
           // Empty-leader hand-off (parent WL-0MVP7QHUB003ZA2A AC1): a

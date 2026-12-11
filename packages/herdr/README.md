@@ -487,6 +487,18 @@ dispatches; the other herdr instances coordinate instead of polling:
   such a pane predates the audit-lease wiring and would fall back to the
   availability-only race. Its implement/prep offers still dispatch. See
   [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-lease-acquisition-and-release-discipline).
+  **Per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X):** a
+  project that already has a **live** implement or audit dispatch — a
+  host-dispatch ledger entry rooted at the project whose pane is live
+  (non-terminal, non-finished) and fresh — offers **only its `prep` bucket**
+  when an offerable plan/intake item exists, so the machine's shared
+  implement/audit budget is not monopolised by one active project. When the
+  project has **no** offerable plan/intake work it still offers implement/
+  audit (the shared budget is never left idle); plan/intake offers are never
+  suppressed; an unreadable ledger or an unavailable pane read fails open to
+  the previous behaviour. Suppressed candidates are recorded with the stable
+  `active-implement-or-audit-in-project` token. See
+  [docs/dev/downtime-dispatcher.md → Per-project implement/audit offer spreading](../../docs/dev/downtime-dispatcher.md#per-project-implementaudit-offer-spreading-wl-0mxbz1o7k001wi0x).
 - **Leader dispatch** — only the leader polls the proxy; once idle for the
   threshold it walks the single canonical candidate universe, in the one order
   stated in

@@ -156,7 +156,7 @@ export async function resolveInFlightPanes(
     const result = await deps.getRunningDowntimePanes(cwd);
     if (!result.ok) return { available: false, itemIds: new Set() };
     if (!Array.isArray(result.records)) return { available: false, itemIds: new Set() };
-    return { available: true, itemIds: runningDowntimePaneItemIds(result.records) };
+    return { available: true, itemIds: runningDowntimePaneItemIds(result.records), records: result.records };
   } catch {
     return { available: false, itemIds: new Set() };
   }

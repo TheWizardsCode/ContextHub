@@ -278,6 +278,71 @@ The check-in writes the nominees as the v2 `offers` array (canonical bucket
 order `implement` → `audit` → `prep`) with `workItemId` mirroring the first
 offer, so a v1-era leader keeps reading exactly one offer.
 
+### Per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X)
+
+The host dispatch budget for `implement` (2) and `audit` (1) is
+**machine-wide**, but every project's check-in used to offer an
+implement/audit nominee regardless of whether that project was already running
+one. A single active project could therefore absorb the shared
+implement/audit budget while other projects with ready work sat idle.
+
+**The rule.** When a project root already has a **live implement or audit
+dispatch** *and* at least one **offerable plan or intake item** exists, the
+project's check-in offers **only its prep work**: the single offer and the
+`offers` payload fall through to the `prep` bucket, and no `implement` or
+`audit` nominee is advertised. When the project has **no** offerable plan or
+intake item, its implement/audit candidates stay eligible — the machine budget
+is never left idle. That is the "nothing else to do" fallback, not an
+implement-first ladder: the existing bucket order and the leader's
+`drainAwareRank` precedence are unchanged (producer Q3 = A).
+
+**Liveness is the host-budget ledger's own rule.** "Running" is a
+host-dispatch ledger entry whose `root` is the project, whose `kind` is
+`implement` or `audit`, and whose confirmed `paneId` is in the machine-wide
+**LIVE** pane projection: non-terminal agent status, not a
+finished-session/`</end_session>` pane (`liveBudgetPanesFromRecords`), and a
+heartbeat inside the 2 h stale window. A dispatch marker alone never counts
+(markers outlive panes), a pane-less ledger entry never counts, and a stale
+entry never counts (producer Q2 = A).
+
+**Plan/intake are never suppressed.** A plan or intake offer is subject to the
+unchanged gates (producer review, marker, attempt budget, cooldown, freeze,
+dependency, in-flight) and is offered whenever it would otherwise be offered.
+`risk-effort` is also a prep-bucket kind but does **not** satisfy the fallback:
+the rule reads "no plan or intake available" literally, so a project whose only
+prep work is `risk-effort` keeps offering implement/audit. That is a documented,
+cheap-to-reverse assumption.
+
+**Critical implement/audit escalations are deferred, not dropped.** While the
+project is active, a critical implement/audit escalation waits for the window
+scan: if offerable plan/intake work exists it yields to that prep offer (AC1);
+if not, the critical offer is returned unchanged (the AC3 fallback, same
+single-offer/no-nominees entry shape as before). Critical prep escalations are
+never suppressed.
+
+**Cheap and fail-open.** The activity read joins the **local ledger file** to
+the LIVE projection of the machine-wide pane read the offer computation already
+performs (`resolveInFlightPanes` returns the records), so there is **one head
+read and one pane read per check-in** — no extra `wl` or `herdr` subprocess. An
+unreadable ledger, an unresolvable coordination dir or an unavailable pane read
+resolves "not active", i.e. exactly today's behaviour.
+
+**Attribution.** The suppression is ONE additional step over the unchanged
+filter chain and records the stable token
+`active-implement-or-audit-in-project`. It is surfaced on the successful
+check-in log line as `suppressedImplementOrAudit: { gate, itemIds }` (the token
+is also a `DispatchGateToken`). The gate can never be the only hold — it fires
+only when a prep offer survives — so it has no dedicated `EmptyOfferReason` and
+the empty-offer attribution and the 60-minute `no-candidate` cooldown are
+unchanged.
+
+**Tests.** `coordination-dispatch.test.ts` covers AC1–AC6 end-to-end
+(suppression, inactive/unchanged, nothing-else fallback, plan/intake
+unaffected, terminal/pane-less/stale/unreadable/unavailable fail-open, the
+attribution token and the deferred critical escalation);
+`host-dispatch-budget.test.ts` pins the per-root live helper and
+`host-dispatch-budget.live-panes.test.ts` the live pane-id projection.
+
 ### Prep-supply buckets (WL-0MWTBJ5N1005BNXZ, child of WL-0MWTAD1KM0081UUD)
 
 Why the dispatcher's plan/intake fallback can be empty is measured, not
@@ -7620,6 +7685,14 @@ strings: `soft-deleted`, `producer-review`, `assignee-hold`,
 `in-flight-pane`, `slots-unavailable`, `audit-budget` (the proxy-derived
 audit budget refused the audit offer — the per-offer counterpart of the
 `auditBudgetHold` terminal hold, WL-0MWDDHVF2004PTYX AC5), `wl-error`.
+
+`active-implement-or-audit-in-project` is the per-project offer-spreading gate
+(WL-0MXBZ1O7K001WI0X): an implement/audit candidate refused because the project
+already has a live implement/audit dispatch and an offerable plan/intake item.
+It is recorded on the SUCCESSFUL check-in line as
+`suppressedImplementOrAudit: { gate, itemIds }` rather than in an empty-offer
+summary — the gate fires only when prep work is offered, so it can never be the
+sole hold and never drives the `no-candidate` cooldown.
 
 **The result semantics are unchanged.** A fully-held window is still
 `noCandidate` (the 60-minute no-candidate cooldown behaves exactly as before,

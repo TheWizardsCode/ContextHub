@@ -677,6 +677,18 @@ export type MostImportantItemResult =
         buckets: Array<'implement' | 'audit' | 'prep'>;
         itemsRead: number;
       };
+      /**
+       * Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC6): present only
+       * when this project already had a LIVE implement/audit dispatch AND an
+       * offerable plan/intake item, so this cycle's implement/audit candidates
+       * were suppressed in favour of prep. `gate` is the stable attribution
+       * token; `itemIds` names the suppressed candidates. Additive — the
+       * dispatch decision and the `offers` payload shape are unchanged.
+       */
+      suppressedImplementOrAudit?: {
+        gate: 'active-implement-or-audit-in-project';
+        itemIds: string[];
+      };
     }
   /**
    * `attribution` (WL-0MVR8FKMU009XTED AC1) names WHY nothing was offered —
@@ -807,6 +819,14 @@ export type RunningPanesResult =
 export interface InFlightPanes {
   available: boolean;
   itemIds: Set<string>;
+  /**
+   * The pane records the SAME read returned, when the query succeeded and the
+   * result carried them (WL-0MXBZ1O7K001WI0X). Optional and purely additive:
+   * consumers that need the machine-wide LIVE-pane projection (the host-budget
+   * ledger join) derive it from these records instead of performing a second
+   * `herdr pane list` read.
+   */
+  records?: HerdrPaneRecord[];
 }
 /** The shared "nothing is provably in flight" value (also the fail-open fallback). */
 export const NO_IN_FLIGHT_PANES: InFlightPanes = { available: true, itemIds: new Set() };

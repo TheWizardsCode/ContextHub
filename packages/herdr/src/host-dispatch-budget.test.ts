@@ -30,6 +30,7 @@ import {
   clampHostBudget,
   computeOverQuota,
   freshCount,
+  hasLiveRootImplementOrAudit,
   isEntryStale,
   isOverQuota,
   liveCount,
@@ -44,6 +45,7 @@ import {
   release,
   reserve,
   resolveBudgetConfig,
+  rootHasLiveImplementOrAudit,
   sweepClosedPanes,
   type HostBudgetEntry,
 } from './host-dispatch-budget.js';
@@ -1409,4 +1411,69 @@ describe('counting asymmetry — audit over-hold, every other kind live-pane (T1
         { ok: true, count: 1 },
       );
     }));
+});
+
+// ── Per-project live implement/audit helper (WL-0MXBZ1O7K001WI0X) ─────
+
+describe('hasLiveRootImplementOrAudit / rootHasLiveImplementOrAudit', () => {
+  const ROOT = '/repo/project';
+  const NOW = Date.parse('2026-12-11T00:00:00.000Z');
+  const livePanes = new Set(['p1', 'p2']);
+
+  it('counts a live implement or audit entry rooted at the project', () => {
+    const implement = makeBudgetEntry({ kind: 'implement', itemId: 'WL-I', root: ROOT, paneId: 'p1' });
+    const audit = makeBudgetEntry({ kind: 'audit', itemId: 'WL-A', root: ROOT, paneId: 'p2' });
+    expect(hasLiveRootImplementOrAudit([implement], ROOT, livePanes, NOW)).toBe(true);
+    expect(hasLiveRootImplementOrAudit([audit], ROOT, livePanes, NOW)).toBe(true);
+  });
+
+  it('ignores a different root, a non-budget kind, a pane-less entry and a non-live pane', () => {
+    const otherRoot = makeBudgetEntry({ kind: 'implement', itemId: 'WL-O', root: '/elsewhere', paneId: 'p1' });
+    const plan = makeBudgetEntry({ kind: 'plan', itemId: 'WL-P', root: ROOT, paneId: 'p1' });
+    const paneLess = makeBudgetEntry({ kind: 'implement', itemId: 'WL-N', root: ROOT });
+    const deadPane = makeBudgetEntry({ kind: 'implement', itemId: 'WL-D', root: ROOT, paneId: 'p9' });
+
+    expect(hasLiveRootImplementOrAudit([otherRoot], ROOT, livePanes, NOW)).toBe(false);
+    expect(hasLiveRootImplementOrAudit([plan], ROOT, livePanes, NOW)).toBe(false);
+    expect(hasLiveRootImplementOrAudit([paneLess], ROOT, livePanes, NOW)).toBe(false);
+    expect(hasLiveRootImplementOrAudit([deadPane], ROOT, livePanes, NOW)).toBe(false);
+  });
+
+  it('ignores a STALE entry even when its pane is still listed (AC5)', () => {
+    const stale = makeBudgetEntry({
+      kind: 'implement',
+      itemId: 'WL-STALE',
+      root: ROOT,
+      paneId: 'p1',
+      heartbeatAt: new Date(NOW - HOST_BUDGET_STALE_WINDOW_MS - 1).toISOString(),
+      startedAt: new Date(NOW - HOST_BUDGET_STALE_WINDOW_MS - 1).toISOString(),
+    });
+    expect(hasLiveRootImplementOrAudit([stale], ROOT, livePanes, NOW)).toBe(false);
+  });
+
+  it('fs-backed read: true for a live ledger row, and fail-open on missing/corrupt/unresolvable state', async () => {
+    await withMachineDir((dir) => {
+      // Missing ledger → empty ledger → not active (fail-open).
+      expect(rootHasLiveImplementOrAudit(ROOT, livePanes, { dir, now: NOW })).toBe(false);
+
+      writeBudgetLedger(dir, [
+        makeBudgetEntry({
+          kind: 'implement',
+          itemId: 'WL-LIVE',
+          root: ROOT,
+          paneId: 'p1',
+          heartbeatAt: new Date(NOW).toISOString(),
+          startedAt: new Date(NOW).toISOString(),
+        }),
+      ]);
+      expect(rootHasLiveImplementOrAudit(ROOT, livePanes, { dir, now: NOW })).toBe(true);
+
+      // An unreadable ledger must never suppress offers.
+      writeRawBudgetLedger(dir, '{ not json');
+      expect(rootHasLiveImplementOrAudit(ROOT, livePanes, { dir, now: NOW })).toBe(false);
+
+      // An unresolvable dir is the same fail-open answer.
+      expect(rootHasLiveImplementOrAudit(ROOT, livePanes, { dir: null, now: NOW })).toBe(false);
+    });
+  });
 });

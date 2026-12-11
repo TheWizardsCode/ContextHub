@@ -40,7 +40,7 @@
  * can never over-admit).
  */
 
-import type { HostBudgetLivePane } from './host-dispatch-budget.js';
+import { livePaneIdSet, type HostBudgetLivePane } from './host-dispatch-budget.js';
 import { isTerminalAgentStatus, type HerdrPaneRecord } from './pane-discovery.js';
 import { sessionIdFromSessionPath } from './downtime-worker.route-outcome.js';
 
@@ -84,6 +84,23 @@ export function liveBudgetPanesFromRecords(
     });
   }
   return panes;
+}
+
+/**
+ * Project a raw pane-record read onto the budget's LIVE pane-id set — the
+ * join key the per-project offer-spreading rule uses against the ledger
+ * (WL-0MXBZ1O7K001WI0X AC5).
+ *
+ * Exactly {@link liveBudgetPanesFromRecords} reduced to ids, so the "live"
+ * definition (non-terminal agent status, marker-finished panes excluded) can
+ * never drift between the budget counters and the offer gate. Pure and
+ * order-preserving; it never performs a pane read itself.
+ */
+export function liveBudgetPaneIdsFromRecords(
+  records: readonly HerdrPaneRecord[],
+  finishedPaneIds?: ReadonlySet<string>,
+): ReadonlySet<string> {
+  return livePaneIdSet(liveBudgetPanesFromRecords(records, finishedPaneIds));
 }
 
 /** Shape a known session id into the optional-field spread. */

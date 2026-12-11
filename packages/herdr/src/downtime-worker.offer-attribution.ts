@@ -98,6 +98,16 @@ export type DispatchGateToken =
    * token only when nothing else dispatches (WL-0MXFE9MVF002AX4Y).
    */
   | 'dependency-lookup-failed'
+  /**
+   * The project root already has a LIVE implement/audit dispatch in the
+   * host-dispatch ledger AND an offerable plan/intake item exists, so this
+   * implement/audit candidate is not offered: the machine's shared
+   * implement/audit budget is kept free for other projects
+   * (WL-0MXBZ1O7K001WI0X AC1/AC6). This gate can never be the ONLY hold — it
+   * fires only when a prep offer survives — so it has no dedicated
+   * `EmptyOfferReason` and never drives the no-candidate cooldown.
+   */
+  | 'active-implement-or-audit-in-project'
   /** No slot can host a pane this cycle (single-pane tier minimum unmet). */
   | 'slots-unavailable'
   /**
