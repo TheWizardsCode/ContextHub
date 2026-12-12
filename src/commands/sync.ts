@@ -33,6 +33,11 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { contextExec } from '../process-lifecycle.js';
 import { escapeShellArg } from '../sync/git-exec.js';
+import {
+  pushPhaseAnnouncement,
+  startPushHeartbeat,
+  type PushHeartbeat,
+} from '../sync/push-progress.js';
 import { invalidateCacheForWrite } from '../read-cache-cli.js';
 
 const execAsync = contextExec;
@@ -721,16 +726,38 @@ export async function performSync(
           console.log(`\n⚠  ${bypassLine}`);
         }
       }
-      if (!isJsonMode && !isSilent) {
-        console.log('\nPushing changes to git...');
+      // Push-phase progress (WL-0MXI991F8009E53E). Two operator-facing rules:
+      //  1. A silent sync (`wl delete` auto-syncs with `silent: true`) still
+      //     names the network phase — silence is for chatter, never for the
+      //     fact that a multi-megabyte upload is running. Silent and `--json`
+      //     runs get the line on stderr, so a `--json` payload stays valid
+      //     JSON on stdout (AC1/AC4/AC5).
+      //  2. While the push is in flight, a 10 s elapsed-time heartbeat ticks on
+      //     stderr when the operator is attached to a TTY, so a slow upload is
+      //     distinguishable from a wedged one (AC2).
+      const announcement = pushPhaseAnnouncement({ silent: isSilent, isJsonMode });
+      if (announcement.stream === 'stdout') {
+        console.log(`\n${announcement.line}`);
+      } else {
+        console.error(`\n${announcement.line}`);
       }
-      
+      // The elapsed-time heartbeat and git's transfer meter are TTY-only and
+      // never emitted under `--json` (AC2). `isTTY` is undefined when stderr is
+      // captured, which is exactly when the meter would be noise.
+      const showOperatorProgress = !isJsonMode && process.stderr.isTTY === true;
+      const heartbeat: PushHeartbeat | null = showOperatorProgress
+        ? startPushHeartbeat()
+        : null;
+      // AC3: surface git's own transfer meter when the operator has a TTY;
+      // the heartbeat alone is sufficient when it cannot be shown.
+      const showTransferProgress = showOperatorProgress;
+
       try {
         await phaseTimer.measureAsync('push', () =>
           gitPushDataFileToBranch(jsonlPath, 'Sync work items and comments', gitTarget, {
             allowSentinelAuthor: options.allowSentinelAuthor,
             allowedAuthors: options.allowedAuthors,
-          })
+          }, { enabled: showTransferProgress })
         );
         if (!isJsonMode && !isSilent) {
           console.log('Changes pushed successfully');
@@ -772,11 +799,21 @@ export async function performSync(
           console.log('Local JSONL file cleaned up (ephemeral pattern)');
         }
       } catch (pushError) {
-        // Push failed - keep JSONL for retry, but report the error
-        if (!isJsonMode && !isSilent) {
-          console.log('\nPush failed - local JSONL file retained for retry');
+        // Push failed - keep JSONL for retry, but report the error. Name the
+        // phase even in the silent flow: the thrown error carries the exact
+        // command (e.g. `GitTimeoutError`), so an operator/agent can tell which
+        // phase stopped and why (WL-0MXI991F8009E53E).
+        if (!isJsonMode) {
+          if (isSilent) {
+            const message = pushError instanceof Error ? pushError.message : String(pushError);
+            console.error(`\nPush phase failed: ${message}`);
+          } else {
+            console.log('\nPush failed - local JSONL file retained for retry');
+          }
         }
         throw pushError;
+      } finally {
+        heartbeat?.stop();
       }
     }
   } else {

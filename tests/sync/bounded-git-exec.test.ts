@@ -101,4 +101,51 @@ describe('boundedGitExecAsync', () => {
     expect((caught as Error).message).toContain('exit code 3');
     expect((caught as Error).message).toContain('boom');
   });
+
+  // Progress streaming for the push (WL-0MXI991F8009E53E AC3): git's
+  // `--progress` meter is forwarded to the operator's stderr as it arrives, and
+  // the retained buffer is bounded so a chatty transfer is never accumulated.
+  it('streams stderr chunks to a progress sink while still capturing stderr', async () => {
+    const chunks: string[] = [];
+    const result = await boundedGitExecAsync(
+      'sh -c "echo chunk-one >&2; echo chunk-two >&2; echo done"',
+      { timeoutMs: 5_000, onStderrData: (chunk) => chunks.push(chunk) }
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(chunks.join('')).toContain('chunk-one');
+    expect(chunks.join('')).toContain('chunk-two');
+    // Small streams are still fully retained for diagnostics.
+    expect(result.stderr).toContain('chunk-one');
+    expect(result.stderr).toContain('chunk-two');
+  });
+
+  it('caps the retained stderr (tail kept) when a progress sink is supplied', async () => {
+    const chunks: string[] = [];
+    // 200 lines of ~10 chars: far more than the retained ceiling below.
+    const result = await boundedGitExecAsync(
+      'sh -c \'i=0; while [ $i -lt 200 ]; do i=$((i+1)); printf "progress-%03d\\n" "$i" >&2; done\'',
+      { timeoutMs: 10_000, maxBufferedStderrChars: 100, onStderrData: (c) => chunks.push(c) }
+    );
+
+    expect(result.exitCode).toBe(0);
+    // The sink saw the whole stream...
+    const streamed = chunks.join('');
+    expect(streamed).toContain('progress-001');
+    expect(streamed).toContain('progress-200');
+    // ...but only the tail is retained (bounded memory for a chatty meter).
+    expect(result.stderr.length).toBeLessThanOrEqual(100);
+    expect(result.stderr).toContain('progress-200');
+    expect(result.stderr).not.toContain('progress-001');
+  });
+
+  it('keeps the full stderr buffer when no progress sink is supplied', async () => {
+    const result = await boundedGitExecAsync(
+      'sh -c \'i=0; while [ $i -lt 200 ]; do i=$((i+1)); printf "progress-%03d\\n" "$i" >&2; done\'',
+      { timeoutMs: 10_000 }
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain('progress-001');
+    expect(result.stderr).toContain('progress-200');
+  });
 });

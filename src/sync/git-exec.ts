@@ -66,6 +66,14 @@ export const DEFAULT_GIT_TIMEOUT_KNOB: GitTimeoutKnob = {
   envVar: 'WL_SYNC_FETCH_TIMEOUT_MS',
 };
 
+/**
+ * Default ceiling on retained stderr when chunks are streamed to a progress
+ * sink (WL-0MXI991F8009E53E AC3): git's `--progress` output is chatty, so only
+ * the tail is kept for the failure/timeout diagnostic instead of accumulating
+ * the whole transfer's progress meter.
+ */
+export const DEFAULT_MAX_BUFFERED_STDERR_CHARS = 64 * 1024;
+
 /** Options for {@link boundedGitExecAsync}. */
 export interface BoundedGitExecOptions {
   cwd?: string;
@@ -75,6 +83,19 @@ export interface BoundedGitExecOptions {
   graceMs?: number;
   /** Knob pair named in the timeout diagnostic (default: the fetch knob). */
   knob?: GitTimeoutKnob;
+  /**
+   * Stream each stderr chunk to this sink as it arrives (e.g. git's
+   * `--progress` transfer meter, which belongs on the operator's stderr).
+   * Supplying it also bounds the retained stderr buffer to
+   * {@link maxBufferedStderrChars} so a chatty stream is never accumulated
+   * indefinitely (WL-0MXI991F8009E53E).
+   */
+  onStderrData?: (chunk: string) => void;
+  /**
+   * Ceiling on retained stderr (tail kept) when `onStderrData` is supplied.
+   * Defaults to {@link DEFAULT_MAX_BUFFERED_STDERR_CHARS}; ignored otherwise.
+   */
+  maxBufferedStderrChars?: number;
 }
 
 /**
@@ -157,6 +178,10 @@ export async function boundedGitExecAsync(
   const knob = options.knob ?? DEFAULT_GIT_TIMEOUT_KNOB;
   const childEnv = sanitizeGitEnv(process.env);
   const isWindows = process.platform === 'win32';
+  const onStderrData = options.onStderrData;
+  const maxBufferedStderrChars = onStderrData
+    ? options.maxBufferedStderrChars ?? DEFAULT_MAX_BUFFERED_STDERR_CHARS
+    : Infinity;
 
   return await new Promise<TrackedExecResult>((resolve, reject) => {
     const child = childProcess.spawn(command, [], {
@@ -196,7 +221,18 @@ export async function boundedGitExecAsync(
       stdout += chunk;
     });
     child.stderr?.on('data', (chunk: string) => {
+      if (onStderrData) {
+        try {
+          onStderrData(chunk);
+        } catch {
+          // A broken progress sink (EPIPE) must never abort the command.
+        }
+      }
       stderr += chunk;
+      if (stderr.length > maxBufferedStderrChars) {
+        // Keep the tail: the actionable part of a diagnostic is the end.
+        stderr = stderr.slice(-maxBufferedStderrChars);
+      }
     });
 
     const timeoutError = (): GitTimeoutError =>

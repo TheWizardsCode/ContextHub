@@ -246,4 +246,55 @@ describe('push wall-clock bound', () => {
     },
     30_000
   );
+
+  it(
+    'passes --progress and streams git stderr when transfer progress is enabled',
+    async () => {
+      // WL-0MXI991F8009E53E AC3: on a TTY the sync layer asks git for its
+      // transfer meter and forwards stderr chunks. A shim records the argv and
+      // emits a progress-looking line, so the wiring is asserted without
+      // depending on how much a tiny local push prints.
+      shimDir = fs.mkdtempSync(path.join(repos.root, 'progress-shim-'));
+      const shimPath = path.join(shimDir, 'git');
+      const argvFile = path.join(repos.root, 'push-argv.txt');
+      fs.writeFileSync(
+        shimPath,
+        [
+          '#!/bin/sh',
+          'for arg in "$@"; do',
+          '  if [ "$arg" = "push" ]; then',
+          '    printf "%s\\n" "$*" > "$MOCK_GIT_ARGV_FILE"',
+          '    printf "Writing objects: 42%% (5/12)\\r" >&2',
+          '    exec "$REAL_GIT" "$@"',
+          '  fi',
+          'done',
+          'exec "$REAL_GIT" "$@"',
+          '',
+        ].join('\n'),
+        'utf-8'
+      );
+      fs.chmodSync(shimPath, 0o755);
+      process.env.PATH = `${shimDir}${path.delimiter}${realGitPath()}`;
+      process.env.MOCK_GIT_ARGV_FILE = argvFile;
+
+      const chunks: string[] = [];
+      await gitPushDataFileToBranch(
+        repos.dataPath,
+        'sync worklog data',
+        TARGET,
+        {},
+        { enabled: true, stderr: (chunk) => chunks.push(chunk) }
+      );
+
+      expect(fs.readFileSync(argvFile, 'utf-8')).toContain('--progress');
+      expect(chunks.join('')).toContain('Writing objects');
+      const remoteRef = execFileSync(
+        'git',
+        ['--git-dir', repos.remote, 'rev-parse', 'refs/worklog/data'],
+        { encoding: 'utf-8', env: fixtureGitEnv() }
+      ).trim();
+      expect(remoteRef).toMatch(/^[0-9a-f]{7,}$/);
+    },
+    30_000
+  );
 });
