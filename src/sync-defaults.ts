@@ -17,3 +17,16 @@ export const DEFAULT_GIT_BRANCH = 'refs/worklog/data';
  * `syncFetchTimeoutMs` config field or `WL_SYNC_FETCH_TIMEOUT_MS`.
  */
 export const DEFAULT_SYNC_FETCH_TIMEOUT_MS = 300_000;
+
+/**
+ * Default wall-clock bound for a worklog ref push (20 minutes).
+ *
+ * Like the fetch bound this is a *stall* bound, not a throughput ceiling, but
+ * it is deliberately generous: a legitimate full-snapshot push of the whole
+ * JSONL was observed taking ~620 s (10 m 20 s), so 20 minutes leaves ~2× head
+ * room before a stalled connection is cut short. Without it a push whose SSH
+ * connection stops draining waits forever. Operators on very slow links can
+ * raise it via the `syncPushTimeoutMs` config field or
+ * `WL_SYNC_PUSH_TIMEOUT_MS` (WL-0MXI98ZQY000D5VK).
+ */
+export const DEFAULT_SYNC_PUSH_TIMEOUT_MS = 1_200_000;

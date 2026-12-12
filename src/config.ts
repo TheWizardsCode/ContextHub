@@ -9,7 +9,7 @@ import { WorklogConfig, LlmConfig } from './types.js';
 import * as readline from 'readline';
 import { resolveWorklogDir } from './worklog-paths.js';
 import { theme } from './theme.js';
-import { DEFAULT_SYNC_FETCH_TIMEOUT_MS } from './sync-defaults.js';
+import { DEFAULT_SYNC_FETCH_TIMEOUT_MS, DEFAULT_SYNC_PUSH_TIMEOUT_MS } from './sync-defaults.js';
 
 const CONFIG_DIR = '.worklog';
 const CONFIG_FILE = 'config.yaml';
@@ -336,6 +336,13 @@ function parseValidatedConfig(files: ConfigFileContents): WorklogConfig | null {
   const syncFetchTimeoutError = validateSyncFetchTimeoutMs(config);
   if (syncFetchTimeoutError) {
     console.error(syncFetchTimeoutError);
+    return null;
+  }
+
+  // Validate syncPushTimeoutMs (WL-0MXI98ZQY000D5VK): positive finite ms.
+  const syncPushTimeoutError = validateSyncPushTimeoutMs(config);
+  if (syncPushTimeoutError) {
+    console.error(syncPushTimeoutError);
     return null;
   }
 
@@ -720,6 +727,44 @@ export function resolveSyncFetchTimeoutMs(config?: WorklogConfig | null): number
   const fromEnv = parsePositiveNumber(process.env.WL_SYNC_FETCH_TIMEOUT_MS);
   if (fromEnv !== undefined) return fromEnv;
   return DEFAULT_SYNC_FETCH_TIMEOUT_MS;
+}
+
+/**
+ * Validate the optional `syncPushTimeoutMs` config value.
+ *
+ * Returns an error message when the value is present but not a positive finite
+ * number (milliseconds), or `null` when it is absent or valid. Mirrors
+ * {@link validateSyncFetchTimeoutMs} so the push bound can never be disabled
+ * with `0`, a negative number, `NaN` or a string.
+ */
+export function validateSyncPushTimeoutMs(config: WorklogConfig): string | null {
+  const value = (config as { syncPushTimeoutMs?: unknown }).syncPushTimeoutMs;
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 'Invalid config: syncPushTimeoutMs must be a positive finite number of milliseconds';
+  }
+  return null;
+}
+
+/**
+ * Resolve the wall-clock bound for a worklog ref push, in milliseconds.
+ *
+ * Priority: (1) the validated `syncPushTimeoutMs` config field, (2) the
+ * `WL_SYNC_PUSH_TIMEOUT_MS` environment variable, (3) the built-in default
+ * {@link DEFAULT_SYNC_PUSH_TIMEOUT_MS} (20 minutes). Invalid env values
+ * (non-numeric, zero, negative) are ignored so a typo cannot disable the
+ * bound. The config value is re-checked defensively because callers may pass
+ * a config from `loadConfigRelaxed()`, which skips validation.
+ */
+export function resolveSyncPushTimeoutMs(config?: WorklogConfig | null): number {
+  const fromConfig = (config as { syncPushTimeoutMs?: unknown } | null | undefined)
+    ?.syncPushTimeoutMs;
+  if (typeof fromConfig === 'number' && Number.isFinite(fromConfig) && fromConfig > 0) {
+    return fromConfig;
+  }
+  const fromEnv = parsePositiveNumber(process.env.WL_SYNC_PUSH_TIMEOUT_MS);
+  if (fromEnv !== undefined) return fromEnv;
+  return DEFAULT_SYNC_PUSH_TIMEOUT_MS;
 }
 
 /**

@@ -46,6 +46,26 @@ export const execAsync = gitExecAsync;
 /** Default grace between SIGTERM and SIGKILL when a fetch bound expires. */
 export const DEFAULT_FETCH_KILL_GRACE_MS = 5_000;
 
+/**
+ * Config/env knob pair named in a {@link GitTimeoutError} diagnostic.
+ *
+ * A bounded command may be governed by a different knob than the fetch bound
+ * (the push bound, WL-0MXI98ZQY000D5VK), so the label is a parameter rather
+ * than a hard-coded string.
+ */
+export interface GitTimeoutKnob {
+  /** Config field name, e.g. `syncPushTimeoutMs`. */
+  configKey: string;
+  /** Environment variable name, e.g. `WL_SYNC_PUSH_TIMEOUT_MS`. */
+  envVar: string;
+}
+
+/** Knob named when a caller does not supply one — the fetch bound. */
+export const DEFAULT_GIT_TIMEOUT_KNOB: GitTimeoutKnob = {
+  configKey: 'syncFetchTimeoutMs',
+  envVar: 'WL_SYNC_FETCH_TIMEOUT_MS',
+};
+
 /** Options for {@link boundedGitExecAsync}. */
 export interface BoundedGitExecOptions {
   cwd?: string;
@@ -53,6 +73,8 @@ export interface BoundedGitExecOptions {
   timeoutMs?: number;
   /** Grace between SIGTERM and SIGKILL in ms (default 5000). */
   graceMs?: number;
+  /** Knob pair named in the timeout diagnostic (default: the fetch knob). */
+  knob?: GitTimeoutKnob;
 }
 
 /**
@@ -72,11 +94,12 @@ export class GitTimeoutError extends Error {
   constructor(
     command: string,
     timeoutMs: number,
-    output?: { stdout?: string; stderr?: string }
+    output?: { stdout?: string; stderr?: string },
+    knob: GitTimeoutKnob = DEFAULT_GIT_TIMEOUT_KNOB
   ) {
     super(
       `${command} timed out after ${timeoutMs} ms ` +
-        `(syncFetchTimeoutMs / WL_SYNC_FETCH_TIMEOUT_MS)`
+        `(${knob.configKey} / ${knob.envVar})`
     );
     this.name = 'GitTimeoutError';
     this.command = command;
@@ -131,6 +154,7 @@ export async function boundedGitExecAsync(
 ): Promise<TrackedExecResult> {
   const timeoutMs = options.timeoutMs ?? resolveSyncFetchTimeoutMs(loadConfigRelaxed());
   const graceMs = options.graceMs ?? DEFAULT_FETCH_KILL_GRACE_MS;
+  const knob = options.knob ?? DEFAULT_GIT_TIMEOUT_KNOB;
   const childEnv = sanitizeGitEnv(process.env);
   const isWindows = process.platform === 'win32';
 
@@ -176,7 +200,7 @@ export async function boundedGitExecAsync(
     });
 
     const timeoutError = (): GitTimeoutError =>
-      new GitTimeoutError(command, timeoutMs, { stdout, stderr });
+      new GitTimeoutError(command, timeoutMs, { stdout, stderr }, knob);
 
     wallClockTimer = setTimeout(() => {
       if (settled) return;

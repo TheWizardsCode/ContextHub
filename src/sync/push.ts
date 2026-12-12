@@ -12,12 +12,31 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { execAsync, escapeShellArg } from './git-exec.js';
+import { execAsync, boundedGitExecAsync, escapeShellArg, type GitTimeoutKnob } from './git-exec.js';
+import { loadConfigRelaxed, resolveSyncPushTimeoutMs } from '../config.js';
 import { getRemoteTrackingRef } from './refs.js';
 import { getRepoRoot, getRepoRelativePath, assertDataFileInCwdRepo } from './repo-context.js';
 import { enforcePushAuthorIdentity } from './author-identity.js';
 import { withTempWorktree, listTrackedFiles, ensureDir } from './worktree.js';
 import type { GitTarget, PushAuthorityOptions } from './types.js';
+
+/** Knob pair named in a push-bound timeout diagnostic (WL-0MXI98ZQY000D5VK). */
+const SYNC_PUSH_TIMEOUT_KNOB: GitTimeoutKnob = {
+  configKey: 'syncPushTimeoutMs',
+  envVar: 'WL_SYNC_PUSH_TIMEOUT_MS',
+};
+
+/**
+ * Bound options for a network push: the configured ceiling (config → env →
+ * default) and the push knob label, so a stalled connection is cut short and
+ * the diagnostic names the right knob rather than the fetch pair.
+ */
+function pushBoundOptions(): { timeoutMs: number; knob: GitTimeoutKnob } {
+  return {
+    timeoutMs: resolveSyncPushTimeoutMs(loadConfigRelaxed()),
+    knob: SYNC_PUSH_TIMEOUT_KNOB,
+  };
+}
 
 interface DataFilePreambleOptions {
   /** `'skip'` no-op (tail not invoked); `'throw'` raises. */
@@ -132,8 +151,9 @@ export async function gitPushDataFileToBranch(
     target,
     // Push only this commit to the dedicated ref.
     async ({ worktreePath, pushTarget }) => {
-      await execAsync(
-        `git -C ${escapeShellArg(worktreePath)} push --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`
+      await boundedGitExecAsync(
+        `git -C ${escapeShellArg(worktreePath)} push --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`,
+        pushBoundOptions()
       );
     },
     {
@@ -186,9 +206,13 @@ export async function rewriteAndForcePushDataFile(
     commitMessage,
     target,
     async ({ worktreePath, pushTarget }) => {
-      // Force-push the orphan commit, replacing the polluted remote ref.
-      await execAsync(
-        `git -C ${escapeShellArg(worktreePath)} push --force --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`
+      // Force-push the orphan commit, replacing the polluted remote ref. Same
+      // stall bound as the incremental push: a dead uplink must not hang an
+      // operator-driven `wl doctor foreign-items --apply --push`
+      // (WL-0MXI98ZQY000D5VK AC4).
+      await boundedGitExecAsync(
+        `git -C ${escapeShellArg(worktreePath)} push --force --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`,
+        pushBoundOptions()
       );
       const { stdout } = await execAsync(`git -C ${escapeShellArg(worktreePath)} rev-parse HEAD`);
       return stdout.trim();

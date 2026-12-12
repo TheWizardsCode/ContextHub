@@ -199,6 +199,57 @@ it('should handle sync failures gracefully without failing the delete', async ()
   // The important thing is the delete result is returned regardless
 });
 
+it('should warn and exit 0 when the auto-sync push times out (WL-0MXI98ZQY000D5VK)', async () => {
+  // Make `git push` hang and bound it tightly so the delete's auto-sync hits
+  // the push timeout instead of waiting for the connection.
+  const shimDir = path.join(tempDir, 'hanging-push-shim');
+  fs.mkdirSync(shimDir, { recursive: true });
+  const mockGit = path.join(path.dirname(new URL(import.meta.url).pathname), 'mock-bin', 'git');
+  const shimPath = path.join(shimDir, 'git');
+  fs.writeFileSync(
+    shimPath,
+    [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "push" ]; then',
+      '    sleep 60',
+      '    exit 1',
+      '  fi',
+      'done',
+      `exec ${JSON.stringify(mockGit)} "$@"`,
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+  fs.chmodSync(shimPath, 0o755);
+
+  const savedPath = process.env.PATH;
+  const savedPushTimeout = process.env.WL_SYNC_PUSH_TIMEOUT_MS;
+  process.env.PATH = `${shimDir}${path.delimiter}${savedPath ?? ''}`;
+  process.env.WL_SYNC_PUSH_TIMEOUT_MS = '300';
+
+  try {
+    const created = await createItem('Test item for push timeout warning');
+    expect(created.success).toBe(true);
+
+    const result = await deleteItem(created.workItem.id);
+
+    // The delete itself succeeds; the timeout is a warning, not a failure.
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.success).toBe(true);
+    expect(result.stderr).toContain('Warning: auto-sync after delete failed');
+    expect(result.stderr).toContain('syncPushTimeoutMs / WL_SYNC_PUSH_TIMEOUT_MS');
+
+    // The exported JSONL is retained so the next successful push publishes it.
+    expect(fs.existsSync(path.join(worklogDir, 'worklog-data.jsonl'))).toBe(true);
+  } finally {
+    process.env.PATH = savedPath;
+    if (savedPushTimeout === undefined) delete process.env.WL_SYNC_PUSH_TIMEOUT_MS;
+    else process.env.WL_SYNC_PUSH_TIMEOUT_MS = savedPushTimeout;
+  }
+}, 30000);
+
 it('should work with --no-recursive and --no-sync together', async () => {
   // Create parent and child
   const parent = await createItem('Parent no-recursive');

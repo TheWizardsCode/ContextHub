@@ -337,6 +337,39 @@ progressing fetch of a large JSONL is not killed while it keeps moving within
 the bound. Operators on very slow links can raise it. The `--if-idle` skip path
 is unaffected.
 
+## Sync push timeout (`syncPushTimeoutMs`)
+
+`wl sync` (and every command that auto-syncs, such as `wl delete` or
+`wl update`) publishes the worklog ref with `git push` — both the incremental
+push and the force-push used by `wl doctor foreign-items --apply --push`. That
+network call runs under a wall-clock bound so a stalled uplink cannot leave the
+terminal hanging indefinitely: on expiry the whole git process tree (git, ssh,
+`pack-objects`) is terminated, the local JSONL is retained for the next retry,
+and the command fails with a diagnostic naming the command, the timeout and
+this knob.
+
+```yaml
+# .worklog/config.yaml
+# Wall-clock stall bound for the worklog ref push, in milliseconds.
+# Default: 1200000 (20 minutes).
+syncPushTimeoutMs: 1200000
+```
+
+Resolution order is config > environment > default:
+
+1. `syncPushTimeoutMs` in `.worklog/config.yaml` (a positive finite number of
+   milliseconds; `0`, negatives and strings are rejected at load time).
+2. `WL_SYNC_PUSH_TIMEOUT_MS` environment variable (invalid values ignored).
+3. Default **1200000 ms (20 minutes)**, declared in `src/sync-defaults.ts`.
+
+This is a **stall** bound, not a throughput ceiling: a slow but progressing
+push is not killed while it keeps moving within the bound. The default is
+deliberately generous because a legitimate full-snapshot push has been
+observed taking about 620 s (10 m 20 s) on a slow uplink; it is roughly twice
+that, while an indefinite stall is still cut short. A push that does hit the
+bound is not lost — the local JSONL is retained and the next successful push
+publishes it. Operators on very slow links can raise the ceiling.
+
 ## Cross-repo project discovery (`projectsRoot`)
 
 `projectsRoot` tells `wl` which directory holds the sibling project checkouts it
