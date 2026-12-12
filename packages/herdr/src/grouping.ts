@@ -40,11 +40,16 @@ import { isAuditFresh } from '@worklog/shared/icons';
  * stage section (`<Band> Group N` / `<Band> Idea` / `<Band> Other` /
  * `In Review`) are unchanged. Only genuinely changed items are re-placed, and
  * a re-placed item joins the lowest-numbered conflict-free existing group or
- * opens a new group number — existing groups are never renumbered or compacted
- * (an emptied group's number is reused by the next new group), so set churn
- * cannot move an unaffected item and `collapsedGroups` keeps addressing the
- * same work. Absent/empty prior placements ⇒ today's set-derived grouping,
- * byte for byte (fail-open).
+ * opens a new group number. Existing groups are never renumbered *except* to
+ * keep band-first display order: numbers carry the display order, so after a
+ * new group joins, sections are walked in rank order and a group only moves
+ * when an insertion would otherwise put it on the wrong side of a section it
+ * must render after (WL-0MXHUOV2K0018RZI AC5 — a medium group inheriting a
+ * number freed by an emptied high group, or a new high group landing below the
+ * medium band). An already-ordered list is left untouched, so set churn cannot
+ * move an unaffected item and `collapsedGroups` keeps addressing the same work.
+ * Absent/empty prior placements ⇒ today's set-derived grouping, byte for byte
+ * (fail-open).
  *
  * Blocker pinning (WL-0MW7YJYS5009H7WC) — DEFAULT VIEW ONLY: the optional
  * pin map passed to `regroupWorkItems` overrides a pinned blocker's group to
@@ -649,26 +654,63 @@ function stickyPlacements(
   };
 
   /**
-   * Next display group number for `sectionKey`.
+   * Provisional display group number for a new group in `sectionKey`.
    *
-   * Group numbers carry the display order, so a new group may only take a free
-   * number BELOW every section that renders after it: the floor is the highest
-   * number held by a section that renders before `sectionKey`. Without that
-   * floor, an emptied higher-band group freed its number and the next new
-   * lower-band group took it, rendering medium work ABOVE high work — the
-   * band-first inversion audited under WL-0MXHUOV2K0018RZI AC5. A free number
-   * inside the section's own range is still reused, so collapse state (keyed by
-   * group number) keeps pointing at the same work.
+   * A new group joins the END of its own section (its label counter already
+   * does), so it is provisionally numbered one past the section's highest
+   * number — or at the section's lowest free number when that section has no
+   * groups yet. Cross-section order is NOT settled here: {@link enforceBandOrder}
+   * relabels afterwards, which is what keeps band-first order in both
+   * directions (WL-0MXHUOV2K0018RZI AC5).
    */
   const nextGroupNumber = (sectionKey: string): number => {
-    const rank = sectionRank(sectionKey);
-    let floor = 0;
-    for (const group of groups.values()) {
-      if (sectionRank(group.sectionKey) < rank) floor = Math.max(floor, group.group);
-    }
-    let candidate = floor + 1;
+    const siblings = sectionGroups(sectionKey);
+    let candidate = siblings.length === 0 ? 1 : siblings[siblings.length - 1].group + 1;
     while (groups.has(candidate)) candidate += 1;
     return candidate;
+  };
+
+  /**
+   * Relabel group numbers so display order follows section rank, touching as
+   * few numbers as possible.
+   *
+   * Numbers are the display order (`WorkItemListState` renders by `group`), and
+   * sticky placement reuses them verbatim, so a group may only be renumbered
+   * when the alternative is an inverted band order: sections are walked in
+   * rank order and each group takes `max(runningCursor, its current number)`,
+   * which is the identity for an already-ordered list (no renumbering, hence no
+   * collapse-state drift) and only bumps the groups an insertion displaced.
+   *
+   * Both inversions this guards are real: a lower band inheriting a number
+   * freed by an emptied higher band (medium above high), and a new higher-band
+   * group taking the next free number above a lower band (high below medium).
+   */
+  const enforceBandOrder = (): void => {
+    const sections = [...new Set([...groups.values()].map(group => group.sectionKey))].sort(
+      (a, b) => sectionRank(a) - sectionRank(b),
+    );
+    const renumbered = new Map<number, number>();
+    let cursor = 1;
+    for (const sectionKey of sections) {
+      // Intra-section order is preserved: ascending current numbers win.
+      for (const group of sectionGroups(sectionKey)) {
+        const number = Math.max(cursor, group.group);
+        cursor = number + 1;
+        if (number !== group.group) renumbered.set(group.group, number);
+      }
+    }
+    if (renumbered.size === 0) return;
+
+    const relabelled: SectionGroup[] = [];
+    for (const group of groups.values()) {
+      relabelled.push({ ...group, group: renumbered.get(group.group) ?? group.group });
+    }
+    groups.clear();
+    for (const group of relabelled) groups.set(group.group, group);
+    for (const [id, placement] of placements) {
+      const moved = renumbered.get(placement.group);
+      if (moved !== undefined) placements.set(id, { ...placement, group: moved });
+    }
   };
 
   /** Next `<Band> Group N` label number within one band section. */
@@ -769,6 +811,9 @@ function stickyPlacements(
     const label = `${BAND_LABELS[bandOfSection(descriptor.sectionKey)]} Group ${nextGroupLabelNumber(descriptor.sectionKey)}`;
     adopt(openGroup(descriptor, nextGroupNumber(descriptor.sectionKey), label), descriptor);
   }
+
+  // ── 2b. Settle cross-section order before the review section is pinned ──
+  enforceBandOrder();
 
   // ── 3. In Review: one global section, pinned after every band ──
   if (inReview.length > 0) {

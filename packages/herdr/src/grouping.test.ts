@@ -1308,6 +1308,31 @@ describe('sticky placement — an item keeps its place across refreshes (WL-0MXH
     expect(second.placements.get('WL-R')!.group).toBeGreaterThan(newGroup);
   });
 
+  it('AC5: a new group in a HIGHER band is also numbered above the groups it renders after', () => {
+    // A high, a medium and a low group each hold one item: 1 / 2 / 3.
+    const highA = makeItem('WL-HA', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const med = makeItem('WL-M', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/med.ts`' });
+    const low = makeItem('WL-L', { stage: 'plan_complete', priority: 'low', description: '**Key Files:**\n- `src/low.ts`' });
+    const first = refresh([highA, med, low]);
+    expect(first.placements.get('WL-HA')!.group).toBe(1);
+    expect(first.placements.get('WL-M')!.group).toBe(2);
+    expect(first.placements.get('WL-L')!.group).toBe(3);
+
+    // A second, conflicting HIGH item needs a High group of its own. Taking the
+    // next free number above the high band (4) would render it below the medium
+    // and low bands, inverting band-first order — the second half of AC5.
+    const highB = makeItem('WL-HB', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const second = refresh([highA, highB, med, low], first.placements);
+    const newHighGroup = second.placements.get('WL-HB')!.group;
+    expect(newHighGroup, 'a new high group must stay above the medium band').toBeLessThan(
+      second.placements.get('WL-M')!.group,
+    );
+    expect(second.placements.get('WL-M')!.group).toBeLessThan(second.placements.get('WL-L')!.group);
+    // The high band keeps its own internal order and label numbering.
+    expect(second.placements.get('WL-HA')!.group).toBeLessThan(newHighGroup);
+    expect(second.placements.get('WL-HB')!.groupLabel).toBe('High Group 2');
+  });
+
   it('AC4: In Review stays a single global section pinned last, even when a band group is added', () => {
     const before = [
       makeItem('WL-H1', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),
