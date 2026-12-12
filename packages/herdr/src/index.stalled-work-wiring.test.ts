@@ -83,6 +83,16 @@ describe('stalled-work production wiring (WL-0MUYMBSA90092QV2)', () => {
 
   it('scanStalledPanes reads the machine-wide pane list and fetches the item against its OWN root', async () => {
     const root = makeRoot();
+    // Turn-end evidence (WL-0MXKTZHWN003SW8X): a resume candidate must show a
+    // cut-short turn, so the pane records its session log and the log exists.
+    const sessionPath = join(root, 'session.jsonl');
+    writeFileSync(
+      sessionPath,
+      `${JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', content: [], stopReason: 'error' },
+      })}\n`,
+    );
     const panes = JSON.stringify({
       result: {
         panes: [
@@ -92,6 +102,7 @@ describe('stalled-work production wiring (WL-0MUYMBSA90092QV2)', () => {
             agent: 'pi',
             agent_status: 'idle',
             cwd: root,
+            agent_session: { agent: 'pi', kind: 'path', source: 'herdr:pi', value: sessionPath },
           },
         ],
       },
@@ -134,12 +145,126 @@ describe('stalled-work production wiring (WL-0MUYMBSA90092QV2)', () => {
     expect(showCall?.[1]).toEqual(expect.arrayContaining(['--worklog-dir', join(root, '.worklog')]));
   });
 
+  // ── Turn-end evidence wiring (WL-0MXKTZHWN003SW8X) ────────────────────
+
+  /** Write a pi session log whose final assistant turn recorded `stopReason`. */
+  function writeSession(dir: string, stopReason: string, text = 'work in progress'): string {
+    const sessionPath = join(dir, `session-${stopReason}.jsonl`);
+    writeFileSync(
+      sessionPath,
+      `${JSON.stringify({
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: text === '' ? [] : [{ type: 'text', text }],
+          stopReason,
+        },
+      })}\n`,
+    );
+    return sessionPath;
+  }
+
+  it('scanStalledPanes reads the pane session log and skips a cleanly-ended turn', async () => {
+    const root = makeRoot();
+    const cleanSession = writeSession(root, 'stop', 'Shall I proceed? (answer 1/2)');
+    const panes = JSON.stringify({
+      result: {
+        panes: [
+          {
+            pane_id: 'w1:p1',
+            label: 'Downtime triggered implement Some item - WL-AWAITING',
+            agent: 'pi',
+            agent_status: 'idle',
+            cwd: root,
+            agent_session: { agent: 'pi', kind: 'path', source: 'herdr:pi', value: cleanSession },
+          },
+        ],
+      },
+    });
+    const showJson = JSON.stringify({
+      success: true,
+      workItem: {
+        id: 'WL-AWAITING',
+        title: 'Some item',
+        status: 'open',
+        stage: 'plan_complete',
+        updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+      },
+    });
+    const mockExec = vi.fn().mockImplementation((_bin: string, args: string[]) => {
+      if (args.includes('pane') && args.includes('list')) return Promise.resolve({ stdout: panes, stderr: '' });
+      if (args.includes('show')) return Promise.resolve({ stdout: showJson, stderr: '' });
+      return Promise.resolve({ stdout: '{}', stderr: '' });
+    });
+    setExecFileAsync(mockExec as never);
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    const out = await deps.scanStalledPanes!(root, {
+      enabled: true,
+      frozen: false,
+      thresholdMs: 5 * 60 * 1000,
+      nonTerminalCooldownMs: 10 * 60 * 1000,
+      maxAttempts: 3,
+    });
+
+    // A session parked on a producer question must never be offered.
+    expect(out).toEqual([]);
+  });
+
+  it('resumeStalledPane refuses an awaiting-producer session without prompting herdr', async () => {
+    const calls: Array<[string, string[]]> = [];
+    const mockExec = vi.fn().mockImplementation((bin: string, args: string[]) => {
+      calls.push([bin, args]);
+      return Promise.resolve({ stdout: '', stderr: '' });
+    });
+    setExecFileAsync(mockExec as never);
+
+    const root = makeRoot();
+    const sessionPath = writeSession(root, 'stop', 'Approve this plan?');
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    const out = await deps.resumeStalledPane!(
+      {
+        pane: {
+          paneId: 'w1:p1',
+          label: 'Downtime triggered implement Some item - WL-STALLED',
+          agent: 'pi',
+          agentStatus: 'idle',
+          agentSession: { agent: 'pi', kind: 'path', value: sessionPath },
+        },
+        item: {
+          id: 'WL-STALLED',
+          status: 'open',
+          stage: 'plan_complete',
+          title: 'Some item',
+          updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+        },
+        cwd: root,
+        kind: 'implement',
+        modelCooldown: null,
+      },
+      {
+        enabled: true,
+        frozen: false,
+        thresholdMs: 5 * 60 * 1000,
+        nonTerminalCooldownMs: 10 * 60 * 1000,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(out).toMatchObject({ resumed: false, reason: 'awaiting-operator' });
+    expect(calls.find(([, args]) => args[0] === 'agent' && args[1] === 'prompt')).toBeUndefined();
+  });
+
   it('resumeStalledPane prompts a live agent with the literal continue via herdr', async () => {
     const calls: Array<[string, string[]]> = [];
     const mockExec = vi.fn().mockImplementation((bin: string, args: string[]) => {
       calls.push([bin, args]);
       return Promise.resolve({ stdout: '', stderr: '' });
     });
+    setExecFileAsync(mockExec as never);
+
+    const root = makeRoot();
+    const sessionPath = writeSession(root, 'error', '');
     setExecFileAsync(mockExec as never);
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
@@ -150,6 +275,7 @@ describe('stalled-work production wiring (WL-0MUYMBSA90092QV2)', () => {
           label: 'Downtime triggered implement Some item - WL-STALLED',
           agent: 'pi',
           agentStatus: 'idle',
+          agentSession: { agent: 'pi', kind: 'path', value: sessionPath },
         },
         item: {
           id: 'WL-STALLED',
@@ -158,8 +284,9 @@ describe('stalled-work production wiring (WL-0MUYMBSA90092QV2)', () => {
           title: 'Some item',
           updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
         },
-        cwd: makeRoot(),
+        cwd: root,
         kind: 'implement',
+        modelCooldown: null,
       },
       {
         enabled: true,

@@ -13,6 +13,9 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   classifyStalledPane,
   stalledPaneKindFromLabel,
+  stalledTurnVerdict,
+  lastTurnFromEntries,
+  stalledPaneSessionPath,
   resumeStalledPane,
   scanStalledPanes,
   buildStalledResumeStartArgs,
@@ -39,6 +42,10 @@ function pane(overrides: Partial<HerdrPaneRecord> = {}): HerdrPaneRecord {
     label: `Downtime triggered implement Fix the widget - ${ITEM_ID}`,
     agent: 'pi',
     agentStatus: 'idle',
+    // Every dispatched pi pane records its session log, which is both the
+    // turn-end evidence source and the relaunch replay path
+    // (WL-0MXKTZHWN003SW8X).
+    agentSession: { agent: 'pi', kind: 'path', value: '/sessions/pane-1.jsonl' },
     ...overrides,
   };
 }
@@ -62,6 +69,10 @@ function guards(overrides: Partial<StalledPaneGuards> = {}): StalledPaneGuards {
     entries: [],
     nonTerminalCooldownMs: 10 * 60 * 1000,
     maxAttempts: 3,
+    // Default evidence: the pane's last turn was CUT SHORT (a genuine stall).
+    // A cleanly-ended turn is the `awaiting-operator` case, asserted
+    // separately (WL-0MXKTZHWN003SW8X).
+    lastTurn: { stopReason: 'error' },
     ...overrides,
   };
 }
@@ -87,6 +98,119 @@ function classify(
 ) {
   return classifyStalledPane(p, i, g, NOW, THRESHOLD);
 }
+
+describe('stalledTurnVerdict / lastTurnFromEntries (WL-0MXKTZHWN003SW8X)', () => {
+  it('treats only a CUT-SHORT turn as resumable evidence', () => {
+    expect(stalledTurnVerdict({ stopReason: 'error' })).toBe('resumable');
+    expect(stalledTurnVerdict({ stopReason: 'length' })).toBe('resumable');
+    // pi records `error`/`length` verbatim; casing/whitespace is normalised.
+    expect(stalledTurnVerdict({ stopReason: ' ERROR ' })).toBe('resumable');
+  });
+
+  it('a cleanly-ended or cancelled turn is the operator\'s, never resumable', () => {
+    expect(stalledTurnVerdict({ stopReason: 'stop' })).toBe('awaiting-operator');
+    expect(stalledTurnVerdict({ stopReason: 'aborted' })).toBe('awaiting-operator');
+  });
+
+  it('is conservative for absent, blank, ambiguous and unfamiliar evidence', () => {
+    expect(stalledTurnVerdict(null)).toBe('unknown');
+    expect(stalledTurnVerdict(undefined)).toBe('unknown');
+    expect(stalledTurnVerdict({})).toBe('unknown');
+    expect(stalledTurnVerdict({ stopReason: '   ' })).toBe('unknown');
+    // A tool call may simply have executed; it is not proof of a stall.
+    expect(stalledTurnVerdict({ stopReason: 'toolUse' })).toBe('unknown');
+    expect(stalledTurnVerdict({ stopReason: 'some-future-value' })).toBe('unknown');
+  });
+
+  it('reads the MOST RECENT recorded stop reason, skipping entries without one', () => {
+    expect(lastTurnFromEntries([])).toBeNull();
+    expect(lastTurnFromEntries([{}, {}])).toBeNull();
+    expect(lastTurnFromEntries([{ stopReason: 'stop' }])).toEqual({ stopReason: 'stop' });
+    expect(
+      lastTurnFromEntries([{ stopReason: 'stop' }, { stopReason: '' }, { stopReason: 'error' }]),
+    ).toEqual({ stopReason: 'error' });
+  });
+
+  it('stalledPaneSessionPath resolves only a non-empty recorded session path', () => {
+    expect(stalledPaneSessionPath(pane())).toBe('/sessions/pane-1.jsonl');
+    expect(stalledPaneSessionPath(pane({ agentSession: undefined }))).toBeUndefined();
+    expect(stalledPaneSessionPath(pane({ agentSession: { value: '' } }))).toBeUndefined();
+  });
+});
+
+describe('classifyStalledPane — turn-end evidence (WL-0MXKTZHWN003SW8X)', () => {
+  it('resumes a pane whose last turn was cut short, once the threshold elapsed', () => {
+    expect(classify(pane(), item(), guards({ lastTurn: { stopReason: 'error' } }))).toEqual({
+      stalled: true,
+      kind: 'implement',
+    });
+    expect(classify(pane(), item(), guards({ lastTurn: { stopReason: 'length' } }))).toEqual({
+      stalled: true,
+      kind: 'implement',
+    });
+  });
+
+  it('awaiting-operator: a cleanly-ended turn (a producer question/approval) is never resumed', () => {
+    expect(classify(pane(), item(), guards({ lastTurn: { stopReason: 'stop' } }))).toEqual({
+      stalled: false,
+      reason: 'awaiting-operator',
+    });
+  });
+
+  it('awaiting-operator: an operator-aborted turn is never resumed', () => {
+    expect(classify(pane(), item(), guards({ lastTurn: { stopReason: 'aborted' } }))).toEqual({
+      stalled: false,
+      reason: 'awaiting-operator',
+    });
+  });
+
+  it('last-turn-unknown: no readable evidence means no injection', () => {
+    expect(classify(pane(), item(), guards({ lastTurn: null }))).toEqual({
+      stalled: false,
+      reason: 'last-turn-unknown',
+    });
+    expect(classify(pane(), item(), guards({ lastTurn: undefined }))).toEqual({
+      stalled: false,
+      reason: 'last-turn-unknown',
+    });
+    expect(classify(pane(), item(), guards({ lastTurn: { stopReason: 'toolUse' } }))).toEqual({
+      stalled: false,
+      reason: 'last-turn-unknown',
+    });
+  });
+
+  it('the evidence gate outranks the stall threshold (a clean turn is skipped, not measured)', () => {
+    const fresh = item({ updatedAt: new Date(NOW - 1000).toISOString() });
+    expect(classify(pane(), fresh, guards({ lastTurn: { stopReason: 'stop' } }))).toEqual({
+      stalled: false,
+      reason: 'awaiting-operator',
+    });
+  });
+});
+
+describe('classifyStalledPane — attendance (WL-0MXKTZHWN003SW8X)', () => {
+  it('operator-pane: a Manually triggered pane is never hijacked', () => {
+    expect(classify(pane({ label: `Manually triggered implement Title - ${ITEM_ID}` }))).toEqual({
+      stalled: false,
+      reason: 'operator-pane',
+    });
+    expect(classify(pane({ label: 'some operator pane' }))).toEqual({
+      stalled: false,
+      reason: 'operator-pane',
+    });
+    expect(classify(pane({ label: undefined }))).toEqual({
+      stalled: false,
+      reason: 'operator-pane',
+    });
+  });
+
+  it('kind-unknown still applies to a downtime pane carrying no dispatch kind', () => {
+    expect(classify(pane({ label: `Downtime triggered hello Title - ${ITEM_ID}` }))).toEqual({
+      stalled: false,
+      reason: 'kind-unknown',
+    });
+  });
+});
 
 describe('stalledPaneKindFromLabel (WL-0MUYMBO9X000WDF6)', () => {
   it('derives the kind from a Downtime-triggered label', () => {
@@ -145,7 +269,6 @@ describe('classifyStalledPane — stall detection (WL-0MUYMBO9X000WDF6)', () => 
       stalled: false,
       reason: 'no-item-id',
     });
-    expect(classify(pane({ label: undefined }))).toEqual({ stalled: false, reason: 'no-item-id' });
   });
 
   it('item-terminal: excludes completed/deleted items and in_review/done stages', () => {
@@ -206,8 +329,8 @@ describe('classifyStalledPane — stall detection (WL-0MUYMBO9X000WDF6)', () => 
 });
 
 describe('classifyStalledPane — safety / no-progress exclusions (WL-0MUYMBO9X000WDF6)', () => {
-  it('kind-unknown: excludes a pane with no dispatch kind in its label', () => {
-    expect(classify(pane({ label: `Manually triggered prompt hello - ${ITEM_ID}` }))).toEqual({
+  it('kind-unknown: excludes a pane whose label names no dispatch kind', () => {
+    expect(classify(pane({ label: `Downtime triggered hello Title - ${ITEM_ID}` }))).toEqual({
       stalled: false,
       reason: 'kind-unknown',
     });
@@ -300,6 +423,15 @@ describe('classifyStalledPane — model cooldown (WL-0MV5639GG00085Q7)', () => {
   it('has no effect when the pane has no matching cooldown entry', () => {
     expect(classify(pane(), item(), guards())).toEqual({ stalled: true, kind: 'implement' });
   });
+
+  it('a DUE marker stays authoritative evidence without a readable session log', () => {
+    // The in-pane recovery loop writes the marker only on provider exhaustion,
+    // so it justifies the wake on its own (WL-0MXKTZHWN003SW8X AC5).
+    expect(classify(pane(), item(), guards({ modelCooldown: cooldown(), lastTurn: null }))).toEqual({
+      stalled: true,
+      kind: 'implement',
+    });
+  });
 });
 
 // ── In-place resume orchestrator (WL-0MUYMBPZ5004LBFX) ──────────────────
@@ -337,6 +469,8 @@ function resumeController(
       return { ok: true };
     },
     readEntries: async () => [],
+    // Default evidence: a cut-short turn, so the baseline resume is justified.
+    readLastTurn: async () => ({ stopReason: 'error' }),
     recordAttempt: async (_cwd, entry) => {
       recorded.push(entry);
     },
@@ -452,11 +586,18 @@ describe('resumeStalledPane — in-place resume (WL-0MUYMBPZ5004LBFX)', () => {
     expect(recorded).toHaveLength(1);
   });
 
-  it('relaunches an exited agent and continues the latest session without a path', async () => {
-    const { deps, startCalls } = resumeController();
-    const out = await resumeStalledPane(resumeInput({ agentStatus: 'exited' }), deps);
-    expect(out).toMatchObject({ resumed: true, via: 'start' });
-    expect(startCalls).toEqual([['pane-1', { sessionPath: undefined }]]);
+  it('does not relaunch an exited agent that records no session path (no evidence)', async () => {
+    const { deps, promptCalls, startCalls, recorded } = resumeController();
+    const out = await resumeStalledPane(
+      resumeInput({ agentStatus: 'exited', agentSession: undefined }),
+      deps,
+    );
+    // Without a recorded session there is nothing to evidence or replay, so the
+    // pane is left to the operator (fail safe).
+    expect(out).toMatchObject({ resumed: false, reason: 'last-turn-unknown' });
+    expect(startCalls).toEqual([]);
+    expect(promptCalls).toEqual([]);
+    expect(recorded).toEqual([]);
   });
 
   it('records the attempt in the normal bookkeeping so the cap counts it', async () => {
@@ -535,6 +676,94 @@ describe('resumeStalledPane — in-place resume (WL-0MUYMBPZ5004LBFX)', () => {
   });
 });
 
+// ── Turn-end evidence gate on the resume (WL-0MXKTZHWN003SW8X) ────────
+
+describe('resumeStalledPane — turn-end evidence (WL-0MXKTZHWN003SW8X)', () => {
+  beforeEach(() => {
+    _resetStalledResumeInFlight();
+  });
+
+  it('does not prompt, relaunch or record for a session awaiting the producer', async () => {
+    const { deps, promptCalls, startCalls, recorded } = resumeController({
+      readLastTurn: async () => ({ stopReason: 'stop' }),
+    });
+    const out = await resumeStalledPane(resumeInput(), deps);
+
+    expect(out).toMatchObject({ resumed: false, reason: 'awaiting-operator' });
+    expect(promptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
+    expect(recorded).toEqual([]);
+  });
+
+  it('does not relaunch an exited agent whose turn ended cleanly', async () => {
+    const { deps, promptCalls, startCalls, recorded } = resumeController({
+      readLastTurn: async () => ({ stopReason: 'stop' }),
+    });
+    const out = await resumeStalledPane(
+      resumeInput({ agentStatus: 'done', agentSession: { value: '/sessions/abc.jsonl' } }),
+      deps,
+    );
+
+    expect(out).toMatchObject({ resumed: false, reason: 'awaiting-operator' });
+    expect(startCalls).toEqual([]);
+    expect(promptCalls).toEqual([]);
+    expect(recorded).toEqual([]);
+  });
+
+  it('is fail-safe without evidence: unwired reader, throwing reader or no session path', async () => {
+    const unwired = resumeController({ readLastTurn: undefined });
+    expect(await resumeStalledPane(resumeInput(), unwired.deps)).toMatchObject({
+      resumed: false,
+      reason: 'last-turn-unknown',
+    });
+
+    const thrown = resumeController({
+      readLastTurn: async () => {
+        throw new Error('session log unreadable');
+      },
+    });
+    expect(await resumeStalledPane(resumeInput(), thrown.deps)).toMatchObject({
+      resumed: false,
+      reason: 'last-turn-unknown',
+    });
+
+    const noPath = resumeController();
+    expect(
+      await resumeStalledPane(resumeInput({ agentSession: undefined }), noPath.deps),
+    ).toMatchObject({ resumed: false, reason: 'last-turn-unknown' });
+
+    for (const spies of [unwired, thrown, noPath]) {
+      expect(spies.promptCalls).toEqual([]);
+      expect(spies.recorded).toEqual([]);
+    }
+  });
+
+  it('reads the evidence from the pane\'s own session log', async () => {
+    const seen: string[] = [];
+    const { deps } = resumeController({
+      readLastTurn: async (sessionPath) => {
+        seen.push(sessionPath);
+        return { stopReason: 'error' };
+      },
+    });
+    await resumeStalledPane(
+      resumeInput({ agentSession: { value: '/sessions/abc.jsonl' } }),
+      deps,
+    );
+    expect(seen).toEqual(['/sessions/abc.jsonl']);
+  });
+
+  it('records the justifying turn end on the attempt marker (AC6)', async () => {
+    const { deps, recorded } = resumeController({
+      readLastTurn: async () => ({ stopReason: 'length' }),
+    });
+    await resumeStalledPane(resumeInput(), deps);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({ itemId: ITEM_ID, lastTurnStopReason: 'length' });
+  });
+});
+
+
 // ── Model-cooldown wake (WL-0MV5639GG00085Q7) ──────────────────────────
 
 describe('resumeStalledPane — model-cooldown wake (WL-0MV5639GG00085Q7)', () => {
@@ -606,6 +835,8 @@ describe('scanStalledPanes — machine-wide scan (WL-0MUYMBSA90092QV2)', () => {
       fetchItem: async (id) => ({ ok: true, info: item({ id, stage: scanStage(id) }) }),
       readEntries: async () => [],
       resolveRoot: () => '/worklog/root',
+      // Default evidence: a cut-short turn (a genuine stall).
+      readLastTurn: async () => ({ stopReason: 'error' }),
       ...overrides,
     };
   }
@@ -799,6 +1030,82 @@ describe('scanStalledPanes — machine-wide scan (WL-0MUYMBSA90092QV2)', () => {
     const absent = await scanStalledPanes(scanDeps({ listPanes: async () => panes }), '/leader', OPTS);
     expect(absent.map((c) => c.pane.paneId)).toEqual(['p1']);
     expect(absent[0].modelCooldown).toBeNull();
+  });
+
+  // ── Turn-end evidence & attendance (WL-0MXKTZHWN003SW8X) ──────────────
+
+  it('offers only panes whose last turn was cut short', async () => {
+    const panes: HerdrPaneRecord[] = [
+      pane({ paneId: 'p-error', label: `Downtime triggered implement A - WL-A`, agentSession: { value: '/s/a.jsonl' } }),
+      pane({ paneId: 'p-stop', label: `Downtime triggered implement B - WL-B`, agentSession: { value: '/s/b.jsonl' } }),
+    ];
+    const out = await scanStalledPanes(
+      scanDeps({
+        listPanes: async () => panes,
+        readLastTurn: async (sessionPath) =>
+          sessionPath === '/s/b.jsonl' ? { stopReason: 'stop' } : { stopReason: 'error' },
+      }),
+      '/leader',
+      OPTS,
+    );
+    expect(out.map((c) => c.pane.paneId)).toEqual(['p-error']);
+  });
+
+  it('offers no candidate when the evidence seam is unwired (fail safe)', async () => {
+    const out = await scanStalledPanes(
+      scanDeps({
+        listPanes: async () => [pane({ paneId: 'p1', label: `Downtime triggered implement A - WL-A` })],
+        readLastTurn: undefined,
+      }),
+      '/leader',
+      OPTS,
+    );
+    expect(out).toEqual([]);
+  });
+
+  it('never offers a Manually triggered operator pane, without any per-pane I/O', async () => {
+    let fetched = 0;
+    let read = 0;
+    const out = await scanStalledPanes(
+      scanDeps({
+        listPanes: async () => [
+          pane({ paneId: 'p-manual', label: `Manually triggered implement B - WL-B` }),
+        ],
+        fetchItem: async (id) => {
+          fetched += 1;
+          return { ok: true, info: item({ id, stage: scanStage(id) }) };
+        },
+        readLastTurn: async () => {
+          read += 1;
+          return { stopReason: 'error' };
+        },
+      }),
+      '/leader',
+      OPTS,
+    );
+    expect(out).toEqual([]);
+    expect(fetched).toBe(0);
+    expect(read).toBe(0);
+  });
+
+  it('a DUE cooldown still offers a pane without reading session evidence', async () => {
+    let read = 0;
+    const fresh = new Date(NOW - 1000).toISOString();
+    const out = await scanStalledPanes(
+      scanDeps({
+        listPanes: async () => [pane({ paneId: 'p-cool' })],
+        fetchItem: async (id) => ({ ok: true, info: item({ id, stage: 'plan_complete', updatedAt: fresh }) }),
+        readStoredModelCooldowns: async () => [cooldown({ paneId: 'p-cool' })],
+        readLastTurn: async () => {
+          read += 1;
+          return { stopReason: 'stop' };
+        },
+      }),
+      '/leader',
+      OPTS,
+    );
+    expect(out.map((c) => c.pane.paneId)).toEqual(['p-cool']);
+    expect(read).toBe(0);
   });
 
   it('consumption: a successful resume clears the marker so the next scan does not re-wake it', async () => {

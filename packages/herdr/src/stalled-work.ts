@@ -25,6 +25,21 @@
  * DUE entry is an additional WAKE TRIGGER that bypasses the generic stall
  * threshold while keeping every other safety gate. The resume consumes the
  * marker on success.
+ *
+ * Turn-end evidence (WL-0MXKTZHWN003SW8X): "not working for N minutes" is not
+ * evidence of a stall. herdr reports a pi session that handed a decision back
+ * to the producer as `idle` — the same state as a genuinely stuck one — and
+ * the `agent-blocked` status herdr documents for approval/question UIs is
+ * never reported for pi (nothing emits the `herdr:blocked` event). The
+ * generic path therefore ALSO requires the pane's own session log to show a
+ * turn that was cut short (`error`/`length`); a cleanly-ended (`stop`) or
+ * cancelled (`aborted`) turn is `awaiting-operator` and unreadable/absent
+ * evidence is `last-turn-unknown`. Both are neutral skips. Only downtime
+ * dispatched panes (`Downtime triggered …`) are candidates at all — a
+ * `Manually triggered …` operator pane is `operator-pane` and never touched.
+ * The due model-cooldown marker stays authoritative (the in-pane recovery loop
+ * writes it only on provider exhaustion), so it keeps bypassing the evidence
+ * gate as well as the threshold.
  */
 
 import { isActiveBlocker } from './hydrator.js';
@@ -56,6 +71,7 @@ import {
 // (WL-0MWHWH6XL0025YX2 AC1) — one "pane hosts an agent" test across every
 // discovery consumer.
 import { paneItemIdFromLabel } from './pane-label.js';
+import { isDowntimePaneLabel } from './pane-label.js';
 import { hasPaneAgent } from './pane-discovery.js';
 
 // Re-exported so `stalled-work.ts` keeps its public surface for every existing
@@ -93,6 +109,14 @@ export interface StalledPaneGuards {
    * bypassed.
    */
   modelCooldown?: ModelCooldownEntry | null;
+  /**
+   * Evidence from the pane's own session log about its most recent assistant
+   * turn (WL-0MXKTZHWN003SW8X). `null`/absent means no readable evidence, which
+   * the generic path treats as `last-turn-unknown` (fail safe, never inject).
+   * The DUE model-cooldown path does not consult it — that marker is already
+   * authoritative evidence.
+   */
+  lastTurn?: StalledLastTurn | null;
 }
 
 // ── Decision types ────────────────────────────────────────────────────
@@ -102,6 +126,8 @@ export interface StalledPaneGuards {
  * stall condition / safety exclusion so callers can log or assert precisely:
  *
  *  - `no-agent`                 — the pane hosts no live pi agent.
+ *  - `operator-pane`            — the label is not a downtime dispatched pane
+ *                                 (`Manually triggered …` / free-form).
  *  - `no-item-id`               — the label has no parseable work-item id.
  *  - `kind-unknown`             — the label carries no dispatch kind.
  *  - `item-terminal`            — the item is completed/deleted or in_review/done.
@@ -114,6 +140,10 @@ export interface StalledPaneGuards {
  *                                 (`cooldownUntil` in the future).
  *  - `attempt-cap-exhausted`    — the per-item/per-kind attempt cap is reached.
  *  - `last-activity-unknown`    — no activity timestamp to measure a stall.
+ *  - `awaiting-operator`        — the last turn ended cleanly (`stop`) or was
+ *                                 cancelled (`aborted`): the producer has it.
+ *  - `last-turn-unknown`        — no readable turn-end evidence, so a stall
+ *                                 cannot be proven (fail safe).
  *  - `stall-threshold-not-elapsed` — not-working for less than the threshold.
  */
 
@@ -149,6 +179,101 @@ export function stalledPaneKindFromLabel(label: string | undefined): DowntimeSki
   return (STALLED_PANE_KINDS as readonly string[]).includes(token)
     ? (token as DowntimeSkillKind)
     : null;
+}
+
+// ── Turn-end evidence (WL-0MXKTZHWN003SW8X) ─────────────────────────
+
+/**
+ * Evidence about the pane's most recent assistant turn, read from the pane's
+ * own pi session log. It is the ONLY thing that distinguishes a genuinely
+ * stuck session from one that deliberately handed control back to the
+ * producer — herdr reports both as `idle`.
+ */
+export interface StalledLastTurn {
+  /**
+   * The turn's `stopReason` as pi recorded it (`stop`, `error`, `length`,
+   * `aborted`, `toolUse`, …). Absent when the transcript recorded none.
+   */
+  stopReason?: string;
+}
+
+/**
+ * The assistant `stopReason` values that mean the turn was CUT SHORT: pi never
+ * completed it, so the pane is genuinely stuck and may be resumed.
+ *
+ *  - `error`  — the provider/transport failed mid-turn.
+ *  - `length` — the model hit its token ceiling and the in-pane continuation
+ *               loop never resumed the turn.
+ *
+ * Everything else is NOT stall evidence. `stop` means the turn completed and
+ * control is back with the producer (that is exactly the state a session
+ * parked on a question or approval request reports), and `aborted` means the
+ * operator cancelled it — nudging either would inject work into a session the
+ * producer is deliberately holding.
+ */
+export const RESUMABLE_STALL_STOP_REASONS: ReadonlySet<string> = new Set([
+  'error',
+  'length',
+]);
+
+/**
+ * The evidence gate's verdict for a pane's most recent assistant turn.
+ *
+ *  - `resumable`        — the turn was cut short; a resume is justified.
+ *  - `awaiting-operator` — the turn ended cleanly or was cancelled; the
+ *                         session is the producer's, never the dispatcher's.
+ *  - `unknown`          — no turn-end evidence (no session path, unreadable
+ *                         log, or an unrecorded stop reason). Fail safe.
+ */
+export type StalledTurnVerdict = 'resumable' | 'awaiting-operator' | 'unknown';
+
+/**
+ * Classify a pane's last-turn evidence (WL-0MXKTZHWN003SW8X AC1). Pure and
+ * total: every input — including `undefined`/`null`/garbage — maps to one of
+ * three verdicts, with the conservative non-`resumable` answer wherever the
+ * evidence is ambiguous.
+ */
+export function stalledTurnVerdict(
+  lastTurn: StalledLastTurn | null | undefined,
+): StalledTurnVerdict {
+  if (lastTurn === null || lastTurn === undefined) return 'unknown';
+  const raw = lastTurn.stopReason;
+  if (typeof raw !== 'string') return 'unknown';
+  const stopReason = raw.trim().toLowerCase();
+  if (stopReason === '') return 'unknown';
+  if (RESUMABLE_STALL_STOP_REASONS.has(stopReason)) return 'resumable';
+  if (stopReason === 'stop' || stopReason === 'aborted') return 'awaiting-operator';
+  // `toolUse` (a tool call whose turn never completed is ambiguous — the tool
+  // may simply have run and produced no further assistant message) and any
+  // unfamiliar value: no proof of a stall.
+  return 'unknown';
+}
+
+/**
+ * Reduce pi session-log entries to the last-turn evidence the gate reads
+ * (WL-0MXKTZHWN003SW8X AC1). Takes the MOST RECENT assistant entry — a failed
+ * turn frequently carries no text at all, so text presence is irrelevant.
+ * Returns `null` when no entry recorded a stop reason.
+ */
+export function lastTurnFromEntries(
+  entries: readonly { stopReason?: string }[],
+): StalledLastTurn | null {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const stopReason = entries[index]?.stopReason;
+    if (typeof stopReason === 'string' && stopReason.trim() !== '') {
+      return { stopReason };
+    }
+  }
+  return null;
+}
+
+/**
+ * The pane's pi session-log path, when herdr recorded one. This is both the
+ * evidence source and the path a relaunch replays (`--session <path>`).
+ */
+export function stalledPaneSessionPath(pane: HerdrPaneRecord): string | undefined {
+  const value = pane.agentSession?.value;
+  return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
 // ── Kind vs item-stage progression ────────────────────────────────────
@@ -233,14 +358,24 @@ export function resolveLastActivityAt(
  * (parent AC1/AC4). A pane is stalled when ALL hold:
  *
  *  1. it hosts a live pi agent (`agent` present);
- *  2. its label suffix parses to a non-terminal item (status not
+ *  2. its label is a DOWNTIME dispatched pane (`Downtime triggered …`) — an
+ *     operator's `Manually triggered …` pane is never hijacked;
+ *  3. its label suffix parses to a non-terminal item (status not
  *     `completed`/`deleted`, stage not `in_review`/`done`);
- *  3. its `agent_status` is not `blocked` and not actively working;
- *  4. its not-working state has persisted at least `thresholdMs`;
+ *  4. its `agent_status` is not `blocked` and not actively working;
+ *  5. its not-working state has persisted at least `thresholdMs`;
+ *  6. its own session log shows a turn that was CUT SHORT (`error`/`length`) —
+ *     a cleanly-ended or cancelled turn is `awaiting-operator` and absent
+ *     evidence is `last-turn-unknown` (WL-0MXKTZHWN003SW8X);
  *
  * and NONE of the safety/no-progress exclusions apply: producer-review flag,
  * non-terminal pane-close cooldown, attempt cap, or item advanced past the
  * pane's dispatched kind.
+ *
+ * The one exception to condition 6 is the DUE machine-wide model cooldown: its
+ * marker is written only by the in-pane recovery loop on provider exhaustion,
+ * so it is authoritative evidence on its own and still wakes the pane without
+ * the threshold.
  *
  * Pure: `now` and `thresholdMs` are injected so the decision is deterministic.
  * Skips are neutral by construction — the caller must not turn them into a
@@ -264,7 +399,15 @@ export function classifyStalledPane(
     return { stalled: false, reason: 'no-agent' };
   }
 
-  // 2. The label must carry a work-item id and a dispatch kind.
+  // 2. Only a downtime dispatched pane may be resumed. A `Manually triggered
+  //    …` (or free-form) pane belongs to the operator, who is present by
+  //    definition — the same never-touch rule the pane-close reaper applies to
+  //    the invoking pane (WL-0MXKTZHWN003SW8X AC3).
+  if (!isDowntimePaneLabel(pane.label)) {
+    return { stalled: false, reason: 'operator-pane' };
+  }
+
+  // 3. The label must carry a work-item id and a dispatch kind.
   const itemId = paneItemIdFromLabel(pane.label);
   if (itemId === '') {
     return { stalled: false, reason: 'no-item-id' };
@@ -274,18 +417,18 @@ export function classifyStalledPane(
     return { stalled: false, reason: 'kind-unknown' };
   }
 
-  // 3. The item must be non-terminal (not completed/deleted, not
+  // 4. The item must be non-terminal (not completed/deleted, not
   //    in_review/done) — reuse the canonical predicate.
   if (!isActiveBlocker(itemInfo)) {
     return { stalled: false, reason: 'item-terminal' };
   }
 
-  // 4. Producer-review flag is a hard exclusion.
+  // 5. Producer-review flag is a hard exclusion.
   if (itemInfo.needsProducerReview === true) {
     return { stalled: false, reason: 'needs-producer-review' };
   }
 
-  // 5. The agent must be neither actively working nor blocked.
+  // 6. The agent must be neither actively working nor blocked.
   const status = (pane.agentStatus ?? '').toLowerCase().trim();
   if (WORKING_AGENT_STATUSES.has(status)) {
     return { stalled: false, reason: 'agent-working' };
@@ -294,12 +437,12 @@ export function classifyStalledPane(
     return { stalled: false, reason: 'agent-blocked' };
   }
 
-  // 6. The item must not have advanced past the pane's dispatched kind.
+  // 7. The item must not have advanced past the pane's dispatched kind.
   if (itemAdvancedPastKind(kind, itemInfo.stage)) {
     return { stalled: false, reason: 'kind-stale' };
   }
 
-  // 7. No-progress guards: non-terminal pane-close cooldown, then attempt cap.
+  // 8. No-progress guards: non-terminal pane-close cooldown, then attempt cap.
   if (
     isNonTerminalCooldownActive(
       guards.entries,
@@ -324,13 +467,17 @@ export function classifyStalledPane(
     return { stalled: false, reason: 'attempt-cap-exhausted' };
   }
 
-  // 8. Machine-wide model cooldown (WL-0MV5639GG00085Q7). While an entry is
+  // 9. Machine-wide model cooldown (WL-0MV5639GG00085Q7). While an entry is
   //    still active (`cooldownUntil > now`) the pane is known to be waiting
   //    on a throttled provider: never wake it early — an ACTIVE cooldown
   //    overrides even an elapsed generic stall threshold (strictness). Once
   //    `cooldownUntil` has passed the marker becomes the WAKE TRIGGER, so the
   //    pane is resumable WITHOUT waiting for the generic stall threshold
-  //    below. Every safety gate above still applies to a due candidate.
+  //    below. Every safety gate above still applies to a due candidate, and
+  //    the marker itself is the turn-end evidence (the in-pane recovery loop
+  //    writes it only when provider exhaustion cut a turn short), so the
+  //    evidence gate below is deliberately bypassed here
+  //    (WL-0MXKTZHWN003SW8X AC5).
   const modelCooldown = guards.modelCooldown;
   if (modelCooldown) {
     if (modelCooldown.cooldownUntil > now) {
@@ -339,7 +486,19 @@ export function classifyStalledPane(
     return { stalled: true, kind };
   }
 
-  // 9. The not-working state must have persisted at least the threshold.
+  // 10. Turn-end evidence (WL-0MXKTZHWN003SW8X AC1/AC2): "idle" is not proof
+  //     of a stall. herdr reports a session parked on a producer question as
+  //     `idle` too, and never reports `blocked` for pi, so the only reliable
+  //     discriminator is how the pane's own last turn ended.
+  const turnVerdict = stalledTurnVerdict(guards.lastTurn);
+  if (turnVerdict === 'awaiting-operator') {
+    return { stalled: false, reason: 'awaiting-operator' };
+  }
+  if (turnVerdict === 'unknown') {
+    return { stalled: false, reason: 'last-turn-unknown' };
+  }
+
+  // 11. The not-working state must have persisted at least the threshold.
   const lastActivityAt = resolveLastActivityAt(itemInfo, guards.entries, itemId, kind);
   if (lastActivityAt === null) {
     return { stalled: false, reason: 'last-activity-unknown' };
@@ -405,6 +564,14 @@ export interface ResumeStalledPaneDeps {
   startAgent(paneId: string, opts: StalledResumeStartOptions): Promise<StalledResumeCliResult>;
   /** Read the item root's rolling dispatch log (cooldown/attempt/anchor inputs). */
   readEntries(cwd: string): Promise<DowntimeLogEntry[]>;
+  /**
+   * Read the pane's last-turn evidence from its pi session log
+   * (WL-0MXKTZHWN003SW8X AC4). Called with the path herdr recorded on the pane
+   * (`agent_session.value`) and re-read here so the decision uses the CURRENT
+   * turn end, not the scan's snapshot. OPTIONAL: absent (or a throw, or `null`)
+   * means no evidence → `last-turn-unknown`, so an unwired seam never injects.
+   */
+  readLastTurn?(sessionPath: string): Promise<StalledLastTurn | null>;
   /** Append a dispatch-attempt marker to the item root's rolling log. */
   recordAttempt(cwd: string, entry: DowntimeLogEntry): Promise<void>;
   /** Flag an item whose attempt budget is exhausted for producer review. */
@@ -534,13 +701,33 @@ async function flagStalledResumeBudgetExhausted(
 
 /** Session log path recorded on the pane, when present. */
 function stalledResumeSessionPath(pane: HerdrPaneRecord): string | undefined {
-  const value = pane.agentSession?.value;
-  return typeof value === 'string' && value !== '' ? value : undefined;
+  return stalledPaneSessionPath(pane);
+}
+
+/**
+ * Read a pane's last-turn evidence through an injected reader, fail-safe
+ * (WL-0MXKTZHWN003SW8X). An unwired reader, a pane with no recorded session
+ * path, a throw or a `null` all mean "no evidence" — which the classifier
+ * turns into `last-turn-unknown`, never an injection.
+ */
+async function readStalledLastTurn(
+  pane: HerdrPaneRecord,
+  readLastTurn: ((sessionPath: string) => Promise<StalledLastTurn | null>) | undefined,
+): Promise<StalledLastTurn | null> {
+  if (typeof readLastTurn !== 'function') return null;
+  const sessionPath = stalledPaneSessionPath(pane);
+  if (sessionPath === undefined) return null;
+  try {
+    return (await readLastTurn(sessionPath)) ?? null;
+  } catch {
+    return null; // fail-safe: unreadable evidence is never a resume reason
+  }
 }
 
 /**
  * Attempt an IN-PLACE resume of a stalled pane (parent AC2/AC5/AC6). It
- * re-classifies the pane against the item's CURRENT rolling log, then:
+ * re-classifies the pane against the item's CURRENT rolling log and the
+ * pane's CURRENT last-turn evidence, then:
  *
  *  - a live agent receives the literal `continue`
  *    (`herdr agent prompt <paneId> continue`);
@@ -551,6 +738,11 @@ function stalledResumeSessionPath(pane: HerdrPaneRecord): string | undefined {
  * It records a dispatch attempt for `(item, kind)` on success, so the existing
  * per-item/per-kind attempt cap applies to resumes too, and enforces that cap
  * up front — escalating via `needsProducerReview` when exhausted.
+ *
+ * TURN-END EVIDENCE (WL-0MXKTZHWN003SW8X): a resume happens only when the
+ * pane's own session log shows a turn that was cut short (`error`/`length`).
+ * A session parked on a producer question ends its turn cleanly, so it is
+ * `awaiting-operator` and receives no prompt — the case this gate exists for.
  *
  * FAIL-SAFE: every not-resumed outcome (a classifier exclusion, a concurrent
  * resume, a `blocked` agent, `agent_prompt_stalled`, a vanished pane, or any
@@ -577,13 +769,15 @@ export async function resumeStalledPane(
 
   try {
     // 2. Re-classify against the item's CURRENT log (cooldown, attempt cap,
-    //    stall anchor). Fail-safe: an unreadable log yields [] (fail-open).
+    //    stall anchor) and the pane's CURRENT turn end. Fail-safe: an
+    //    unreadable log yields [] and unreadable evidence yields no evidence.
     let entries: DowntimeLogEntry[] = [];
     try {
       entries = await deps.readEntries(cwd);
     } catch {
       entries = [];
     }
+    const lastTurn = await readStalledLastTurn(pane, deps.readLastTurn);
     const decision = classifyStalledPane(
       pane,
       item,
@@ -592,6 +786,7 @@ export async function resumeStalledPane(
         nonTerminalCooldownMs,
         maxAttempts: deps.maxAttempts,
         modelCooldown: input.modelCooldown ?? null,
+        lastTurn,
       },
       (deps.now ?? Date.now)(),
       input.thresholdMs ?? DEFAULT_DOWNTIME_STALL_THRESHOLD_MS,
@@ -636,6 +831,11 @@ export async function resumeStalledPane(
         cwd,
         ...(item.title !== undefined ? { title: item.title } : {}),
         ...(item.stage !== undefined ? { stage: item.stage } : {}),
+        // AC6: the evidence that justified the injection, so a misfire is
+        // auditable from the rolling log alone.
+        ...(lastTurn?.stopReason !== undefined
+          ? { lastTurnStopReason: lastTurn.stopReason }
+          : {}),
       });
     } catch {
       // fail-open: the resume already happened
@@ -677,6 +877,13 @@ export interface StalledScanDeps {
   fetchItem(itemId: string, cwd: string): Promise<DowntimeItemResult>;
   /** Read the item root's rolling dispatch log. */
   readEntries(cwd: string): Promise<DowntimeLogEntry[]>;
+  /**
+   * Read a pane's last-turn evidence from its pi session log
+   * (WL-0MXKTZHWN003SW8X AC4). OPTIONAL: absent (or a throw, or `null`) means
+   * no evidence → `last-turn-unknown`, so a scan will not offer a candidate it
+   * cannot justify.
+   */
+  readLastTurn?(sessionPath: string): Promise<StalledLastTurn | null>;
   /**
    * Resolve the item's worklog root from the pane's `cwd` / `agent_session`.
    * Returns `null` when the root cannot be resolved unambiguously — the scan
@@ -722,6 +929,11 @@ export function matchModelCooldownEntry(
  * unresolvable root, a failed `wl show`, a thrown log read) skips that pane
  * and NEVER aborts the scan or throws. A code-frozen cycle skips `audit`/
  * `implement` panes so a resume can never bypass the freeze split-by-skill.
+ *
+ * ATTENDANCE + EVIDENCE (WL-0MXKTZHWN003SW8X): only downtime dispatched panes
+ * are considered (`Manually triggered …` panes belong to the operator), and
+ * the pane's own session log must show a turn that was cut short — a session
+ * parked on a producer question ends cleanly and is therefore never offered.
  */
 export async function scanStalledPanes(
   deps: StalledScanDeps,
@@ -755,6 +967,8 @@ export async function scanStalledPanes(
   for (const pane of panes) {
     // Cheap pre-checks before any per-pane I/O (mirrors the classifier).
     if (!hasPaneAgent(pane)) continue;
+    // Attendance (WL-0MXKTZHWN003SW8X AC3): an operator pane is never hijacked.
+    if (!isDowntimePaneLabel(pane.label)) continue;
     const itemId = paneItemIdFromLabel(pane.label);
     if (itemId === '') continue;
     const kind = stalledPaneKindFromLabel(pane.label);
@@ -778,6 +992,11 @@ export async function scanStalledPanes(
       entries = [];
     }
     const modelCooldown = matchModelCooldownEntry(pane, modelCooldowns);
+    // Turn-end evidence (WL-0MXKTZHWN003SW8X AC4): read the pane's own session
+    // log. A due cooldown candidate skips the read — the marker is already
+    // authoritative — but everything else needs proof of a cut-short turn.
+    const lastTurn =
+      modelCooldown === null ? await readStalledLastTurn(pane, deps.readLastTurn) : null;
     const decision = classifyStalledPane(
       pane,
       fetched.info,
@@ -786,6 +1005,7 @@ export async function scanStalledPanes(
         nonTerminalCooldownMs: opts.nonTerminalCooldownMs,
         maxAttempts: opts.maxAttempts,
         modelCooldown,
+        lastTurn,
       },
       now,
       opts.thresholdMs,

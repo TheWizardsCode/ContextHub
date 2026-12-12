@@ -940,10 +940,16 @@ export interface LongRunningScanOptions {
 /**
  * Machine-readable reason a stalled pane was NOT resumed. Every value is a
  * neutral "not this cycle" outcome — never a strike, never a crash.
+ *
+ * The three turn-end/attendance skips (WL-0MXKTZHWN003SW8X): `operator-pane`
+ * (not a downtime dispatched pane), `awaiting-operator` (the last turn ended
+ * cleanly or was cancelled — control is with the producer) and
+ * `last-turn-unknown` (no readable evidence). See `stalled-work.ts`.
  */
 export type StalledPaneReason =
   | 'no-agent'
   | 'no-item-id'
+  | 'operator-pane'
   | 'kind-unknown'
   | 'item-terminal'
   | 'needs-producer-review'
@@ -954,6 +960,8 @@ export type StalledPaneReason =
   | 'model-cooldown-active'
   | 'attempt-cap-exhausted'
   | 'last-activity-unknown'
+  | 'awaiting-operator'
+  | 'last-turn-unknown'
   | 'stall-threshold-not-elapsed';
 
 /** The seven documented resume failure modes. */

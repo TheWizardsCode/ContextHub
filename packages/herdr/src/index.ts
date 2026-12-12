@@ -398,6 +398,7 @@ export {
 
 import {
   defaultRunningDowntimePanesResolver,
+  defaultStalledLastTurnReader,
   defaultStalledPaneRootResolver,
   defaultStalledPanesLister,
   defaultStalledResumePromptAgent,
@@ -1917,6 +1918,12 @@ export function createDowntimeDeps(
           fetchItem: fetchAuditItemById,
           readEntries: readDowntimeLogEntries,
           resolveRoot: defaultStalledPaneRootResolver,
+          // Turn-end evidence (WL-0MXKTZHWN003SW8X AC4): the pane's own pi
+          // session log decides whether a resume is justified. Without this
+          // seam a pane that merely ended its turn to ask the producer a
+          // question would be nudged with `continue` once the stall threshold
+          // elapsed — the misfire this gate exists for.
+          readLastTurn: async (sessionPath) => defaultStalledLastTurnReader(sessionPath),
           // Bounded model-cooldown wake (WL-0MV5639GG00085Q7): the machine-wide
           // signal is read once per scan; a due entry lets the scan offer a
           // cooldown candidate that bypasses the generic stall threshold.
@@ -1961,6 +1968,9 @@ export function createDowntimeDeps(
           promptAgent: defaultStalledResumePromptAgent,
           startAgent: defaultStalledResumeStartAgent,
           readEntries: readDowntimeLogEntries,
+          // Re-read the turn end here too (WL-0MXKTZHWN003SW8X): the resume
+          // decides, not the scan's snapshot.
+          readLastTurn: async (sessionPath) => defaultStalledLastTurnReader(sessionPath),
           recordAttempt: async (root, entry) => {
             await appendDowntimeLogEntry(root, JSON.stringify(entry));
           },

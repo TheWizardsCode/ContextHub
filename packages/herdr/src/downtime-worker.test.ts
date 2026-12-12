@@ -1281,6 +1281,9 @@ describe('stalled-work cross-root, idempotence and fail-safe integration (WL-0MU
         label: 'Downtime triggered implement Some item - WL-STALLED',
         agent: 'pi',
         agentStatus: 'idle',
+        // Turn-end evidence source (WL-0MXKTZHWN003SW8X): the real resume
+        // orchestrator reads it before it may prompt.
+        agentSession: { agent: 'pi', kind: 'path', value: '/sessions/stalled.jsonl' },
       },
       item: {
         id: 'WL-STALLED',
@@ -1321,6 +1324,8 @@ describe('stalled-work cross-root, idempotence and fail-safe integration (WL-0MU
           promptAgent: vi.fn().mockResolvedValue({ ok: true }),
           startAgent: vi.fn().mockResolvedValue({ ok: true }),
           readEntries: async () => [],
+          // A cut-short last turn: the evidence a resume requires.
+          readLastTurn: async () => ({ stopReason: 'error' }),
           recordAttempt: async () => undefined,
           markNeedsProducerReview: async () => true,
           maxAttempts: 3,
@@ -1396,7 +1401,9 @@ describe('stalled-work cross-root, idempotence and fail-safe integration (WL-0MU
 
     // The second concurrent cycle is a neutral skip (normal dispatch proceeds).
     expect(await second).toBe(false);
-    expect(promptAgent).toHaveBeenCalledTimes(1);
+    // The first resume is still in flight; poll so the assertion never depends
+    // on microtask ordering (the evidence read adds an await to that chain).
+    await expect.poll(() => promptAgent.mock.calls.length).toBe(1);
     // Release the first resume: it succeeds, still with a single prompt/record.
     release();
     expect(await first).toBe(true);

@@ -37,9 +37,14 @@ import { resolveHerdrBin } from './herdr-bin.js';
 import {
   buildStalledResumeStartArgs,
   classifyHerdrAgentFailure,
+  lastTurnFromEntries,
+  type StalledLastTurn,
   type StalledResumeCliResult,
   type StalledResumeStartOptions,
 } from './stalled-work.js';
+// Bounded pi-session-log tail reader (the same one the finished-session budget
+// release uses), reused as the stalled-resume evidence source.
+import { readFinalAssistantEntries } from './pane-close-herdr.js';
 
 /**
  * Default running-downtime-panes liveness resolver (AC1/AC3, parent
@@ -144,6 +149,22 @@ export async function defaultStalledResumeStartAgent(
     const raw = herdrAgentErrorText(err);
     return { ok: false, reason: classifyHerdrAgentFailure(raw), error: raw };
   }
+}
+
+/**
+ * Default last-turn evidence reader for the stalled-work scan and resume
+ * (WL-0MXKTZHWN003SW8X AC4): the bounded tail of the pane's own pi session log
+ * (`agent_session.value`), reduced to the most recent assistant `stopReason`.
+ *
+ * "Not working for five minutes" is not evidence of a stall — herdr reports a
+ * session parked on a producer question as `idle` too — so the resume path
+ * needs the turn end before it may type `continue`. The read is bounded
+ * (`SESSION_TAIL_BYTES`) and fail-safe: an unreadable/absent log, or one with
+ * no recorded stop reason, yields `null`, which the classifier treats as
+ * `last-turn-unknown` (never an injection).
+ */
+export function defaultStalledLastTurnReader(sessionPath: string): StalledLastTurn | null {
+  return lastTurnFromEntries(readFinalAssistantEntries(sessionPath));
 }
 
 /**

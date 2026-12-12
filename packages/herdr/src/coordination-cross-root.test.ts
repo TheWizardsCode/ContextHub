@@ -139,6 +139,9 @@ describe('F4 cross-root offer-list dispatch', () => {
       agent: 'pi',
       agentStatus: 'idle',
       cwd: '/foreign/repo',
+      // Turn-end evidence source (WL-0MXKTZHWN003SW8X): a resume is only
+      // justified when the pane's own session log shows a cut-short turn.
+      agentSession: { agent: 'pi', kind: 'path', value: '/sessions/pane-foreign.jsonl' },
       ...overrides,
     };
   }
@@ -186,6 +189,8 @@ describe('F4 cross-root offer-list dispatch', () => {
         return { ok: true, info: foreignItem(id) };
       },
       readEntries: async () => [],
+      // A cut-short last turn: the evidence a resume requires.
+      readLastTurn: async () => ({ stopReason: 'error' }),
       resolveRoot: (pane) => (pane.cwd === foreignRoot ? foreignRoot : null),
     };
     const resumeDeps: ResumeStalledPaneDeps = {
@@ -195,6 +200,7 @@ describe('F4 cross-root offer-list dispatch', () => {
       },
       startAgent: async () => ({ ok: true }),
       readEntries: async () => [],
+      readLastTurn: async () => ({ stopReason: 'error' }),
       recordAttempt: async (cwd, entry) => {
         recorded.push({ ...entry, cwd } as DowntimeLogEntry);
       },

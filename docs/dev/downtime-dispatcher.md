@@ -3918,13 +3918,43 @@ A pane is **stalled** only when **all** hold:
 
 1. it hosts a live pi agent — the parsed `herdr pane list` record has an
    `agent` value;
-2. its label suffix parses to a non-terminal item — status not
+2. its label is a **downtime dispatched** pane (`Downtime triggered …`): an
+   operator's `Manually triggered …` pane is never hijacked
+   (`operator-pane`, WL-0MXKTZHWN003SW8X);
+3. its label suffix parses to a non-terminal item — status not
    `completed`/`deleted`, stage not `in_review`/`done` (reuses the canonical
    `isActiveBlocker` predicate);
-3. its `agent_status` is neither actively working (active set
-   `work`/`working`/`busy`/`running`) nor `blocked`; and
-4. its not-`working` state has persisted at least the stall threshold
+4. its `agent_status` is neither actively working (active set
+   `work`/`working`/`busy`/`running`) nor `blocked`;
+5. its own session log shows a turn that was **cut short** — see *Turn-end
+   evidence* below (WL-0MXKTZHWN003SW8X); and
+6. its not-`working` state has persisted at least the stall threshold
    (`downtimeStallThresholdMs`).
+
+**Turn-end evidence (WL-0MXKTZHWN003SW8X).** "Not working for five minutes" is
+not evidence of a stall. The pi↔herdr bridge can report `working`, `idle` and
+`blocked`, but `blocked` is only reported on a `herdr:blocked` event and pi
+never emits one — so a session that ends its turn to ask the producer a
+question reports **`idle`**, exactly like a genuinely stuck one, and herdr's
+documented "`blocked` means an approval/question UI" never happens for pi.
+
+The generic path therefore also requires the pane's own pi session log
+(`agent_session.value`, read through the bounded tail reader in
+`pane-close-herdr.ts`, injected as the `readLastTurn` seam) to show a **cut
+short** turn:
+
+| Last `stopReason` | Verdict |
+|---|---|
+| `error`, `length` | `resumable` — the turn never completed. |
+| `stop` | `awaiting-operator` — the turn completed; control is with the producer (this is the case a producer question/approval request produces). |
+| `aborted` | `awaiting-operator` — the operator cancelled the turn. |
+| `toolUse`, anything unfamiliar | `last-turn-unknown` — ambiguous, so no injection. |
+| absent / unreadable / no session path | `last-turn-unknown` — fail safe. |
+
+The read is bounded (`SESSION_TAIL_BYTES`) and re-done by the resume itself, so
+the decision always uses the CURRENT turn end. A **due model-cooldown marker**
+skips this gate: the in-pane recovery loop writes it only on provider
+exhaustion, so it is authoritative evidence on its own (below).
 
 #### Exclusion rules and machine-readable reasons (parent AC4)
 
@@ -3935,6 +3965,7 @@ machine-readable reason:
 | Reason | Meaning |
 |---|---|
 | `no-agent` | The pane hosts no live pi agent. |
+| `operator-pane` | The label is not a downtime dispatched pane (`Manually triggered …` / free-form) — never hijacked (WL-0MXKTZHWN003SW8X). |
 | `no-item-id` | The label has no parseable work-item id. |
 | `kind-unknown` | The label carries no recognisable dispatch kind. |
 | `item-terminal` | The item is completed/deleted or `in_review`/`done`. |
@@ -3946,13 +3977,17 @@ machine-readable reason:
 | `model-cooldown-active` | A machine-wide model cooldown is still active (`cooldownUntil` in the future); the pane is never woken early. |
 | `attempt-cap-exhausted` | The per-item/per-kind dispatch-attempt cap is reached. |
 | `last-activity-unknown` | No parseable activity timestamp to measure a stall. |
+| `awaiting-operator` | The last turn ended cleanly (`stop`) or was cancelled (`aborted`): the producer has the session (WL-0MXKTZHWN003SW8X). |
+| `last-turn-unknown` | No readable turn-end evidence, so a stall cannot be proven (WL-0MXKTZHWN003SW8X). |
 | `stall-threshold-not-elapsed` | Not-`working` for less than the threshold. |
 
 The dispatched kind is derived from the pane label convention
 `<Downtime|Manually> triggered <kind> …` (the kind token immediately follows
 `triggered`), recognising `implement`, `risk-effort`, `intake`, `audit` and
 `plan`. Other labels — including a free-form `Manually triggered prompt …`
-pane — have no kind and are skipped.
+pane — have no kind and are skipped. The `Manually` alternative is kept for
+reporting consumers (`long-running-panes.ts`); the **resume** path never acts
+on it (`operator-pane`).
 
 **Kind vs stage progression (`kind-stale`).** Stage ranks are `idea` 0,
 `intake_complete` 1, `plan_complete`/`in_progress` 2, `in_review` 3, `done` 4;
@@ -3977,16 +4012,20 @@ item; the resume always targets the candidate's `paneId`:
   (`herdr agent prompt <paneId> continue`, `STALLED_RESUME_PROMPT`);
 - a pane whose agent has **exited** (`agent_status` `done`/`exited`) has pi
   relaunched in the **same** pane continuing its session
-  (`herdr agent start pi --kind pi --pane <paneId> -- --session <path>`, or
-  `-- --continue` when the pane records no session path), after which the
-  literal `continue` prompt is submitted.
+  (`herdr agent start pi --kind pi --pane <paneId> -- --session <path>`), after
+  which the literal `continue` prompt is submitted. The session path is also
+  the evidence source, so a pane that records none is never resumed
+  (`last-turn-unknown`) and the `-- --continue` fallback in
+  `buildStalledResumeStartArgs` is not reachable through the scan.
 
 A successful resume records a dispatch attempt for `(item, kind)` in the item
 root's rolling dispatch log, so the existing per-item/per-kind attempt cap
 applies to resumes too; the cap is enforced up front and escalates via
-`needsProducerReview` when exhausted. Concurrent resumes of the same
-`(paneId, itemId)` are prevented by an in-process in-flight guard (a second
-attempt is the neutral `concurrent-resume` skip).
+`needsProducerReview` when exhausted. The marker also carries
+`lastTurnStopReason` — the evidence that justified the injection — so a misfire
+can be audited from the log alone (WL-0MXKTZHWN003SW8X AC6). Concurrent resumes
+of the same `(paneId, itemId)` are prevented by an in-process in-flight guard (a
+second attempt is the neutral `concurrent-resume` skip).
 
 #### Model-cooldown wake (WL-0MV5639GG00085Q7; parent WL-0MV54ZP3Y00514Y9)
 
@@ -4006,7 +4045,11 @@ session-only entry cannot be mapped to a pane record and is ignored):
   `last-activity`/`stall-threshold` checks are bypassed). Every other safety
   gate still applies — the non-terminal pane-close cooldown, the
   per-item/per-kind attempt cap, the `needsProducerReview` flag and the
-  kind-vs-stage (`kind-stale`) check.
+  kind-vs-stage (`kind-stale`) check. The due marker also **skips the turn-end
+  evidence read** (WL-0MXKTZHWN003SW8X): it is written only by the in-pane
+  recovery loop on provider exhaustion, which means a turn was already cut
+  short, so it is authoritative evidence on its own and a pane with no readable
+  session log can still be woken.
 
 A due cooldown candidate is ordered **before** generic stall candidates and is
 resumed through the **unchanged** stalled-resume path (the literal `continue`
@@ -4044,10 +4087,12 @@ above:
 
 Fail-safe degradation: an unreadable/unparseable `herdr pane list` yields no
 candidates; a per-pane failure (unresolvable root, failed `wl show`, thrown log
-read) skips that pane without aborting the scan; unwired `scanStalledPanes` /
-`resumeStalledPane` deps and a disabled scan both fall through to normal
-dispatch; a thrown resume is neutral and the scan tries the next candidate. A
-code-frozen/ambiguous cycle skips `audit` and `implement` panes (freeze
+read) skips that pane without aborting the scan; an unwired `readLastTurn` seam
+yields no candidates at all (no evidence → no injection); unwired
+`scanStalledPanes` / `resumeStalledPane` deps and a disabled scan both fall
+through to normal dispatch; a thrown resume is neutral and the scan tries the
+next candidate. A code-frozen/ambiguous cycle skips `audit` and `implement`
+panes (freeze
 split-by-skill), so a resume can never bypass the freeze.
 
 #### Cross-root resume contract (parent AC5)
