@@ -74,6 +74,14 @@ const ALLOWLIST = new Map<string, string>([
     'temp fixtures with controlled mtimes for the isDistFresh() contract',
   ],
   [
+    path.join('tests', 'unit', 'stale-build-guard.test.ts'),
+    'temp fixtures with controlled mtimes for the stale-build warning contract; never spawns',
+  ],
+  [
+    path.join('tests', 'cli', 'stale-build-version.test.ts'),
+    'stages the current src as a temp dist build with controlled mtimes to exercise the warning end-to-end',
+  ],
+  [
     path.join('tests', 'cli', 'entry-point-split.test.ts'),
     'intentionally runs the built entry via resolveStartupTarget(auto)',
   ],
