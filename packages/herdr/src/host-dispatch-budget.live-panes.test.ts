@@ -26,7 +26,10 @@ import { admitHostDispatch } from './host-dispatch-budget.admission.js';
 import { countAuditDisplayWork, countLiveWork, readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
 import { HOST_BUDGET_CONFIG_FILE } from './host-dispatch-budget.js';
 import { readHostBudgetStatus } from './host-budget-status.js';
-import { liveBudgetPanesFromRecords } from './host-dispatch-budget.live-panes.js';
+import {
+  liveBudgetPaneIdsFromRecords,
+  liveBudgetPanesFromRecords,
+} from './host-dispatch-budget.live-panes.js';
 import type { HerdrPaneRecord } from './pane-discovery.js';
 import {
   makeBudgetEntry,
@@ -315,5 +318,27 @@ describe('audit union — a live audit pane with no entry still counts (AC2)', (
   it('falls back to the freshness rule when the live pane list is UNKNOWN', () => {
     const entries = [makeBudgetEntry({ kind: 'audit', itemId: 'WL-ONE' })];
     expect(countAuditDisplayWork(entries, undefined, NOW)).toBe(1);
+  });
+});
+
+// ── The live pane-ID projection (WL-0MXBZ1O7K001WI0X AC5) ─────────────
+
+describe('liveBudgetPaneIdsFromRecords — the ledger join key', () => {
+  it('projects exactly the LIVE panes (terminal statuses and finished ids dropped)', () => {
+    const records = [
+      record({ paneId: 'p:work', agentStatus: 'working', label: implementLabel('WL-1') }),
+      record({ paneId: 'p:done', agentStatus: 'done', label: implementLabel('WL-2') }),
+      record({ paneId: 'p:exited', agentStatus: 'exited', label: implementLabel('WL-3') }),
+      record({ paneId: 'p:finished', agentStatus: 'working', label: implementLabel('WL-4') }),
+    ];
+    const live = liveBudgetPaneIdsFromRecords(records, new Set(['p:finished']));
+    expect([...live].sort()).toEqual(['p:work']);
+  });
+
+  it('keeps genuinely-live panes with unknown/blank status (fail-open)', () => {
+    const live = liveBudgetPaneIdsFromRecords([
+      record({ paneId: 'p:blank', agentStatus: undefined, label: implementLabel('WL-1') }),
+    ]);
+    expect([...live]).toEqual(['p:blank']);
   });
 });

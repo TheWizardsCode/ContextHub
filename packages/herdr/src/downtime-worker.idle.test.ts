@@ -19,7 +19,9 @@
  * `downtime-worker.fixtures.ts`; no setup logic is re-implemented here.
  */
 
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
@@ -32,7 +34,6 @@ import {
   countFreeUnownedSlots,
   isSlotOwned,
   isSlotAvailableForDispatch,
-  evaluatePrefillPacing,
   DEFAULT_DOWNTIME_POLL_INTERVAL_MS,
   DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS,
   DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
@@ -42,6 +43,7 @@ import {
 import {
   DOWNTIME_SPARE_CAPACITY_SLOTS,
   resolveRequiredFreeSlots,
+  SHIPPED_POOL_SIZE,
 } from './downtime-worker.constants.js';
 import {
   createTempDirTracker,
@@ -50,10 +52,6 @@ import {
   singleSlotIdleOwned,
   perSlotIdleOwned,
   perSlotOwnedOneUnowned,
-  prefillPacingStatus,
-  prefillIdleUncalibrated,
-  prefillIdleZeroOccupancy,
-  prefillBusyOccupancy,
 } from './downtime-worker.fixtures.js';
 import type { CoordinationLogEntry } from './downtime-log.js';
 import { budgetLedgerPath } from './host-dispatch-budget.js';
@@ -454,6 +452,46 @@ describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002
   it('keeps the configured default as a ceiling of 2 (the N=3-equivalent intent)', () => {
     expect(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS).toBe(2);
     expect(DOWNTIME_SPARE_CAPACITY_SLOTS).toBe(1);
+  });
+
+  it('SHIPPED_POOL_SIZE equals the dispatcher-assumed total (AC3 regression)', () => {
+    // WL-0MX4TH1IZ002M5DU AC3: the dispatcher reads `total_slots` from the
+    // proxy status endpoint, whose value is set by llm-manager's
+    // `proxy/config.yaml` `session_slot_pool_size` (2) and llama-server's
+    // `--parallel` (2). SHIPPED_POOL_SIZE is the in-repo ground truth for that
+    // shipped total; if the pool geometry changes, this fails until both the
+    // constant and the llm-manager config are updated together.
+    expect(SHIPPED_POOL_SIZE).toBe(2);
+
+    // At the shipped total the dispatcher default must select the documented
+    // spare-capacity branch (1-of-2), NOT the pre-fix all-slots-free fallback.
+    expect(
+      resolveRequiredFreeSlots(
+        DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+        SHIPPED_POOL_SIZE,
+      ),
+    ).toBe(SHIPPED_POOL_SIZE - DOWNTIME_SPARE_CAPACITY_SLOTS);
+    // Spare capacity is active (strictly fewer than all slots required).
+    expect(
+      resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, SHIPPED_POOL_SIZE),
+    ).toBeLessThan(SHIPPED_POOL_SIZE);
+  });
+
+  it('the ACTUAL llm-manager session_slot_pool_size equals SHIPPED_POOL_SIZE (cross-repo)', () => {
+    // WL-0MX4TH1IZ002M5DU AC3, cross-repo half: assert the shipped pool total
+    // the dispatcher assumes (SHIPPED_POOL_SIZE) against llm-manager's ACTUAL
+    // `proxy/config.yaml` `session_slot_pool_size`. Discoverable via
+    // LLM_MANAGER_ROOT or a sibling `llm-manager` checkout; skipped in a
+    // hermetic environment where the sibling repo is absent (the in-repo pin
+    // above still guards the dispatcher side there).
+    const root = process.env.LLM_MANAGER_ROOT ?? join(homedir(), 'projects', 'llm-manager');
+    const configPath = join(root, 'proxy', 'config.yaml');
+    if (!existsSync(configPath)) return; // hermetic environment: nothing to assert
+    const match = readFileSync(configPath, 'utf-8').match(
+      /^\s*session_slot_pool_size:\s*(\d+)\s*$/m,
+    );
+    expect(match, `session_slot_pool_size not found in ${configPath}`).toBeTruthy();
+    expect(Number(match![1])).toBe(SHIPPED_POOL_SIZE);
   });
 
   it('resolves the default to 1-of-2 at the shipped two-slot pool (spare capacity)', () => {
@@ -1095,233 +1133,5 @@ describe('proxy-authoritative local idle age (WL-0MVHSZR9C0012NQY)', () => {
       localIdleSeconds: 12.5,
       localLastActivitySource: 'chunk',
     });
-  });
-});
-
-// ── Prefill-gate pacing helper (WL-0MVHSZRZQ00482QX) ──────────────────
-//
-// `evaluatePrefillPacing` computes the per-tick prefill pacing decision from
-// the proxy's serialisation-gate fields (LP-0MVGDUUV3001XFRJ): the prefill
-// capacity budget (0 while cap reached, else the headroom, unbounded when
-// the cap is absent or 0) and the deferral reason (gate waiters first, then
-// cap saturation, then a projected wait above the admission budget).
-describe('evaluatePrefillPacing (WL-0MVHSZRZQ00482QX)', () => {
-  it('AC2: cap reached → capacityBudget 0 and deferReason prefill-cap', () => {
-    const pacing = evaluatePrefillPacing(
-      { ...prefillPacingStatus(), local_prefills_in_flight: 1 },
-      null,
-    );
-    expect(pacing.inFlight).toBe(1);
-    expect(pacing.cap).toBe(1);
-    expect(pacing.capacityBudget).toBe(0);
-    expect(pacing.deferReason).toBe('prefill-cap');
-  });
-
-  it('AC2: below the cap the budget is the remaining prefill headroom (at least 1)', () => {
-    const pacing = evaluatePrefillPacing(
-      { ...prefillPacingStatus(), local_max_concurrent_prefills: 2, local_prefills_in_flight: 1 },
-      null,
-    );
-    expect(pacing.capacityBudget).toBe(1);
-    expect(pacing.deferReason).toBeUndefined();
-    const atZero = evaluatePrefillPacing(
-      { ...prefillPacingStatus(), local_max_concurrent_prefills: 1, local_prefills_in_flight: 0 },
-      null,
-    );
-    expect(atZero.capacityBudget).toBe(1);
-  });
-
-  it('AC5: cap absent or 0 → unbounded prefill budget (capacityBudget undefined)', () => {
-    const absent = evaluatePrefillPacing(prefillPacingStatus({ local_max_concurrent_prefills: undefined }), null);
-    expect(absent.cap).toBeUndefined();
-    expect(absent.capacityBudget).toBeUndefined();
-    expect(absent.deferReason).toBeUndefined();
-    const zero = evaluatePrefillPacing(prefillPacingStatus({ local_max_concurrent_prefills: 0 }), null);
-    expect(zero.capacityBudget).toBeUndefined();
-    expect(zero.deferReason).toBeUndefined();
-  });
-
-  it('AC3: prefill_gate_waiters > 0 defers with the distinct prefill-gate reason', () => {
-    const pacing = evaluatePrefillPacing(prefillPacingStatus({ prefill_gate_waiters: 2 }), null);
-    expect(pacing.gateWaiters).toBe(2);
-    expect(pacing.deferReason).toBe('prefill-gate');
-  });
-
-  it('AC3: zero gate waiters is not contention evidence on its own', () => {
-    const pacing = evaluatePrefillPacing(prefillPacingStatus({ prefill_gate_waiters: 0 }), null);
-    expect(pacing.deferReason).toBeUndefined();
-  });
-
-  it('AC4: queue_eta_seconds above the budget defers with prefill-eta', () => {
-    const pacing = evaluatePrefillPacing(prefillPacingStatus({ queue_eta_seconds: 300 }), null);
-    expect(pacing.queueEtaSeconds).toBe(300);
-    expect(pacing.budgetSeconds).toBe(120);
-    expect(pacing.deferReason).toBe('prefill-eta');
-  });
-
-  it('AC4: a per-slot prefill ETA above the budget defers with prefill-eta', () => {
-    const status = prefillPacingStatus({
-      local_max_concurrent_prefills: 2,
-      local_prefills_in_flight: 1,
-      slots: [
-        { slot_id: 'slot-1', is_processing: true, lease_state: 'generating', phase: 'prefill', prefill_eta_seconds: 300 },
-        { slot_id: 'slot-2', is_processing: false, lease_state: 'free' },
-        { slot_id: 'slot-3', is_processing: false, lease_state: 'free' },
-        { slot_id: 'slot-4', is_processing: false, lease_state: 'free' },
-      ],
-    });
-    const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-    expect(pacing.maxSlotPrefillEtaSeconds).toBe(300);
-    expect(pacing.deferReason).toBe('prefill-eta');
-  });
-
-  it('AC4: a missing budget or ETA never blocks dispatch', () => {
-    const noBudget = evaluatePrefillPacing(
-      prefillPacingStatus({ prefill_budget_seconds: undefined, queue_eta_seconds: 300 }),
-      null,
-    );
-    expect(noBudget.deferReason).toBeUndefined();
-    const noEta = evaluatePrefillPacing(
-      prefillPacingStatus({ queue_eta_seconds: undefined }),
-      null,
-    );
-    expect(noEta.deferReason).toBeUndefined();
-  });
-
-  it('AC4: a queue ETA within the budget does not defer', () => {
-    const pacing = evaluatePrefillPacing(prefillPacingStatus({ queue_eta_seconds: 30 }), null);
-    expect(pacing.deferReason).toBeUndefined();
-  });
-});
-
-// ── Pacing gate: calibration prerequisite + occupancy-only ETA ────────
-//
-// Parent WL-0MVPRZU0A000TSWD: the live dispatcher deferred every tick with
-// `prefill-eta` on a fully idle pool (`capacityHint: idle`, `freeSlots 2/2`,
-// nothing prefilling, no gate waiters) because the proxy's 97.5 s
-// `queue_eta_seconds` exceeded the 60 s admission budget. That ETA is the
-// NEWCOMER's own cold prefill — an unavoidable service cost, not a queue
-// wait — and it was UNCALIBRATED (the proxy's own admission guard is inert at
-// `insufficient_samples`). Deferring on it livelocks dispatch: never dispatch
-// ⇒ never calibrate ⇒ stay pessimistic ⇒ never dispatch.
-//
-// The contract these specs pin:
-//  - AC1 (parent): an uncalibrated ETA never paces dispatch (fail open), while
-//    `prefill-cap` and `prefill-gate` keep their precedence;
-//  - AC2 (parent): only OCCUPANCY paces — a wait behind other prefills; the
-//    newcomer's own prefill (and an idle slot's stale per-slot ETA) never
-//    blocks dispatch;
-//  - AC3 (parent): a real occupancy ETA above the budget still defers with the
-//    existing `prefill-eta` reason.
-//
-// LANDED: these bodies were committed as RED witnesses (`it.fails`) by
-// WL-0MVPUDYHD000QI0K and flipped to `it` by the implementation child
-// WL-0MVPUE4C9005380J (calibration prerequisite + occupancy-only ETA).
-describe('evaluatePrefillPacing — calibration + occupancy (WL-0MVPUDYHD000QI0K)', () => {
-  it(
-    'parent AC1: an uncalibrated ETA above the budget never defers (fail open)',
-    () => {
-      // The incident fixture: idle pool, 97.5 s own-prefill ETA, 60 s budget,
-      // `prefill_eta_calibrated: false`.
-      const status = prefillIdleUncalibrated;
-      const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-      expect(pacing.queueEtaSeconds).toBe(97.5);
-      expect(pacing.budgetSeconds).toBe(60);
-      expect(pacing.deferReason).toBeUndefined();
-    },
-  );
-
-  it('parent AC1: gate waiters still defer while the proxy is uncalibrated', () => {
-    const pacing = evaluatePrefillPacing(
-      { ...prefillIdleUncalibrated, prefill_gate_waiters: 2 },
-      null,
-    );
-    expect(pacing.gateWaiters).toBe(2);
-    expect(pacing.deferReason).toBe('prefill-gate');
-  });
-
-  it('parent AC1: a saturated cap still defers while the proxy is uncalibrated', () => {
-    const pacing = evaluatePrefillPacing(
-      { ...prefillIdleUncalibrated, local_prefills_in_flight: 1 },
-      null,
-    );
-    expect(pacing.capacityBudget).toBe(0);
-    expect(pacing.deferReason).toBe('prefill-cap');
-  });
-
-  it(
-    'parent AC2: a calibrated zero-occupancy pool never defers on a high own-prefill ETA',
-    () => {
-      const status = prefillIdleZeroOccupancy;
-      const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-      // The 300 s ETA is entirely the newcomer's own prefill: no slot is
-      // busy and the occupancy terms are zero.
-      expect(pacing.queueEtaSeconds).toBe(300);
-      expect(pacing.budgetSeconds).toBe(60);
-      expect(pacing.deferReason).toBeUndefined();
-    },
-  );
-
-  it(
-    'parent AC2: an idle slot\u2019s stale per-slot prefill ETA never defers',
-    () => {
-      // Same zero-occupancy pool, but a STALE per-slot `prefill_eta_seconds`
-      // lingers on a slot that is not processing: an idle pool has no
-      // in-flight slot ETA to respect.
-      const status = prefillPacingStatus({
-        ...prefillIdleZeroOccupancy,
-        slots: [
-          { slot_id: 'slot-1', is_processing: false, lease_state: 'free', prefill_eta_seconds: 300 },
-          { slot_id: 'slot-2', is_processing: false, lease_state: 'free' },
-        ],
-      });
-      const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-      expect(pacing.deferReason).toBeUndefined();
-    },
-  );
-
-  it(
-    'parent AC2: occupancy below the budget does not defer even when the total ETA exceeds it',
-    () => {
-      // Own prefill (~97.5 s) + 30 s behind one in-flight prefill: the total
-      // ETA (127.5 s) is above the 60 s budget, but the only PACED term —
-      // occupancy — is below it.
-      const status = prefillPacingStatus({
-        local_prefills_in_flight: 1,
-        local_max_concurrent_prefills: 2,
-        prefill_budget_seconds: 60,
-        queue_eta_seconds: 127.5,
-        queue_eta_occupancy_seconds: 30,
-        queue_eta_busy_slots: 1,
-        prefill_eta_calibrated: true,
-        slots: [
-          { slot_id: 'slot-1', is_processing: true, lease_state: 'generating' },
-          { slot_id: 'slot-2', is_processing: false, lease_state: 'free' },
-        ],
-      });
-      const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-      expect(pacing.deferReason).toBeUndefined();
-    },
-  );
-
-  it('parent AC3: an occupancy ETA above the budget still defers with prefill-eta', () => {
-    // One slot prefilling, 300 s of occupancy wait, 60 s budget, capacity
-    // headroom still positive (cap 2, one in flight) and no per-slot ETA on
-    // the busy slot — only the occupancy term can explain the paced tick.
-    const status = prefillBusyOccupancy;
-    const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-    expect(pacing.capacityBudget).toBe(1);
-    expect(pacing.gateWaiters).toBe(0);
-    expect(pacing.budgetSeconds).toBe(60);
-    expect(pacing.deferReason).toBe('prefill-eta');
-  });
-
-  it('parent AC3: an uncalibrated busy pool does not defer on the ETA either', () => {
-    const status = prefillPacingStatus({
-      ...prefillBusyOccupancy,
-      prefill_eta_calibrated: false,
-    });
-    const pacing = evaluatePrefillPacing(status, status.slots ?? null);
-    expect(pacing.deferReason).toBeUndefined();
   });
 });

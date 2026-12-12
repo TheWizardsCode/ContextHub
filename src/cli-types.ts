@@ -138,6 +138,10 @@ export interface UpdateOptions {
   auditFile?: string;
   /** Content fingerprint for the freshness gate (WL-0MUBVH5S0008NQ9K) */
   auditFingerprint?: string;
+  /** Persist the audit verdict without reverting the item's lifecycle (cascade audits) */
+  preserveLifecycle?: boolean;
+  /** Deliberately demote a delivered item on a `No` verdict (escape hatch) */
+  demoteDelivered?: boolean;
   prefix?: string;
   /** Skip automatic re-sort after the update action */
   noReSort?: boolean;

@@ -8,8 +8,8 @@
  * `src/commands/doctor/` — `notices.ts` (shared pending-upgrade/read-cache
  * helpers), `upgrade`, `stage-sync`, `prune`, `cache`, `foreign-items`,
  * `prefix`, `audit-gaps`, `dangling-parents`, `priority`, `file-paths`,
- * `migrate` and `validate` (the root action: findings aggregation, `--fix` and
- * notices). Each module registers itself and is passed a narrow typed context;
+ * `migrate`, `repair` and `validate` (the root action: findings aggregation,
+ * `--fix` and notices). Each module registers itself and is passed a narrow typed context;
  * none imports back from this registrar.
  */
 
@@ -22,6 +22,7 @@ import { registerPriorityCommand } from './doctor/priority.js';
 import { registerPruneCommand } from './doctor/prune.js';
 import { registerFilePathsCommand } from './doctor/file-paths.js';
 import { registerMigrateCommand } from './doctor/migrate.js';
+import { registerRepairCommand } from './doctor/repair.js';
 import { registerForeignItemsCommand } from './doctor/foreign-items.js';
 import { registerStageSyncCommand } from './doctor/stage-sync.js';
 import { registerUpgradeCommand } from './doctor/upgrade.js';
@@ -57,6 +58,8 @@ export default function register(ctx: PluginContext): void {
   registerFilePathsCommand(doctor, { output, utils, dataPath: ctx.dataPath });
 
   registerMigrateCommand(doctor, { output, utils, dataPath: ctx.dataPath });
+
+  registerRepairCommand(doctor, { output, utils, dataPath: ctx.dataPath });
 
   registerValidateCommand(doctor, { output, dataPath: ctx.dataPath, utils });
 }

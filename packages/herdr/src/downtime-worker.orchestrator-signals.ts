@@ -31,6 +31,8 @@ import {
   type DecisionEntryFields,
 } from './downtime-worker.constants.js';
 import type { DowntimeDispatchOutcome } from './downtime-worker.dispatch-contract.js';
+import type { CapacityProbeEvidence } from './downtime-worker.admission-probe.js';
+import type { ProxyRefusalEvidence } from './downtime-worker.proxy-refusal-tokens.js';
 import type { FairnessDecisionEvidence } from './downtime-worker.fairness.js';
 import type { CapacityStarvationObservation } from './capacity-starvation.js';
 import type {
@@ -56,7 +58,7 @@ export function refusalDecisionFields(
   base: DecisionEntryFields,
   fairness: Partial<FairnessDecisionEvidence>,
   reservationRefused: boolean,
-): DecisionEntryFields {
+): DecisionEntryFields & ProxyRefusalEvidence {
   return {
     ...base,
     ...fairness,
@@ -75,7 +77,27 @@ export function refusalDecisionFields(
       ? { projectWorkspaceMismatch: outcome.projectWorkspaceMismatch }
       : {}),
     ...(outcome.retryAfterS !== undefined ? { retryAfterS: outcome.retryAfterS } : {}),
-    ...outcome.reservation,
+    ...(outcome.reservation),
+    ...(outcome.capacityProbe !== undefined
+      ? {
+          capacityProbeVerdict: outcome.capacityProbe.verdict,
+          ...(outcome.capacityProbe.reason !== undefined
+            ? { capacityProbeReason: outcome.capacityProbe.reason }
+            : {}),
+          ...(outcome.capacityProbe.proxyReason !== undefined
+            ? { proxyReason: outcome.capacityProbe.proxyReason }
+            : {}),
+          ...(outcome.capacityProbe.proxyReasonUnmapped === true
+            ? { proxyReasonUnmapped: true }
+            : {}),
+        }
+      : {}),
+    ...(outcome.capacityProbe?.retryAfterS !== undefined
+      ? { retryAfterS: outcome.capacityProbe.retryAfterS }
+      : {}),
+    ...(outcome.capacityProbe?.projectedWaitS !== undefined
+      ? { projectedWaitS: outcome.capacityProbe.projectedWaitS }
+      : {}),
     ...(outcome.hostCpuPercent !== undefined
       ? {
           hostCpuPercent: outcome.hostCpuPercent,
@@ -84,6 +106,37 @@ export function refusalDecisionFields(
         }
       : {}),
   };
+}
+
+/**
+ * Compose the reason token and evidence fields of a dry-run probe
+ * OBSERVATION — `capacity-probe-unavailable` (WL-0MXAH6G4V004B6GN AC5) — or
+ * `null` when the outcome carries no dispatch-time probe evidence.
+ *
+ * Extracted from `downtime-worker.orchestrator-dispatch.ts` so that module
+ * stays inside the split guard's 1,000-line ceiling. The `unavailable` fields
+ * are byte-for-byte the same as the inline block they replace: the verdict
+ * plus the failing exchange only. A refused verdict is a refusal entry, never
+ * a dispatch observation, so it resolves `null` here.
+ *
+ * The one-off `capacity-probe-admitted` observation was RETIRED
+ * (WL-0MXARIGRV009VZBV): shadow mode was a migration step, not a standing
+ * requirement, so an ordinary admission records no probe evidence.
+ */
+export function capacityProbeObservation(
+  probe: CapacityProbeEvidence | undefined,
+): { reason: string; fields: Partial<DecisionEntryFields> } | null {
+  if (probe === undefined) return null;
+  if (probe.verdict === 'unavailable') {
+    return {
+      reason: 'capacity-probe-unavailable',
+      fields: {
+        capacityProbeVerdict: 'unavailable',
+        ...(probe.reason !== undefined ? { capacityProbeReason: probe.reason } : {}),
+      },
+    };
+  }
+  return null;
 }
 
 /**

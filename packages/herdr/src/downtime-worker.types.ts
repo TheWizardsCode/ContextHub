@@ -203,6 +203,22 @@ export interface LlamaStatus {
    */
   prefill_eta_calibrated?: boolean | null;
   /**
+   * The proxy's published REFERENCE prompt size in tokens
+   * (LP-0MVSD5RJW008F1IB, WL-0MXAH6HKX003DBQP): the median of its recent
+   * observed dispatch prompts, and the size its published
+   * `prefill_eta_seconds` cold bound is priced from. This is the principled
+   * input for a dispatcher that must send `estimated_tokens` before it knows
+   * the pane's prompt: it prices the same prompt class the proxy prices.
+   *
+   * ADVISORY wire-shape parsing only (never a ContextHub-side gate): absent
+   * on a legacy proxy → `undefined`; explicit `null` (the proxy's "not
+   * computable" marker) is preserved; a malformed (non-finite / negative /
+   * non-numeric) value degrades to `undefined` and never rejects the poll.
+   * `localReservationSizingFromStatus` only trusts a positive finite value and
+   * otherwise keeps the documented fallback constant.
+   */
+  prefill_eta_reference_tokens?: number | null;
+  /**
    * PROXY-AUTHORITATIVE local idle age in SECONDS (LP-0MVGD9Z8Z0055Y5J,
    * WL-0MVHSZR9C0012NQY): the monotonic idle age of the local backend,
    * updated by the proxy on dispatch start, on every forwarded SSE chunk and
@@ -288,64 +304,6 @@ export type LlamaSlotPhase = 'prefill' | 'decode';
  * `saturated` = no free slot and every occupied slot is decoding.
  */
 export type LlamaCapacityHint = 'idle' | 'prefill_bound' | 'saturated';
-/**
- * Per-tick prefill pacing decision derived from the proxy's serialisation
- * gate (LP-0MVGDUUV3001XFRJ) and prefill-ETA guard (LP-0MVGDUV5E005UWBQ).
- *
- * Every field is optional and absent on a pre-feature proxy, so an absent
- * gate restores today's free-slot-only budget exactly (`capacityBudget`
- * `undefined`, `deferReason` `undefined`).
- */
-export interface PrefillPacing {
-  /** `local_prefills_in_flight` when served. */
-  inFlight?: number;
-  /** `local_max_concurrent_prefills` when served (`0` = gate disabled). */
-  cap?: number;
-  /** `prefill_gate_waiters` when served (live gate queue depth). */
-  gateWaiters?: number;
-  /** `prefill_budget_seconds` when served (the admission wait budget). */
-  budgetSeconds?: number;
-  /**
-   * `queue_eta_seconds` when served: the projected wait before a newcomer's
-   * first byte, i.e. occupancy PLUS the newcomer's own cold prefill.
-   */
-  queueEtaSeconds?: number;
-  /**
-   * `queue_eta_occupancy_seconds` when served: the projected wait behind
-   * OTHER in-flight prefills, excluding the newcomer's own prefill. This is
-   * the only queue term that expresses genuine contention; absent on a
-   * legacy proxy (treated as zero occupancy — never "unknown ⇒ defer").
-   */
-  queueEtaOccupancySeconds?: number;
-  /**
-   * `queue_eta_busy_slots` when served: how many slots the occupancy wait is
-   * composed of. Evidence/diagnosability only, never a gate.
-   */
-  queueEtaBusySlots?: number;
-  /**
-   * `prefill_eta_calibrated` when served: `false` means the proxy's estimate
-   * is below its `MIN_CALIBRATION_SAMPLES` threshold and therefore not
-   * actionable (the proxy's own admission guard is inert). ABSENT on a
-   * legacy proxy → no calibration signal, so the ETA term keeps today's
-   * behaviour.
-   */
-  prefillEtaCalibrated?: boolean;
-  /** Highest per-slot `prefill_eta_seconds` observed in flight. */
-  maxSlotPrefillEtaSeconds?: number;
-  /**
-   * Remaining prefill concurrency headroom: `0` while the cap is reached,
-   * otherwise `cap - inFlight` (at least 1). `undefined` = unbounded — the
-   * cap is absent or `0`, or the in-flight count is not served, so pacing
-   * must not reduce today's free-slot budget.
-   */
-  capacityBudget?: number;
-  /**
-   * Distinct reason a dispatch is paced this tick, in precedence order:
-   * gate waiters (contention evidence) → cap saturated → projected wait
-   * above the admission budget. `undefined` = no prefill pacing.
-   */
-  deferReason?: 'prefill-gate' | 'prefill-cap' | 'prefill-eta';
-}
 export interface IdleTracker {
   /** Idle-since timestamp (ms), or null when not currently in an idle run. */
   readonly idleSince: number | null;
@@ -404,6 +362,7 @@ export type {
   LocalReservationRefusedBody,
   LocalReservationRequest,
   LocalReservationResult,
+  LocalReservationSizing,
   LocalReservationTicket,
   LocalReservationUnavailable,
   LocalReserveClient,
@@ -457,6 +416,18 @@ export interface DowntimePoller {
   poll(): Promise<LlamaStatus | null>;
   /** True while a poll is in flight (single-flight guard for the loop). */
   isPolling(): boolean;
+  /**
+   * The most recent USABLE status this poller observed, or `null` before the
+   * first successful poll (WL-0MXAH6HKX003DBQP). Used to price the reserve
+   * handshake from proxy-published data without a second status request: a
+   * dispatch runs in the same tick as the poll that admitted it, so this is at
+   * most one poll interval old. A FAILED poll leaves the last usable status in
+   * place (the tick refuses to dispatch on an unusable poll anyway).
+   *
+   * Optional so existing poller doubles stay assignable; production
+   * `createDowntimePoller` implements it.
+   */
+  lastStatus?(): LlamaStatus | null;
 }
 export type DowntimeStage = 'intake_complete' | 'idea' | 'audit' | 'implement';
 /** Ordered Herdr list head item (canonical ranking: fetcher → smart-selection → grouping). */
@@ -706,6 +677,18 @@ export type MostImportantItemResult =
         buckets: Array<'implement' | 'audit' | 'prep'>;
         itemsRead: number;
       };
+      /**
+       * Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC6): present only
+       * when this project already had a LIVE implement/audit dispatch AND an
+       * offerable plan/intake item, so this cycle's implement/audit candidates
+       * were suppressed in favour of prep. `gate` is the stable attribution
+       * token; `itemIds` names the suppressed candidates. Additive — the
+       * dispatch decision and the `offers` payload shape are unchanged.
+       */
+      suppressedImplementOrAudit?: {
+        gate: 'active-implement-or-audit-in-project';
+        itemIds: string[];
+      };
     }
   /**
    * `attribution` (WL-0MVR8FKMU009XTED AC1) names WHY nothing was offered —
@@ -836,6 +819,14 @@ export type RunningPanesResult =
 export interface InFlightPanes {
   available: boolean;
   itemIds: Set<string>;
+  /**
+   * The pane records the SAME read returned, when the query succeeded and the
+   * result carried them (WL-0MXBZ1O7K001WI0X). Optional and purely additive:
+   * consumers that need the machine-wide LIVE-pane projection (the host-budget
+   * ledger join) derive it from these records instead of performing a second
+   * `herdr pane list` read.
+   */
+  records?: HerdrPaneRecord[];
 }
 /** The shared "nothing is provably in flight" value (also the fail-open fallback). */
 export const NO_IN_FLIGHT_PANES: InFlightPanes = { available: true, itemIds: new Set() };

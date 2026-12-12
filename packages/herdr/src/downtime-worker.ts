@@ -103,6 +103,7 @@ export type {
   LlamaSlot,
   LlamaStatus,
   LocalReservationGrantedBody,
+  LocalReservationSizing,
   LocalReservationRefusedBody,
   LocalReserveFetcher,
   RunningPanesResult,
@@ -160,7 +161,6 @@ export {
   createIdleTracker,
   createPerSlotIdleTracker,
   evaluateIdle,
-  evaluatePrefillPacing,
   isIdleStatus,
   isSlotAvailableForDispatch,
   isSlotOwned,
@@ -221,10 +221,33 @@ export {
   DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
   DEFAULT_LOCAL_RESERVATION_EXPECTED_TOKENS,
   DEFAULT_RESERVATION_TTL_SECONDS,
+  MEASURED_DISPATCH_PROMPT_TOKENS,
   buildLocalReservationRequest,
   createLocalReserver,
+  estimateReservationTokens,
+  localReservationSizingFromStatus,
   parseLocalReservationResponse,
+  readLocalReservationSizing,
 } from './downtime-worker.local-reservation.js';
+
+// ── Dry-run local admission probe (WL-0MXAH6G4V004B6GN) ────────────────
+// The proxy's OWN admission verdict, asked without minting a ticket. Replaces
+// the dispatcher's re-derived prefill-ETA / capacity arithmetic.
+export {
+  buildAdmissionProbeRequest,
+  createLocalAdmissionProbe,
+  parseAdmissionProbeResponse,
+} from './downtime-worker.admission-probe.js';
+export type {
+  AdmissionProbeAdmitted,
+  AdmissionProbeClient,
+  AdmissionProbeFetcher,
+  AdmissionProbeOutcome,
+  AdmissionProbeRefused,
+  AdmissionProbeRequest,
+  AdmissionProbeUnavailable,
+  CapacityProbeEvidence,
+} from './downtime-worker.admission-probe.js';
 
 // ── Proxy audit-availability wire contract (WL-0MWAMS1PW000O3OS) ───────
 // Pinned BEFORE the proxy endpoint exists (sibling LP-0MW95FYMH006XYNK, still

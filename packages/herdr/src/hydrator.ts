@@ -16,7 +16,11 @@
  *  - a live claim holder (lock held)      → untouched (pane-less driven session)
  *  - a claim inside the grace window      → untouched (spawn→pane-title gap,
  *                                            parent WL-0MWH56SWX004HSKQ AC5)
- *  - otherwise                            → `status=open`, stage `intake_complete`
+ *  - otherwise                            → `status=open`, stage preserved
+ *                                            (highest stage compatible with
+ *                                            `open`; WL-0MX3UUY4N009PRJP —
+ *                                            `plan_complete` is never
+ *                                            downgraded to `intake_complete`)
  *
  * The two busy signals are independent and both are checked: the pane rule is
  * PRIMARY and evaluated first (a pane match short-circuits and never probes),
@@ -56,7 +60,8 @@
  * Folded-in no-activity/claim-age timeout (WL-0MTTSWE0G008M1VA, 2026-09-13):
  * the pane-absent signal is the primary "stuck" signal. A claim with no
  * matching pane is stale regardless of activity age, so it is released
- * (reset to `open`/`intake_complete`) — the 2 h dispatch stale window
+ * (reset to `open`, keeping the highest stage compatible with `open`) —
+ * the 2 h dispatch stale window
  * (`DOWNTIME_AUDIT_STALE_WINDOW_MS`) is the activity bound an operator can
  * use to reason about abandoned claims. Every release is logged (who/why/age
  * is carried by the work-item audit trail from the `wl` mutation itself).
@@ -871,7 +876,9 @@ function claimAgeMs(item: HydratorItem, nowMs: number): number | null {
  * audit-tier `in_review → completed` or the dependency `blocked`
  * transition: `not in-progress → null` · `hasActivePane → null` · `stage
  * in_review → completed` · `blocked → blocked` · `held → null` ·
- * `withinGraceWindow → null` · `else → open/intake_complete`.
+ * `withinGraceWindow → null` · `else → open/<highest compatible stage>`
+ * (WL-0MX3UUY4N009PRJP — preserves plan_complete instead of demoting to
+ * intake_complete so a pane-less release does not re-run the plan tier).
  */
 export function decideDemotion(
   item: HydratorItem,
@@ -905,10 +912,11 @@ export function decideDemotion(
   // live claim). Same precedence slot as `held` above — it suppresses ONLY
   // the release to `open`.
   if (ctx.withinGraceWindow) return null;
-  // AC3 else-branch as written: release to `open` at `intake_complete`
-  // (per WL-0MTF5WO2Q008B8US AC3; the stage is valid for `open` in
-  // ALLOWED_STAGES_BY_STATUS / config.defaults.yaml).
-  return { status: 'open', stage: 'intake_complete' };
+  // AC3 else-branch: release to `open` while preserving the highest
+  // compatible stage (WL-0MX3UUY4N009PRJP — plan_complete lost between
+  // herdr dispatches).  `compatibleStage` selects plan_complete when it is
+  // allowed for `open`, otherwise falls back to idea.
+  return { status: 'open', stage: compatibleStage(stage, 'open') };
 }
 
 // ── Orchestration ─────────────────────────────────────────────────────

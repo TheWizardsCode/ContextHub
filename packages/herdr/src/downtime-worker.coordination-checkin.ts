@@ -27,7 +27,9 @@ import {
   DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS,
   DEFAULT_DOWNTIME_MAX_ATTEMPTS,
   DEFAULT_DOWNTIME_NON_TERMINAL_COOLDOWN_MS,
+  DEFAULT_DOWNTIME_STALL_THRESHOLD_MS,
 } from './downtime-worker.constants.js';
+import { DEFAULT_DOWNTIME_CPU_GATE_PERCENT } from './host-cpu.js';
 import {
   computeMostImportantItem,
   type CoordinationDeps,
@@ -114,6 +116,16 @@ export async function runCoordinationCheckIn(
     coordinator.nonTerminalCooldownMs ?? DEFAULT_DOWNTIME_NON_TERMINAL_COOLDOWN_MS,
     coordinator.maxAttempts ?? DEFAULT_DOWNTIME_MAX_ATTEMPTS,
     false,
+    // The check-in disables the stalled-resume scan (WL-0MUYMBSA90092QV2 AC3),
+    // so the two following defaults are inert; they are passed explicitly only
+    // because the ledger-dir argument follows them positionally.
+    DEFAULT_DOWNTIME_STALL_THRESHOLD_MS,
+    DEFAULT_DOWNTIME_CPU_GATE_PERCENT,
+    // Per-project offer spreading (WL-0MXBZ1O7K001WI0X): the host-dispatch
+    // ledger lives in the SAME effective coordination dir the check-in already
+    // writes to, so the activity read is one local file read — no extra
+    // `wl`/`herdr` spawn.
+    coordinator.coordinationDir,
   );
   if (!result.ok) {
     // wl/CLI errors — keep the existing entry (fail-open), retry next check-in.
@@ -209,6 +221,14 @@ export async function runCoordinationCheckIn(
         // the buckets + items read on the check-in log line.
         ...(result.filledBeyondWindow !== undefined
           ? { filledBeyondWindow: result.filledBeyondWindow }
+          : {}),
+        // Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC6): a check-in
+        // whose implement/audit candidates were suppressed in favour of prep
+        // records the stable gate token + suppressed item ids, so the gate is
+        // observable without reading the dispatcher source. The `offers`
+        // payload itself is unchanged.
+        ...(result.suppressedImplementOrAudit !== undefined
+          ? { suppressedImplementOrAudit: result.suppressedImplementOrAudit }
           : {}),
         at: new Date(now).toISOString(),
       },

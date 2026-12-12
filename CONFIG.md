@@ -309,6 +309,34 @@ The system loads configuration in this order:
 
 If no configuration exists at all, the system defaults to using `WI` as the prefix.
 
+## Sync fetch timeout (`syncFetchTimeoutMs`)
+
+`wl sync` materialises the remote worklog ref with `git fetch` (and
+`git ls-remote` fallbacks) while holding the store mutation lock. Those network
+calls run under an explicit wall-clock bound so a stalled fetch cannot wedge
+the lock indefinitely: on expiry the whole git process tree is terminated, the
+lock is released, and `wl sync` exits non-zero with a diagnostic naming the
+command, the timeout and this knob.
+
+```yaml
+# .worklog/config.yaml
+# Wall-clock stall bound for the worklog ref fetch, in milliseconds.
+# Default: 300000 (5 minutes).
+syncFetchTimeoutMs: 300000
+```
+
+Resolution order is config > environment > default:
+
+1. `syncFetchTimeoutMs` in `.worklog/config.yaml` (a positive finite number of
+   milliseconds; `0`, negatives and strings are rejected at load time).
+2. `WL_SYNC_FETCH_TIMEOUT_MS` environment variable (invalid values ignored).
+3. Default **300000 ms (5 minutes)**, declared in `src/sync-defaults.ts`.
+
+This is a **stall** bound, not a throughput ceiling: a genuinely slow but
+progressing fetch of a large JSONL is not killed while it keeps moving within
+the bound. Operators on very slow links can raise it. The `--if-idle` skip path
+is unaffected.
+
 ## Cross-repo project discovery (`projectsRoot`)
 
 `projectsRoot` tells `wl` which directory holds the sibling project checkouts it

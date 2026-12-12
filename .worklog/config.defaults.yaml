@@ -5,6 +5,10 @@ humanDisplay: full
 autoSync: false
 githubLabelPrefix: "wl:"
 githubImportCreateNew: true
+# Wall-clock stall bound for the worklog ref fetch during `wl sync`, in
+# milliseconds. Default 300000 (5 minutes). Config wins over the
+# WL_SYNC_FETCH_TIMEOUT_MS env var. See CONFIG.md.
+# syncFetchTimeoutMs: 300000
 statuses:
   - value: open
     label: Open

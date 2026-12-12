@@ -15,6 +15,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
+import { spawnSync } from 'child_process';
 import Database from 'better-sqlite3';
 import {
   cliPath,
@@ -24,6 +26,8 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { cliInvocation } from './cli-bundle.js';
+import { fixtureGitEnv } from './git-helpers.js';
 
 function setWatermark(dbPath: string, timestamp: string): void {
   const db = new Database(dbPath);
@@ -199,4 +203,333 @@ describe('Sync divergence detection (WL-0MTGGGP2000642JS)', () => {
     // No divergence false-positive: the fast path is still used.
     expect(parsed.sync.summary.itemsAdded).toBe(0);
   });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// Delta-tip divergence (WL-0MXF5GLUX000E8HY)
+//
+// The divergence heuristic compares counts of the FULL local store against
+// the remote tip. A delta tip carries only the changed records, so that
+// comparison is meaningless for it: right after a delta push the watermarks
+// are advanced (dirty counts zero) while the tip legitimately carries few
+// items and no comments, which used to force a full snapshot on every cycle
+// (a full/delta storm that starved the mutation lock).
+//
+// These cases run against REAL git and a real bare remote (mock-bin is
+// stripped from PATH), so the ref history — and therefore the lineage check
+// that replaces the count comparison for delta tips — is genuine.
+// ─────────────────────────────────────────────────────────────────────
+
+interface RealSetup {
+  root: string;
+  remote: string;
+  local: string;
+}
+
+function gitRun(cwd: string, ...args: string[]): string {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf-8', env: fixtureGitEnv() });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+  }
+  return (res.stdout || '').trim();
+}
+
+function cliRun(
+  cwd: string,
+  args: string[],
+  env?: Record<string, string>,
+): { stdout: string; stderr: string; status: number } {
+  const [command, entry] = cliInvocation();
+  const res = spawnSync(command, [entry, ...args], {
+    cwd,
+    encoding: 'utf-8',
+    env: env ?? fixtureGitEnv(),
+    timeout: 120000,
+  });
+  return { stdout: res.stdout || '', stderr: res.stderr || '', status: res.status ?? -1 };
+}
+
+function setupRealProject(): RealSetup {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-divergence-'));
+  const remote = path.join(root, 'remote.git');
+  const local = path.join(root, 'local');
+  gitRun(root, 'init', '--bare', '-q', remote);
+  gitRun(root, 'init', '-q', local);
+  gitRun(local, 'config', 'user.email', 'test@example.com');
+  gitRun(local, 'config', 'user.name', 'Test User');
+  gitRun(local, 'remote', 'add', 'origin', remote);
+  writeConfig(local, 'Divergence Delta Test', 'DIV');
+  writeInitSemaphore(local);
+  fs.writeFileSync(path.join(local, 'README.md'), '# divergence delta\n', 'utf8');
+  gitRun(local, 'add', '-A');
+  gitRun(local, 'commit', '-q', '-m', 'init');
+  return { root, remote, local };
+}
+
+function createRealItem(local: string, title: string): string {
+  const res = cliRun(local, ['--json', 'create', '-t', title]);
+  expect(res.status, res.stderr).toBe(0);
+  const parsed = JSON.parse(res.stdout);
+  const id: string = parsed.workItem?.id ?? parsed.id;
+  expect(id).toBeTruthy();
+  return id;
+}
+
+const SYNC_DELTA_HEADER = JSON.stringify({ __worklog_sync__: { version: 1, kind: 'delta' } });
+
+/** A legacy-format (headerless) work-item record line. */
+function itemRecordLine(id: string, title: string, timestamp: string): string {
+  return JSON.stringify({
+    id,
+    title,
+    description: '',
+    status: 'open',
+    priority: 'medium',
+    sortIndex: 0,
+    parentId: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    tags: [],
+    assignee: '',
+    stage: '',
+    issueType: '',
+    createdBy: '',
+    deletedBy: '',
+    deleteReason: '',
+  });
+}
+
+/**
+ * Force the remote worklog ref to *unrelated* history carrying `lines`.
+ * The pushed commit is built in a throwaway repository, so it never descends
+ * from anything the local store last synced (a foreign rewrite / force push).
+ */
+function forcePushRemote(s: RealSetup, lines: string[]): void {
+  const dir = fs.mkdtempSync(path.join(s.root, 'foreign-'));
+  gitRun(dir, 'init', '-q');
+  gitRun(dir, 'config', 'user.email', 'test@example.com');
+  gitRun(dir, 'config', 'user.name', 'Test User');
+  fs.mkdirSync(path.join(dir, '.worklog'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, '.worklog', 'worklog-data.jsonl'),
+    lines.length > 0 ? lines.join('\n') + '\n' : '',
+    'utf8',
+  );
+  gitRun(dir, 'add', '-f', '.worklog/worklog-data.jsonl');
+  gitRun(dir, 'commit', '-q', '-m', 'foreign worklog snapshot');
+  gitRun(dir, 'push', '--force', '-q', s.remote, 'HEAD:refs/worklog/data');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+interface RemoteTip {
+  kind: string | undefined;
+  payload: string;
+  sha: string;
+}
+
+/** Fetch the remote worklog ref and parse its sync header. */
+function remoteTip(local: string): RemoteTip {
+  gitRun(local, 'fetch', '-q', 'origin', '+refs/worklog/data:refs/worklog/remotes/origin/worklog/data');
+  const content = gitRun(
+    local,
+    'show',
+    'refs/worklog/remotes/origin/worklog/data:.worklog/worklog-data.jsonl',
+  );
+  const lines = content.split('\n').filter(line => line.trim() !== '');
+  let kind: string | undefined;
+  let payload = lines;
+  try {
+    const first = JSON.parse(lines[0] ?? '{}');
+    if (first && first.__worklog_sync__) {
+      kind = first.__worklog_sync__.kind;
+      payload = lines.slice(1);
+    }
+  } catch {
+    /* headerless legacy file */
+  }
+  return {
+    kind,
+    payload: payload.join('\n'),
+    sha: gitRun(local, 'rev-parse', 'refs/worklog/remotes/origin/worklog/data'),
+  };
+}
+
+/** Current contents of the sync log (empty when it does not exist yet). */
+function readSyncLog(local: string): string {
+  const logPath = path.join(local, '.worklog', 'logs', 'sync.log');
+  return fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+}
+
+describe('Sync divergence detection — delta tips (WL-0MXF5GLUX000E8HY)', () => {
+  let s: RealSetup;
+  let logMark = 0;
+
+  beforeEach(() => {
+    s = setupRealProject();
+  });
+
+  afterEach(() => {
+    fs.rmSync(s.root, { recursive: true, force: true });
+  });
+
+  /** Mark the current end of the sync log so a test can inspect only its own lines. */
+  function markLog(): void {
+    logMark = readSyncLog(s.local).length;
+  }
+
+  function appendedLog(): string {
+    return readSyncLog(s.local).slice(logMark);
+  }
+
+  it('AC1/AC4(a): a delta remote tip with clean watermarks never triggers divergence', async () => {
+    const alpha = createRealItem(s.local, 'Alpha');
+    const beta = createRealItem(s.local, 'Beta');
+    const cmt = cliRun(s.local, ['--json', 'comment', 'add', alpha, '-a', 'tester', '-c', 'alpha note']);
+    expect(cmt.status, cmt.stderr).toBe(0);
+
+    // First sync: no baseline → full snapshot (carries the comment).
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    const fullTip = remoteTip(s.local);
+    expect(fullTip.kind).toBe('full');
+    expect(fullTip.payload).toContain('alpha note');
+
+    // Second sync: one dirty item → delta tip with 0 comments.
+    const upd = cliRun(s.local, ['--json', 'update', beta, '--priority', 'high']);
+    expect(upd.status, upd.stderr).toBe(0);
+    const second = cliRun(s.local, ['--json', 'sync']);
+    expect(second.status, second.stderr).toBe(0);
+    const deltaTip = remoteTip(s.local);
+    expect(deltaTip.kind).toBe('delta');
+    // The delta tip legitimately carries fewer records than the local store
+    // (2 items + 1 comment locally, 1 item + 0 comments on the tip).
+    expect(deltaTip.payload).not.toContain('alpha note');
+    expect(deltaTip.payload).not.toContain(alpha);
+
+    // Third sync: nothing dirty, delta tip → the false-positive trigger.
+    markLog();
+    const third = cliRun(s.local, ['sync']);
+    expect(third.status, third.stderr).toBe(0);
+    expect(third.stderr).not.toContain('Sync divergence detected');
+    // The §5.4 zero-change fast path wins: nothing exported, nothing pushed.
+    expect(third.stdout).toContain('No changes to sync');
+    expect(appendedLog()).not.toContain('Divergence detected');
+
+    // Remote tip unchanged (no full snapshot pushed) and still a delta.
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(deltaTip.sha);
+    expect(after.kind).toBe('delta');
+  }, 180000);
+
+  it('AC4(b): a delta tip whose chain does not descend from the last synced ref still forces a full snapshot', async () => {
+    const alpha = createRealItem(s.local, 'Alpha');
+    const beta = createRealItem(s.local, 'Beta');
+    const gamma = createRealItem(s.local, 'Gamma');
+    const cmt = cliRun(s.local, ['--json', 'comment', 'add', alpha, '-a', 'tester', '-c', 'alpha note']);
+    expect(cmt.status, cmt.stderr).toBe(0);
+
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('full');
+
+    const upd = cliRun(s.local, ['--json', 'update', beta, '--priority', 'high']);
+    expect(upd.status, upd.stderr).toBe(0);
+    const second = cliRun(s.local, ['--json', 'sync']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('delta');
+
+    // Replace the remote with an unrelated delta tip: its chain does not
+    // descend from the ref we last synced, so our records are gone from the
+    // remote history — genuine divergence even though the tip is a delta.
+    forcePushRemote(s, [
+      SYNC_DELTA_HEADER,
+      itemRecordLine('DIV-FOREIGN-0001', 'Foreign delta record', '2024-01-01T00:00:00.000Z'),
+    ]);
+
+    markLog();
+    const third = cliRun(s.local, ['sync']);
+    expect(third.status, third.stderr).toBe(0);
+    expect(third.stderr).toContain('Sync divergence detected');
+    expect(appendedLog()).toContain('Divergence detected');
+    expect(appendedLog()).toContain('does not descend');
+
+    // Self-healing: a full snapshot re-anchors the remote with every local record.
+    const repaired = remoteTip(s.local);
+    expect(repaired.kind).toBe('full');
+    for (const id of [alpha, beta, gamma]) {
+      expect(repaired.payload).toContain(id);
+    }
+    expect(repaired.payload).toContain('alpha note');
+  }, 180000);
+
+  it('AC4(c): a full → delta → full sequence converges without a spurious divergence snapshot', async () => {
+    const one = createRealItem(s.local, 'One');
+    const cmt = cliRun(s.local, ['--json', 'comment', 'add', one, '-a', 'tester', '-c', 'one note']);
+    expect(cmt.status, cmt.stderr).toBe(0);
+
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('full');
+
+    const upd = cliRun(s.local, ['--json', 'update', one, '--priority', 'high']);
+    expect(upd.status, upd.stderr).toBe(0);
+    const second = cliRun(s.local, ['--json', 'sync']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('delta');
+
+    // A deliberate full snapshot (delta export disabled) — the cadence path,
+    // not a divergence repair: it must not log a divergence.
+    markLog();
+    const third = cliRun(s.local, ['sync'], { ...fixtureGitEnv(), WL_DELTA_EXPORT_DISABLED: '1' });
+    expect(third.status, third.stderr).toBe(0);
+    expect(appendedLog()).not.toContain('Divergence detected');
+    expect(third.stderr).not.toContain('Sync divergence detected');
+    const full = remoteTip(s.local);
+    expect(full.kind).toBe('full');
+    expect(full.payload).toContain(one);
+    expect(full.payload).toContain('one note');
+
+    // The sync after the full snapshot is a clean no-op: no push, no
+    // spurious full snapshot in the middle of the cycle.
+    markLog();
+    const fourth = cliRun(s.local, ['sync']);
+    expect(fourth.status, fourth.stderr).toBe(0);
+    expect(fourth.stdout).toContain('No changes to sync');
+    expect(appendedLog()).not.toContain('Divergence detected');
+    const settled = remoteTip(s.local);
+    expect(settled.sha).toBe(full.sha);
+    expect(settled.kind).toBe('full');
+  }, 180000);
+
+  it('AC4(d): a legacy headerless remote tip still gets count-based divergence detection', async () => {
+    const ids = [
+      createRealItem(s.local, 'Legacy one'),
+      createRealItem(s.local, 'Legacy two'),
+      createRealItem(s.local, 'Legacy three'),
+      createRealItem(s.local, 'Legacy four'),
+    ];
+
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('full');
+
+    // A legacy remote (no sync header) carrying a single record. `kind` is
+    // `undefined` there, which must keep the WL-0MTGGGP2000642JS repair: a
+    // `remoteSyncKind === 'full'` gate would silently disable it.
+    forcePushRemote(s, [
+      itemRecordLine('DIV-LEGACY-0001', 'Legacy record', '2024-01-01T00:00:00.000Z'),
+    ]);
+
+    markLog();
+    const second = cliRun(s.local, ['sync']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stderr).toContain('Sync divergence detected');
+    expect(appendedLog()).toContain('Divergence detected: local has');
+
+    const repaired = remoteTip(s.local);
+    expect(repaired.kind).toBe('full');
+    for (const id of ids) {
+      expect(repaired.payload).toContain(id);
+    }
+  }, 180000);
 });

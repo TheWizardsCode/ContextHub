@@ -6,10 +6,12 @@
  * `spawnBackgroundShell` (`!!`/`!` shell commands) and `spawnBackgroundPi`
  * (agent commands `/skill:*`, `/intake`, `/plan`, `/prompt:`) spawn detached
  * children with output redirected to a per-run log file under
- * `BACKGROUND_LOG_DIR`; `formatBackgroundFailure` builds the operator toast
- * when a background run exits non-zero. Extracted verbatim from
- * `packages/herdr/src/index.ts` (move-only, WL-0MVOA0K6T009KTN1, parent
- * WL-0MVGKGFFN009UCM6); the barrel re-exports the consumed symbols.
+ * `BACKGROUND_LOG_DIR`; `retryBackgroundShell` wraps the shell route with the
+ * bounded lock-timeout retry and the terminal-outcome callbacks the TUI uses to
+ * refresh and to paint the durable failure notice (WL-0MXF5H3OE00106SL).
+ * Extracted verbatim from `packages/herdr/src/index.ts` (move-only,
+ * WL-0MVOA0K6T009KTN1, parent WL-0MVGKGFFN009UCM6); the barrel re-exports the
+ * consumed symbols.
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
@@ -17,6 +19,12 @@ import { dirname, join } from 'path';
 import { tmpdir } from 'node:os';
 import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { showToast } from './notify.js';
+import {
+  BACKGROUND_RETRY_DELAYS_MS,
+  classifyBackgroundFailure,
+  isRetryableBackgroundCommand,
+  type BackgroundFailureClassification,
+} from './background-failure.js';
 import {
   INTERACTIVE_DEFAULT_REQUEST_PRIORITY,
   REQUEST_PRIORITY_ENV_VAR,
@@ -60,6 +68,12 @@ export function buildBackgroundLogPath(command: string): string {
  * dispatch that exited non-zero. Returns null for a clean (exit 0) run. Pure so
  * it can be unit-tested without spawning a process (WL-0MUEBQLRD00288VV AC4).
  *
+ * Kept as the barrel-exported surface (its `formatBackgroundFailure` symbol is
+ * on the frozen consumer baseline) but no longer the dispatch path's failure
+ * surface: the durable worklist notice built from
+ * `background-failure.ts::classifyBackgroundFailure` supersedes the transient
+ * toast (WL-0MXF5H3OE00106SL).
+ *
  * @param command - the dispatched command (shown so the operator knows what failed)
  * @param code - process exit code (null when terminated by a signal)
  * @param signal - termination signal (null when exited normally)
@@ -86,10 +100,11 @@ export function formatBackgroundFailure(
 }
 
 /**
- * Read a short tail of a background log file for inclusion in a failure toast
- * (never throws; returns null when the file is unreadable).
+ * Read a short tail of a background log file so a failure can be classified
+ * and summarised for the operator (never throws; returns null when the file is
+ * unreadable).
  */
-function readBackgroundLogExcerpt(logPath: string, maxChars = 400): string | null {
+export function readBackgroundLogExcerpt(logPath: string, maxChars = 400): string | null {
   try {
     if (!existsSync(logPath)) return null;
     return readFileSync(logPath, 'utf8').slice(-maxChars);
@@ -101,6 +116,12 @@ function readBackgroundLogExcerpt(logPath: string, maxChars = 400): string | nul
 /**
  * Surface a non-zero background dispatch exit as a Herdr toast so failures are
  * not visible only in a log file (WL-0MUEBQLRD00288VV AC4).
+ *
+ * Superseded for the TUI dispatch path by the durable notice
+ * (WL-0MXF5H3OE00106SL): a toast can be missed, which is exactly the reported
+ * 2026-12-08 symptom. Retained (exported for the dispatch module) rather than
+ * deleted so the frozen `formatBackgroundFailure` surface keeps a live caller
+ * shape; the three no-pane routes in `index.ts` no longer call it.
  */
 function notifyBackgroundFailure(
   command: string,
@@ -240,6 +261,90 @@ export function spawnBackgroundPi(
   }
 
   return child;
+}
+
+/**
+ * Injectable dependencies for {@link retryBackgroundShell}: the spawn/log deps
+ * plus a timer factory (tests drive retries without waiting) and the two
+ * terminal callbacks the TUI wiring supplies.
+ */
+export interface BackgroundRetryDeps extends BackgroundSpawnDeps {
+  /** Schedule a retry; the returned handle is `unref()`ed where supported. */
+  setTimeout?: (fn: () => void, ms: number) => { unref?: () => void };
+  /** Read the run's log tail for classification (default: last 400 chars). */
+  readLogExcerpt?: (logPath: string) => string | null;
+  /**
+   * Terminal success (exit 0) or the final failed attempt: refresh the list.
+   * Never called for an intermediate retry.
+   */
+  onExit?: (exitCode: number | null, signal: string | null) => void;
+  /**
+   * Final failure only, invoked BEFORE {@link onExit} so the durable notice is
+   * set before the refresh that paints it.
+   */
+  onFinalFailure?: (failure: BackgroundFailureClassification, logPath: string) => void;
+  /** Retry-eligibility override (default: {@link isRetryableBackgroundCommand}). */
+  isRetryable?: (command: string) => boolean;
+  /** Classifier override (default: {@link classifyBackgroundFailure}). */
+  classifyFailure?: typeof classifyBackgroundFailure;
+}
+
+const defaultRetrySetTimeout = (fn: () => void, ms: number): { unref?: () => void } =>
+  setTimeout(fn, ms);
+
+/**
+ * Run a no-pane (`open_pane: false`) shell command with bounded automatic
+ * retry, then report a terminal failure (WL-0MXF5H3OE00106SL AC3).
+ *
+ * A lock-acquire timeout is transient (another process is syncing) and
+ * `wl update` is idempotent (it sets absolute values), so an update is retried
+ * on the same command into the same log file after 2s and then 5s — three
+ * attempts in total. Intermediate attempts produce NO operator feedback (no
+ * noisy duplicate notices); only the final outcome is reported:
+ *
+ * - exit 0 → `onExit` (the caller refreshes the list — AC4);
+ * - final non-zero → `onFinalFailure` (the caller sets the durable notice),
+ *   then `onExit` (refresh so the notice paints).
+ *
+ * Non-idempotent commands (`wl create`, `wl comment add`, agent dispatches)
+ * fail fast: a repeat could duplicate an item or a comment.
+ */
+export function retryBackgroundShell(
+  command: string,
+  targetCwd: string,
+  logPath: string,
+  deps: BackgroundRetryDeps = {},
+): void {
+  const retryable = (deps.isRetryable ?? isRetryableBackgroundCommand)(command);
+  const delays = retryable ? BACKGROUND_RETRY_DELAYS_MS : [];
+  const schedule = deps.setTimeout ?? defaultRetrySetTimeout;
+  const classify = deps.classifyFailure ?? classifyBackgroundFailure;
+  const readExcerpt = deps.readLogExcerpt ?? readBackgroundLogExcerpt;
+
+  const runAttempt = (attempt: number): void => {
+    spawnBackgroundShell(command, targetCwd, logPath, {
+      ...deps,
+      onExit: (code, signal) => {
+        if (code === 0) {
+          deps.onExit?.(code, signal);
+          return;
+        }
+        const retryDelay = delays[attempt];
+        if (retryDelay !== undefined) {
+          // Intermediate failure: stay silent, retry the same command into the
+          // same (append-mode) log so every attempt is inspectable in one file.
+          const timer = schedule(() => runAttempt(attempt + 1), retryDelay);
+          timer?.unref?.();
+          return;
+        }
+        const failure = classify(command, code, signal, readExcerpt(logPath), logPath);
+        if (failure) deps.onFinalFailure?.(failure, logPath);
+        deps.onExit?.(code, signal);
+      },
+    });
+  };
+
+  runAttempt(0);
 }
 
 // Exported for the barrel-internal dispatch path (index.ts TUI main());

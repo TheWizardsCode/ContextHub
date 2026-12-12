@@ -299,6 +299,7 @@ export function prefillPacingStatus(overrides: PrefillPacingOverrides = {}): Lla
     queue_eta_occupancy_seconds,
     queue_eta_busy_slots,
     prefill_eta_calibrated,
+    prefill_eta_reference_tokens,
     ...statusOverrides
   } = overrides;
   const status: LlamaStatus = {
@@ -340,6 +341,9 @@ export function prefillPacingStatus(overrides: PrefillPacingOverrides = {}): Lla
   }
   if (prefill_eta_calibrated !== undefined) {
     status.prefill_eta_calibrated = prefill_eta_calibrated;
+  }
+  if (prefill_eta_reference_tokens !== undefined) {
+    status.prefill_eta_reference_tokens = prefill_eta_reference_tokens;
   }
   return status;
 }

@@ -81,6 +81,11 @@ import {
 import type { ModelCooldownEntry } from '@worklog/shared/model-cooldown';
 import { getMachineCoordinationDir } from './machine-coordination.js';
 import {
+  defaultDispatcherDiagnosticLog,
+  sinkFromDeps,
+  type DispatcherDiagnosticSink,
+} from './downtime-worker.diagnostic-sink.js';
+import {
   HOST_BUDGET_AUDIT_REASON,
   HOST_BUDGET_IMPLEMENT_REASON,
   HOST_BUDGET_CORRUPT_REASON,
@@ -236,6 +241,64 @@ export function hostBudgetSkipLine(
       ? ' (live=unknown, max=unknown)'
       : ` (live=${budget.live}, max=${budget.max})`;
   return `[worklog-plugin] Downtime ${tier} tier skipped: ${reason}${figures}`;
+}
+
+/**
+ * Emit the host-budget skip line through the dispatcher's injectable sink
+ * (parent WL-0MX7YMCBH002L1LQ). `hostBudgetSkipLine` carries the
+ * `[worklog-plugin] ` prefix; the sink adds it, so only the body is passed —
+ * the emitted bytes stay identical on the default (stderr) path.
+ *
+ * Fail-closed: logging must never crash the worker.
+ */
+export function emitHostBudgetSkipLine(
+  reason: string,
+  budget: HostBudgetEvidence | undefined,
+  deps: object,
+): void {
+  try {
+    const line = hostBudgetSkipLine(reason, budget);
+    if (line !== null) sinkFromDeps(deps)(line.replace(/^\[worklog-plugin\] /, ''));
+  } catch {
+    // fail-closed: the skip line must never crash the worker
+  }
+}
+
+/**
+ * Audit-tier saturation line (WL-0MUIVE0YG000UVIA AC3): emit a clear
+ * skip/defer line naming the condition, the audit-runner concurrent count and
+ * the live free-slot/contention figures so an operator can tell infrastructure
+ * saturation from content problems. Moved here from the dispatch module
+ * (parent WL-0MX7YMCBH002L1LQ) so the dispatcher's diagnostic routing lives
+ * beside the host-budget formatting and the dispatch module stays inside the
+ * split guard's line ceiling.
+ *
+ * Fail-closed: logging must never crash the worker.
+ */
+export function logHostAuditSaturation(
+  freeSlots: number | undefined,
+  contentionQueueDepth: number | undefined,
+  budget?: { live: number; max: number },
+  reason: string = HOST_BUDGET_AUDIT_REASON,
+  detail?: string,
+  diagnostics: DispatcherDiagnosticSink = defaultDispatcherDiagnosticLog,
+): void {
+  try {
+    const slots = typeof freeSlots === 'number' ? freeSlots : 'unknown';
+    const contention = typeof contentionQueueDepth === 'number' ? contentionQueueDepth : 'unknown';
+    // The audit tier's admission is proxy-derived (WL-0MWAMSDNW000SL0E) or, on
+    // the retained legacy source, counts the machine-scoped ledger: report the
+    // observed concurrent audits and cap when the caller has them.
+    const concurrent = budget !== undefined ? budget.live : 1;
+    const cap = budget !== undefined ? `, maxAudit=${budget.max}` : '';
+    const errorDetail = detail !== undefined ? `, detail=${detail}` : '';
+    diagnostics(
+      `Downtime audit tier skipped: ${reason} ` +
+        `(concurrentAudits=${concurrent}${cap}, freeSlots=${slots}, contentionQueueDepth=${contention}${errorDetail})`,
+    );
+  } catch {
+    // fail-closed: logging must never crash the worker
+  }
 }
 
 /**

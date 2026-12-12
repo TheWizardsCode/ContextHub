@@ -46,15 +46,17 @@ import {
   selectedRootForTick,
 } from './downtime-worker.fairness.js';
 import { hasPeerOffer, readCoordinationFile, upsertLeader } from './coordination.js';
-import { countFreeUnownedSlots, evaluatePrefillPacing } from './downtime-worker.idle.js';
+import { countFreeUnownedSlots } from './downtime-worker.idle.js';
 import { dispatchDowntimeWork } from './downtime-worker.dispatch.js';
 import {
+  capacityProbeObservation,
   pauseAfterPersistentErrors,
   refusalDecisionFields,
   writeCapacityStarvationSignal,
 } from './downtime-worker.orchestrator-signals.js';
 import type { LeafAuditAdmission } from './downtime-worker.gates.js';
-import { hostBudgetSkipLine } from './host-budget-status.js';
+import { emitHostBudgetSkipLine } from './host-budget-status.js';
+import { pinKnownProxyRefusalReason, pinProxyRefusalReason } from './downtime-worker.proxy-refusal-tokens.js';
 import { withHostIdentity } from './host-identity.js';
 import type {
   IdleTracker,
@@ -174,10 +176,13 @@ export interface DispatchAdmission {
   runningPanes: number | null;
   contentionQueueDepth: number;
   capacity: ReturnType<typeof capacityEvidence>;
-  /** min(free-slot budget, prefill headroom) (AC2). */
+  /**
+   * The local dispatch budget. Since WL-0MXAH6G4V004B6GN the proxy owns the
+   * capacity verdict (a dry-run probe, enforced in the claim seam), so this
+   * is simply the trusted free-unowned-slot count — no ContextHub-side
+   * prefill headroom is re-derived here.
+   */
   effectiveFreeSlots: number;
-  /** Prefill-capacity headroom for the AC5 skip observation (WL-0MVR8FI4Q0007CGR). */
-  prefillCapacityBudget: number | undefined;
   /** True when no free UNOWNED slot remains (AC2/AC5/AC6). */
   slotOwned: boolean;
 }
@@ -242,8 +247,11 @@ export async function recordDecision(
     operation?: 'dispatch' | 'no-dispatch';
   } = {},
 ): Promise<void> {
+  // Vocabulary pinning (WL-0MXAH6GUU001FIXL): see `downtime-worker.proxy-refusal-tokens.ts`.
+  const pinned = pinKnownProxyRefusalReason(reason, fields);
+  const decisionReason = pinned.reason;
   const operation = options.operation ?? 'no-dispatch';
-  if (options.blocking !== false) ctx.blockReason = decisionHeaderToken(reason);
+  if (options.blocking !== false) ctx.blockReason = decisionHeaderToken(decisionReason);
   const now = Date.now();
   // ── Continuous capacity-starvation signal (WL-0MVKNC2N50025HXE AC3) ──
   // The episode tracker is fed with EVERY blocking refusal BEFORE the rate
@@ -264,25 +272,20 @@ export async function recordDecision(
   // a non-capacity reason, which would silently mask a genuine starvation
   // stretch. Skipping the feed leaves the tracker state exactly unchanged;
   // `capacity-starvation.ts` itself is untouched.
-  const budgetRefusal = isHostBudgetDecisionReason(reason);
+  const budgetRefusal = isHostBudgetDecisionReason(decisionReason);
   const starvation =
     options.blocking !== false && !budgetRefusal
-      ? ctx.starvationTracker.observe(options.starvationReason ?? reason, now)
+      ? ctx.starvationTracker.observe(options.starvationReason ?? decisionReason, now)
       : null;
   // Host-budget observability (WL-0MVXY0ZYW009NEJD AC3): the existing
-  // `Downtime … tier skipped: <reason>` stderr line, now carrying the live
-  // count and the cap. Fail-closed: logging must never crash the worker.
+  // `Downtime … tier skipped: <reason>` line, carrying the live count and the
+  // cap. Routed through the diagnostic sink (parent WL-0MX7YMCBH002L1LQ).
   if (budgetRefusal) {
-    try {
-      const line = hostBudgetSkipLine(reason, fields.budget);
-      if (line !== null) process.stderr.write(`${line}\n`);
-    } catch {
-      // fail-closed: the skip line must never crash the worker
-    }
+    emitHostBudgetSkipLine(reason, fields.budget, ctx.opts.deps);
   }
   if (
     options.rateLimit !== false &&
-    ctx.lastDecisionReason === reason &&
+    ctx.lastDecisionReason === decisionReason &&
     now - ctx.lastDecisionAt < DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS
   ) {
     // Rate-limited refusal: skip the refusal line, but never the signal.
@@ -291,7 +294,7 @@ export async function recordDecision(
     }
     return; // identical refusal within the window
   }
-  ctx.lastDecisionReason = reason;
+  ctx.lastDecisionReason = decisionReason;
   ctx.lastDecisionAt = now;
   // Leader-block outcome refresh (WL-0MW1VINII003IL7R): keep the shared
   // coordination state's `leader.lastDecisionReason`/`lastDecisionAt` in step
@@ -304,7 +307,7 @@ export async function recordDecision(
     upsertLeader(ctx.opts.coordinationDir, {
       instanceId: ctx.instanceId,
       worklogRoot: cwd,
-      lastDecisionReason: reason,
+      lastDecisionReason: decisionReason,
       lastDecisionAt: new Date(now).toISOString(),
       lastUpdated: new Date(now).toISOString(),
     });
@@ -314,8 +317,8 @@ export async function recordDecision(
     operation,
     outcome: operation === 'dispatch' ? 'dispatched' : 'no-dispatch',
     instanceId: ctx.instanceId,
-    reason,
-    ...fields,
+    reason: decisionReason,
+    ...pinned.fields,
     at: new Date(now).toISOString(),
   });
   try {
@@ -471,38 +474,14 @@ export async function admitDispatch(
     return { polled: true, dispatched: false, idle: true };
   }
 
-  // ── Prefill-gate pacing (WL-0MVHSZRZQ00482QX) ──
-  // The proxy serialises local prefills (LP-0MVGDUUV3001XFRJ), so a
-  // free slot alone does not mean a NEW pane can prefill: its request
-  // would queue behind the in-flight prefill and possibly fall back to a
-  // remote provider. Pace to the same gate the proxy enforces. This can
-  // only make the dispatcher MORE conservative — it never raises the
-  // free-slot budget and never bypasses the fail-closed checks above.
-  //   - gate waiters > 0 → contention evidence (reason `prefill-gate`);
-  //   - cap reached → prefill capacity budget 0 (reason `prefill-cap`);
-  //   - projected wait above the admission budget → reason `prefill-eta`.
-  // Every field is absent on a pre-feature proxy → no pacing at all.
-  const prefillPacing = evaluatePrefillPacing(evaluation.status, evaluation.perSlotSlots);
-  if (prefillPacing.deferReason !== undefined) {
-    void recordDecision(ctx, cfg.cwd, prefillPacing.deferReason, {
-      freeSlots,
-      totalSlots: evaluation.status.total_slots,
-      ownerPresent,
-      runningPanes,
-      contentionDepth: evaluation.contentionQueueDepth,
-      ...evaluation.capacity,
-      ...batchMetadata(ctx),
-    });
-    ctx.activeAuditBatch = null; // a paced tick ends the batch window
-    return { polled: true, dispatched: false, idle: true };
-  }
-  // Effective local dispatch budget (AC2): min(free-slot budget, prefill
-  // headroom). `capacityBudget` is undefined when the cap is absent/0 or
-  // the in-flight count is not served — today's free-slot-only budget.
-  const effectiveFreeSlots =
-    prefillPacing.capacityBudget === undefined
-      ? freeSlots
-      : Math.min(freeSlots, prefillPacing.capacityBudget);
+  // ── Proxy-owned local capacity (WL-0MXAH6G4V004B6GN) ──
+  // The dispatcher no longer re-derives a prefill-ETA / capacity verdict from
+  // advisory `/llama/local/status` fields. The proxy's OWN dry-run admission
+  // verdict is asked in the claim seam (`dispatchClaimedTier`,
+  // `downtime-worker.admission-probe.ts`) BEFORE the CAS claim, as a
+  // pre-filter; the reserve ticket remains the authority at spawn time. The
+  // local dispatch budget is therefore the trusted free-unowned-slot count.
+  const effectiveFreeSlots = freeSlots;
 
   // ── One-per-idle-window launch fence (parent AC3, slice C3) ──
   // The proxy's atomic reservation (C2) arbitrates a cross-instance race;
@@ -549,7 +528,6 @@ export async function admitDispatch(
     contentionQueueDepth: evaluation.contentionQueueDepth,
     capacity: evaluation.capacity,
     effectiveFreeSlots,
-    prefillCapacityBudget: prefillPacing.capacityBudget,
     slotOwned,
   };
 }
@@ -728,13 +706,32 @@ export async function performDispatch(
         cfg.cwd,
         reservationRefused ? 'reservation-refused' : outcome.reason,
         refusalDecisionFields(outcome, baseFields, fairness, reservationRefused),
-        // The grouped token must not change the starvation signal: the
-        // tracker keeps judging the PROXY's own reason, exactly as it did
-        // when that reason was the entry reason (slice C3).
-        reservationRefused ? { starvationReason: outcome.reason } : {},
+        {
+          // The grouped token must not change the starvation signal: the
+          // tracker keeps judging the PROXY's own reason (slice C3).
+          ...(reservationRefused
+            ? {
+                starvationReason: pinProxyRefusalReason(outcome.reason, {}, ctx.opts.deps)
+                  .reason,
+              }
+            : {}),
+        },
       );
     }
     if (outcome.dispatched) {
+      // Probe observations (WL-0MXAH6G4V004B6GN AC5 fail-open only). The
+      // one-off admitted-verdict observation was retired (WL-0MXARIGRV009VZBV).
+      // Non-blocking; evidence only.
+      const probe = capacityProbeObservation(outcome.capacityProbe);
+      if (probe !== null) {
+        void recordDecision(
+          ctx,
+          cfg.cwd,
+          probe.reason,
+          { ...dispatchBaseFields, ...admission.capacity, ...probe.fields },
+          { blocking: false },
+        );
+      }
       // Per-project fairness (WL-0MWKY141H002LULI AC3): a successful dispatch
       // is a decision too — selected/dispatching root, run length. Observation.
       const fairness =
@@ -902,7 +899,7 @@ export async function performDispatch(
       //    and reset the idle tracker (fresh full idle period required
       //    after the pause).
       if (ctx.opts.coordinationDir && typeof ctx.opts.deps.fetchItem === 'function') {
-        const probe = await computeMostImportantItem(ctx.opts.deps, cfg.cwd, Date.now(), cfg.browseItemCount, cfg.markerStaleWindowMs, cfg.nonTerminalCooldownMs, cfg.maxAttempts, cfg.stallScanEnabled, cfg.stallScanThresholdMs, cfg.cpuGatePercent);
+        const probe = await computeMostImportantItem(ctx.opts.deps, cfg.cwd, Date.now(), cfg.browseItemCount, cfg.markerStaleWindowMs, cfg.nonTerminalCooldownMs, cfg.maxAttempts, cfg.stallScanEnabled, cfg.stallScanThresholdMs, cfg.cpuGatePercent, ctx.opts.coordinationDir);
         if (probe.ok && 'noCandidate' in probe && probe.noCandidate) {
           ctx.errorStrikes = 0; // the CLI answered — it is healthy
           // Empty-leader hand-off (parent WL-0MVP7QHUB003ZA2A AC1): a

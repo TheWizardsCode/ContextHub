@@ -60,6 +60,10 @@ import {
   dispatchScheduledPrompt,
 } from './downtime-worker.dispatch-claims.js';
 import { dispatchFromHerdrList } from './downtime-worker.dispatch-filter.js';
+import {
+  defaultDispatcherDiagnosticLog,
+} from './downtime-worker.diagnostic-sink.js';
+import { logHostAuditSaturation } from './host-budget-status.js';
 import type {
   DowntimeDispatchDeps,
   DowntimeDispatchOutcome,
@@ -78,47 +82,6 @@ import type {
  * item out of `wl next`'s selection set for other panes.
  */
 let dispatchInFlightCount = 0;
-
-/**
- * Observability for host-wide audit saturation (WL-0MUIVE0YG000UVIA AC3):
- * emit a clear skip/defer line that names the condition and includes the
- * audit-runner queue state and free-slot contention so an operator can tell
- * infrastructure saturation from content problems. The machine-wide marker
- * guarantees at most one active audit per host, so the concurrent-audit
- * count is 1 by construction; the free-slot and contention figures are the
- * live slot state captured at the poll.
- *
- * Fail-closed: logging must never crash the worker.
- */
-function logHostAuditSaturation(
-  freeSlots: number | undefined,
-  contentionQueueDepth: number | undefined,
-  budget?: { live: number; max: number },
-  reason: string = HOST_BUDGET_AUDIT_REASON,
-  detail?: string,
-): void {
-  try {
-    const slots = typeof freeSlots === 'number' ? freeSlots : 'unknown';
-    const contention = typeof contentionQueueDepth === 'number' ? contentionQueueDepth : 'unknown';
-    // The audit tier's admission is proxy-derived (WL-0MWAMSDNW000SL0E) or, on
-    // the retained legacy source, counts the machine-scoped ledger: report the
-    // observed concurrent audits and cap when the caller has them, falling back
-    // to single-flight figures so the line shape is unchanged for callers
-    // without ledger evidence. `reason` is the token the caller actually
-    // refused with (the unified `host-budget-audit` when none was supplied).
-    // `detail` names the failing proxy exchange when the read failed closed
-    // (`audit-budget-unknown`).
-    const concurrent = budget !== undefined ? budget.live : 1;
-    const cap = budget !== undefined ? `, maxAudit=${budget.max}` : '';
-    const errorDetail = detail !== undefined ? `, detail=${detail}` : '';
-    process.stderr.write(
-      `[worklog-plugin] Downtime audit tier skipped: ${reason} ` +
-        `(concurrentAudits=${concurrent}${cap}, freeSlots=${slots}, contentionQueueDepth=${contention}${errorDetail})\n`,
-    );
-  } catch {
-    // fail-closed: logging must never crash the worker
-  }
-}
 
 /**
  * dispatch one downtime work item. Selection priority: FIRST the
@@ -226,13 +189,15 @@ export async function dispatchDowntimeWork(
      */
     freeSlots?: number;
     /**
-     * The PREFILL-PACED budget: `min(freeSlots, prefillCapacityBudget)`. Only
-     * the single-pane tiers' >= 1 slot minimum is evaluated against it, so a
-     * reduced prefill headroom still paces single-pane dispatch. Optional —
-     * absent falls back to `freeSlots` (today's behaviour for direct API
-     * callers). The audit minimum deliberately uses `freeSlots`, never this
-     * value: conflating the two made the audit tier unreachable under the
-     * default serialised prefill cap (WL-0MVR8FI4Q0007CGR).
+     * The local dispatch budget the single-pane tiers' >= 1 slot minimum is
+     * evaluated against. Since WL-0MXAH6G4V004B6GN the proxy owns the
+     * capacity verdict (a dry-run admission probe in the claim seam), so the
+     * tick passes the trusted free-unowned-slot count here — there is no
+     * ContextHub-side prefill-concurrency arithmetic left to reduce it.
+     * Optional — absent falls back to `freeSlots` (direct API callers). The
+     * audit minimum deliberately uses `freeSlots`, never this value: the audit
+     * tier's >= 2 requirement is a SLOT-COUNT rule, not a capacity verdict
+     * (WL-0MVR8FI4Q0007CGR).
      */
     effectiveFreeSlots?: number;
     browseItemCount?: number;
@@ -519,7 +484,7 @@ export async function dispatchDowntimeWork(
     // work exists, so the fallback is unreachable there and will be removed
     // once the suite is fully on Herdr-head stubs.
     {
-      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS };
+      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
       const head = await deps.getHerdrListHead(opts.cwd, sprintWindow);
       if (!head.ok) return { dispatched: false, reason: 'wl-error', error: (head as { error?: string }).error };
       if (head.items.length > 0) {
@@ -609,6 +574,7 @@ export async function dispatchDowntimeWork(
               auditHostBudget,
               auditHostBudgetReason ?? HOST_BUDGET_AUDIT_REASON,
               auditHostBudgetDetail,
+              deps.diagnostics,
             );
             return finalize({
               dispatched: false,
@@ -648,6 +614,14 @@ export async function dispatchDowntimeWork(
             ...(auditHostBudgetDetail !== undefined ? { detail: auditHostBudgetDetail } : {}),
             ...(auditHostRetryAfterS !== undefined ? { retryAfterS: auditHostRetryAfterS } : {}),
           });
+        }
+        // A failed dependency READ for one candidate is a continuable hold
+        // (WL-0MXFE9MVF002AX4Y AC3): the candidate was refused (fail closed)
+        // and the scan stepped on, so with nothing else dispatched the tick
+        // reports the stable token — never `no-candidate`, which would arm the
+        // empty-backlog cooldown for a broken read.
+        if (flags.dependencyLookupReason !== undefined) {
+          return finalize({ dispatched: false, reason: flags.dependencyLookupReason });
         }
         return finalize({ dispatched: false, reason: pinnedAuditItemId !== undefined ? LEAF_AUDIT_PIN_HOLD_REASON : 'no-candidate' });
       }
@@ -734,10 +708,11 @@ export async function dispatchDowntimeWork(
                 auditHostBudget,
                 skipReason,
                 auditHostBudgetDetail,
+                deps.diagnostics,
               );
             } else {
-              process.stderr.write(
-                `[worklog-plugin] Downtime audit tier skipped: ${skipReason}\n`,
+              (deps.diagnostics ?? defaultDispatcherDiagnosticLog)(
+                `Downtime audit tier skipped: ${skipReason}`,
               );
             }
           } else {
@@ -780,8 +755,8 @@ export async function dispatchDowntimeWork(
                     const fresh = await deps.hasFreshAudit(audit.candidate.id, opts.cwd);
                     if (fresh) {
                       freshnessSkip = true;
-                      process.stderr.write(
-                        `[worklog-plugin] Downtime audit tier skip: fresh audit recorded during interim (item ${audit.candidate.id})\n`,
+                      (deps.diagnostics ?? defaultDispatcherDiagnosticLog)(
+                        `Downtime audit tier skip: fresh audit recorded during interim (item ${audit.candidate.id})`,
                       );
                       // Fall through to the next tier (implement/plan/intake).
                     } else {

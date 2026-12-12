@@ -37,7 +37,7 @@ import {
   isImplementHeldByReviewGate,
   isLeafAuditSlotBand,
 } from './downtime-worker.gates.js';
-import { evaluatePrefillPacing } from './downtime-worker.idle.js';
+import { usablePerSlotSlots } from './downtime-worker.idle.js';
 import { dispatchDowntimeWork } from './downtime-worker.js';
 import { makeDeps, prefillCapReached } from './downtime-worker.fixtures.js';
 
@@ -90,7 +90,7 @@ const GATE_ROWS: readonly GateRow[] = [
   {
     name: 'prefill cap / ETA pacing',
     module: 'downtime-worker.idle.ts',
-    verdict: () => evaluatePrefillPacing(prefillCapReached, null),
+    verdict: () => usablePerSlotSlots(prefillCapReached),
   },
   {
     name: 'CPU / resource pressure',
@@ -157,7 +157,7 @@ const GATE_ROWS: readonly GateRow[] = [
   {
     name: 'local-pane / prefill occupancy',
     module: 'downtime-worker.idle.ts',
-    verdict: () => evaluatePrefillPacing(prefillCapReached, [{ prefill_eta_seconds: 30 } as never]),
+    verdict: () => usablePerSlotSlots(prefillCapReached),
   },
 ];
 

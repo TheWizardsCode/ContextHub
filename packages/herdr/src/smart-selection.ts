@@ -56,6 +56,10 @@ import type { WorkItem } from './fetcher.types.js';
  * producer review) OR status=blocked (release-blocking work that the ship
  * gate sees; WL-0MV71WBHB007D8ZE). In-progress/in_review items match the
  * in-progress leg.
+ *
+ * A producer-rejected item (`a-r`) joins this set because the shortcut resets
+ * it to open/plan_complete but forces priority=critical, so rejected work is
+ * never windowed out of the browse list (WL-0MX95BX7J002XPQS).
  */
 export function isMandatoryItem(item: Pick<WorkItem, 'priority' | 'status' | 'stage'>): boolean {
   return (

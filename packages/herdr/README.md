@@ -4,15 +4,15 @@ A Herdr plugin that provides a keyboard-navigable work item selection list for b
 
 ## Features
 
-- **Browse work items** — Lists work items from `wl next` in a scrollable, keyboard-navigable list. The top-level list is root-only: child work items are hidden — **critical items included**; a critical child is represented at the top level by its root ancestor ([Selection List Behaviour](#selection-list-behaviour)) — and appear only under their parent via expand — **at any depth** (epic → feature → task and deeper): any item with children (its `childCount > 0`) can be expanded with Tab/Enter, its children fetched on demand via `wl list --parent` and shown indented at their hierarchy depth (WL-0MSQ3FH1K000MMJW). Expanded parents **stay expanded across refreshes**: each auto/manual refresh re-fetches their children in parallel with the top-level list and swaps both in atomically, so the hierarchy never momentarily collapses or flickers (WL-0MSBVBNGH002RDP5).
+- **Browse work items** — Lists work items from `wl next` in a scrollable, keyboard-navigable list. The top-level list is root-only: child work items are hidden — **critical items included**; a critical child is represented at the top level by its root ancestor ([Selection List Behaviour](#selection-list-behaviour)) — and appear only under their parent via expand — **at any depth** (epic → feature → task and deeper): any item with children (its `childCount > 0`) can be expanded with **Tab** or by clicking its `▶`/`▼` arrow, its children fetched on demand via `wl list --parent` and shown indented at their hierarchy depth (WL-0MSQ3FH1K000MMJW, WL-0MXGKW6Z9008S9K9). Expanded parents **stay expanded across refreshes**: each auto/manual refresh re-fetches their children in parallel with the top-level list and swaps both in atomically, so the hierarchy never momentarily collapses or flickers (WL-0MSBVBNGH002RDP5).
 - **Filter by stage, priority, recent dispatches, or future-dated items** — Press `f` then an axis key (`s`=stage, `p`=priority, `d`=dispatches, `f`=future), then a value key, or type `/wl <stage>` / `/wl --priority <priority>` / `/wl dispatches` / `/wl --future`. Stage axis: `f s i`=idea, `f s n`=intake, `f s p`=plan, `f s r`=review, `f s s`=sprint back to the default view. Priority axis: `f p l`=low, `f p m`=medium, `f p h`=high, `f p c`=critical, `f p s`=clear the priority filter. Dispatches axis: `f d` shows the downtime dispatches from the local rolling log grouped into 4-hour time blocks (see [Recent dispatches view](#recent-dispatches-view)). Future axis: `f f` shows only work items scheduled to start in the future (`startOn` ahead), each with its `[not started until <date>]` marker; the default list hides them (WL-0MX1T2Q3B008070E). Stage, priority, dispatches, and future filters are **mutually exclusive** (replace semantics — applying one clears the others); sprint (`f s s`, `f p s`, or bare `/wl`) clears all four, and pressing `f f` again clears the future view. Filtered views show every root item matching the filter's rule (open items for most stages; `completed`/`in-progress`/`open` for the in_review stage; log-derived rows for the dispatches view; not-yet-started open/in-progress/blocked roots for the future view) — no `browseItemCount` cap and no `wl next` selection omission (WL-0MSDT8X1V003206G, WL-0MSKCRX730052IIW, WL-0MSKC8T46006999S, WL-0MUGLL9SS002E1D2, WL-0MX1T2Q3B008070E)
-- **View details** — Press Enter on any item to see its full details (description, acceptance criteria, metadata, tags, priority, GitHub issue number, and audit status information such as audit result, review status, and last audit timestamp)
+- **View details** — Press Enter on any item — **always**, including a parent item with children at any depth — to see its full details (description, acceptance criteria, metadata, tags, priority, GitHub issue number, and audit status information such as audit result, review status, and last audit timestamp)
 - **Audit indicators** — The list view shows audit icons next to `in_review` items (✅ audited, ❌ failed, ❓ unaudited). The metadata section (list-mode panel and detail view) mirrors the list's icons with text labels — the selected item's Stage row uses the same audit-aware `in_review` icon (✅/❌/❓ fresh, ⏳ stale-passed, 🔍 otherwise), and the Audit/Reviewed rows pair their icons with text (e.g. `✅ ready to close`, `❌ needs review`). The detail view additionally shows the last audit timestamp. **Child coverage (WL-0MUBVH8QG0020H9L):** a `completed`/`in_review` child whose direct parent has a fresh audit is *covered* — its list row and metadata Stage row show the parent's audit-result symbol in a dimmed/grey style (visually distinct from a bright own-audit icon) and the metadata panel adds a `Covered by <parent-id>` row. Coverage is **derived at read time** (`isCoveredByParent` over the parent's audit freshness inputs via the shared `isAuditFresh` predicate) — nothing is persisted and there is no schema migration. A child with its own audit always shows its own verdict; an uncovered child (no own audit, parent demoted/stale) keeps the plain `🔍` stage icon and is never dispatched (see [audit-tier selection](#audit-tier-dispatch)). In text-only (`noIcons`) mode the covered indicator renders as `[COVERED]`.
 - **Chord shortcuts** — Multi-key chord sequences provide quick actions like updating priorities, stage/status, title, closing/deleting items, running workflows, and toggling review status (configurable via `shortcuts.json`)
 - **Command output** — When a chord resolves to a non-`/wl` command (e.g., `!!wl update <id> --priority high`), the resolved command is executed **visibly in a new herdr pane** (see `scripts/run-in-pane.sh`) so the user sees the command line and its output; the wrapper keeps the pane's process alive so the pane stays open for inspection — dismiss it with Enter or close it with `prefix+x`. Panes spawned from the selection list open **without stealing focus**: the list keeps the keyboard focus while the command-output pane opens in the background (see [Design decisions](#design-decisions)). When the command carries a work-item ID, the pane is placed in that item's work-item-ID tab in the current workspace (see [Interactive pane placement](#interactive-pane-placement-work-item-id-tabs)).
 - **Command input form** — When a chord command contains unknown `<identifier>` placeholders (e.g. `!!wl update <id> --status <status> --stage <stage>`), the plugin shows a modal input form so you can fill in the values before the command runs. Known identifiers like `<id>` are still auto-substituted with the selected item's ID. The form is a full-pane page (no border/centering) that wraps text at the pane width and grows downward as content is entered. See [Command input form](#command-input-form).
-- **Keyboard navigation** — Arrow keys or j/k to navigate (wraps at list boundaries), Page Up/Down, g/G for first/last, Enter to select, Escape to go back, **Ctrl+r to refresh the list immediately** (re-fetches items from the worklog DB and re-renders, preserving the current selection when the item still exists — WL-0MV85T0LT008UT9H; works regardless of the auto-refresh setting).
-- **Mouse and touch** — Click/tap a row to select; double-click to open detail; mouse wheel or touch-scroll to navigate (list mode) or scroll detail; tap stage options in the filter prompt. Requires SGR mouse reporting (enabled on raw-mode entry, disabled on exit). Terminals without it fall back to keyboard-only. **Alt+m toggles mouse tracking** on/off (WL-0MT0AP2LR000JFWN): while tracking is off, the terminal's native drag-select-to-copy works; press Alt+m again to resume mouse interaction. The footer no longer advertises the toggle (the binding is documented here and in the help screen). **Hover tooltip** (WL-0MT9XRZDK006GMUH): hovering the mouse over a row that has an associated agent-pane shows a metadata tooltip in the footer area (ID, Title, Command, Priority, Type, Risk, Effort, Start Time); `Esc` dismisses it until the mouse leaves and re-enters the list. **Drag-to-scroll** (WL-0MSI72S0Y0060BRK): with the left button (or touch contact) held, drag vertically to grab and scroll the content — the worklist scrolls by whole rows and the detail view by whole lines, both clamped to their bounds; the selection never moves from a drag. Motion is split by button state: button-less motion drives the hover tooltip, while left-button-held motion drives drag-to-scroll, so plain clicks and double-clicks are unaffected.
+- **Keyboard navigation** — Arrow keys or j/k to navigate (wraps at list boundaries), Page Up/Down, g/G for first/last, Enter to open the detail view (never to expand — Tab does that), Escape to go back, **Ctrl+r to refresh the list immediately** (re-fetches items from the worklog DB and re-renders, preserving the current selection when the item still exists — WL-0MV85T0LT008UT9H; works regardless of the auto-refresh setting).
+- **Mouse and touch** — Click/tap a row to select; **double-click (or double-tap) to open the detail view — always, including on a parent with children**; click the `▶`/`▼` expand arrow of a row with children to expand/collapse it (its children are fetched on demand, exactly as with Tab) without opening the detail view; mouse wheel or touch-scroll to navigate (list mode) or scroll detail; tap stage options in the filter prompt. Requires SGR mouse reporting (enabled on raw-mode entry, disabled on exit). Terminals without it fall back to keyboard-only. **Alt+m toggles mouse tracking** on/off (WL-0MT0AP2LR000JFWN): while tracking is off, the terminal's native drag-select-to-copy works; press Alt+m again to resume mouse interaction. The footer no longer advertises the toggle (the binding is documented here and in the help screen). **Hover tooltip** (WL-0MT9XRZDK006GMUH): hovering the mouse over a row that has an associated agent-pane shows a metadata tooltip in the footer area (ID, Title, Command, Priority, Type, Risk, Effort, Start Time); `Esc` dismisses it until the mouse leaves and re-enters the list. **Drag-to-scroll** (WL-0MSI72S0Y0060BRK): with the left button (or touch contact) held, drag vertically to grab and scroll the content — the worklist scrolls by whole rows and the detail view by whole lines, both clamped to their bounds; the selection never moves from a drag. Motion is split by button state: button-less motion drives the hover tooltip, while left-button-held motion drives drag-to-scroll, so plain clicks and double-clicks are unaffected.
 - **Fold indicators** — When the worklist has more items than fit the visible list area, the list shows dim `▼ more` / `▲ more` markers so you always know when items are hidden below the fold or above the current scroll position (WL-0MSG8YXYJ008PWJJ). See [Selection List Behaviour](#selection-list-behaviour).
 - **Pi agent pane dispatch** — Agent commands (`/skill:*`, `/intake`, `/plan`) are automatically dispatched to a new pi agent pane opened to the right, where pi receives the command as its initial prompt. Free-form prompts use the `/prompt:` prefix: the routing prefix is stripped so pi receives only the prompt text. The agent pane opens **without stealing focus** from the selection list (see [Design decisions](#design-decisions)). When the command carries a work-item ID, the pane is placed in that item's work-item-ID tab in the current workspace (reused if it already exists) — see [Interactive pane placement](#interactive-pane-placement-work-item-id-tabs).
 - **Downtime worker (local-LLM idle dispatch)** — During operator idle time the plugin dispatches pi agent panes to run audits/refactors of completed items against the local llama-server (see [Downtime worker](#downtime-worker-local-llm-idle-dispatch))
@@ -27,6 +27,7 @@ A Herdr plugin that provides a keyboard-navigable work item selection list for b
 - **Metadata panel** — The selected item's metadata (ID, title, status, stage, priority, type, risk, effort, **assignee**, tags, audit info, its **active dependency blockers**, and more, plus a **description preview** — first up-to-3 lines of the item's description) is shown in a panel below the list. The list takes as much vertical space as its content needs, up to the full pane height; the metadata panel fills whatever space remains — expanding when the list is short, and sitting at the bottom (minimum 3 rows) when the list is long. The panel scrolls independently with `m`/`M` (down/up) so long metadata never affects list navigation. See [Metadata panel](#metadata-panel).
 - **Command log** — Every plugin-dispatched command that targets a work item (via `<id>` substitution or an explicit item ID) is recorded to a local JSON log. For `in_progress` items the panel shows the **last command** at the bottom, so you can see exactly what was last dispatched against the item. See [Command log](#command-log).
 - **Priority-band grouping** — Work items are bucketed by **priority band first** (`critical` → `high` → `medium` → `low`), with `In Review` pinned last as a single global section; stage only sub-divides inside a band (`in-progress` → `plan_complete` → `intake_complete` → `idea` → other), so a high-priority `idea` item always renders above a medium-priority `plan_complete` item (WL-0MWMQ6AV6007ZUNK). Grouping uses the standard lifecycle stages only (`idea`, `intake_complete`, `plan_complete`, `in_review`, `done` — no custom stage values); actively-worked items are identified by `status = in-progress`, not by a stage. Podcast episode items group exactly as their frontmatter stages map 1:1 (PRD §7.2). See [Priority-band grouping](#priority-band-grouping).
+- **Stable placement across refreshes** — An item keeps its group, label and position in the selection list while its `**Key Files:**` list and stage section are unchanged; the previous placement is carried forward in process memory, only genuinely changed items are re-placed, and existing sections are never renumbered (WL-0MXHUOV2K0018RZI). See [Placement stickiness](#placement-stickiness-wl-0mxhuov2k0018rzi).
 - **Generic md viewer** — When a work item's description carries a `Key Files:` path to a markdown document (e.g. a podcast episode `.podcast.md`), the detail view renders the file with a generic markdown viewer (frontmatter skipped, full GFM rendering: headings, lists, tables, blockquotes, code, links) as a preview. The description section is rendered with the same markdown renderer. A persistent **Related Docs** table of contents at the top of the detail view lists every `.md` Key File (`↑↓/j:k` to navigate, `Enter` to open in the viewer), and the metadata panel shows a display-only `Related Docs` row. See [Markdown viewer](#markdown-viewer).
 - **Inline note links** — Inline `[NOTE <id>: ...]` markers (PRD §7.1) render as clickable links to the note work items: the marker is displayed as `<id>↗`, and the note text is never shown in the viewer. Any markdown document opened in the viewer can also be annotated in place (`n,e` add/edit, `n,d` delete); podcast scripts sync notes to the worklog as child work items (PRD §7.3). See [Inline note links](#inline-note-links).
 - **Code Freeze awareness** — While a ship-it release is in progress the project is in *Code Freeze*: the worklist shows a prominent banner and blocks all implement commands (`/skill:implement*`) with a notice dialog until the release finishes. See [Code Freeze](#code-freeze).
@@ -106,8 +107,8 @@ The plugin pane will then be available via the Herdr plugin system.
    - `PgDn` — Page down
    - `g` — Go to first item
    - `G` — Go to last item (last visible item in expanded hierarchy)
-   - `Enter` — View item details, or expand a parent item with children (at any depth)
-   - `Tab` — Toggle expand/collapse a parent item with children (at any depth)
+   - `Enter` — View item details — always, including a parent item with children at any depth (never expands)
+   - `Tab` — Toggle expand/collapse a parent item with children (at any depth) — the sole keyboard expand/collapse control; `▶`/`▼` is the mouse equivalent
    - `Escape` — Go back (from detail or filter mode); in a child list, return to the parent level at the previous scroll position. When inside a child list the footer shows a `[esc] back` hint (with `(N levels)` when nested deeper than one level).
 
 3. Filter by stage, priority, recent dispatches, or future-dated items using chord shortcuts (or type `/wl <stage>` / `/wl --priority <priority>` / `/wl dispatches` / `/wl --future`):
@@ -169,7 +170,10 @@ The plugin pane will then be available via the Herdr plugin system.
 9. Audit chords (in_review stage only, press `a` then a key):
    - Press `a`, `a` — Run automatic audit on the selected item
    - Press `a`, `y` — Approve the selected item (mark ready to close)
-   - Press `a`, `r` — Reject the selected item (mark not ready to close)
+   - Press `a`, `r` — Reject the selected item (mark not ready to close): reset to
+     `open`/`plan_complete`, cleared review flag, and **priority forced to `critical`**
+     so the rejected item stays visible at the top of the selection list for rework
+     (WL-0MX95BX7J002XPQS)
 
    The `a` leader is reserved for the audit command family (`a a` / `a y` / `a r`).
 
@@ -434,6 +438,20 @@ full module → responsibility → key-exports table is in the
 [downtime dispatcher module layout](../../docs/dev/downtime-dispatcher.md#module-layout)
 (parent WL-0MVF3F9A7000HKP7).
 
+**Dispatcher diagnostics (TUI vs CLI, WL-0MX7YMCBH002L1LQ):** every
+modern dispatcher diagnostic is emitted through an injectable
+`DispatcherDiagnosticSink` (`downtime-worker.diagnostic-sink.ts`) rather than
+writing straight to `process.stderr`. The default sink keeps the historical
+`[worklog-plugin] …\n` stderr output, so **CLI/standalone** entrypoints are
+unchanged. The **interactive worklist** (`index.ts main()`) injects a
+TUI-owned sink that appends to a **bounded** `.worklog/downtime-console.log`
+(512 KiB soft cap, rotated in place; fail-closed) so stray dispatcher lines
+never contaminate the pane's terminal while it is hidden. The decision/dispatch
+logs remain the record of record. On hidden → visible focus regain the worklist
+repaints the last-known frame **synchronously** before the async refresh, so a
+clean list appears immediately. See
+[Dispatcher diagnostics](../../docs/dev/downtime-dispatcher.md#dispatcher-diagnostics-tui-vs-cli-wl-0mx7ymcbh002l1lq).
+
 **Leader-election + shared coordination list (parent WL-0MST3OJ8S0001ROL):**
 since the refactor, ONE elected leader handles all llama-proxy polling and
 dispatches; the other herdr instances coordinate instead of polling:
@@ -469,6 +487,18 @@ dispatches; the other herdr instances coordinate instead of polling:
   such a pane predates the audit-lease wiring and would fall back to the
   availability-only race. Its implement/prep offers still dispatch. See
   [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-lease-acquisition-and-release-discipline).
+  **Per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X):** a
+  project that already has a **live** implement or audit dispatch — a
+  host-dispatch ledger entry rooted at the project whose pane is live
+  (non-terminal, non-finished) and fresh — offers **only its `prep` bucket**
+  when an offerable plan/intake item exists, so the machine's shared
+  implement/audit budget is not monopolised by one active project. When the
+  project has **no** offerable plan/intake work it still offers implement/
+  audit (the shared budget is never left idle); plan/intake offers are never
+  suppressed; an unreadable ledger or an unavailable pane read fails open to
+  the previous behaviour. Suppressed candidates are recorded with the stable
+  `active-implement-or-audit-in-project` token. See
+  [docs/dev/downtime-dispatcher.md → Per-project implement/audit offer spreading](../../docs/dev/downtime-dispatcher.md#per-project-implementaudit-offer-spreading-wl-0mxbz1o7k001wi0x).
 - **Leader dispatch** — only the leader polls the proxy; once idle for the
   threshold it walks the single canonical candidate universe, in the one order
   stated in
@@ -896,8 +926,9 @@ Settings (all re-read each poll, so changes apply without a plugin restart):
 - `downtimeEnabled` — Enable the downtime worker (default: `true`)
 - `downtimeIdleThresholdMs` — Minimum continuous idle duration before a
 dispatch (default: `60000` = 60 seconds, floor 1s). Deliberately the top of
-the measured 45–60 s knee from the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7):
-the mid-task share is flat across thresholds, so 75 s's extra 15 s bought only
+the measured 45–60 s knee from the 48 h local-Qwen study (WL-0MX4UR6LO009OIC1):
+the mid-task share is flat across thresholds, so 75 s's extra 15 s (the
+superseded WL-0MUV0VEFW007ZBB7 ratifier) bought only
 ~1 pp of collision reduction while discarding ~half the quiet windows. The
 per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s
 comment (`downtime-worker.constants.ts`). When the proxy serves the
@@ -1533,6 +1564,19 @@ still includes dependency-blocked items (the operator must see why an item is
 waiting), but dispatch never targets one — on every path.** A `wl dep list`
 failure fails closed (no dispatch this tick) with the stable
 `dependency-lookup-failed` reason, never a silent wrong target.
+
+A blocker whose id belongs to a **sibling project's** store (a foreign /
+cross-project edge) is read from the `wl dep list` edge itself, never from
+`wl show` (WL-0MXFE9LYA0064APG): the sibling item is invisible to this store,
+so a `wl show` could only fail and would wrongly report
+`dependency-lookup-failed` for a perfectly resolvable edge. `wl dep list`
+already reports the foreign target's own `status`/`stage`, so a
+`foreign: true` edge with `foreign_dependency: resolved` (or `unresolved`,
+reported `deleted` — treated as terminal) is answered from those fields:
+terminal → dispatch proceeds, live → `dependency-blocked`. Only an
+`unavailable` (or absent) foreign resolution — the resolution itself is
+untrustworthy, not merely foreign — still fails closed with
+`dependency-lookup-failed`. Local edges keep the `wl show` enrichment.
 
 The critical dispatch flows through the same `dispatchClaimedTier` pipeline
 as every other tier — CAS claim (with the stage-appropriate `TIER_EXPECTED`
@@ -2566,7 +2610,7 @@ Every row at the **top level** of the default worklist is a root item: an
 item with a non-empty `parentId` is never rendered there, whatever its
 priority (WL-0MVN4WESM007T4XI). A critical child is therefore not shown twice
 (once standalone, once under its parent) — it appears only under its parent
-via expand (Tab/Enter), together with its siblings, and drill-down still
+via expand (Tab or the `▶`/`▼` arrow), together with its siblings, and drill-down still
 returns children unchanged.
 
 Hiding critical children must not make release-blocking work invisible: the
@@ -2866,8 +2910,49 @@ stage sub-order (`in-progress` → `plan_complete` → `intake_complete` →
 `idea` → remaining) → id. Timestamps are never part of the key, so a
 comment, an audit run or any
 other `updatedAt` churn cannot move an item between groups; only a material
-change can (its `**Key Files:**` section, its priority, its stage/status, or
-the item set itself).
+change can (its `**Key Files:**` section, its priority, its stage/status).
+
+### Placement stickiness (WL-0MXHUOV2K0018RZI)
+
+Content-determinism alone still let placement depend on **which** items the
+refresh selected: greedy first-fit packing, the per-band `N` counter and the
+sequential section numbering all shifted when the `wl next` browse window
+rotated, an item entered or left `In Review`, or a blocker pin appeared — so
+unchanged work jumped groups under the operator, and `collapsedGroups` (keyed
+by group number) collapsed the wrong heading.
+
+Placement is therefore **sticky**. The default view keeps the placement it
+rendered last in process memory (keyed by worklog root, beside the worklist
+bundle cache — `grouping.placement-store.ts`) and hands it back on the next
+refresh. An item keeps its `group`/`groupLabel` **verbatim** while
+
+- its `**Key Files:**` list is unchanged (compared by a hash of the sorted
+  path set), and
+- its stage section is unchanged (`<Band> Group N` / `<Band> Idea` /
+  `<Band> Other` / `In Review`, i.e. the same priority band and sub-section).
+
+Everything else is a material move and re-places the item: it joins the
+**lowest-numbered conflict-free existing group** of its section, else opens a
+new group number at the end of that section. Numbers carry the display order
+and are sticky, so a group is renumbered **only** to keep band-first order
+intact after such an insertion: sections are walked in rank order (band order,
+then `Group N` → `Idea` → `Other`, `In Review` last) and a group moves only
+when it would otherwise render on the wrong side of a section it must follow —
+so a medium group can never inherit a number freed by an emptied *high* group,
+and a new high group can never land below the medium band
+(WL-0MXHUOV2K0018RZI AC5). An already-ordered list is left untouched, so
+`collapsedGroups` keeps addressing the same work. So set churn moves nobody
+else, and only a real change to the item itself can move it. `updatedAt`,
+comments, audits, assignee changes and description prose outside the Key Files
+section never move it.
+
+Scope and fallbacks: the guarantee applies to the **default selection list**;
+the stage / priority / future filtered views and the expanded child reads are
+dispatched from disjoint subsets and stay set-derived (`regroupWorkItems`
+without a prior placement). The placement store is per Herdr process, is
+cleared when the pane restarts, and is keyed by worklog root so one root's
+placement is never applied to another; a missing or stale entry just re-derives
+today's set-based grouping (fail-open, no crash, no worklog schema change).
 
 Within every group (including `Critical Group N` and each band's
 `<Band> Group N`) the sort is **priority first** — every high-priority item ranks ahead of every
@@ -3145,7 +3230,7 @@ packages/herdr/
   - Everything else is written to stdout with a `CMD:` prefix for the calling framework (Herdr) to execute.
 - **Selection-list dispatch keeps focus** — Every pane spawned from the worklist selection list (pi agent panes via `send-to-pi.sh`, and command-output panes via `run-in-pane.sh`) opens **without moving focus** by default (WL-0MSHIA53D009DJOT): the dispatch passes `--no-focus` to both launchers, so the final zoom/focus step is skipped and the selection list keeps the keyboard focus. The user can read dispatch feedback via toasts and inspect the opened pane with herdr pane navigation (`prefix+o`, `prefix+x` to close). The `P n` and `r i` shortcuts opt in to **focus the new pane immediately** (see **Focused shortcuts via `focus: true`** below). Out of scope and unchanged: the downtime worker (already `--no-focus`), the `open-pi-agent` unbound plugin action, and `open.sh`/`toggle.sh`.
 - **Pi agent dispatch** — Agent commands (`/skill:*`, `/intake`, `/plan`) are intercepted by the entry point and routed to a new pi agent pane. The `send-to-pi.sh` script splits the current pane to the right (or, when the command carries a work-item ID, the item-ID tab's anchor pane — see [Interactive pane placement](#interactive-pane-placement-work-item-id-tabs)), creates a new pane, runs `pi` with the command as the initial prompt, and renames the pane to "Pi Agent". The dispatch passes `--no-focus` (selection-list dispatch keeps focus, see above) unless the shortcut opts in to **focus the new pane** (`focus: true`, see **Focused shortcuts via `focus: true`** above), in which case `--focus` is passed and the new pane is zoomed. Agent commands are routed before any prefix handling, so they are unaffected by `!!`/`!` processing.
-- **No-pane dispatch via `open_pane: false`** — A shortcut entry may carry an optional `open_pane: false` flag (WL-0MSJLD1I70045ZUL) to run its command **in the background without opening a pane**: shell (`!!`/`!`) commands execute via detached `bash -c` and agent commands run headless (`pi -p --mode json`, honoring the entry's `model`), with stdout/stderr captured to a per-run log file under `<tmpdir>/herdr-background-logs/` (the path is written to stderr so it can be located for inspection). No pane is created, so the work-item ↔ pane association is skipped for agent commands. The bundled quiet state-change shortcuts use it: `a-y` audit approve, `a-r` audit reject (whose `<reason>` placeholder is collected by the form dialog before the background dispatch — WL-0MV6J4HQ0009OJPQ), `c-q` quick create (whose `<title>`/`<description>`/`<priority>` placeholders are collected by the form dialog first, then `wl create` runs in the background and the list refreshes on completion — WL-0MV6J5JXL002D8C4), `r-p-r` producer reject (whose `<producer_comment>`/`<author>` placeholders are collected by the form dialog first — WL-0MW6GG2ID006ESFS), `r-p-a` producer approve, `o-p`/`o-a`/`o-n` assignee (owner-axis) updates, `u-p-*` priority updates, and `x-c`/`x-d` close/delete — they complete silently and the worklist refresh shows the updated state. If a background command exits non-zero, a **failure toast** is shown with the command, its exit code (or termination signal) and a short excerpt of its output (WL-0MUEBQLRD00288VV); the full output remains in the per-run log file. Shortcuts without the flag (all other bundled entries) open a pane exactly as today.
+- **No-pane dispatch via `open_pane: false`** — A shortcut entry may carry an optional `open_pane: false` flag (WL-0MSJLD1I70045ZUL) to run its command **in the background without opening a pane**: shell (`!!`/`!`) commands execute via detached `bash -c` and agent commands run headless (`pi -p --mode json`, honoring the entry's `model`), with stdout/stderr captured to a per-run log file under `<tmpdir>/herdr-background-logs/` (the path is written to stderr so it can be located for inspection). No pane is created, so the work-item ↔ pane association is skipped for agent commands. The bundled quiet state-change shortcuts use it: `a-y` audit approve, `a-r` audit reject (whose `<reason>` placeholder is collected by the form dialog before the background dispatch — WL-0MV6J4HQ0009OJPQ), `c-q` quick create (whose `<title>`/`<description>`/`<priority>` placeholders are collected by the form dialog first, then `wl create` runs in the background and the list refreshes on completion — WL-0MV6J5JXL002D8C4), `r-p-r` producer reject (whose `<producer_comment>`/`<author>` placeholders are collected by the form dialog first — WL-0MW6GG2ID006ESFS), `r-p-a` producer approve, `o-p`/`o-a`/`o-n` assignee (owner-axis) updates, `u-p-*` priority updates, and `x-c`/`x-d` close/delete — they complete silently and the worklist refresh shows the updated state. If a background command exits non-zero, a **durable failure notice** is painted over the worklist — a modal box naming the command, the exit reason (or termination signal) and the full log path, plus a short output excerpt — dismissed with Esc/Enter/q (WL-0MXF5H3OE00106SL, superseding the transient failure toast of WL-0MUEBQLRD00288VV, which the 2026-12-08 lock-timeout report showed was easy to miss). A mutation-lock timeout is additionally retried automatically — see [Background dispatch via `open_pane`](#background-dispatch-via-open_pane) — and, if every attempt times out, reported as "worklog is busy (sync in progress) — your change was NOT applied. Retry shortly." rather than with `wl`'s misleading `wl unlock` advice (WL-0MLZJ6J500NLB8FI). The full output remains in the per-run log file. Shortcuts without the flag (all other bundled entries) open a pane exactly as today.
 - **Focused shortcuts via `focus: true`** — A shortcut entry may carry an optional `focus: true` flag (WL-0MT70LC6B009TL3Q) to **focus the newly opened pane** immediately after it spawns. When absent or `false` (the default) the selection list keeps focus (the behaviour above). The flag is orthogonal to `open_pane: false` (no pane → focus is moot) and invalid values are logged and treated as absent (no-focus). Focus is applied to the pane's **tab** as well as the pane itself (`run-in-pane.sh` resolves the new pane's tab via `herdr pane get` and runs `herdr tab focus` before the pane zoom, WL-0MURJ0LFH002O95I): a focused ID-carrying dispatch is anchored to the work-item-ID tab (see [Interactive pane placement](#interactive-pane-placement-work-item-id-tabs)), and `pane zoom` alone cannot switch tabs — without the tab focus the new pane would open in a background tab and the selection list would keep focus. The bundled entries with the flag are `P n` (new Pi session — blank `/prompt:`) and `r i` (producer interview — `wl interview`): `P n` puts the cursor straight in the new Pi pane for immediate typing, and `r i` puts the cursor straight in the interview pane so the producer can answer outstanding questions without an extra `prefix+o` step. Any future shortcut can opt in with the same field without a schema change.
 - **Model lease release on pane close** — Pi agent panes launched by `send-to-pi.sh` or `open-pi-agent.sh` run pi via `shared/run-pi-agent.sh`, which gives the session a deterministic id (`pi --session-id herdr-<timestamp>-<pid>-<rand>`) and registers EXIT/TERM/HUP/INT traps. When the pi session ends — normal exit or pane close (`prefix+x`) — the wrapper runs `shared/release-lease-on-exit.mjs`, which posts to the Local Proxy's `POST {baseUrl}/leases/release` using the **same shared implementation** as the Pi extension (`@worklog/shared/lease-release`), so the proxy's dispatch lease is reclaimed promptly instead of lingering until timeout. The release is strictly best-effort: failures (unreachable proxy, missing `~/.pi/agent/models.json`, unconfigured provider) are silently discarded, a 5s request timeout bounds the pane-close path, and the wrapper always propagates pi's exit status (WL-0MSGI7UIH008USVB).
 - **Worklog tab naming** — `herdr plugin pane open` creates tabs with generated numeric labels. The `open-worklog-tab` action wraps the same pane-open command and renames the created tab to "Worklog" via `herdr tab rename` (socket API, not session-state editing), so the worklog pane is instantly recognisable in the tab row. Each press still opens a new tab; only the label changes.
@@ -3292,7 +3377,7 @@ controlling whether dispatching the shortcut opens a visible pane
 
 | `open_pane` value | Behaviour on dispatch |
 |---|---|
-| `false` | Command runs **in the background — no pane opens**. Shell (`!!`/`!`) commands run via detached `bash -c`; agent commands (`/skill:*`, `/intake`, `/plan`, `/prompt:`) run headless via `pi -p --mode json` (honoring the entry's `model`). stdout/stderr are captured to a per-run log file under `<tmpdir>/herdr-background-logs/`; the path is written to stderr so it can be located for inspection. A non-zero exit raises a failure toast (command + exit code/signal + a short output excerpt) so a failed background command is never silent (WL-0MUEBQLRD00288VV). The work-item ↔ pane association is skipped when no pane is created. |
+| `false` | Command runs **in the background — no pane opens**. Shell (`!!`/`!`) commands run via detached `bash -c`; agent commands (`/skill:*`, `/intake`, `/plan`, `/prompt:`) run headless via `pi -p --mode json` (honoring the entry's `model`). stdout/stderr are captured to a per-run log file under `<tmpdir>/herdr-background-logs/`; the path is written to stderr so it can be located for inspection. A non-zero exit paints a durable, dismissable **failure notice** over the worklist — the command, the exit code/signal, a short output excerpt and the full log path — so a failed background command can never be mistaken for a dropped keypress (WL-0MXF5H3OE00106SL; it replaces the transient toast of WL-0MUEBQLRD00288VV). A mutation-lock timeout is retried first (see below). The work-item ↔ pane association is skipped when no pane is created. |
 | omitted (or `true`) | A pane opens exactly as today — shell commands in a visible "Command Output" herdr pane, agent commands in a pi agent pane (backward compatible). |
 
 Semantics:
@@ -3322,8 +3407,21 @@ Semantics:
   `openPane` (plus `onRefresh` for background dispatches and `focus`) using
   the same arity rules as direct dispatch. A form-triggered shortcut that
   omits `open_pane` opens a pane exactly as before, and a background
-  form-triggered dispatch still raises the failure toast on a non-zero exit
-  and refreshes the list when the command completes.
+  form-triggered dispatch still paints the durable failure notice on a
+  non-zero exit and refreshes the list when the command completes.
+- **Lock-timeout retry (AC3, WL-0MXF5H3OE00106SL).** A failed background
+  command is classified from the tail of its run log. When the failure is a
+  mutation-lock acquire timeout (`Failed to acquire file lock … timeout`) and
+  the command is an **idempotent `wl update …`**, it is retried on the same
+  command into the same (append-mode) log after 2 s and then 5 s — three
+  attempts in total. Intermediate attempts produce no operator feedback; only
+  the final outcome is reported (the notice, or nothing on success) and the
+  list refreshes once. Non-idempotent commands — `wl create`,
+  `wl comment add`, headless agent dispatches (`/skill:*`, `/intake`, …) — are
+  never retried: a repeat could duplicate an item or a comment, so they fail
+  fast into the notice. Rationale: `wl update` sets absolute values, so a
+  repeat is safe; the plugin has no durable queue, and the retry must not
+  outlive the view.
 
 ### Shortcut filtering during a freeze
 

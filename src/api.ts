@@ -4,14 +4,15 @@
 
 import express, { Request, Response, NextFunction } from 'express';
 import { WorklogDatabase } from './database.js';
-import { CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, WorkItemStatus, WorkItemPriority, CreateCommentInput, UpdateCommentInput } from './types.js';
+import { CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, WorkItemStatus, WorkItemPriority, CreateCommentInput, UpdateCommentInput, WorkItem, RevertedItem } from './types.js';
 import { exportToJsonlAsync, importFromJsonl, getDefaultDataPath } from './jsonl.js';
 import { loadConfig } from './config.js';
-import { buildAuditEntry, extractAuditFingerprint, hasAcceptanceCriteria } from './audit.js';
+import { buildAuditEntry, extractAuditFingerprint, hasAcceptanceCriteria, resolveAuditAuthor } from './audit.js';
 import { computeContentFingerprint } from './audit-fingerprint.js';
+import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from './audit-lifecycle.js';
 import { getConfiguredUserEmail } from './sync.js';
 
-function parseNeedsProducerReview(value: unknown): boolean | undefined {
+function parseBooleanOption(value: unknown): boolean | undefined {
   if (value === undefined || value === null) return undefined;
   const raw = String(value).toLowerCase();
   if (['true', 'yes', '1'].includes(raw)) return true;
@@ -82,6 +83,7 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;
     delete (cleanedInput as any).auditFingerprint;
+    delete (cleanedInput as any).demoteDelivered;
     return {
       input: cleanedInput,
       auditResult: {
@@ -114,6 +116,98 @@ function writeAuditResult(db: WorklogDatabase, auditResult: { workItemId: string
     // Best-effort: log but do not fail the request
     console.error('Failed to write audit result:', _e);
   }
+}
+
+interface RestAuditLifecycleResult {
+  reverted: RevertedItem | null;
+  lifecyclePreserved: boolean;
+  preservedReason: AuditLifecyclePreservedReason | null;
+  failure: string | null;
+}
+
+function noLifecycleChange(): RestAuditLifecycleResult {
+  return { reverted: null, lifecyclePreserved: false, preservedReason: null, failure: null };
+}
+
+/**
+ * Lifecycle side effect of an audit verdict written over HTTP
+ * (WL-0MX9EEG0G003VIXV).
+ *
+ * Routes through the shared `applyAuditLifecycle` helper exactly like the CLI
+ * write paths (`wl update --audit-text`, `wl audit-set`), so the
+ * delivered-evidence gate and the persisted provenance comment apply here too.
+ * Before this fix the handlers called `db.revertToPlanComplete` directly, which
+ * demoted delivered work and left no comment behind.
+ *
+ * Delivered evidence is resolved from data this write site already holds: the
+ * `rawOutput` preserved on the item's audit row (captured before this request
+ * overwrites it) and the item's direct children. No repository search or git
+ * subprocess. Audit metadata (author, fingerprint) is resolved the same way the
+ * CLI resolves it.
+ *
+ * Best-effort: a lifecycle error is reported in the outcome (and surfaced in
+ * the response body) but never fails the request — the verdict itself has
+ * already been persisted.
+ */
+function applyRestAuditLifecycle(
+  db: WorklogDatabase,
+  itemId: string,
+  prior: { status: string; stage: string },
+  auditResult: { author: string | null },
+  options: { demoteDelivered: boolean; priorRawOutput: string | null },
+): RestAuditLifecycleResult {
+  try {
+    const outcome = applyAuditLifecycle({
+      store: {
+        revertToPlanComplete: (id: string) => db.revertToPlanComplete(id),
+        createComment: (input) => db.createComment(input),
+        countAcceptanceCriteria: (id: string) => db.getAcceptanceCriteria(id).length,
+      },
+      itemId,
+      priorStatus: prior.status,
+      priorStage: prior.stage,
+      readyToClose: false,
+      deliveredEvidence: {
+        mergeGateReport: options.priorRawOutput,
+        children: db.getChildren(itemId),
+      },
+      demoteDelivered: options.demoteDelivered,
+      author: auditResult.author || resolveAuditAuthor(),
+      onWarning: (message) => console.error(`Warning: ${message}`),
+    });
+    return {
+      reverted: outcome.reverted,
+      lifecyclePreserved: outcome.lifecyclePreserved,
+      preservedReason: outcome.preservedReason,
+      failure: outcome.failure,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`Warning: audit lifecycle for ${itemId} failed: ${message}`);
+    return { reverted: null, lifecyclePreserved: false, preservedReason: null, failure: message };
+  }
+}
+
+/**
+ * Build the PUT response. A demotion keeps today's `reverted` payload shape; a
+ * withheld demotion reports `lifecyclePreserved`/`lifecyclePreservedReason`
+ * like the CLI's JSON output. A lifecycle failure is surfaced alongside either.
+ */
+function withAuditLifecycle(item: WorkItem, lifecycle: RestAuditLifecycleResult): Record<string, unknown> {
+  if (!lifecycle.reverted) {
+    return {
+      ...item,
+      ...(lifecycle.lifecyclePreserved
+        ? { lifecyclePreserved: true, lifecyclePreservedReason: lifecycle.preservedReason }
+        : {}),
+      ...(lifecycle.failure ? { lifecycleFailure: lifecycle.failure } : {}),
+    };
+  }
+  return {
+    ...lifecycle.reverted.item,
+    reverted: lifecycle.reverted,
+    ...(lifecycle.failure ? { lifecycleFailure: lifecycle.failure } : {}),
+  };
 }
 
 export function createAPI(db: WorklogDatabase) {
@@ -184,6 +278,10 @@ export function createAPI(db: WorklogDatabase) {
         res.status(404).json({ error: 'Work item not found' });
         return;
       }
+      // Capture the audit row this request is about to overwrite: its
+      // `rawOutput` may carry the merge-gate marker the delivered-evidence
+      // gate needs (WL-0MX9EEG0G003VIXV).
+      const priorAuditResult = db.getAuditResult(req.params.id);
       // If the caller provided an `audit` field, route it to the audit_results table
       // instead of the legacy `workitems.audit` column.
       // NOTE: normalizeUpdateInputWithAudit strips the `audit` field from the
@@ -200,19 +298,20 @@ export function createAPI(db: WorklogDatabase) {
       if (updateAuditResult) {
         writeAuditResult(db, updateAuditResult);
       }
-      // Reversion: a "not ready to close" audit verdict on an in_review
-      // (completed) item moves it back to open/plan_complete so it leaves the
-      // ready-to-close queue — consistent with the CLI audit write paths
-      // (WL-0MSKHYI5U0069FVV). Best-effort; failures never fail the request.
-      let reverted: any = null;
+      // Lifecycle: a "not ready to close" verdict applies the shared audit
+      // lifecycle (WL-0MX9EEG0G003VIXV). Delivered work is preserved and the
+      // verdict's provenance is persisted; undelivered work is reverted to
+      // open/plan_complete, matching the CLI write paths. Best-effort: a
+      // lifecycle error is surfaced in the response but never fails the
+      // request. `demoteDelivered` is the deliberate escape hatch.
+      let lifecycle = noLifecycleChange();
       if (updateAuditResult && !updateAuditResult.readyToClose) {
-        try {
-          reverted = db.revertToPlanComplete(req.params.id);
-        } catch (_e) {
-          // Best-effort: surface in the response but do not fail the request
-        }
+        lifecycle = applyRestAuditLifecycle(db, req.params.id, current, updateAuditResult, {
+          demoteDelivered: parseBooleanOption(req.body?.demoteDelivered) === true,
+          priorRawOutput: priorAuditResult?.rawOutput ?? null,
+        });
       }
-      res.json(reverted ? { ...reverted.item, reverted } : item);
+      res.json(withAuditLifecycle(item, lifecycle));
     } catch (error) {
       const message = (error as Error).message || 'Invalid request';
       res.status(400).json({ error: message });
@@ -261,7 +360,7 @@ export function createAPI(db: WorklogDatabase) {
       query.stage = req.query.stage as string;
     }
     if (req.query.needsProducerReview !== undefined) {
-      const parsed = parseNeedsProducerReview(req.query.needsProducerReview);
+      const parsed = parseBooleanOption(req.query.needsProducerReview);
       if (parsed === undefined) {
         res.status(400).json({ error: 'Invalid needsProducerReview value' });
         return;
@@ -412,6 +511,10 @@ export function createAPI(db: WorklogDatabase) {
         res.status(404).json({ error: 'Work item not found' });
         return;
       }
+      // Capture the audit row this request is about to overwrite: its
+      // `rawOutput` may carry the merge-gate marker the delivered-evidence
+      // gate needs (WL-0MX9EEG0G003VIXV).
+      const priorAuditResult = db.getAuditResult(req.params.id);
       // Route audit field to the audit_results table
       // NOTE: normalizeUpdateInputWithAudit strips the `audit` field from the
       // input and returns it as an auditResult; deleting it here first would
@@ -427,18 +530,17 @@ export function createAPI(db: WorklogDatabase) {
       if (updateAuditResult) {
         writeAuditResult(db, updateAuditResult);
       }
-      // Reversion: a "not ready to close" audit verdict on an in_review
-      // (completed) item moves it back to open/plan_complete — consistent
-      // with the CLI audit write paths (WL-0MSKHYI5U0069FVV). Best-effort.
-      let reverted: any = null;
+      // Lifecycle: route the verdict through the shared helper
+      // (WL-0MX9EEG0G003VIXV) so the delivered-evidence gate and provenance
+      // comment apply on the prefixed route too. Best-effort as above.
+      let lifecycle = noLifecycleChange();
       if (updateAuditResult && !updateAuditResult.readyToClose) {
-        try {
-          reverted = db.revertToPlanComplete(req.params.id);
-        } catch (_e) {
-          // Best-effort: surface in the response but do not fail the request
-        }
+        lifecycle = applyRestAuditLifecycle(db, req.params.id, current, updateAuditResult, {
+          demoteDelivered: parseBooleanOption(req.body?.demoteDelivered) === true,
+          priorRawOutput: priorAuditResult?.rawOutput ?? null,
+        });
       }
-      res.json(reverted ? { ...reverted.item, reverted } : item);
+      res.json(withAuditLifecycle(item, lifecycle));
     } catch (error) {
       const message = (error as Error).message || 'Invalid request';
       res.status(400).json({ error: message });
@@ -482,7 +584,7 @@ export function createAPI(db: WorklogDatabase) {
       query.stage = req.query.stage as string;
     }
     if (req.query.needsProducerReview !== undefined) {
-      const parsed = parseNeedsProducerReview(req.query.needsProducerReview);
+      const parsed = parseBooleanOption(req.query.needsProducerReview);
       if (parsed === undefined) {
         res.status(400).json({ error: 'Invalid needsProducerReview value' });
         return;

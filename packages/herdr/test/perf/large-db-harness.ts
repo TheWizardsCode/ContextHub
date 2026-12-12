@@ -959,6 +959,15 @@ export interface RefreshSample {
   spawnArgs: string[][];
   eventLoopBlockedMs: number;
   maxEventLoopBlockedMs: number;
+  /**
+   * Event-loop blocking attributable to the loop thread being ON CPU (ms):
+   * the load-independent reading of the same measurement. Wall delay while the
+   * process was descheduled is OS contention, not the plugin blocking input
+   * (WL-0MXIHQE8R001UC87 — the wall reading is what a contended host inflates).
+   */
+  eventLoopBusyBlockedMs: number;
+  /** Longest single CPU-attributed event-loop stall (ms). */
+  maxEventLoopBusyBlockedMs: number;
   /** Highest per-spawn peak RSS in this refresh (MiB, null when unknown). */
   peakRssPerSpawnMb: number | null;
   /** Sum of the per-spawn peaks in this refresh (MiB, null when unknown). */
@@ -1020,6 +1029,14 @@ export interface LargeDbReport {
     p95CpuMs: number;
     eventLoopBlockingP95Ms: number;
     maxEventLoopBlockedMs: number;
+    /**
+     * CPU-attributed (on-CPU) event-loop blocking p95 (ms) — the
+     * load-independent companion of `eventLoopBlockingP95Ms`, which counts OS
+     * descheduling (WL-0MXIHQE8R001UC87).
+     */
+    eventLoopBusyBlockingP95Ms: number;
+    /** Longest single CPU-attributed event-loop stall (ms). */
+    maxEventLoopBusyBlockedMs: number;
     spawnsPerRefresh: number;
     /** Number of consolidated `wl worklist` invocations in one refresh. */
     consolidatedWorklistSpawns: number;
@@ -1360,6 +1377,11 @@ export interface LargeDbEvaluationInput {
     p95CpuMs: number;
     eventLoopBlockingP95Ms: number;
     maxEventLoopBlockedMs: number;
+    /**
+     * CPU-attributed event-loop blocking p95 (ms). Optional so synthetic policy
+     * inputs stay terse; when absent the wall reading is gated as before.
+     */
+    eventLoopBusyBlockingP95Ms?: number;
     spawnsPerRefresh: number;
     consolidatedWorklistSpawns: number;
     peakRssPerSpawnMb: number | null;
@@ -1491,21 +1513,53 @@ export function evaluateLargeDbBudget(
   });
 
   // 5. Event-loop blocking.
+  //
+  // The 1 ms probe counts OS descheduling as "blocked", so the WALL reading
+  // only describes the plugin on a host measured QUIET in-window: on a
+  // contended host it inflates on unchanged code (WL-0MXIHQE8R001UC87 —
+  // measured 561.6 ms against a 309 ms limit, filing a critical test-failure
+  // item and blocking a release). Two readings are therefore gated, mirroring
+  // the RSS policy (WL-0MWJNQ6S6006H5HH):
+  //   * the CPU-attributed (on-CPU) reading — ALWAYS gated, the load-independent
+  //     companion, as the spawn-burst ratchet already does with
+  //     `busyBlockedMs` (WL-0MVMSE5LN003KCPQ); it still catches a real
+  //     synchronous regression (SQLite work, JSON parsing);
+  //   * the wall reading — gated on a quiet host, reported-not-gated when the
+  //     host was measured contended in-window.
   const loopLimit =
     baseline.metrics.eventLoopBlockingP95Ms * (1 + policy.eventLoopHeadroomPct / 100) +
     policy.eventLoopFloorMs;
+  const hostContended = hostContendedForAbsoluteTiming(input.hostConditions);
+  const loopDetail =
+    `recorded p95 ${baseline.metrics.eventLoopBlockingP95Ms} ms + ` +
+    `${policy.eventLoopHeadroomPct}% headroom + ${policy.eventLoopFloorMs} ms floor`;
+  const busyLoopP95 = input.refresh.eventLoopBusyBlockingP95Ms;
   push({
     metric: 'eventLoopBlockingP95Ms',
     measured: round1(input.refresh.eventLoopBlockingP95Ms),
     limit: Math.round(loopLimit),
-    ok: input.refresh.eventLoopBlockingP95Ms <= loopLimit,
+    ok: hostContended || input.refresh.eventLoopBlockingP95Ms <= loopLimit,
     detail:
-      `recorded p95 ${baseline.metrics.eventLoopBlockingP95Ms} ms + ` +
-      `${policy.eventLoopHeadroomPct}% headroom + ${policy.eventLoopFloorMs} ms floor`,
+      loopDetail +
+      (hostContended
+        ? ' — host contended in-window, wall reading reported not gated ' +
+          '(CPU-attributed event-loop blocking and CPU time stay the gates)'
+        : ''),
   });
+  if (busyLoopP95 !== undefined) {
+    push({
+      metric: 'eventLoopBusyBlockingP95Ms',
+      measured: round1(busyLoopP95),
+      limit: Math.round(loopLimit),
+      ok: busyLoopP95 <= loopLimit,
+      detail:
+        'CPU-attributed (on-CPU) event-loop blocking — ' +
+        'OS descheduling excluded, so a contended host cannot fail it ' +
+        `(${loopDetail})`,
+    });
+  }
 
   // 6. Memory.
-  //
   // WL-0MWJNQ6S6006H5HH (second occurrence of WL-0MWJAHK3J0026P68): in-window
   // HOST contention (sibling agents' suites on a shared host) starves V8's GC
   // and inflates the pane process peak RSS plus its spawned CLI children's RSS
@@ -1517,7 +1571,6 @@ export function evaluateLargeDbBudget(
   // absolute event-loop bound, WL-0MVMSE2S0006L56D). CPU time always remains
   // the load-independent regression gate; on a quiet host the 25 % headroom is
   // enforced exactly as before.
-  const hostContended = hostContendedForAbsoluteTiming(input.hostConditions);
   const rssLimit = (recorded: number | null): number | null =>
     recorded === null ? null : recorded * (1 + policy.rssHeadroomPct / 100);
   const rssChecks: Array<[string, number | null, number | null]> = [
@@ -1759,6 +1812,8 @@ async function measureRefresh(
     spawnArgs: spawnArgs.map((args) => [...args]),
     eventLoopBlockedMs: blocking.totalBlockedMs,
     maxEventLoopBlockedMs: blocking.maxBlockedMs,
+    eventLoopBusyBlockedMs: blocking.busyBlockedMs,
+    maxEventLoopBusyBlockedMs: blocking.maxBusyBlockedMs,
     peakRssPerSpawnMb,
     aggregateSpawnRssMb,
     inProcessOpens: inProcess.opens,
@@ -1972,6 +2027,12 @@ export async function runLargeDbHarness(
         ),
         maxEventLoopBlockedMs: round1(
           Math.max(...measured.map((sample) => sample.maxEventLoopBlockedMs), 0),
+        ),
+        eventLoopBusyBlockingP95Ms: round1(
+          percentile(measured.map((sample) => sample.eventLoopBusyBlockedMs), 0.95) ?? 0,
+        ),
+        maxEventLoopBusyBlockedMs: round1(
+          Math.max(...measured.map((sample) => sample.maxEventLoopBusyBlockedMs), 0),
         ),
         spawnsPerRefresh: percentile(spawnCounts, 0.95) ?? 0,
         consolidatedWorklistSpawns: percentile(worklistSpawnsPerRefresh, 0.95) ?? 0,

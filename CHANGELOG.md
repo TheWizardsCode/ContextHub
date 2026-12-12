@@ -1,5 +1,34 @@
 # Changelog
 
+## v1.5.0 (2026-12-12)
+> **Release focus:** This release focuses on improving the reliability and responsiveness of work dispatch and sync, fixing stalls in idle agents, queue admission, and worklog syncing so work keeps flowing without lock timeouts or lost updates. It also tightens work item handling, ensuring rejected items stay visible, blocked items can't silently reopen, and completed or covered work isn't duplicated or removed.
+### Features
+- Rejected items now stay visible at the top of your list so rework is never lost. (WL-0MX95BX7J002XPQS)
+- Idle laptops now keep working through the backlog instead of stalling on a stricter internal check. (WL-0MXAH6CKM009F96K)
+- Capacity admission changes are now backed by measured evidence, so queue waits stay reliable. (WL-0MXANPQKI002I9EY)
+- Projects no longer hog all the implement and audit slots, so your work gets picked up sooner. (WL-0MXBZ1O7K001WI0X)
+- Items now stay in the same spot in the selection list between refreshes, so it only moves when the work itself changes. (WL-0MXHUOV2K0018RZI)
+- Memory-pressure cleanup no longer suggests pointless slowdowns for already-low-priority tasks. (WL-0MVNR3ZV30098BI6)
+- Live items stuck with a stale delete flag can now be healed with a safe, review-first repair command. (WL-0MX48CQ8F001PM09)
+### Bug Fixes
+- Downtime dispatch now correctly reflects your 2-slot setup, so tasks route as intended. (WL-0MX4TH1IZ002M5DU)
+- Enter and double-click now always open an item's details, while Tab and the arrow icon handle expanding. (WL-0MXGKW6Z9008S9K9)
+- Coverage reviews now correctly count future-scheduled tasks, so fully covered plans are approved instead of creating duplicate tasks. (WL-0MXAW6WRD005TSV0)
+- A stuck sync now times out and frees the worklog, so your work keeps saving and pushing. (WL-0MXB2H10H006BYTQ)
+- Sync no longer stalls your edits with lock timeouts or bloated full re-uploads. (WL-0MXF5GLUX000E8HY)
+- Idle agents now pick up work again instead of stalling when a task depends on finished work in another project. (WL-0MXEYU9EW005P9GI)
+- Failed worklist updates now show a clear "worklog busy, retry" notice instead of silently doing nothing. (WL-0MXF5H3OE00106SL)
+- Questions you've already answered inline are no longer asked again. (WL-0MXDS3PUK007J699)
+- Failed audits no longer remove already-shipped work from the release. (WL-0MX8WKH1S0068QZ9)
+- Improved test setup reliability so builds no longer fail due to stale shared files. (WL-0MXIPNP1U009FZMT)
+- Planned work no longer gets sent back to planning when its agent disconnects, so you won't see repeated plan sessions. (WL-0MXAW6ZLS007TB2B)
+- Blocked items can no longer silently become open, and any unblock now records why and who did it. (WL-0MX8YZB7W001OAS3)
+- Work Items tab now returns clean and redraws instantly, with no stray dispatcher log lines. (WL-0MX7YMCBH002L1LQ)
+- Completed work items no longer repeat the same planning step on every dispatch. (WL-0MX3UUY4N009PRJP)
+- Corrected documentation so the idle-timing guidance points to the right source. (WL-0MX6DAOIE004TPNS)
+### Other
+- Refused attempts now show up in the route log, so you can confirm a deferral instead of hunting for a missing line. (WL-0MX684MB7009XWG4)
+
 ## v1.4.0 (2026-12-04)
 > **Release focus:** This release focuses on making unattended and background work more reliable, with local tasks now waiting for capacity instead of failing, preferring the local model, and dispatching backlog without self-pausing. It also hardens sync and setup behavior, including safer custom git remotes, correct debug options, and git hook detection via wl doctor.
 ### Features

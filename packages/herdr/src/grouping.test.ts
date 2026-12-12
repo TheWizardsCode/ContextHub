@@ -15,6 +15,10 @@ import { describe, it, expect } from 'vitest';
 import {
   assignItemGroups,
   regroupWorkItems,
+  regroupWorkItemsWithPlacements,
+  hashKeyFiles,
+  sectionKeyFor,
+  type Placement,
   compareGroupableItems,
   compareGroupingContentKey,
   groupItemsByFilePaths,
@@ -24,6 +28,7 @@ import {
   type GroupableItem,
 } from './grouping.js';
 import type { WorkItem } from './fetcher.js';
+import { WorkItemListState } from './worklist.js';
 
 /** Every ordering of `items` (all permutations) — used by the stability tests. */
 function permutations<T>(items: T[]): T[][] {
@@ -1089,5 +1094,380 @@ describe('assignItemGroups — priority-band first ordering (WL-0MWMQ6AV6007ZUNK
     expect(groups.get('WL-plan-high')!.group, 'In Review renders after every priority band').toBeLessThan(
       groups.get('WL-r-high')!.group,
     );
+  });
+});
+
+// ── Sticky placement (WL-0MXHUOV2K0018RZI) ─────────────────────────────
+//
+// Content-determinism (WL-0MVVLBTTP003Y4XO) removed the `updatedAt`/order
+// dependence, but placement stayed a function of the whole SELECTED SET: greedy
+// first-fit packing, the per-band label counter and the sequential renumbering
+// all shifted when the `wl next` browse window rotated, an item entered/left
+// `In Review` or a blocker pin appeared. The operator watching the pane lost
+// their place (and `collapsedGroups`, keyed by group number, collapsed the
+// wrong section).
+//
+// These specs pin the sticky contract: a prior placement is carried forward
+// verbatim while the item's Key Files list and stage section are unchanged,
+// only genuinely changed items are re-placed, and no existing group is ever
+// renumbered or compacted.
+
+/** Render a refresh as `id|group|groupLabel`, plus the placements it produced. */
+function refresh(
+  items: WorkItem[],
+  prior?: ReadonlyMap<string, Placement>,
+  pins?: ReadonlyMap<string, string | string[]>,
+): { rows: string[]; placements: Map<string, Placement> } {
+  const result = regroupWorkItemsWithPlacements(items, 3, pins, prior);
+  return {
+    rows: result.items.map((i) => `${i.id}|${i.group}|${i.groupLabel}`),
+    placements: result.placements,
+  };
+}
+
+/** The exact group/label placement of one item, read back off a rendered row. */
+function placementOf(items: WorkItem[], id: string): string {
+  const row = items.find((i) => i.id === id)!;
+  return `${row.id}|${row.group}|${row.groupLabel}`;
+}
+
+describe('sticky placement — an item keeps its place across refreshes (WL-0MXHUOV2K0018RZI)', () => {
+  /** A cross-section fixture: two bands, an Idea section and the review queue. */
+  function fixture(): WorkItem[] {
+    return [
+      makeItem('WL-HIGH-PLAN', { stage: 'plan_complete', priority: 'high' }),
+      makeItem('WL-HIGH-OTHER', { stage: 'plan_complete', priority: 'high' }),
+      makeItem('WL-MED-PLAN', { stage: 'plan_complete', priority: 'medium' }),
+      makeItem('WL-MED-IDEA', { stage: 'idea', priority: 'medium' }),
+      makeItem('WL-REVIEW', { stage: 'in_review', priority: 'high', status: 'completed' }),
+    ];
+  }
+
+  it('AC1: two consecutive refreshes over unchanged data render an identical list', () => {
+    const first = refresh(fixture());
+    // Second refresh over the same data, with `updatedAt` churn on every row
+    // (a comment/audit landing between the two ticks).
+    const churned = fixture().map((item, index) => ({
+      ...item,
+      updatedAt: `2026-03-0${index + 1}T00:00:00.000Z`,
+    }));
+    const second = refresh(churned, first.placements);
+
+    expect(second.rows).toEqual(first.rows);
+    // No group was renumbered: every placement is unchanged (map iteration
+    // order is an implementation detail of the two code paths, the placements
+    // are not).
+    const entries = (map: Map<string, Placement>): string[] =>
+      [...map].map(([id, p]) => `${id}|${p.group}|${p.groupLabel}|${p.sectionKey}`).sort();
+    expect(entries(second.placements)).toEqual(entries(first.placements));
+  });
+
+  it('AC2: only the item whose Key Files list changed moves', () => {
+    const before = [
+      makeItem('WL-A', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/a.ts`' }),
+      makeItem('WL-B', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/b.ts`' }),
+    ];
+    const first = refresh(before);
+    expect(first.rows).toEqual(['WL-A|1|Medium Group 1', 'WL-B|1|Medium Group 1']);
+
+    // A's Key Files now conflict with the group it is in → only A moves.
+    const after = before.map((item) =>
+      item.id === 'WL-A'
+        ? { ...item, description: '**Key Files:**\n- `src/a.ts`\n- `src/b.ts`' }
+        : item,
+    );
+    const second = regroupWorkItemsWithPlacements(after, 3, undefined, first.placements);
+    expect(placementOf(second.items, 'WL-B'), 'B keeps its group and label verbatim').toBe(
+      'WL-B|1|Medium Group 1',
+    );
+    expect(second.placements.get('WL-A')!.group).not.toBe(1);
+  });
+
+  it('AC2: `updatedAt`, comments, audit fields and assignee churn never move an item', () => {
+    const first = refresh(fixture());
+    const churned = fixture().map((item) => ({
+      ...item,
+      updatedAt: '2030-01-01T00:00:00.000Z',
+      needsProducerReview: true,
+      auditResult: false,
+      auditedAt: '2030-01-01T00:00:00.000Z',
+      fingerprint: 'fp-old',
+      currentFingerprint: 'fp-new',
+    }));
+    expect(refresh(churned, first.placements).rows).toEqual(first.rows);
+  });
+
+  it('AC3: adding and removing an unrelated item leaves every other placement untouched', () => {
+    const first = refresh(fixture());
+    const unrelated = makeItem('WL-NEW', {
+      stage: 'plan_complete',
+      priority: 'medium',
+      description: '**Key Files:**\n- `src/unrelated.ts`',
+    });
+
+    const withExtra = refresh([...fixture(), unrelated], first.placements);
+    for (const row of first.rows) {
+      expect(withExtra.rows, 'an unrelated addition must not move an existing item').toContain(row);
+    }
+
+    // …and removing it again changes nothing for the survivors either.
+    const backAgain = refresh(fixture(), withExtra.placements);
+    expect(backAgain.rows).toEqual(first.rows);
+  });
+
+  it('AC4: a conflicting item joins the lowest-numbered conflict-free group without renumbering', () => {
+    // Two high groups: group 1 holds `src/x.ts`, group 2 holds `src/y.ts`.
+    const before = [
+      makeItem('WL-X', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),
+      makeItem('WL-Y', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/y.ts`' }),
+      makeItem('WL-Z', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),
+    ];
+    const first = refresh(before);
+    expect(first.placements.get('WL-X')!.group).toBe(1);
+    expect(first.placements.get('WL-Y')!.group).toBe(1);
+    expect(first.placements.get('WL-Z')!.group).toBe(2);
+
+    // A newcomer sharing `src/y.ts` conflicts with group 1 only → joins group 2
+    // (the lowest-numbered conflict-free existing group), nobody is renumbered.
+    const joiner = makeItem('WL-J', {
+      stage: 'plan_complete',
+      priority: 'high',
+      description: '**Key Files:**\n- `src/y.ts`',
+    });
+    const second = refresh([...before, joiner], first.placements);
+    expect(second.placements.get('WL-J')!.group).toBe(2);
+    expect(second.placements.get('WL-J')!.groupLabel).toBe(first.placements.get('WL-Z')!.groupLabel);
+    for (const row of first.rows) expect(second.rows).toContain(row);
+
+    // A newcomer conflicting with BOTH groups gets a new number, still without
+    // renumbering the existing ones.
+    const conflicting = makeItem('WL-K', {
+      stage: 'plan_complete',
+      priority: 'high',
+      description: '**Key Files:**\n- `src/x.ts`\n- `src/y.ts`',
+    });
+    const third = refresh([...before, joiner, conflicting], second.placements);
+    expect(third.placements.get('WL-K')!.group).not.toBe(1);
+    expect(third.placements.get('WL-K')!.group).not.toBe(2);
+    for (const row of second.rows) expect(third.rows).toContain(row);
+  });
+
+  it('AC4: an emptied group number is reused by the next new group', () => {
+    // Two conflicting items open groups 1 and 2.
+    const before = [
+      makeItem('WL-X', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),
+      makeItem('WL-Y', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),
+    ];
+    const first = refresh(before);
+    expect(first.placements.get('WL-X')!.group).toBe(1);
+    const emptiedGroup = first.placements.get('WL-Y')!.group;
+    expect(emptiedGroup).toBe(2);
+
+    // Y disappears: group 2 is now empty, and nothing is renumbered.
+    const second = refresh([before[0]], first.placements);
+    expect(second.placements.get('WL-X')!.group).toBe(1);
+
+    // The next new (conflicting) group reuses that emptied number instead of
+    // allocating a higher one.
+    const newcomer = makeItem('WL-W', {
+      stage: 'plan_complete',
+      priority: 'high',
+      description: '**Key Files:**\n- `src/x.ts`',
+    });
+    const third = refresh([before[0], newcomer], second.placements);
+    expect(third.placements.get('WL-W')!.group).toBe(emptiedGroup);
+    expect(third.placements.get('WL-X')!.group).toBe(1);
+  });
+
+  it('AC5: a new lower-band group never takes a number freed above it (band-first order holds)', () => {
+    // Two conflicting high items open groups 1 and 2; a medium item opens
+    // group 3; the review queue is pinned last (4).
+    const highA = makeItem('WL-HA', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const highB = makeItem('WL-HB', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const medA = makeItem('WL-MA', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/med.ts`' });
+    const review = makeItem('WL-R', { stage: 'in_review', priority: 'high', status: 'completed' });
+    const first = refresh([highA, highB, medA, review]);
+    expect(first.placements.get('WL-HA')!.group).toBe(1);
+    expect(first.placements.get('WL-HB')!.group).toBe(2);
+    expect(first.placements.get('WL-MA')!.group).toBe(3);
+
+    // WL-HA disappears (group 1 empties, number 1 is free again) and a new
+    // medium-band item conflicting with WL-MA needs its own group. Allocating
+    // the globally lowest free number (1) would render the medium section ABOVE
+    // High Group 2 — inverting band-first order (WL-0MXHUOV2K0018RZI AC5).
+    const medNew = makeItem('WL-MB', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/med.ts`' });
+    const second = refresh([highB, medA, medNew, review], first.placements);
+    const newGroup = second.placements.get('WL-MB')!.group;
+    expect(newGroup, 'a medium group must never sit above a high group').toBeGreaterThan(
+      second.placements.get('WL-HB')!.group,
+    );
+    // Existing placements are untouched (no renumbering).
+    expect(second.placements.get('WL-HB')!.group).toBe(2);
+    expect(second.placements.get('WL-MA')!.group).toBe(3);
+    // …and the review queue still renders last.
+    expect(second.placements.get('WL-R')!.group).toBeGreaterThan(newGroup);
+  });
+
+  it('AC5: a new group in a HIGHER band is also numbered above the groups it renders after', () => {
+    // A high, a medium and a low group each hold one item: 1 / 2 / 3.
+    const highA = makeItem('WL-HA', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const med = makeItem('WL-M', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/med.ts`' });
+    const low = makeItem('WL-L', { stage: 'plan_complete', priority: 'low', description: '**Key Files:**\n- `src/low.ts`' });
+    const first = refresh([highA, med, low]);
+    expect(first.placements.get('WL-HA')!.group).toBe(1);
+    expect(first.placements.get('WL-M')!.group).toBe(2);
+    expect(first.placements.get('WL-L')!.group).toBe(3);
+
+    // A second, conflicting HIGH item needs a High group of its own. Taking the
+    // next free number above the high band (4) would render it below the medium
+    // and low bands, inverting band-first order — the second half of AC5.
+    const highB = makeItem('WL-HB', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const second = refresh([highA, highB, med, low], first.placements);
+    const newHighGroup = second.placements.get('WL-HB')!.group;
+    expect(newHighGroup, 'a new high group must stay above the medium band').toBeLessThan(
+      second.placements.get('WL-M')!.group,
+    );
+    expect(second.placements.get('WL-M')!.group).toBeLessThan(second.placements.get('WL-L')!.group);
+    // The high band keeps its own internal order and label numbering.
+    expect(second.placements.get('WL-HA')!.group).toBeLessThan(newHighGroup);
+    expect(second.placements.get('WL-HB')!.groupLabel).toBe('High Group 2');
+  });
+
+  it('AC4: In Review stays a single global section pinned last, even when a band group is added', () => {
+    const before = [
+      makeItem('WL-H1', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),
+      makeItem('WL-R', { stage: 'in_review', priority: 'high', status: 'completed' }),
+    ];
+    const first = refresh(before);
+    expect(first.placements.get('WL-R')!.groupLabel).toBe('In Review');
+    expect(first.placements.get('WL-R')!.group!).toBeGreaterThan(first.placements.get('WL-H1')!.group!);
+
+    // A new *conflicting* high item needs a band group; the review section must
+    // still render after it and stay a single section.
+    const extra = makeItem('WL-H2', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' });
+    const second = refresh([...before, extra], first.placements);
+    const review = second.placements.get('WL-R')!;
+    expect(review.groupLabel).toBe('In Review');
+    expect(review.group).toBeGreaterThan(second.placements.get('WL-H2')!.group);
+    expect(second.rows[second.rows.length - 1].startsWith('WL-R|')).toBe(true);
+  });
+
+  it('AC5: blocker pinning still places a pinned blocker next to its anchor under sticky placement', () => {
+    const blocked = makeItem('WL-B', { stage: 'plan_complete', priority: 'high' });
+    const pinned = makeItem('WL-P', { stage: 'idea', priority: 'medium', description: undefined });
+    const first = refresh([blocked, pinned]);
+    expect(first.placements.get('WL-P')!.groupLabel).toBe('Medium Idea');
+
+    const second = regroupWorkItemsWithPlacements(
+      [blocked, pinned],
+      3,
+      new Map([['WL-P', 'WL-B']]),
+      first.placements,
+    );
+    const blockedRow = second.items.find((i) => i.id === 'WL-B')!;
+    const pinnedRow = second.items.find((i) => i.id === 'WL-P')!;
+    expect(pinnedRow.group).toBe(blockedRow.group);
+    expect(pinnedRow.groupLabel).toBe(blockedRow.groupLabel);
+    expect(second.items.findIndex((i) => i.id === 'WL-P')).toBe(
+      second.items.findIndex((i) => i.id === 'WL-B') + 1,
+    );
+    // The pin is re-derived every refresh, so the stored placement stays the
+    // blocker's OWN content-derived one (never the pin-forced group).
+    expect(second.placements.get('WL-P')!.groupLabel).toBe('Medium Idea');
+    expect(second.placements.get('WL-P')!.group).toBe(first.placements.get('WL-P')!.group);
+  });
+
+  it('AC5: a stable group number keeps collapse state attached to the same work', () => {
+    const first = refresh(fixture());
+    const mediumGroup = first.placements.get('WL-MED-PLAN')!.group;
+    const state = new WorkItemListState(regroupWorkItems(fixture(), 3), { rows: 40, cols: 120 });
+    state.toggleGroupCollapse(mediumGroup);
+
+    // Refresh with set churn (an unrelated item appears) — the collapsed group
+    // number must still address the same section.
+    const second = refresh(
+      [...fixture(), makeItem('WL-EXTRA', { stage: 'idea', priority: 'low' })],
+      first.placements,
+    );
+    state.refreshItems(
+      regroupWorkItemsWithPlacements(
+        [...fixture(), makeItem('WL-EXTRA', { stage: 'idea', priority: 'low' })],
+        3,
+        undefined,
+        first.placements,
+      ).items,
+    );
+
+    expect(second.placements.get('WL-MED-PLAN')!.group).toBe(mediumGroup);
+    expect(state.collapsedGroups.has(mediumGroup)).toBe(true);
+  });
+
+  it('AC6: placement is a pure function of (items, maxGroups, prior) — an incoherent or stale prior fails open', () => {
+    // A prior for an id that is no longer visible, and a prior whose material
+    // inputs no longer match, are both simply re-placed from content.
+    const stale: Map<string, Placement> = new Map([
+      ['WL-GONE', { group: 9, groupLabel: 'High Group 9', keyFilesHash: 'x', sectionKey: 'high:group' }],
+      ['WL-A', { group: 4, groupLabel: 'High Group 4', keyFilesHash: 'stale', sectionKey: 'medium:group' }],
+    ]);
+    const items = [makeItem('WL-A', { stage: 'plan_complete', priority: 'medium' })];
+    const result = regroupWorkItemsWithPlacements(items, 3, undefined, stale);
+    expect(result.items[0].group).toBe(1);
+    expect(result.placements.has('WL-GONE')).toBe(false);
+
+    // A prior claiming a section that the item no longer belongs to is a
+    // material change (its band/section moved) → re-place in the new section.
+    const moved: Map<string, Placement> = new Map([
+      ['WL-A', { group: 1, groupLabel: 'High Group 1', keyFilesHash: hashKeyFiles(['src/wl-a.ts']), sectionKey: 'high:group' }],
+    ]);
+    const reprioritised = [makeItem('WL-A', { stage: 'plan_complete', priority: 'medium' })];
+    const after = regroupWorkItemsWithPlacements(reprioritised, 3, undefined, moved);
+    expect(after.items[0].groupLabel).toBe('Medium Group 1');
+  });
+
+  it('an empty or absent prior placement reproduces the set-derived grouping exactly', () => {
+    const items = fixture();
+    const absent = regroupWorkItemsWithPlacements(items, 3);
+    const empty = regroupWorkItemsWithPlacements(items, 3, undefined, new Map());
+
+    expect(empty.items.map((i) => `${i.id}|${i.group}|${i.groupLabel}`)).toEqual(
+      absent.items.map((i) => `${i.id}|${i.group}|${i.groupLabel}`),
+    );
+    // …and the sticky path over those placements reproduces the same list.
+    const sticky = regroupWorkItemsWithPlacements(items, 3, undefined, absent.placements);
+    expect(sticky.items.map((i) => `${i.id}|${i.group}|${i.groupLabel}`)).toEqual(
+      absent.items.map((i) => `${i.id}|${i.group}|${i.groupLabel}`),
+    );
+  });
+});
+
+describe('hashKeyFiles / sectionKeyFor (WL-0MXHUOV2K0018RZI)', () => {
+  it('hashes the Key Files list order- and duplicate-insensitively', () => {
+    expect(hashKeyFiles(['src/b.ts', 'src/a.ts'])).toBe(hashKeyFiles(['src/a.ts', 'src/b.ts']));
+    expect(hashKeyFiles(['src/a.ts', 'src/a.ts'])).toBe(hashKeyFiles(['src/a.ts']));
+    expect(hashKeyFiles([])).toBe(hashKeyFiles([]));
+  });
+
+  it('changes the hash when a path is added or removed (the one material trigger)', () => {
+    const before = hashKeyFiles(['src/a.ts']);
+    expect(hashKeyFiles(['src/a.ts', 'src/b.ts'])).not.toBe(before);
+    expect(hashKeyFiles(['src/c.ts'])).not.toBe(before);
+    expect(hashKeyFiles([])).not.toBe(before);
+  });
+
+  it('distinguishes path splits that would collide without a separator', () => {
+    expect(hashKeyFiles(['ab', 'c'])).not.toBe(hashKeyFiles(['a', 'bc']));
+  });
+
+  it('maps items onto their stage section key', () => {
+    expect(sectionKeyFor({ stage: 'plan_complete', priority: 'high' })).toBe('high:group');
+    expect(sectionKeyFor({ stage: 'plan_complete', priority: 'high', status: 'in-progress' })).toBe('high:group');
+    expect(sectionKeyFor({ stage: 'intake_complete', priority: 'medium' })).toBe('medium:group');
+    expect(sectionKeyFor({ stage: 'idea', priority: 'low' })).toBe('low:idea');
+    expect(sectionKeyFor({ stage: 'custom', priority: 'low' })).toBe('low:other');
+    expect(sectionKeyFor({ stage: 'plan_complete', priority: 'critical' })).toBe('critical:group');
+    // Unknown priority falls back to the medium band, exactly like grouping.
+    expect(sectionKeyFor({ stage: 'idea' })).toBe('medium:idea');
+    // In Review is one global section whatever the priority.
+    expect(sectionKeyFor({ stage: 'in_review', priority: 'critical' })).toBe('in_review');
   });
 });

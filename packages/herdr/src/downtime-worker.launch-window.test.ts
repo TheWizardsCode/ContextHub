@@ -465,11 +465,19 @@ describe('post-launch suppression on later ticks (C3-AC2)', () => {
     ).toBe('tkt-2');
   });
 
-  it('C3-AC5: a saturated prefill gate still reports its own paced reason', async () => {
+  it('C3-AC5: a proxy capacity refusal still reports its own paced reason', async () => {
     const proxy = grantingProxy();
     const harness = makeLaunchHarness({
       status: launchWindowStatus({ local_prefills_in_flight: 1 }),
-      deps: { reserveLocalCapacity: proxy.reserve },
+      deps: {
+        reserveLocalCapacity: proxy.reserve,
+        // WL-0MXAH6G4V004B6GN: the proxy owns the capacity verdict (dry-run
+        // probe); a saturated prefill gate surfaces as the same `prefill-cap`
+        // token before any reserve request is made.
+        probeLocalAdmission: vi
+          .fn()
+          .mockResolvedValue({ status: 'refused', reason: 'prefill_budget_exceeded', retryAfterS: 30 }),
+      },
     });
 
     const outcome = await runDispatchTick(harness);

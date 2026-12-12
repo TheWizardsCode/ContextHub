@@ -34,6 +34,7 @@ import {
   LOCAL_RESERVATION_TICKET_ENV,
   LOCAL_RESERVE_PATH,
   LOCAL_ROUTE_HEADER,
+  MEASURED_DISPATCH_PROMPT_TOKENS,
   buildDowntimePaneArgs,
   buildDowntimeSpawnOptions,
   buildLocalReservationRequest,
@@ -41,7 +42,10 @@ import {
   createDowntimeWorker,
   createLocalReserver,
   decisionHeaderToken,
+  estimateReservationTokens,
+  localReservationSizingFromStatus,
   parseLocalReservationResponse,
+  readLocalReservationSizing,
   type DowntimeWorkerDeps,
   type LocalReserveFetcher,
 } from './downtime-worker.js';
@@ -246,13 +250,13 @@ describe('parseLocalReservationResponse — fail-open failure modes (AC2)', () =
 const C2_CWD = '/repo';
 
 /** A dispatchable plan-tier candidate (open at `intake_complete`). */
-function planCandidate(id = 'WL-PLAN-1') {
+function planCandidate(id = 'WL-PLAN-1', priority = 'medium') {
   return {
     id,
     title: `Plan ${id}`,
     status: 'open',
     stage: 'intake_complete',
-    priority: 'medium',
+    priority,
     sortIndex: 0,
     updatedAt: ago(60_000),
   };
@@ -325,7 +329,7 @@ function fixtureFetcher(fixture: { status: number; body: unknown }) {
 
 const RESERVE_REQUEST = {
   estimated_tokens: DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
-  priority: 'background',
+  priority: 'medium',
   cache_state: 'unknown',
 } as const;
 
@@ -444,12 +448,15 @@ describe('createLocalReserver — reserve client (AC1)', () => {
 });
 
 describe('reserve client — request shape (AC1, WL-0MVWEZF4Z004UNYT)', () => {
-  it('AC1: a downtime dispatch reserves a background, cache-unknown turn with the proxy contract field estimated_tokens', () => {
+  it('AC1: a downtime dispatch reserves the pane\'s ACTUAL request priority with the proxy contract field estimated_tokens', () => {
+    // The proxy's X-Priority alphabet is low|medium|high; 'background' was
+    // never a valid value (parse_priority silently treated it as medium), so
+    // the reserve now prices exactly the priority the pane will send.
     const request = buildLocalReservationRequest({ priority: 'critical' });
 
     expect(request).toEqual({
       estimated_tokens: DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
-      priority: 'background',
+      priority: 'high',
       cache_state: 'unknown',
     });
   });
@@ -460,7 +467,7 @@ describe('reserve client — request shape (AC1, WL-0MVWEZF4Z004UNYT)', () => {
     // handshake fail open silently (the bug this item fixes). This is the
     // rename-canary: a rename on either side fails HERE, not as a silent
     // null in a dispatch record.
-    const body = buildLocalReservationRequest({ priority: 'background' });
+    const body = buildLocalReservationRequest({ priority: 'medium' });
     expect(Object.keys(body)).toEqual(expect.arrayContaining(['estimated_tokens']));
     expect(body.estimated_tokens).toBe(DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS);
     expect((body as unknown as Record<string, unknown>).expected_tokens).toBeUndefined();
@@ -472,6 +479,134 @@ describe('reserve client — request shape (AC1, WL-0MVWEZF4Z004UNYT)', () => {
     // Mirrors `llm/proxy/proxy/admission_reserve.py` — a grant below this
     // window is never treated as capacity by the dispatcher.
     expect(DEFAULT_RESERVATION_TTL_SECONDS).toBe(10);
+  });
+});
+
+describe('reserve sizing from proxy-published reference (WL-0MXAH6HKX003DBQP AC2–AC5)', () => {
+  it('AC4: a change in the published reference tokens changes estimated_tokens (the coupling is real)', () => {
+    // Two in-band references must price different prompts: the request is
+    // derived from the proxy field, not decorated by it.
+    const a = buildLocalReservationRequest({ priority: 'medium' }, { referenceTokens: 6_000 });
+    const b = buildLocalReservationRequest({ priority: 'medium' }, { referenceTokens: 8_000 });
+    expect(a.estimated_tokens).toBe(6_000);
+    expect(b.estimated_tokens).toBe(8_000);
+    expect(a.estimated_tokens).not.toBe(b.estimated_tokens);
+  });
+
+  it('AC2/AC5: an in-band reference is used verbatim and always sits inside the measured band', () => {
+    for (const reference of [5_400, 5_431, 7_332, 9_600]) {
+      const estimate = estimateReservationTokens({ referenceTokens: reference });
+      expect(estimate).toBe(reference);
+      expect(estimate).toBeGreaterThanOrEqual(MEASURED_DISPATCH_PROMPT_TOKENS.min);
+      expect(estimate).toBeLessThanOrEqual(MEASURED_DISPATCH_PROMPT_TOKENS.max);
+    }
+  });
+
+  it('AC5: a reference drawn from a different traffic mix is clamped into the measured band', () => {
+    // The live proxy publishes ~19,330 tokens (interactive traffic in its
+    // window) and a fresh proxy publishes its 32k configured default. Neither
+    // may over-price a dispatched pane beyond the measured p90; a tiny
+    // reference likewise cannot under-price below the measured p10.
+    expect(estimateReservationTokens({ referenceTokens: 19_330 })).toBe(
+      MEASURED_DISPATCH_PROMPT_TOKENS.max,
+    );
+    expect(estimateReservationTokens({ referenceTokens: 32_768 })).toBe(
+      MEASURED_DISPATCH_PROMPT_TOKENS.max,
+    );
+    expect(estimateReservationTokens({ referenceTokens: 1_200 })).toBe(
+      MEASURED_DISPATCH_PROMPT_TOKENS.min,
+    );
+    // The documented band matches the recorded measurement.
+    expect(MEASURED_DISPATCH_PROMPT_TOKENS).toEqual({ min: 5_400, max: 9_600 });
+  });
+
+  it('AC3: a legacy proxy with no reference field falls back to the documented constant', () => {
+    // Absent sizing (legacy wiring), an absent field, the proxy's explicit
+    // "not computable" null, and unusable numbers all resolve the SAME
+    // documented fallback — never a made-up per-call estimate.
+    expect(buildLocalReservationRequest({ priority: 'medium' }).estimated_tokens).toBe(
+      DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
+    );
+    for (const referenceTokens of [undefined, null, 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(estimateReservationTokens({ referenceTokens })).toBe(
+        DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
+      );
+    }
+    // The fallback itself sits inside the band, so even the legacy path is
+    // never the old made-up-outlier problem.
+    expect(DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS).toBeGreaterThanOrEqual(
+      MEASURED_DISPATCH_PROMPT_TOKENS.min,
+    );
+    expect(DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS).toBeLessThanOrEqual(
+      MEASURED_DISPATCH_PROMPT_TOKENS.max,
+    );
+  });
+
+  it('AC2: sizing is read from the status field the proxy publishes', () => {
+    expect(localReservationSizingFromStatus({ prefill_eta_reference_tokens: 7_777 })).toEqual({
+      referenceTokens: 7_777,
+    });
+    for (const status of [
+      null,
+      undefined,
+      {},
+      { prefill_eta_reference_tokens: null },
+      { prefill_eta_reference_tokens: 0 },
+      { prefill_eta_reference_tokens: -1 },
+      { prefill_eta_reference_tokens: Number.NaN },
+    ]) {
+      expect(localReservationSizingFromStatus(status)).toBeUndefined();
+    }
+  });
+
+  it('AC6: the reserve priority follows the same downtime mapping the pane sends', () => {
+    expect(buildLocalReservationRequest({ priority: 'low' }).priority).toBe('low');
+    expect(buildLocalReservationRequest({ priority: 'medium' }).priority).toBe('medium');
+    expect(buildLocalReservationRequest({ priority: 'high' }).priority).toBe('high');
+    expect(buildLocalReservationRequest({ priority: 'critical' }).priority).toBe('high');
+    // Unknown/absent → the downtime default (`medium`), exactly as the pane
+    // resolves it; never the retired 'background' non-value.
+    expect(buildLocalReservationRequest({}).priority).toBe('medium');
+    expect(buildLocalReservationRequest({ priority: 'urgent' }).priority).toBe('medium');
+  });
+
+  it('AC3: a throwing sizing provider fails open to the fallback', () => {
+    expect(
+      readLocalReservationSizing({
+        getLocalReservationSizing: () => {
+          throw new Error('provider down');
+        },
+      }),
+    ).toBeUndefined();
+    expect(readLocalReservationSizing({})).toBeUndefined();
+  });
+
+  it('AC2: the poller snapshot remembers the last USABLE status only', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponseFixture({ ...idleAllSlotsFree, prefill_eta_reference_tokens: 7_777 }),
+      )
+      .mockRejectedValueOnce(new Error('boom'));
+    const poller = createDowntimePoller('http://proxy:8000', fetcher);
+    expect(poller.lastStatus?.()).toBeNull();
+
+    const status = await poller.poll();
+    expect(status?.prefill_eta_reference_tokens).toBe(7_777);
+    expect(poller.lastStatus?.()?.prefill_eta_reference_tokens).toBe(7_777);
+
+    // A failed poll does not erase the last usable snapshot (the tick refuses
+    // to dispatch on an unusable poll anyway), and a never-successful poller
+    // stays null.
+    await expect(poller.poll()).resolves.toBeNull();
+    expect(poller.lastStatus?.()?.prefill_eta_reference_tokens).toBe(7_777);
+
+    const neverOk = createDowntimePoller(
+      'http://proxy:8000',
+      vi.fn().mockRejectedValue(new Error('boom')),
+    );
+    await expect(neverOk.poll()).resolves.toBeNull();
+    expect(neverOk.lastStatus?.()).toBeNull();
   });
 });
 
@@ -736,6 +871,37 @@ describe('dispatch reserve gate — granted (AC1)', () => {
     );
     // A grant is not a refusal — no no-dispatch entry is written for it.
     expect(recordedDecisions(recordDecision).some((d) => d.fields.admit === true)).toBe(false);
+  });
+
+  it('AC2/AC4/AC6: the dispatch seam prices the ticket from the proxy-published reference and the pane priority', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchStub = vi.fn(async (_url: string, init: { body?: string }) => {
+      bodies.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>);
+      return jsonResponseFixture(reserveGranted());
+    });
+    const deps = makeDeps({
+      getHerdrListHead: vi
+        .fn()
+        .mockResolvedValue({ ok: true, items: [planCandidate('WL-PLAN-1', 'critical')] }),
+      recordDecision: vi.fn().mockResolvedValue(undefined),
+      // The proxy-published reference (from the last usable poll) reaches the
+      // dispatch seam through this dep.
+      getLocalReservationSizing: () => ({ referenceTokens: 7_000 }),
+      reserveLocalCapacity: createLocalReserver(
+        'http://proxy:8000',
+        fetchStub as unknown as LocalReserveFetcher,
+      ),
+    });
+
+    const outcome = await runDispatchTick(deps);
+
+    expect(outcome.dispatched).toBe(true);
+    expect(bodies).toHaveLength(1);
+    // Derived from the published reference, and the pane's own priority
+    // (`critical` → `high`), not a private constant / 'background'.
+    expect(bodies[0].estimated_tokens).toBe(7_000);
+    expect(bodies[0].priority).toBe('high');
+    expect(bodies[0].cache_state).toBe('unknown');
   });
 });
 
@@ -1089,13 +1255,18 @@ describe('dispatch reserve gate — call-count bounds (AC5)', () => {
   });
 });
 
-describe('dispatch reserve gate — pacing preserved (AC6)', () => {
-  it('AC6: prefill-cap pacing refuses before any reserve request (no budget raised)', async () => {
+describe('dispatch reserve gate — capacity refusal precedes the reserve (AC6)', () => {
+  it('AC6: a proxy capacity refusal stops before any reserve request (no budget raised)', async () => {
     const fetchStub = fixtureFetcher(reserveGranted());
     const recordDecision = vi.fn().mockResolvedValue(undefined);
     const deps = makeDeps({
       getHerdrListHead: vi.fn().mockResolvedValue({ ok: true, items: [planCandidate()] }),
       recordDecision,
+      // WL-0MXAH6G4V004B6GN: the proxy owns the capacity verdict (dry-run
+      // probe); a saturated prefill budget refuses BEFORE the claim/reserve.
+      probeLocalAdmission: vi
+        .fn()
+        .mockResolvedValue({ status: 'refused', reason: 'prefill_budget_exceeded', retryAfterS: 30 }),
       reserveLocalCapacity: createLocalReserver(
         'http://proxy:8000',
         fetchStub as unknown as LocalReserveFetcher,
@@ -1108,7 +1279,7 @@ describe('dispatch reserve gate — pacing preserved (AC6)', () => {
     });
 
     expect(outcome.dispatched).toBe(false);
-    // The fail-closed pacing gate runs BEFORE the reservation: no ticket is
+    // The fail-closed capacity probe runs BEFORE the reservation: no ticket is
     // requested and no spawn happens.
     expect(fetchStub).not.toHaveBeenCalled();
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();

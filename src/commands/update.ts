@@ -20,7 +20,7 @@ import { canValidateStatusStage, validateStatusStageCompatibility, validateStatu
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
 import { computeContentFingerprint } from '../audit-fingerprint.js';
-import { applyAuditLifecycle } from '../audit-lifecycle.js';
+import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from '../audit-lifecycle.js';
 import { loadStatusStageRules, normalizeStatusValue } from '../status-stage-rules.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
@@ -62,6 +62,7 @@ export default function register(ctx: PluginContext): void {
     .option('--audit-file <file>', 'Read audit text from a file')
     .option('--audit-fingerprint <fingerprint>', 'Content fingerprint for freshness gate when persisting audit (WL-0MUBVH5S0008NQ9K)')
     .option('--preserve-lifecycle', 'Persist the audit verdict without reverting the item\'s lifecycle (cascade audits: a parent audit persisting a child audit must never move the child)')
+    .option('--demote-delivered', 'Deliberately demote a delivered item on a `Ready to close: No` verdict. The delivered-evidence gate withholds the demotion for work that has demonstrably shipped; this flag is the explicit escape hatch and records that the override was intentional. No-op for a `Yes` verdict.')
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--no-re-sort', 'Skip automatic re-sort after the update')
     .option('--re-sort-sync', 'Force a synchronous re-sort after the update', false)
@@ -70,14 +71,14 @@ export default function register(ctx: PluginContext): void {
       // --no-re-sort: skip auto re-sort
       // --re-sort-sync: force synchronous re-sort (blocking)
       // Normalize re-sort flags from commander/options
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','prefix','noReSort','reSortSync']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync']);
       // Robust detection of --no-re-sort that accepts multiple forms Commander
       // may expose (`noReSort`, `reSort: false`) and also checks raw argv.
       const cliNoReSort = process.argv.includes('--no-re-sort') || process.argv.includes('--noReSort');
       const reSortNo = (((normalized.options as any)?.noReSort === true) || ((normalized.options as any)?.reSort === false) || cliNoReSort);
       const reSortSync = Boolean((normalized.options as any)?.reSortSync);
       const knownOptionKeys = [
-        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','prefix','noReSort','reSortSync'
+        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync'
       ];
       const argsHint = rawArgs.map(a => Array.isArray(a) ? `array(${a.length})` : `${typeof a}:${String(a).slice(0,100)}`);
       if (process.env.WL_DEBUG_UPDATE_ACTION) {
@@ -298,6 +299,12 @@ export default function register(ctx: PluginContext): void {
         // an in_review (completed) item moves it back to open/plan_complete
         // (WL-0MSKHYI5U0069FVV). Null when no reversion occurred.
         let reverted: RevertedItem | null = null;
+        // Lifecycle-neutrality record: set when a "Ready to close: No" verdict
+        // preserves the lifecycle instead of demoting — an explicitly
+        // preserved cascade audit, or (WL-0MX9EEA5B008IWU6) demonstrably
+        // delivered work whose demotion the shared delivered-evidence gate
+        // withholds. Null when the lifecycle was not preserved.
+        let lifecyclePreservedReason: AuditLifecyclePreservedReason | null = null;
         if (titleCandidate) updates.title = titleCandidate;
         if (descriptionCandidate) updates.description = descriptionCandidate;
         if (priorityCandidate) updates.priority = priorityCandidate as WorkItemPriority;
@@ -457,10 +464,22 @@ export default function register(ctx: PluginContext): void {
               priorStage: current.stage,
               readyToClose: false,
               preserveLifecycle: (options as { preserveLifecycle?: boolean }).preserveLifecycle === true,
+              demoteDelivered: (options as { demoteDelivered?: boolean }).demoteDelivered === true,
+              // Delivered-evidence gate (WL-0MX9EEA5B008IWU6): `--audit-text`
+              // has no merge-gate section of its own, so the evidence is the
+              // `rawOutput` preserved from the audit table plus the item's
+              // direct children — everything the gate needs, at the write site.
+              deliveredEvidence: {
+                mergeGateReport: prevRawOutput,
+                children: db.getChildren(normalizedId),
+              },
               author: auditEntry.author || resolveAuditAuthor(),
               onWarning: (message) => console.error(`Warning: ${message}`),
             });
             reverted = lifecycle.reverted;
+            lifecyclePreservedReason = lifecycle.lifecyclePreserved
+              ? lifecycle.preservedReason
+              : null;
           }
         }
 
@@ -636,6 +655,9 @@ export default function register(ctx: PluginContext): void {
             id: normalizedId,
             success: true,
             workItem: current,
+            ...(lifecyclePreservedReason
+              ? { lifecyclePreserved: true, lifecyclePreservedReason }
+              : {}),
             ...(reverted ? { reverted } : {}),
           });
           continue;
@@ -852,6 +874,9 @@ export default function register(ctx: PluginContext): void {
           ...(downgradedItem ? { downgradedItem } : {}),
           ...(demotedParent ? { demotedParent } : {}),
           ...(promotedAncestors.length > 0 ? { promotedAncestors } : {}),
+          ...(lifecyclePreservedReason
+            ? { lifecyclePreserved: true, lifecyclePreservedReason }
+            : {}),
           ...(reverted ? { reverted } : {}),
         });
       }
@@ -877,6 +902,10 @@ export default function register(ctx: PluginContext): void {
             }
             if (r.promotedAncestors?.length) {
               jsonOut.promotedAncestors = r.promotedAncestors;
+            }
+            if (r.lifecyclePreserved) {
+              jsonOut.lifecyclePreserved = true;
+              jsonOut.lifecyclePreservedReason = r.lifecyclePreservedReason;
             }
             if (r.reverted) {
               jsonOut.reverted = r.reverted;
@@ -907,6 +936,13 @@ export default function register(ctx: PluginContext): void {
             }
             if (r.promotedAncestors?.length) {
               console.log(`[Promoted ${r.promotedAncestors.length} ancestor(s) to critical]`);
+            }
+            if (r.lifecyclePreserved) {
+              const reason =
+                r.lifecyclePreservedReason === 'delivered'
+                  ? 'because the work is already delivered'
+                  : 'because lifecycle preservation was requested';
+              console.log(`[Lifecycle preserved: ${reason}]`);
             }
             if (r.reverted) {
               console.log(`[${r.reverted.item.id} reverted from ${r.reverted.from.status}/${r.reverted.from.stage} to ${r.reverted.to.status}/${r.reverted.to.stage}]`);

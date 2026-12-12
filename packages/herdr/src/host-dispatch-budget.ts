@@ -737,6 +737,85 @@ export function isPaneDerivedFresh(
 }
 
 /**
+ * The capped dispatch kinds whose in-flight state makes a project "active" for
+ * the per-project offer-spreading rule (WL-0MXBZ1O7K001WI0X AC1). Only
+ * `implement` and `audit` consume the machine-wide implement/audit budget that
+ * the rule spreads; a plan/intake/risk-effort dispatch never suppresses
+ * offers.
+ */
+export const HOST_BUDGET_PROJECT_ACTIVITY_KINDS: readonly HostBudgetKind[] = [
+  'implement',
+  'audit',
+];
+
+/**
+ * True when at least one `implement` or `audit` entry rooted at `root` is a
+ * GENUINELY live dispatch — the read-only per-project liveness test behind
+ * the offer-spreading rule (WL-0MXBZ1O7K001WI0X AC5). Pure.
+ *
+ * "Live" is the ledger's OWN liveness rule applied to a CONFIRMED entry:
+ *
+ *  - the entry must carry a non-empty `paneId` — a pane-less entry (the
+ *    reserve→spawn window, a legacy row) has no liveness evidence and never
+ *    counts, so it can never suppress another project's offers;
+ *  - that pane id must be in `livePaneIds`, the caller's trusted projection of
+ *    the machine-wide pane read (`liveBudgetPaneIdsFromRecords`, which drops
+ *    terminal-status and marker-finished panes — a dispatch marker alone never
+ *    counts);
+ *  - the entry must NOT be stale ({@link isEntryStale}) — AC5 excludes a
+ *    stale ledger row from this per-project test even when its pane is still
+ *    listed. A missed detection only reproduces the pre-change behaviour.
+ *
+ * `livePaneIds` MUST come from the SAME machine-wide pane read the caller
+ * already performed — this helper never spawns a process and never writes.
+ */
+export function hasLiveRootImplementOrAudit(
+  entries: readonly HostBudgetEntry[],
+  root: string,
+  livePaneIds: ReadonlySet<string>,
+  now: number,
+  staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+): boolean {
+  if (root.length === 0) return false;
+  for (const entry of entries) {
+    if (entry.root !== root) continue;
+    if (!HOST_BUDGET_PROJECT_ACTIVITY_KINDS.includes(entry.kind)) continue;
+    const paneId = entry.paneId;
+    if (typeof paneId !== 'string' || paneId.length === 0) continue;
+    if (!livePaneIds.has(paneId)) continue;
+    if (isEntryStale(entry, now, staleWindowMs)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Fs-backed counterpart of {@link hasLiveRootImplementOrAudit}: read the
+ * ledger and answer the same question (WL-0MXBZ1O7K001WI0X AC1/AC5).
+ *
+ * FAIL-OPEN: an unreadable/corrupt ledger or an unresolvable dir resolves
+ * `false` ("not active"), so the check-in behaves exactly as today rather than
+ * blocking, emptying or failing on an unknown read. `opts.dir` is the
+ * caller's coordination dir — the read is a local file read, never a
+ * `wl`/`herdr` subprocess.
+ */
+export function rootHasLiveImplementOrAudit(
+  root: string,
+  livePaneIds: ReadonlySet<string>,
+  opts: HostBudgetOptions = {},
+): boolean {
+  const read = readBudget(opts);
+  if (!read.ok) return false;
+  return hasLiveRootImplementOrAudit(
+    read.ledger.entries,
+    root,
+    livePaneIds,
+    opts.now ?? Date.now(),
+    staleWindowOf(opts),
+  );
+}
+
+/**
  * Reduce a ledger against a live pane list: per-kind live counts, surviving
  * entries and entries to reap (see the liveness table in the header).
  *

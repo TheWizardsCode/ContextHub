@@ -259,6 +259,35 @@ See [docs/CROSS_PROJECT_POLLUTION_CLEANUP.md](docs/CROSS_PROJECT_POLLUTION_CLEAN
 
 Adding `--push` rewrites the project's remote worklog ref (`origin refs/worklog/data`, or the configured `syncBranch`) so it contains only the project's own items, bypassing the polluted remote history entirely (a fresh orphan commit is force-pushed and the local tracking ref is updated to match). `--push` requires `--apply` — rewriting the ref without cleaning the DB would publish foreign items. After the push, a subsequent `wl sync` pulls the clean ref and cannot re-import foreign items.
 
+### Healing hybrid rows (`wl doctor repair`)
+
+A **hybrid row** is a work item whose `status` is *live* — anything other than `deleted` (`open`, `in-progress`, `blocked`, `completed`) — but which still carries a non-empty delete attribution (`deletedBy` **or** `deleteReason`). The soft-delete model treats any non-empty `deletedBy` as deleted, so a hybrid row is invisible to `wl list` / `wl next` / `wl worklist` and un-updatable (`wl update` refuses it as "soft-deleted … cannot be updated"), even though its `status` says it is live. Such rows can accumulate from before the tombstone-convergence fix (WL-0MWUSJTZN000MXTF); `wl doctor repair` is the reviewed repair path for them.
+
+```bash
+# Report hybrid rows (read-only; default — no writes)
+wl doctor repair
+
+# Same read-only report (explicit alias)
+wl doctor repair --dry-run
+
+# Machine-readable report
+wl doctor repair --json
+
+# Clear the stale attribution on every hybrid row (a normal write; never a hard delete)
+wl doctor repair --apply
+
+# Record an explicit repairing identity on the audit comment
+wl doctor repair --apply --repaired-by operator@example.com
+```
+
+The report lists each hybrid row's id, title, live `status`, and the stale `deletedBy`/`deleteReason` (grouped by status in `byStatus`, with the full id list in `hybridIds`). Report and `--dry-run` are strictly read-only.
+
+`--apply` heals each reported row through the normal `db.update` path: it clears `deletedBy` and `deleteReason` and re-stamps `updatedAt`, so the clear is a tracked content change that wins the sync merge (matching the authoritative-clear rule in [DATA_SYNCING.md](DATA_SYNCING.md#restoring-a-soft-deleted-item)). `status` and every other field are left unchanged — a `completed` hybrid row stays `completed`. Each healed row gets one audit comment naming the previous attribution, the live status it honoured, and the repairing identity.
+
+The repair is idempotent (a second `--apply` finds nothing to heal) and **never** touches a `status === 'deleted'` tombstone, whether attributed or not, and never hard-deletes anything. `--dry-run` wins over `--apply` when both are passed. Run the report first to review the exact row list before applying.
+
+> **Trade-off:** a live `status` is treated as authoritative, so healing an `open`/`in-progress`/`blocked` hybrid row makes it live and dispatch-eligible again. If a row was a deliberate retirement, review the report before running `--apply`.
+
 ### Orphan retention and remediation
 
 A child **survives** its parent — it becomes an orphan — whenever its `parentId` no longer resolves to a live row. That happens through an explicit `wl delete --no-recursive`, a hard delete that bypassed descendants (`wl doctor prune`, `wl doctor foreign-items --apply` before their cascade-or-refuse guards), or a soft-deleted parent (a soft-deleted parent is as unreachable as a hard-deleted one for every rollup and report).

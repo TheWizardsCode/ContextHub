@@ -38,6 +38,12 @@ Worklog stores work items and comments in `.worklog/worklog-data.jsonl` (the mos
 > base automatically fall back to a full snapshot. See
 > [docs/design/incremental-sync.md](docs/design/incremental-sync.md) for the
 > full architecture.
+>
+> **Divergence repair:** the repair that re-publishes local records the remote
+> is missing compares record counts only for `full`/legacy tips. A `delta` tip
+> carries just the records changed by that push, so it is judged by whether it
+> still descends from the last synced ref — a delta tip never forces a full
+> snapshot by itself, and the steady state stays delta-only.
 
 ### Typical Flow
 
@@ -180,6 +186,12 @@ The merge rule mirrors the delete-side protection above:
   full **and** delta sync and repeated multi-peer cycles; without it the
   hybrid "live status + leftover attribution" stuck forever and made the
   item un-updatable again days later.
+
+  A store that already holds hybrid rows from before that fix is healed with
+  `wl doctor repair` (report by default, `--apply` to clear the stale
+  attribution through the same `db.update` path, re-stamping `updatedAt` so the
+  clear wins the next merge). See
+  [DOCTOR_AND_MIGRATIONS.md](DOCTOR_AND_MIGRATIONS.md#healing-hybrid-rows-wl-doctor-repair).
 - **A later delete still wins.** A tombstone newer than the restore re-applies
   normally; a restore never makes deletion impossible.
 - **Unattributed deletes are still ignored.** `deletedBy`/`deleteReason` that

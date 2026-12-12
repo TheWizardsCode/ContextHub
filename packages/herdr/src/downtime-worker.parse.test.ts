@@ -1093,6 +1093,7 @@ describe('parseLlamaStatus: prefill-ETA occupancy/calibration advisories (WL-0MV
     expect(status!.queue_eta_occupancy_seconds).toBeUndefined();
     expect(status!.queue_eta_busy_slots).toBeUndefined();
     expect(status!.prefill_eta_calibrated).toBeUndefined();
+    expect(status!.prefill_eta_reference_tokens).toBeUndefined();
     // The pre-existing ETA/budget contract is untouched by their absence.
     expect(status!.queue_eta_seconds).toBe(97.5);
     expect(status!.prefill_budget_seconds).toBe(60);
@@ -1184,6 +1185,47 @@ describe('parseLlamaStatus: prefill-ETA occupancy/calibration advisories (WL-0MV
     expect(status!.queue_eta_occupancy_seconds).toBeUndefined();
     expect(status!.queue_eta_busy_slots).toBeUndefined();
     expect(status!.prefill_eta_calibrated).toBeUndefined();
+    expect(status!.prefill_eta_reference_tokens).toBeUndefined();
+  });
+});
+
+// The proxy also publishes `prefill_eta_reference_tokens`, the median of its
+// recent observed dispatch prompts and the size its cold ETA is priced from.
+// Herdr prices the reserve handshake from it (WL-0MXAH6HKX003DBQP), so the
+// parser must expose it as an ADVISORY integer: present → parsed, explicit
+// null → preserved, malformed → undefined (never rejecting the poll).
+describe('parseLlamaStatus: published reference prompt size (WL-0MXAH6HKX003DBQP)', () => {
+  const referenceBase = {
+    llama_server_running: true,
+    local_active_query: false,
+    model_switch_in_progress: false,
+    local_lease_active: false,
+    available_slots: 2,
+    total_slots: 2,
+    slots: [
+      { slot_id: 'slot-1', is_processing: false, lease_state: 'free' },
+      { slot_id: 'slot-2', is_processing: false, lease_state: 'free' },
+    ],
+  };
+
+  it('parses the live proxy shape (an integer token count)', () => {
+    const status = parseLlamaStatus({ ...referenceBase, prefill_eta_reference_tokens: 19_330 });
+    expect(status).not.toBeNull();
+    expect(status!.prefill_eta_reference_tokens).toBe(19_330);
+  });
+
+  it('preserves the proxy\'s explicit null ("not computable")', () => {
+    const status = parseLlamaStatus({ ...referenceBase, prefill_eta_reference_tokens: null });
+    expect(status).not.toBeNull();
+    expect(status!.prefill_eta_reference_tokens).toBeNull();
+  });
+
+  it('degrades a malformed value to undefined and never rejects the poll', () => {
+    for (const bad of ['7782', true, {}, [], Number.NaN, Number.POSITIVE_INFINITY, -5, 12.5]) {
+      const status = parseLlamaStatus({ ...referenceBase, prefill_eta_reference_tokens: bad });
+      expect(status).not.toBeNull();
+      expect(status!.prefill_eta_reference_tokens).toBeUndefined();
+    }
   });
 });
 

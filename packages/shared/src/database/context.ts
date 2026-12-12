@@ -38,7 +38,7 @@
  */
 
 import { randomBytes } from 'crypto';
-import { WorkItem, DependencyEdge, Comment, AuditResult, AcceptanceCriterion, ForeignDependencyState } from '../types.js';
+import { CreateCommentInput, WorkItem, DependencyEdge, Comment, AuditResult, AcceptanceCriterion, ForeignDependencyState } from '../types.js';
 import {
   SqlitePersistentStore,
   PersistentStoreServices,
@@ -276,6 +276,15 @@ export interface WorklogDatabaseContext {
    * constructor; read-only for the modules.
    */
   itemHooks: ItemHooks;
+  /**
+   * Write a comment through the comment module (wired by the façade).
+   *
+   * Extracted modules that must leave an audit trail — the dependency
+   * reconcilers, `WL-0MX8YZB7W001OAS3` — call this instead of importing
+   * `comments.ts`, which would break the slice's acyclic import contract (an
+   * extracted module imports only `context.ts` among siblings).
+   */
+  writeComment?: (input: CreateCommentInput) => Comment | null;
 }
 
 // ── Façade hooks used by the item/hierarchy modules ────────────────────
