@@ -23,7 +23,6 @@ import { runCoordinationCheckIn } from './downtime-worker.coordination-checkin.j
 import {
   countFreeUnownedSlots,
   evaluateIdle,
-  evaluatePrefillPacing,
   perSlotGlobalIdleChecks,
   pollShowsLocalActivity,
   usablePerSlotSlots,
@@ -421,7 +420,7 @@ export function runPaneMaintenance(
     ctx.lastPaneMonitorAt = tickNow;
     void monitorDispatchedPanes(ctx.opts.deps, cfg.cwd).catch((err) => {
       // fail-closed: pane-lifecycle monitoring must never crash the worker
-      paneLifecycleWarn(`monitor pass threw: ${paneLifecycleErrMsg(err)}`);
+      paneLifecycleWarn(`monitor pass threw: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
     });
   }
 
@@ -435,7 +434,7 @@ export function runPaneMaintenance(
   // monitor above is skipped by the reaper (shared classifier +
   // already-closed set), so the two mechanisms never double-close.
   // Host-budget ledger reconciliation pass (WL-0MWFJDEY5002FBRE). 
-  maybeRunBudgetReconcilePass(ctx, cfg, tickNow, paneLifecycleWarn);
+  maybeRunBudgetReconcilePass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   if (paneCloseReaperDue(cfg.paneClose, ctx.lastPaneCloseReaperAt, tickNow)) {
     ctx.lastPaneCloseReaperAt = tickNow;
     const paneClose = cfg.paneClose!;
@@ -448,11 +447,11 @@ export function runPaneMaintenance(
           })
           .catch((err) => {
             // fail-closed: the reaper must never crash the worker
-            paneLifecycleWarn(`pane-close reaper pass threw: ${paneLifecycleErrMsg(err)}`);
+            paneLifecycleWarn(`pane-close reaper pass threw: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
           });
       } catch (err) {
         // Synchronous throw from the injected runner — swallow and log.
-        paneLifecycleWarn(`pane-close reaper pass threw synchronously: ${paneLifecycleErrMsg(err)}`);
+        paneLifecycleWarn(`pane-close reaper pass threw synchronously: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
       }
     }
   }
@@ -847,12 +846,11 @@ async function admitLeafAuditBand(
     if (evidence.thresholdMetCount >= cfg.requiredFreeSlots) return null;
     if (evidence.freeSlots < DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS) return null;
   }
-  // Contention and the prefill serialisation gate are refusals: never relax
-  // past them (the admission gates would refuse the dispatch anyway).
+  // Contention is a refusal: never relax past it (the admission gate would
+  // refuse the dispatch anyway). Local-capacity admission is the proxy's
+  // call (a dry-run probe in the claim seam, WL-0MXAH6G4V004B6GN), so this
+  // eligibility band no longer re-derives a prefill-pacing verdict here.
   if (evidence.contentionQueueDepth > 0 || evidence.prefillGateWaiters > 0) return null;
-  if (evaluatePrefillPacing(evidence.status, evidence.perSlotSlots).deferReason !== undefined) {
-    return null;
-  }
   // Coordination mode peeks the SHARED OFFER list (never the leader's own
   // worklog): only an offered item can be dispatched by the leader, so the
   // relaxed slot is pinned to an offer the dispatch scan will actually see
@@ -989,7 +987,6 @@ export async function runOrchestratorTick(
         ownerPresent: admitted.ownerPresent,
         runningPanes: admitted.runningPanes,
         contentionDepth: admitted.contentionQueueDepth,
-        capacityBudget: admitted.prefillCapacityBudget,
         effectiveFreeSlots: admitted.effectiveFreeSlots,
         skippedTier: 'audit',
       },

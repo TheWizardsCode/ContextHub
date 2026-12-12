@@ -4,9 +4,11 @@
  *
  * The dispatch record must carry the OBSERVED local/remote split of the work
  * a dispatched session actually did — sourced from the bounded route log
- * (`.worklog/local-route.log`, written ONE line per admitted provider
- * response by the Worklog pi extension at
- * `packages/tui/extensions/local-preference/local-preference.ts`), NEVER
+ * (`.worklog/local-route.log`, written by the Worklog pi extension at
+ * `packages/tui/extensions/local-preference/local-preference.ts` — one line
+ * per provider response that carries route headers, whether admitted
+ * (`route:local` / `remote:<provider>`) or refused (`route:refused`), since
+ * `after_provider_response` also fires on 4xx/5xx responses), NEVER
  * inferred from the reservation ticket (a granted ticket says nothing about
  * where the turns ran).
  *
@@ -34,6 +36,10 @@ import {
   readDowntimeLogEntries,
   type DowntimeLogEntry,
 } from './downtime-log.js';
+import {
+  defaultDispatcherDiagnosticLog,
+  type DispatcherDiagnosticSink,
+} from './downtime-worker.diagnostic-sink.js';
 
 /** File name of the bounded route log inside `.worklog/`. */
 export const LOCAL_ROUTE_LOG_FILE = 'local-route.log';
@@ -49,7 +55,11 @@ export interface RouteLogLine {
   sessionId?: string;
   /** Preference actually sent (`local-preferred` / `remote-ok`). */
   preference?: string;
-  /** Route reported by the proxy (`X-Local-Route`): `local` / `remote:<provider>`. */
+  /**
+   * Route reported by the proxy (`X-Local-Route`): `local`,
+   * `remote:<provider>`, or `refused` (a deferred attempt; not part of the
+   * local/remote split — `isLocalRoute`/`isRemoteRoute` both ignore it).
+   */
   route?: string;
   /** Why the request left the local route (`X-Local-Fallback-Reason`). */
   fallbackReason?: string;
@@ -251,15 +261,17 @@ function fallbackReasonsOf(
 }
 
 /** WARN line (AC10): the dispatched work was prefer-local yet consumed 0 local. */
-function warnLocalStarved(entry: RouteOutcomeEntry): void {
+function warnLocalStarved(
+  entry: RouteOutcomeEntry,
+  diagnostics: DispatcherDiagnosticSink = defaultDispatcherDiagnosticLog,
+): void {
   try {
-    process.stderr.write(
-      `[worklog-plugin] Downtime local-starved: dispatch ${entry.itemId} (pane ${entry.paneId}) ` +
+    diagnostics(
+      `Downtime local-starved: dispatch ${entry.itemId} (pane ${entry.paneId}) ` +
         `was prefer-local but consumed 0 local / ${entry.remoteStreams ?? 0} remote streams` +
         (entry.fallbackReasons !== undefined && entry.fallbackReasons.length > 0
           ? ` (local_route_reason: ${entry.fallbackReasons.join(', ')})`
-          : '') +
-        '\n',
+          : ''),
     );
   } catch {
     // fail-closed: the WARN line must never crash the worker
@@ -283,7 +295,18 @@ function warnLocalStarved(entry: RouteOutcomeEntry): void {
  */
 export async function observeDispatchedPaneOutcome(
   cwd: string,
-  opts: { itemId: string; paneId: string; sessionId?: string; kind?: string },
+  opts: {
+    itemId: string;
+    paneId: string;
+    sessionId?: string;
+    kind?: string;
+    /**
+     * Injectable diagnostic sink (parent WL-0MX7YMCBH002L1LQ); ABSENT ⇒ the
+     * default `[worklog-plugin]` stderr line. The TUI path injects a
+     * non-terminal sink so the local-starved WARN never lands on the pane.
+     */
+    diagnostics?: DispatcherDiagnosticSink;
+  },
 ): Promise<void> {
   try {
     const entries = await readDowntimeLogEntries(cwd);
@@ -329,7 +352,7 @@ export async function observeDispatchedPaneOutcome(
     await appendDowntimeLogEntry(cwd, JSON.stringify(entry));
 
     if (entry.localStarved === true && preference === 'local-preferred') {
-      warnLocalStarved(entry);
+      warnLocalStarved(entry, opts.diagnostics);
     }
   } catch {
     // fail-open: observability must never crash the worker

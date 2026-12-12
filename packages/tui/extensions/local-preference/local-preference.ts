@@ -24,14 +24,19 @@
  * Herdr conveys the policy per spawn as the pane-launch environment variable
  * `HERDR_LOCAL_PREFERENCE` (`--local-preference` in send-to-pi.sh); this
  * module turns it into the request header on EVERY request and appends one
- * bounded JSONL route-log line per **admitted** response to
+ * bounded JSONL route-log line per **route-bearing** response to
  * `<cwd>/.worklog/local-route.log`, carrying the pi session id and the
  * forwarded reservation ticket so a dispatcher decision can be correlated
  * with the turns it produced (C4-AC4).
  *
- * One line is written per successful provider response: an attempt refused
- * with a retryable 429 never reaches `after_provider_response`, so it writes
- * nothing. The hook is mode-agnostic — an interactive pane and a headless
+ * One line is written per provider response: `after_provider_response` fires
+ * for every HTTP response, including error responses (4xx/5xx) and responses
+ * to retried attempts, so a refused attempt **does** write a line — as
+ * `route:"refused"` with its `fallbackReason` — **when the response carries**
+ * `X-Local-Route` / `X-Local-Fallback-Reason` (the proxy emits both on a 429
+ * refusal; observed 2026-12-02, WL-0MX5MQR8U0027AMQ). A response with neither
+ * header writes nothing, so header coverage decides whether a line exists, not
+ * admission. The hook is mode-agnostic — an interactive pane and a headless
  * (`pi -p`) session record the same line, and the headless ctx carries `cwd`,
  * `model` and `sessionManager` exactly as the interactive one does
  * (WL-0MVTN5M3E007DU9Z).

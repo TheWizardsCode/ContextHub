@@ -90,6 +90,24 @@ export type DispatchGateToken =
    * (F2, WL-0MWWMPBL8003X59M.)
    */
   | 'dependency-blocked'
+  /**
+   * A candidate's outbound `depends-on` read failed (`wl dep list` threw or
+   * answered unparseably), so the candidate was refused — fail closed — but
+   * the read failure was scoped to it. Recorded on the decision entry as a
+   * continuable hold; the tick steps to the next offer/root and reports this
+   * token only when nothing else dispatches (WL-0MXFE9MVF002AX4Y).
+   */
+  | 'dependency-lookup-failed'
+  /**
+   * The project root already has a LIVE implement/audit dispatch in the
+   * host-dispatch ledger AND an offerable plan/intake item exists, so this
+   * implement/audit candidate is not offered: the machine's shared
+   * implement/audit budget is kept free for other projects
+   * (WL-0MXBZ1O7K001WI0X AC1/AC6). This gate can never be the ONLY hold — it
+   * fires only when a prep offer survives — so it has no dedicated
+   * `EmptyOfferReason` and never drives the no-candidate cooldown.
+   */
+  | 'active-implement-or-audit-in-project'
   /** No slot can host a pane this cycle (single-pane tier minimum unmet). */
   | 'slots-unavailable'
   /**

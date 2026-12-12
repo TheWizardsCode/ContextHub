@@ -187,8 +187,14 @@ import {
   parseHerdrPaneListOutput,
   isSafeDowntimePaneToClose,
   createLocalReserver,
+  createLocalAdmissionProbe,
+  localReservationSizingFromStatus,
 } from './downtime-worker.js';
 import { createRoundRobinRegistry, type RoundRobinRegistry } from './downtime-round-robin.js';
+import {
+  createBoundedLogSink,
+  type DispatcherDiagnosticSink,
+} from './downtime-worker.diagnostic-sink.js';
 import type { AuditCandidateScopeResult } from './downtime-worker.gates.js';
 import type { AuditAvailabilityOutcome } from './downtime-worker.audit-availability.js';
 import {
@@ -266,10 +272,17 @@ export {
 
 import {
   buildBackgroundLogPath,
-  notifyBackgroundFailure,
+  readBackgroundLogExcerpt,
+  retryBackgroundShell,
   spawnBackgroundPi,
-  spawnBackgroundShell,
 } from './index.background.js';
+// `spawnBackgroundShell` is re-exported below (frozen public surface) but the
+// TUI dispatch path now goes through `retryBackgroundShell`, which wraps it.
+import {
+  classifyBackgroundFailure,
+  createBackgroundFailureNotice,
+} from './background-failure.js';
+import type { BackgroundFailureNotice } from './worklist.types.js';
 
 export {
   buildBackgroundLogPath,
@@ -307,7 +320,7 @@ export {
 // fetchCriticalBlockers) moved to `index.claim.ts`. Value-imported so
 // the barrel's dispatch paths / createDowntimeDeps can keep calling the
 // helpers internally (same pattern as the index.background.js
-// `notifyBackgroundFailure` value import; AC6 — the claim module imports
+// `buildBackgroundLogPath` value import; AC6 — the claim module imports
 // only concrete siblings). Re-exported so the barrel keeps the surface
 // index.test.ts/claim.test.ts import (`claimItemForAgentCommand`,
 // `resolveInteractiveDispatchPriority`); `AGENT_ASSIGNEE`,
@@ -1996,6 +2009,13 @@ export async function main(): Promise<void> {
   // Kept mutable so the fetcher can clear it once a `wl init` resolves the
   // root on a subsequent refresh, without a plugin restart (AC1).
   let uninitialisedNotice: string | null = wlRoot ? null : uninitializedReport(startDir);
+  // Durable background-failure notice (WL-0MXF5H3OE00106SL): a no-pane
+  // (`open_pane: false`) dispatch has no pane and no exit status the operator
+  // can see, so a failure is recorded here and painted by the worklist as a
+  // modal that stays until dismissed — replacing the transient toast that the
+  // 2026-12-08 lock-timeout report showed was easy to miss entirely. Mutable so
+  // a later dispatch can replace it and dismissal can clear it.
+  let backgroundFailureNotice: BackgroundFailureNotice | null = null;
   if (wlRoot) {
     process.stderr.write(`[worklog-plugin] wlRoot resolved: ${wlRoot}\n`);
   } else if (uninitialisedNotice) {
@@ -2133,7 +2153,34 @@ export async function main(): Promise<void> {
   // (WL-0MW51OB1Y0073TLG). Interactive agent commands keep claiming `Map`
   // via `claimItemForAgentCommand`.
   const downtimeDeps = createDowntimeDeps(SEND_TO_PI_SCRIPT, DISPATCHER_ASSIGNEE);
+  // TUI-owned diagnostic sink (parent WL-0MX7YMCBH002L1LQ child 3): main() is
+  // the interactive worklist entry (herdr launches `src/start.ts` → main() →
+  // runWorklistTui below), so the dispatcher shares this process's pty. Route
+  // every dispatcher diagnostic to a BOUNDED durable log instead of that pty,
+  // so stray lines never corrupt the rendered frame while the pane is hidden.
+  // CLI/standalone entrypoints never reach main() and keep the default stderr
+  // sink (createBoundedLogSink is fail-closed: an unwritable log never blocks a
+  // dispatch, and the decision/dispatch logs remain the record of record).
+  (downtimeDeps as { diagnostics?: DispatcherDiagnosticSink }).diagnostics =
+    createBoundedLogSink(join(targetCwd, '.worklog', 'downtime-console.log'));
   downtimeDeps.reserveLocalCapacity = createLocalReserver(runSettings.downtimeProxyUrl);
+  // Dry-run local admission probe (WL-0MXAH6G4V004B6GN): same wiring point
+  // and proxy URL as the reserve client, so the dispatcher's capacity verdict
+  // is the proxy's OWN (`POST /llama/local/reserve` with `dry_run: true`)
+  // rather than re-derived prefill-ETA / capacity arithmetic. A legacy proxy
+  // (no dry-run support) or an unreachable one fails OPEN exactly as the
+  // reserve path already does.
+  downtimeDeps.probeLocalAdmission = createLocalAdmissionProbe(runSettings.downtimeProxyUrl);
+  // Reserve sizing (WL-0MXAH6HKX003DBQP): price the dry-run probe and the
+  // reserve ticket from the proxy's OWN published reference prompt size
+  // (`prefill_eta_reference_tokens`) read off the last usable poll, instead of
+  // a dispatcher-private constant. The poller is constructed just below so the
+  // snapshot is the one this worker's tick just used; the dispatch runs in the
+  // same tick, so it is at most one poll interval old. A legacy proxy (no
+  // reference field) resolves `undefined` → the documented fallback constant.
+  const downtimePoller = createDowntimePoller(runSettings.downtimeProxyUrl);
+  downtimeDeps.getLocalReservationSizing = () =>
+    localReservationSizingFromStatus(downtimePoller.lastStatus?.() ?? null);
   // Proxy-derived audit admission (WL-0MWAMSDNW000SL0E): same wiring point as
   // the reserve client, so the audit gate reads the proxy URL from the SAME
   // `runSettings` snapshot. A missing/older proxy answers 404 → the client
@@ -2153,7 +2200,7 @@ export async function main(): Promise<void> {
   );
 
   const downtimeWorker: DowntimeWorker = createDowntimeWorker({
-    poller: createDowntimePoller(runSettings.downtimeProxyUrl),
+    poller: downtimePoller,
     deps: downtimeDeps,
     registry: createRoundRobinRegistry({
       worklogDir: join(targetCwd, '.worklog'),
@@ -2285,6 +2332,14 @@ export async function main(): Promise<void> {
       // WL-0MW4P52LB009J0DX): read through a getter so the banner clears on
       // the first refresh after a `wl init` resolves the root.
       getUninitialisedNotice: () => uninitialisedNotice,
+      // Durable background-failure notice (WL-0MXF5H3OE00106SL): read through
+      // a getter so a notice set by a child-process exit callback on the next
+      // refresh paints without restarting the view; dismissal clears the state
+      // here (the view additionally remembers the dismissed key).
+      getBackgroundFailureNotice: () => backgroundFailureNotice,
+      onDismissBackgroundFailureNotice: () => {
+        backgroundFailureNotice = null;
+      },
       downtimeWorker,
       downtimePollIntervalMs: runSettings.downtimePollIntervalMs,
       // Per-instance downtime toggle (`d` shortcut, parent WL-0MSZ4NSOE007AQEF):
@@ -2504,7 +2559,18 @@ export async function main(): Promise<void> {
               logPath,
               {
                 onExit: (code, signal) => {
-                  notifyBackgroundFailure(command, code, signal, logPath);
+                  // Fail fast (an agent dispatch is never retried) but surface
+                  // the failure durably: the same notice the shell routes use.
+                  const failure = classifyBackgroundFailure(
+                    command,
+                    code,
+                    signal,
+                    readBackgroundLogExcerpt(logPath),
+                    logPath,
+                  );
+                  if (failure) {
+                    backgroundFailureNotice = createBackgroundFailureNotice(command, failure, logPath);
+                  }
                   onRefresh?.();
                 },
                 requestPriority,
@@ -2642,17 +2708,19 @@ export async function main(): Promise<void> {
               `[worklog-plugin] Background dispatch (no pane): ${command}\n` +
                 `[worklog-plugin] Log file: ${logPath}\n`,
             );
-            spawnBackgroundShell(
-              clean,
-              targetCwd,
-              logPath,
-              {
-                onExit: (code, signal) => {
-                  notifyBackgroundFailure(clean, code, signal, logPath);
-                  onRefresh?.();
-                },
+            retryBackgroundShell(clean, targetCwd, logPath, {
+              // Terminal outcome only (success or exhausted retries): refresh
+              // so the new value — or the failure notice — paints immediately
+              // (WL-0MXF5H3OE00106SL AC4).
+              onExit: () => {
+                onRefresh?.();
               },
-            );
+              // A final non-zero exit sets the durable notice (idempotent
+              // `wl update` commands are retried first, AC3).
+              onFinalFailure: (failure) => {
+                backgroundFailureNotice = createBackgroundFailureNotice(clean, failure, logPath);
+              },
+            });
             return;
           }
           // Descriptive pane title (WL-0MSJ4E8UA005KG9Y): replace the
@@ -2698,17 +2766,16 @@ export async function main(): Promise<void> {
               `[worklog-plugin] Background dispatch (no pane): ${command}\n` +
                 `[worklog-plugin] Log file: ${logPath}\n`,
             );
-            spawnBackgroundShell(
-              command,
-              targetCwd,
-              logPath,
-              {
-                onExit: (code, signal) => {
-                  notifyBackgroundFailure(command, code, signal, logPath);
-                  onRefresh?.();
-                },
+            retryBackgroundShell(command, targetCwd, logPath, {
+              // Same contract as the `!!` route above (WL-0MXF5H3OE00106SL):
+              // refresh on the terminal outcome, durable notice on failure.
+              onExit: () => {
+                onRefresh?.();
               },
-            );
+              onFinalFailure: (failure) => {
+                backgroundFailureNotice = createBackgroundFailureNotice(command, failure, logPath);
+              },
+            });
             return;
           }
           const plainItemId = extractWorkItemId(command);

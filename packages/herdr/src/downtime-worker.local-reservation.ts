@@ -25,10 +25,13 @@
 
 import { LOCAL_RESERVE_PATH } from './downtime-worker.constants.js';
 import { DEFAULT_DOWNTIME_POLL_TIMEOUT_MS } from './downtime-worker.poller.js';
+import { mapDowntimeRequestPriority } from './request-priority.js';
 import type {
   DowntimeCandidate,
+  LlamaStatus,
   LocalReservationRequest,
   LocalReservationResult,
+  LocalReservationSizing,
   LocalReserveClient,
   LocalReserveFetcher,
 } from './downtime-worker.types.js';
@@ -118,17 +121,38 @@ export function parseLocalReservationResponse(
 }
 
 /**
- * Conservative estimated-token estimate sent with a reserve request. The
- * dispatcher cannot know a pane's first-turn size in advance (the prompt is
- * built locally, the response is unconstrained), so ONE documented constant
- * is sent and a real measurement is a one-line change once the proxy
- * documents its interpretation.
+ * FAIL-OPEN fallback estimate sent when the proxy publishes no reference
+ * prompt size (a legacy proxy, or a poll that never succeeded). ONE documented
+ * constant remains, deliberately: with no proxy-published reference the
+ * dispatcher has nothing better to price, and this value sits inside the
+ * measured dispatched-prompt band (see
+ * {@link MEASURED_DISPATCH_PROMPT_TOKENS}) so it is never the old
+ * made-up-outlier problem.
  *
  * The NAME mirrors the proxy's REQUIRED wire name `estimated_tokens`
  * (WL-0MVWEZF4Z004UNYT AC1): the pre-fix `expected_tokens` spelling made the
  * proxy answer 400 and the handshake fail open silently.
  */
 export const DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS = 8_192;
+
+/**
+ * The measured first-request prompt-size band for dispatched panes
+ * (WL-0MXAH6HKX003DBQP, measured 2026-12-05 over 868 downtime-dispatched
+ * sessions in `~/.pi/agent/sessions/--home-rgardler-projects-ContextHub*`).
+ *
+ * The proxy publishes the MEDIAN of its recent observed dispatch prompts
+ * (`prefill_eta_reference_tokens`) and prices its own admission bound from it,
+ * so that reference is the principled estimate — but the proxy's window also
+ * covers interactive operator sessions (live reference was 19,330 tokens on
+ * 2026-12-05) and a fresh proxy publishes its 32k configured default before it
+ * has samples. The measured band is the guardrail: the reserve estimate is
+ * clamped into it so a reference drawn from a different traffic mix can never
+ * silently over- or under-price every dispatched pane. Values are the pooled
+ * p10 / p90 of the measurement (5,431 / 9,625 tokens, rounded to 100); per-kind
+ * medians all fall inside the band (implement 7,258, plan 7,343, intake 7,056,
+ * audit 7,461, effort-and-risk 9,534).
+ */
+export const MEASURED_DISPATCH_PROMPT_TOKENS = { min: 5_400, max: 9_600 } as const;
 
 /**
  * @deprecated Renamed to `DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS` so the
@@ -150,17 +174,94 @@ export const DEFAULT_LOCAL_RESERVATION_EXPECTED_TOKENS = DEFAULT_LOCAL_RESERVATI
 export const DEFAULT_RESERVATION_TTL_SECONDS = 10;
 
 /**
- * Build the reserve request for a downtime dispatch: background priority
- * (unattended work is polite) and an unknown cache state (a fresh pane's
- * first prefill is not known to be warm, so the proxy decides). The wire
- * field is `estimated_tokens`, exactly as the proxy contract requires.
+ * Resolve the reserve sizing from the last usable poll (WL-0MXAH6HKX003DBQP).
+ *
+ * Only a usable published reference becomes sizing: the proxy's
+ * `prefill_eta_reference_tokens` is a positive finite token COUNT (zero, a
+ * negative, a non-number or `null` — the proxy's "not computable" marker —
+ * all mean "no usable reference"). A legacy proxy serves the field absent, so
+ * this resolves `undefined` and the documented fallback constant applies.
+ */
+export function localReservationSizingFromStatus(
+  status: Pick<LlamaStatus, 'prefill_eta_reference_tokens'> | null | undefined,
+): LocalReservationSizing | undefined {
+  const reference = status?.prefill_eta_reference_tokens;
+  if (typeof reference !== 'number' || !Number.isFinite(reference) || reference <= 0) {
+    return undefined;
+  }
+  return { referenceTokens: reference };
+}
+
+/**
+ * Read the sizing seam fail-open: an absent provider (legacy wiring) or a
+ * throwing one resolves `undefined`, so the documented fallback applies and a
+ * buggy provider can never abort a dispatch. Typed structurally (the deps
+ * slices differ) so both deps types satisfy it without a shared base.
+ */
+export function readLocalReservationSizing(deps: object): LocalReservationSizing | undefined {
+  try {
+    const provider = (
+      deps as { getLocalReservationSizing?(): LocalReservationSizing | undefined }
+    ).getLocalReservationSizing;
+    return provider?.call(deps);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Price a reserve/probe request (WL-0MXAH6HKX003DBQP AC2/AC3/AC4/AC5).
+ *
+ * - A usable proxy-published reference is used as the estimate, clamped into
+ *   {@link MEASURED_DISPATCH_PROMPT_TOKENS} (the band measured for this kind of
+ *   dispatch, so the dispatcher prices the same prompt class the proxy prices
+ *   without adopting an interactive-traffic reference or a fresh proxy's 32k
+ *   default).
+ * - No usable reference (legacy proxy) → the documented
+ *   {@link DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS} fallback.
+ *
+ * The reference VALUES are always integers on the wire; clamping keeps the
+ * result one too.
+ */
+export function estimateReservationTokens(sizing?: LocalReservationSizing): number {
+  const reference = sizing?.referenceTokens;
+  if (typeof reference !== 'number' || !Number.isFinite(reference) || reference <= 0) {
+    return DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS;
+  }
+  return Math.round(
+    Math.min(
+      Math.max(reference, MEASURED_DISPATCH_PROMPT_TOKENS.min),
+      MEASURED_DISPATCH_PROMPT_TOKENS.max,
+    ),
+  );
+}
+
+/**
+ * Build the reserve request for a downtime dispatch (WL-0MXAH6HKX003DBQP).
+ *
+ * - `estimated_tokens` comes from {@link estimateReservationTokens}: the
+ *   proxy-published reference prompt size (clamped into the measured dispatch
+ *   band) or the documented fallback for a legacy proxy — never an
+ *   unconditional constant.
+ * - `priority` is the pane's ACTUAL request priority, derived from the
+ *   candidate's work-item priority through the same downtime mapping that
+ *   feeds `HERDR_REQUEST_PRIORITY` (`mapDowntimeRequestPriority`). The proxy's
+ *   admission budget is priority-dependent, so a mismatched priority priced a
+ *   different request than the one the pane sends. Absent/unknown → the
+ *   downtime default (`medium`), exactly as the pane resolves it.
+ * - `cache_state` stays `unknown`: a fresh pane's first prefill is not known
+ *   to be warm, so the proxy decides.
+ *
+ * The wire field is `estimated_tokens`, exactly as the proxy contract
+ * requires.
  */
 export function buildLocalReservationRequest(
-  _candidate: Pick<DowntimeCandidate, 'priority'>,
+  candidate: Pick<DowntimeCandidate, 'priority'>,
+  sizing?: LocalReservationSizing,
 ): LocalReservationRequest {
   return {
-    estimated_tokens: DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS,
-    priority: 'background',
+    estimated_tokens: estimateReservationTokens(sizing),
+    priority: mapDowntimeRequestPriority(candidate.priority),
     cache_state: 'unknown',
   };
 }

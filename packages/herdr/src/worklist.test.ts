@@ -1370,7 +1370,7 @@ describe('nested expansion — 3+ level hierarchies (WL-0MSQ3FH1K000MMJW)', () =
     expect(state.getFlattenedItems().map((i) => i.id)).toEqual(['EPIC']);
   });
 
-  it('Enter (select) on a child with children toggles expansion instead of opening the detail view', () => {
+  it('Enter (select) on a child with children opens the detail view — never a toggle (WL-0MXGKW6Z9008S9K9)', () => {
     const state = new WorkItemListState(makeThreeLevelTree(), TERM_80x24);
     state.toggleExpand('EPIC');
     // Select FEATURE (flattened index 1).
@@ -1379,21 +1379,40 @@ describe('nested expansion — 3+ level hierarchies (WL-0MSQ3FH1K000MMJW)', () =
 
     const action = handleKeypress(state, '\r', TERM_80x24);
 
-    // Enter toggles expansion — never opens the detail view.
-    expect(action).toBe('toggle-expand');
-    expect(state.mode).toBe('list');
-    expect(state.isExpanded('FEATURE')).toBe(true);
-    expect(state.getFlattenedItems().map((i) => i.id)).toEqual(['EPIC', 'FEATURE', 'TASK']);
+    // Enter always opens the detail view, whatever the item's children.
+    expect(action).toBe('select');
+    expect(state.mode).toBe('detail');
+    expect(state.detailItem?.id).toBe('FEATURE');
+    expect(state.isExpanded('FEATURE')).toBe(false);
+    expect(state.getFlattenedItems().map((i) => i.id)).toEqual(['EPIC', 'FEATURE']);
   });
 
-  it('Enter on a child toggles back to collapsed on the second press', () => {
+  it('Enter (\n) on a parent with loaded children opens the detail view too', () => {
+    const state = new WorkItemListState(makeThreeLevelTree(), TERM_80x24);
+    state.selectedIndex = 0; // EPIC (children loaded)
+    expect(handleKeypress(state, '\n', TERM_80x24)).toBe('select');
+    expect(state.mode).toBe('detail');
+    expect(state.detailItem?.id).toBe('EPIC');
+    expect(state.isExpanded('EPIC')).toBe(false);
+  });
+
+  it('Tab remains the sole keyboard expand/collapse control at any depth', () => {
     const state = new WorkItemListState(makeThreeLevelTree(), TERM_80x24);
     state.toggleExpand('EPIC');
     state.selectedIndex = 1; // FEATURE
-    handleKeypress(state, '\r', TERM_80x24); // expand
-    handleKeypress(state, '\r', TERM_80x24); // collapse
+    expect(handleKeypress(state, '\t', TERM_80x24)).toBe('toggle-expand');
+    expect(state.isExpanded('FEATURE')).toBe(true);
+    expect(state.mode).toBe('list'); // Tab never opens the detail view
+    expect(handleKeypress(state, '\t', TERM_80x24)).toBe('toggle-expand');
     expect(state.isExpanded('FEATURE')).toBe(false);
-    expect(state.getFlattenedItems().map((i) => i.id)).toEqual(['EPIC', 'FEATURE']);
+  });
+
+  it('Enter on an expandable item leaves the navigation stack untouched', () => {
+    const state = new WorkItemListState(makeThreeLevelTree(), TERM_80x24);
+    state.toggleExpand('EPIC');
+    state.selectedIndex = 1; // FEATURE
+    handleKeypress(state, '\r', TERM_80x24);
+    expect(state.navigationStack.depth).toBe(0);
   });
 
   it('Tab on a child with childCount > 0 returns toggle-expand even when children not yet loaded', () => {
@@ -1754,13 +1773,13 @@ describe('dispatchChordCommand', () => {
     state.selectedIndex = 0;
     const onCommand = vi.fn();
     const result = dispatchChordCommand(
-      "!!wl reviewed <id> false && wl update <id> --status open --stage plan_complete && wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'",
+      "!!wl reviewed <id> false && wl update <id> --priority critical --status open --stage plan_complete && wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'",
       state,
       onCommand,
     );
     expect(result).toBe(true);
     expect(onCommand).toHaveBeenCalledWith(
-      "!!wl reviewed TEST-123 false && wl update TEST-123 --status open --stage plan_complete && wl audit-set TEST-123 --ready-to-close no --summary 'Rejected by manual review. <reason>'",
+      "!!wl reviewed TEST-123 false && wl update TEST-123 --priority critical --status open --stage plan_complete && wl audit-set TEST-123 --ready-to-close no --summary 'Rejected by manual review. <reason>'",
       undefined,
       undefined,
       undefined,

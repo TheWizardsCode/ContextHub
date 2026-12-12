@@ -56,6 +56,36 @@ import {
 } from './context.js';
 
 /**
+ * Options for the reconciliation entry points.
+ */
+export interface ReconcileOptions {
+  /**
+   * Actor recorded on the audit comment a `blocked -> open` clear writes.
+   * Defaults to {@link RECONCILE_COMMENT_AUTHOR}; interactive callers may pass
+   * the operator identity so the trail names who cleared the block.
+   */
+  actor?: string;
+  /**
+   * Deliberate acknowledgement that a `blocked` item may be cleared even while
+   * an outbound edge points at an undiscoverable foreign prefix (an
+   * `unavailable` resolution with no discovered project — the D3 coordination
+   * note). Producer decision (`WL-0MX8YZB7W001OAS3`, option (b)): keep the
+   * non-blocking D3 default, but never clear silently; without this flag the
+   * item stays `blocked` and is commented.
+   */
+  acknowledgeUndiscoverableForeign?: boolean;
+}
+
+/**
+ * Default author recorded on a reconciler audit comment.
+ *
+ * A durable item comment (not a `WL_DEBUG`-gated stderr line) is the audit
+ * trail, mirroring the herdr release audit comment (`WL-0MVWDB7F2003SORI`);
+ * the trail must survive the process that cleared the block.
+ */
+export const RECONCILE_COMMENT_AUTHOR = 'wl';
+
+/**
  * Options for {@link addDependencyEdge}.
  */
 export interface AddDependencyEdgeOptions {
@@ -405,14 +435,123 @@ export function hasActiveBlockers(
 }
 
 /**
+ * The outbound foreign dependencies of `itemId` whose prefix **no discovered
+ * project owns** — an `unavailable` resolution with `discoveredProject: false`
+ * (the D3 coordination note). These edges are non-blocking by design, so
+ * `hasActiveBlockers` alone cannot see them; a clear while one exists is
+ * withheld unless deliberately acknowledged.
+ */
+function undiscoverableForeignTargets(
+  ctx: WorklogDatabaseContext,
+  itemId: string,
+): ForeignDependencyResolution[] {
+  const resolutions: ForeignDependencyResolution[] = [];
+  for (const edge of listDependencyEdgesFrom(ctx, itemId)) {
+    // A local row can never "vanish by absence"; only a target with no local
+    // row is resolved from a sibling store.
+    if (ctx.store.getWorkItem(edge.toId)) continue;
+    const resolution = resolveForeignTarget(ctx, edge.toId);
+    if (!resolution) continue;
+    if (resolution.state === 'unavailable' && !resolution.discoveredProject) {
+      resolutions.push(resolution);
+    }
+  }
+  return resolutions;
+}
+
+/** The actor recorded on this reconcile's audit comment. */
+function resolveReconcileActor(options: ReconcileOptions): string {
+  const actor = options.actor?.trim();
+  return actor && actor.length > 0 ? actor : RECONCILE_COMMENT_AUTHOR;
+}
+
+/**
+ * Write an audit comment, skipping an identical existing one so a repeated
+ * reconcile of an already-explained state never spams the item's history
+ * (one comment per transition). A comment failure is best-effort and must
+ * never block the status write.
+ */
+function writeAuditComment(
+  ctx: WorklogDatabaseContext,
+  itemId: string,
+  body: string,
+  actor: string,
+): void {
+  try {
+    const existing = ctx.store.getCommentsForWorkItem(itemId);
+    if (existing.some((comment) => comment.comment === body)) return;
+  } catch {
+    // Reading history is best-effort; proceed to write.
+  }
+  try {
+    ctx.writeComment?.({
+      workItemId: itemId,
+      author: actor,
+      comment: body,
+    });
+  } catch {
+    // The status write is authoritative; a lost audit comment must not fail it.
+  }
+}
+
+/** The reason recorded on a legitimate `blocked -> open` clear. */
+const CLEAR_REASON_NO_BLOCKERS = 'no active blockers remain';
+
+/** Audit body for a clear that was deliberately acknowledged. */
+function buildClearedComment(
+  acknowledged: ForeignDependencyResolution[],
+  actor: string,
+): string {
+  const ack =
+    acknowledged.length > 0
+      ? `; undiscoverable foreign dependency ${acknowledged
+          .map((resolution) => resolution.id)
+          .join(', ')} acknowledged`
+      : '';
+  return `Unblocked: ${CLEAR_REASON_NO_BLOCKERS}${ack}. Actor: ${actor}.`;
+}
+
+/**
+ * Audit body for a clear that was withheld because an undiscoverable foreign
+ * edge may still hide an active blocker. Names the edge and the remediation.
+ */
+function buildWithheldClearComment(
+  itemId: string,
+  undiscoverable: ForeignDependencyResolution[],
+  actor: string,
+): string {
+  const described = undiscoverable
+    .map((resolution) => {
+      const prefix = prefixOfWorkItemId(resolution.id) || '<PREFIX>';
+      return `${resolution.id} (prefix '${prefix}')`;
+    })
+    .join(', ');
+  const prefix = prefixOfWorkItemId(undiscoverable[0]?.id ?? '') || '<PREFIX>';
+  return (
+    `Not unblocked: dependency ${described} points at an undiscoverable ` +
+    'foreign project, so an active blocker may remain. ' +
+    `Resolve it ('wl project add ${prefix} --git-url <url>') or remove the ` +
+    `edge ('wl dep rm ${itemId} <id>') to clear this block deliberately. ` +
+    `Actor: ${actor}.`
+  );
+}
+
+/**
  * Set or clear `blocked` for an item purely from its active blockers: a
  * `blocked` item with no remaining active blockers becomes `open`.
+ *
+ * A clear is **never silent** (`WL-0MX8YZB7W001OAS3`): it writes an item
+ * comment naming the reason and the actor, and it is withheld (item stays
+ * `blocked`, comment explains why) while an undiscoverable foreign edge may
+ * still hide an active blocker — unless the caller deliberately acknowledges
+ * it.
  *
  * @returns true when the item's status was changed.
  */
 export function reconcileBlockedStatus(
   ctx: WorklogDatabaseContext,
   itemId: string,
+  options: ReconcileOptions = {},
 ): boolean {
   const item = ctx.store.getWorkItem(itemId);
   if (!item) {
@@ -422,6 +561,18 @@ export function reconcileBlockedStatus(
     return false;
   }
   if (hasActiveBlockers(ctx, itemId)) {
+    return false;
+  }
+
+  const actor = resolveReconcileActor(options);
+  const undiscoverable = undiscoverableForeignTargets(ctx, itemId);
+  if (undiscoverable.length > 0 && !options.acknowledgeUndiscoverableForeign) {
+    writeAuditComment(
+      ctx,
+      itemId,
+      buildWithheldClearComment(itemId, undiscoverable, actor),
+      actor,
+    );
     return false;
   }
 
@@ -436,6 +587,7 @@ export function reconcileBlockedStatus(
     ctx.store.upsertFtsEntry(updated);
   }
   ctx.writeHooks.triggerAutoSync();
+  writeAuditComment(ctx, itemId, buildClearedComment(undiscoverable, actor), actor);
   return true;
 }
 
@@ -449,6 +601,7 @@ export function reconcileBlockedStatus(
 export function reconcileDependentStatus(
   ctx: WorklogDatabaseContext,
   itemId: string,
+  options: ReconcileOptions = {},
 ): boolean {
   const item = ctx.store.getWorkItem(itemId);
   if (!item) {
@@ -483,6 +636,23 @@ export function reconcileDependentStatus(
     return false;
   }
 
+  // The clear must never be silent (`WL-0MX8YZB7W001OAS3`). An undiscoverable
+  // foreign prefix is non-blocking by the D3 default, so `hasActiveBlockers`
+  // is false here even though a live blocker may remain in a sibling store we
+  // cannot find. Withhold the clear unless the caller deliberately
+  // acknowledges it, and explain the refusal on the item.
+  const actor = resolveReconcileActor(options);
+  const undiscoverable = undiscoverableForeignTargets(ctx, itemId);
+  if (undiscoverable.length > 0 && !options.acknowledgeUndiscoverableForeign) {
+    writeAuditComment(
+      ctx,
+      itemId,
+      buildWithheldClearComment(itemId, undiscoverable, actor),
+      actor,
+    );
+    return false;
+  }
+
   const updated: WorkItem = {
     ...item,
     status: 'open',
@@ -494,6 +664,7 @@ export function reconcileDependentStatus(
     ctx.store.upsertFtsEntry(updated);
   }
   ctx.writeHooks.triggerAutoSync();
+  writeAuditComment(ctx, itemId, buildClearedComment(undiscoverable, actor), actor);
   if (process.env.WL_DEBUG) {
     process.stderr.write(`[wl:dep] unblocked ${itemId} (no active blockers remain)\n`);
   }
@@ -510,11 +681,12 @@ export function reconcileDependentStatus(
 export function reconcileDependentsForTarget(
   ctx: WorklogDatabaseContext,
   targetId: string,
+  options: ReconcileOptions = {},
 ): number {
   const dependents = getInboundDependents(ctx, targetId);
   let updated = 0;
   for (const dependent of dependents) {
-    if (reconcileDependentStatus(ctx, dependent.id)) {
+    if (reconcileDependentStatus(ctx, dependent.id, options)) {
       updated += 1;
     }
   }

@@ -280,7 +280,16 @@ between the fix items (F3–F6) could not be caught.
   not process CPU; the same approach as `docs/dev/wl-startup-import-budget.md`).
 - **aggregate event-loop blocking** — a 1 ms heartbeat probe sums the delays
   attributable to a blocked loop during a refresh (the perceived lag the parent
-  AC bounds), plus the longest single stall.
+  AC bounds), plus the longest single stall. The probe reads **two** figures per
+  refresh: the raw wall delay, and the part of it the loop thread spent **on
+  CPU** (`eventLoopBusyBlockingP95Ms`). At 1 ms resolution the probe also counts
+  OS descheduling as "blocked", so only the on-CPU figure describes the
+  plugin; the ratchet therefore always gates the CPU-attributed reading, and
+  gates the wall reading only on a host measured quiet in-window — on a
+  contended host it is reported not gated, exactly as for RSS below and for the
+  spawn-burst ratchet (WL-0MXIHQE8R001UC87: a contended run inflated the wall
+  reading to 561.6 ms against a 309 ms limit on unchanged code, filing a
+  critical test-failure item and blocking a release).
 - **spawn accounting** — counted through the fetcher's injectable exec seam
   (`setExecFileAsync`), with the argument vectors recorded so the consolidated
   `wl worklist` read is asserted, not inferred.
@@ -297,7 +306,10 @@ between the fix items (F3–F6) could not be caught.
   idle-loop canary — and on a host measured contended the absolute RSS checks
   are **reported not gated** (CPU time stays the load-independent gate; the
   same policy documented for the auto-sync event-loop bound below). On a quiet
-  host the tight 25 % headroom is enforced exactly as before.
+  host the tight 25 % headroom is enforced exactly as before. The wall
+  event-loop reading above follows the same policy: gated on a quiet host,
+  reported not gated when contended, while its CPU-attributed companion is
+  always gated.
 - **write → reflect** — the state counter is bumped exactly as a `wl` write
   does while the REAL `watchDbChanges` handle is armed; detection (debounced
   watch callback) and reflection (watch + refresh data path) are both reported.

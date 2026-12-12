@@ -146,6 +146,7 @@ export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
  * only marginally quieter at 75 s than 60 s, owner mid-task equally often.
  */
 export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 60_000;
+export const SHIPPED_POOL_SIZE = 2; // shipped N=2 (llm-manager `session_slot_pool_size`); pinned by `downtime-worker.idle.test.ts` AC3
 /**
  * Number of pool slots kept FREE for interactive/operator work
  * (spare-capacity dispatch, parent WL-0MT32F90V008UAD2). One slot is enough
@@ -401,15 +402,7 @@ export interface DecisionEntryFields extends CapacityEvidence {
   hostCpuPercent?: number;
   hostCpuSource?: HostCpuSource;
   cpuGatePercent?: number;
-  /**
-   * Audit-tier budget-skip evidence (WL-0MVR8FI4Q0007CGR AC5). On the
-   * `audit-tier-budget-skipped` observation token: the prefill-capacity
-   * headroom (`cap - inFlight`; absent when the cap is disabled/unserved),
-   * the prefill-paced `effectiveFreeSlots` and the tier whose minimum the
-   * raw `freeSlots` budget did not meet (`skippedTier: 'audit'`). Together
-   * with the mandatory `freeSlots` field this makes the prefill-concurrency
-   * vs slot-count distinction fully diagnosable from the log alone.
-   */
+  /** Audit-tier budget-skip evidence (WL-0MVR8FI4Q0007CGR AC5): the local dispatch budget and the skipped tier. */
   capacityBudget?: number;
   effectiveFreeSlots?: number;
   skippedTier?: string;
@@ -421,6 +414,9 @@ export interface DecisionEntryFields extends CapacityEvidence {
    * reading code (WL-0MWDDHVF2004PTYX AC3). Absent on every other entry.
    */
   detail?: string;
+  /** Dry-run probe evidence (WL-0MXAH6G4V004B6GN): verdict + fail-open exchange. */
+  capacityProbeVerdict?: string;
+  capacityProbeReason?: string;
   /**
    * Leaf-audit tick-admission evidence (WL-0MVV1F0HK009JQAP C4). On the
    * non-blocking `leaf-audit-admission` observation: the pinned audit item and

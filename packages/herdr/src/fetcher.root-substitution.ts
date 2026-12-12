@@ -6,14 +6,24 @@
  * the default worklist — dedupe by id, substitute every actionable critical
  * child by its ROOT ancestor (WL-0MVN4WESM007T4XI), prefer the richer
  * `wl list` audit fields for shared items (WL-0MUWDW0N6003KF6G), then select
- * within the browse window and regroup. Both default-view fetch paths (the
- * consolidated bundle and the per-subset fallback) end here, so the worklist
- * assembly has exactly one implementation.
+ * within the browse window, pin blockers and regroup. Both default-view fetch
+ * paths (the consolidated bundle and the per-subset fallback) end here, so the
+ * worklist assembly has exactly one implementation.
+ *
+ * It is also the ONE place sticky placement is wired up
+ * (WL-0MXHUOV2K0018RZI): the regroup receives the previous refresh's placement
+ * (`./grouping.placement-store.js`) and the result is stored back, so an item
+ * keeps its section and position while its Key Files list and stage section are
+ * unchanged. The stage/priority/future views and the child reads call
+ * `regroupWorkItems` without a prior placement and stay set-derived by design:
+ * they render disjoint subsets, and sharing one placement across view types
+ * would make the default list and the filtered lists move each other.
  *
  * Leaf module: it imports only concrete siblings (`./smart-selection.js` for
- * the selection policy, `./grouping.js` for the section regroup,
- * `./fetcher.inprocess.js` for the fail-open SQLite ancestor read and
- * `./fetcher.json.js` for item normalisation) plus `import type` from
+ * the selection policy, `./grouping.js` for the section regroup and its sticky
+ * placement variant, `./grouping.placement-store.js` for the in-process prior
+ * placement, `./fetcher.inprocess.js` for the fail-open SQLite ancestor read
+ * and `./fetcher.json.js` for item normalisation) plus `import type` from
  * `./fetcher.types.js`; it never imports the `./fetcher.js` barrel (parent
  * AC4).
  *
@@ -32,7 +42,8 @@
  */
 
 import { selectWorkItems } from './smart-selection.js';
-import { regroupWorkItems } from './grouping.js';
+import { regroupWorkItemsWithPlacements } from './grouping.js';
+import { loadPriorPlacements, storePriorPlacements } from './grouping.placement-store.js';
 import { readOutboundDepsInProcess, withInProcessDb } from './fetcher.inprocess.js';
 import { normalizeItem } from './fetcher.json.js';
 import { isActiveBlocker } from './fetcher.blockers.js';
@@ -543,7 +554,23 @@ export async function mergeMandatoryAndSelect(
     itemDetails,
     dirOverride,
   );
-  return regroupWorkItems(pinnedItems, 3, pins);
+  // Sticky placement (WL-0MXHUOV2K0018RZI): hand the previous refresh's
+  // placement to the regroup so an item whose Key Files list and stage section
+  // are unchanged keeps its group/label, then record what this refresh
+  // rendered for the next one. Held per process, keyed by worklog root (a
+  // foreign-root read keeps its own entry), and fail-open: no prior placement
+  // ⇒ today's set-derived grouping. Pins are applied after placement, as
+  // always, so a pinned blocker's stored placement stays its own content-
+  // derived one and the pin is re-derived on every refresh.
+  const prior = loadPriorPlacements(dirOverride);
+  const { items: regrouped, placements } = regroupWorkItemsWithPlacements(
+    pinnedItems,
+    3,
+    pins,
+    prior,
+  );
+  storePriorPlacements(placements, dirOverride);
+  return regrouped;
 }
 
 /**

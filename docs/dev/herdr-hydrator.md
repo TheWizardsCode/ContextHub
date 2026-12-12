@@ -50,10 +50,15 @@ like the downtime worker:
    - an active outbound dependency blocker → `status=blocked` (stage
      repaired to a compatible value, e.g. `plan_complete` when the claim
      sat at `in_progress`)
-   - otherwise → `status=open` at the claimed stage (the folded-in
-     no-activity/claim-age timeout release: a no-pane claim is released
-     regardless of activity age, reusing the existing 2 h dispatch stale
-     window `DOWNTIME_AUDIT_STALE_WINDOW_MS` as the activity bound)
+   - otherwise → `status=open` at the claimed stage, repaired with
+     `compatibleStage(stage, 'open')` only when the claimed stage is not
+     valid for `open` (WL-0MX3UUY4N009PRJP: a `plan_complete` claim stays
+     `plan_complete` on release instead of being forced back to
+     `intake_complete`, so the dispatcher resumes the next tier rather than
+     re-running the plan tier). This is the folded-in no-activity/claim-age
+     timeout release: a no-pane claim is released regardless of activity
+     age, reusing the existing 2 h dispatch stale window
+     `DOWNTIME_AUDIT_STALE_WINDOW_MS` as the activity bound)
 
    Every release clears the scheduling hold and leaves a trail — see
    [Release trail](#release-trail-wl-0mvwdb7f2003sori).
@@ -86,7 +91,10 @@ existing behaviour is narrowed.
 - An item with a matching pane is never touched (the dep query is skipped
   entirely for it).
 - A dependency lookup failure treats the item as not-blocked and still
-  releases it to `open`.
+  releases it to `open`. The release still writes the
+  [release audit comment](#release-trail-wl-0mvwdb7f2003sori), so the fail-open
+  is explicable from the item alone (the same rule the dependency reconciler
+  applies, WL-0MX8YZB7W001OAS3).
 - **The claim-holder probe fails open, deliberately.** An unreadable /
   unenumerable `locks/` directory, a corrupt or empty lock file, an
   unexpected `fs`/`flock` error, an undecidable probe, a probe step timeout,
@@ -204,6 +212,13 @@ therefore:
   pane, claim holder dead)` (or `(no matching pane)` when no lock was
   involved) on release. Kept (pane-matched or held) items emit neither an
   assignee clear nor a comment.
+
+This is the same audit-trail convention the **dependency reconciler** applies
+when it clears a `blocked` status: a `blocked → open` clear by
+`reconcileDependentStatus` / `reconcileBlockedStatus` writes an item comment
+naming the reason and the actor, and withholds the clear while an undiscoverable
+foreign dependency may still be active. See
+[dependency reconciliation — No silent clears](../dependency-reconciliation.md#no-silent-clears-wl-0mx8yzb7w001oas3).
 
 ## Non-goals (deliberate)
 

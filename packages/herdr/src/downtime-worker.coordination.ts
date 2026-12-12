@@ -28,6 +28,12 @@ import {
   toOfferBucket,
   type CoordinationOfferKind,
 } from './coordination.js';
+import { rootHasLiveImplementOrAudit } from './host-dispatch-budget.js';
+import { liveBudgetPaneIdsFromRecords } from './host-dispatch-budget.live-panes.js';
+import {
+  defaultFinalAssistantTextReader,
+  finishedSessionPaneIds,
+} from './host-dispatch-budget.finished-sessions.js';
 import {
   COORDINATION_TIER_ORDER,
   DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS,
@@ -184,6 +190,14 @@ export async function computeMostImportantItem(
   stallScanEnabled: boolean = true,
   stallThresholdMs: number = DEFAULT_DOWNTIME_STALL_THRESHOLD_MS,
   cpuGatePercent: number = DEFAULT_DOWNTIME_CPU_GATE_PERCENT,
+  /**
+   * Coordination dir holding the host-dispatch ledger (`dispatch-budget.json`),
+   * or `undefined` to SKIP the per-project activity read entirely
+   * (WL-0MXBZ1O7K001WI0X). The check-in and the no-candidate probe pass their
+   * effective coordination dir; omitting it preserves the pre-change offer
+   * behaviour byte-for-byte (the AC5 fail-open default).
+   */
+  ledgerDir?: string,
 ): Promise<MostImportantItemResult> {
   // The check-in (and the worker's no-candidate probe) requires the Herdr
   // head lookup: without it there is no canonical ranking to offer from —
@@ -307,6 +321,47 @@ export async function computeMostImportantItem(
   const inFlight = await resolveInFlightPanes(deps, cwd);
   let heldByInFlight = false;
 
+  // ── Per-project activity (WL-0MXBZ1O7K001WI0X AC1/AC5) ──
+  // "This project is already running an implement or audit" is read by joining
+  // the host-dispatch ledger (`root` + `kind` + confirmed `paneId`) to the LIVE
+  // projection of the SAME machine-wide pane read `resolveInFlightPanes` just
+  // performed — a local ledger file read, no extra `wl`/`herdr` subprocess.
+  // Every unavailable input (no ledger dir, failed pane read, unreadable
+  // ledger, any throw) resolves `false` = "assume inactive", exactly today's
+  // behaviour (fail-open, AC5).
+  let activeInProject = false;
+  if (ledgerDir !== undefined && inFlight.records !== undefined) {
+    try {
+      const livePaneIds = liveBudgetPaneIdsFromRecords(
+        inFlight.records,
+        finishedSessionPaneIds(inFlight.records, defaultFinalAssistantTextReader),
+      );
+      activeInProject = rootHasLiveImplementOrAudit(cwd, livePaneIds, { dir: ledgerDir, now });
+    } catch {
+      activeInProject = false;
+    }
+  }
+  // Preparatory state for the suppression decision below: whether ANY plan or
+  // intake candidate survived the unchanged filter chain, and which
+  // implement/audit candidates survived (so they can be attributed when the
+  // gate fires). Risk-effort is deliberately NOT prep availability here — the
+  // AC3 fallback is read literally (see the work item's documented assumption).
+  let planOrIntakeOfferable = false;
+  const offerableImplementOrAudit: Array<{ item: DowntimeHerdrItem; kind: DowntimeSkillKind }> = [];
+  /** The first offerable prep-bucket candidate, reused as the single offer on suppression. */
+  let prepOfferCandidate: { kind: DowntimeSkillKind; candidate: DowntimeCandidate } | null = null;
+  /**
+   * A critical implement/audit escalation DEFERRED while the project is active
+   * (WL-0MXBZ1O7K001WI0X AC1/AC3): the window scan below decides whether prep
+   * work exists; when it does not, this result is returned unchanged.
+   */
+  let deferredCritical: {
+    ok: true;
+    kind: DowntimeSkillKind;
+    candidate: DowntimeCandidate;
+    nominees: CoordinationNominee[];
+  } | null = null;
+
   // Critical-first scan (WL-0MU6UL3XY001M3VT): a critical item blocked by a
   // NON-SAFETY filter (stale dispatched marker, review-queue depth hold) must
   // still be OFFERED — otherwise the check-in floats a lower-priority head
@@ -382,6 +437,18 @@ export async function computeMostImportantItem(
     // misleading here. An empty `nominees` makes the check-in write a
     // single-offer `offers` payload, byte-identical to the pre-tier-aware
     // entry for this path.
+    //
+    // Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC1/AC3): an
+    // implement/audit escalation is DEFERRED while this project is already
+    // running an implement/audit dispatch. The window scan below decides
+    // whether an offerable plan/intake item exists — if it does, the prep
+    // offer wins (AC1); if not, this exact result is returned unchanged
+    // (the AC3 "nothing else" fallback). Prep escalations are never
+    // suppressed (AC4) and still return immediately.
+    if (activeInProject && (criticalFirst.kind === 'implement' || criticalFirst.kind === 'audit')) {
+      deferredCritical ??= { ok: true, kind: criticalFirst.kind, candidate, nominees: [] };
+      continue;
+    }
     return { ok: true, kind: criticalFirst.kind, candidate, nominees: [] };
   }
 
@@ -435,8 +502,16 @@ export async function computeMostImportantItem(
     const { nomineesByBucket } = state;
     for (const item of items) {
       // Early stop: the single offer is found AND (for the window) every
-      // bucket has a nominee — no later item can render new service.
-      if (state.singleOffer !== null && (!withNominees || nomineesByBucket.size === COORDINATION_OFFER_BUCKETS.length)) {
+      // bucket has a nominee — no later item can render new service. The
+      // stop is SUSPENDED while an active project is still being probed for
+      // an offerable plan/intake item (WL-0MXBZ1O7K001WI0X AC1): that answer
+      // decides whether implement/audit offers are suppressed this cycle.
+      const probingPrep = activeInProject && !planOrIntakeOfferable;
+      if (
+        state.singleOffer !== null &&
+        (!withNominees || nomineesByBucket.size === COORDINATION_OFFER_BUCKETS.length) &&
+        !probingPrep
+      ) {
         return;
       }
       const classification = classifyItemForDispatchDetail(item, now);
@@ -468,8 +543,18 @@ export async function computeMostImportantItem(
       }
       // An item whose bucket already has a nominee can only become the
       // single offer — skip it entirely (and its filter side effects) once
-      // that is found.
-      if (state.singleOffer !== null && bucket !== null && nomineesByBucket.has(bucket)) {
+      // that is found. A plan/intake item is still evaluated while an active
+      // project lacks its fallback answer, even when the prep bucket is
+      // already filled (WL-0MXBZ1O7K001WI0X AC1) — the probe only observes the
+      // unchanged filter chain; it never re-ranks or re-filters.
+      const probingPrepItem =
+        activeInProject && !planOrIntakeOfferable && (k === 'plan' || k === 'intake');
+      if (
+        state.singleOffer !== null &&
+        bucket !== null &&
+        nomineesByBucket.has(bucket) &&
+        !probingPrepItem
+      ) {
         continue;
       }
       // Dispatched-marker exclusion per kind, staleness-aware
@@ -552,21 +637,34 @@ export async function computeMostImportantItem(
       // offerable item unless an earlier one already holds that slot, and it
       // becomes its bucket's nominee (the canonical FIRST offerable item of
       // that bucket) unless the bucket already has one.
+      //
+      // Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC1/AC3/AC6): record
+      // WHO survived the UNCHANGED filter chain. The suppression decision is
+      // applied ONCE after every scan (it needs to know whether an offerable
+      // plan/intake item exists at all); no filter is relaxed, reordered or
+      // re-run.
+      if (k === 'plan' || k === 'intake') planOrIntakeOfferable = true;
+      if (k === 'implement' || k === 'audit') {
+        offerableImplementOrAudit.push({ item, kind: k });
+      }
+      const offerableCandidate: DowntimeCandidate = {
+        id: item.id,
+        title: item.title,
+        stage: k === 'audit' ? 'audit' : ((item.stage as DowntimeStage) ?? 'idea'),
+        status: item.status,
+        priority: item.priority,
+        sortIndex: item.sortIndex,
+      };
       if (state.singleOffer === null) {
-        state.singleOffer = {
-          kind: k,
-          candidate: {
-            id: item.id,
-            title: item.title,
-            stage: k === 'audit' ? 'audit' : ((item.stage as DowntimeStage) ?? 'idea'),
-            status: item.status,
-            priority: item.priority,
-            sortIndex: item.sortIndex,
-          },
-        };
+        state.singleOffer = { kind: k, candidate: offerableCandidate };
       }
       if (bucket !== null && !nomineesByBucket.has(bucket)) {
         nomineesByBucket.set(bucket, { kind: bucket, workItemId: item.id });
+        // Keep the canonical first prep-bucket candidate so the suppression
+        // can promote it to the single offer without re-reading the window.
+        if (bucket === 'prep') {
+          prepOfferCandidate = { kind: k, candidate: offerableCandidate };
+        }
       }
     }
   };
@@ -592,20 +690,15 @@ export async function computeMostImportantItem(
       attribution: { reason: 'dependency-lookup-failed', windowSize: head.items.length },
     };
   }
-  // Window-only early return (test d of WL-0MWFJ8R1P005G1H1): when the window
-  // already fills every bucket no widening read happens at all — the result is
-  // byte-identical to the pre-widening entry.
-  if (
-    offerState.singleOffer !== null &&
-    offerState.nomineesByBucket.size === COORDINATION_OFFER_BUCKETS.length
-  ) {
-    return {
-      ok: true,
-      kind: offerState.singleOffer.kind,
-      candidate: offerState.singleOffer.candidate,
-      nominees: emitNominees(offerState.nomineesByBucket),
-    };
-  }
+  // Window-only early return (test d of WL-0MWFJ8R1P005G1H1) is handled by the
+  // widening loop's own top-of-round break below: when the window already
+  // fills every bucket the loop breaks without a further read, so the result
+  // is byte-identical to the pre-widening entry. The suppression decision
+  // below therefore runs on EVERY successful path, including a fully-filled
+  // window. Prep availability (the AC1/AC3 fallback answer) is judged over the
+  // SAME candidates this computation already considers — the window read plus
+  // the widening the unchanged bucket-fill logic performs — so the offer path
+  // keeps exactly one head read and one pane read per check-in.
 
   // ── Whole-backlog dispatch window (WL-0MW9XS0XR007K1TH; per-bucket
   // widening WL-0MWFJ8R1P005G1H1) ──
@@ -664,6 +757,40 @@ export async function computeMostImportantItem(
     extendedTotal += extendedItems.length;
     seenItems = [...seenItems, ...extendedItems];
   }
+  // ── Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC1/AC3/AC6) ──
+  // The project is already running a LIVE implement/audit dispatch AND an
+  // offerable plan/intake item exists: suppress every implement/audit
+  // candidate so the single offer and the nominee payload fall through to
+  // prep. This is ONE additional step over the unchanged filter chain — no
+  // filter is relaxed, reordered or re-run. It can never be the ONLY hold (it
+  // fires only when a prep offer survives), so the empty-offer attribution
+  // and the no-candidate cooldown are untouched (AC6).
+  const suppressImplementOrAudit = activeInProject && planOrIntakeOfferable;
+  if (suppressImplementOrAudit) {
+    for (const offerable of offerableImplementOrAudit) {
+      reject(offerable.item, 'active-implement-or-audit-in-project');
+    }
+    offerState.nomineesByBucket.delete('implement');
+    offerState.nomineesByBucket.delete('audit');
+    if (
+      offerState.singleOffer !== null &&
+      (offerState.singleOffer.kind === 'implement' || offerState.singleOffer.kind === 'audit')
+    ) {
+      // `prepOfferCandidate` is always set when suppression fires: the AC1
+      // condition IS "an offerable plan/intake item exists", and such an item
+      // fills (or already filled) the prep bucket.
+      offerState.singleOffer = prepOfferCandidate;
+    }
+  }
+
+  // A deferred critical implement/audit escalation is returned unchanged when
+  // no plan/intake work is offerable — the AC3 "nothing else" fallback, and
+  // byte-identical to the pre-change escalation entry (single offer, no
+  // nominees). When prep IS offerable, suppression has already promoted it.
+  if (!suppressImplementOrAudit && deferredCritical !== null) {
+    return deferredCritical;
+  }
+
   // Control-flow narrowing cannot see the closure's writes through
   // `offerState`, so re-read with the declared union before the check.
   const extOffer = offerState.singleOffer as
@@ -676,14 +803,30 @@ export async function computeMostImportantItem(
     // buckets the widening first filled plus how many extra ranked items were
     // read, so an operator can see a root being reached past its visible
     // list; it is ABSENT when every nominee is window-sourced (byte-identical
-    // window-only entry, AC backwards compatibility).
+    // window-only entry, AC backwards compatibility). A bucket the suppression
+    // removed is not reported as filled.
+    const reportedBeyondWindow = bucketedBeyondWindow.filter((bucket) =>
+      offerState.nomineesByBucket.has(bucket),
+    );
     return {
       ok: true,
       kind: extOffer.kind,
       candidate: extOffer.candidate,
       nominees: emitNominees(offerState.nomineesByBucket),
-      ...(bucketedBeyondWindow.length > 0
-        ? { filledBeyondWindow: { buckets: bucketedBeyondWindow, itemsRead: extensionItemsRead } }
+      // Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC6): the stable
+      // attribution token for the suppressed implement/audit candidates, so
+      // the gate is observable on the success path (it can never be the sole
+      // hold). Additive: absent on every non-suppressed computation.
+      ...(suppressImplementOrAudit
+        ? {
+            suppressedImplementOrAudit: {
+              gate: 'active-implement-or-audit-in-project' as const,
+              itemIds: offerableImplementOrAudit.map((offerable) => offerable.item.id),
+            },
+          }
+        : {}),
+      ...(reportedBeyondWindow.length > 0
+        ? { filledBeyondWindow: { buckets: reportedBeyondWindow, itemsRead: extensionItemsRead } }
         : {}),
     };
   }

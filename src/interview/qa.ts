@@ -11,11 +11,22 @@
 import type { ClarifyingSection } from './section.js';
 
 /**
- * An answer that shares the question line, separated by an em/en dash:
- * ` — Answer (user): "..."` or ` — **Answer:** ...`.
+ * An answer that shares the question line, either dash-separated
+ * (` — Answer: ...`, ` – A: ...`, ` - Answer: ...`) or — since
+ * WL-0MXDS3PUK007J699 — whitespace-separated with no dash at all:
+ *
+ * - the full word `Answer:` may be separated from the question by a single
+ *   space (`Is the retry limit 3? Answer: Yes`);
+ * - the bare `A:` form needs sentence-ending punctuation before it
+ *   (`Do we log? A: No`) or two or more spaces/tabs, so prose such as
+ *   `Option A: foo` is not mistaken for an answer.
+ *
+ * The colon is always required, so a bare `Answer` word in question prose is
+ * never a marker. Capture groups stay `[1]` = optional attribution and
+ * `[2]` = answer tail for both call sites.
  */
 const INLINE_ANSWER_RE =
-  /\s*[—–-]\s*\*{0,2}(?:Answer|A)(?!\w)\*{0,2}(?:\s*\(([^)]*)\))?\s*:\*{0,2}\s*([\s\S]*)$/i;
+  /(?:\s*[—–-]\s*|\s{2,}|(?<=[.?!;:])[ \t]|[ \t](?=\*{0,2}Answer(?!\w)))\*{0,2}(?:Answer|A)(?!\w)\*{0,2}(?:\s*\(([^)]*)\))?\s*:\*{0,2}\s*([\s\S]*)$/i;
 
 /**
  * An answer on its own line, optionally introduced by a dash:

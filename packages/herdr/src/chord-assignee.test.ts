@@ -291,7 +291,7 @@ describe('assignee chords o p / o a / o n (WL-0MWHV7VG5009JMTW)', () => {
       "!!wl reviewed <id> false && wl audit-set <id> --ready-to-close yes --summary 'Approved by manual review'",
     );
     expect(registry.lookupChordEntry(['a', 'r'], 'list')?.command).toBe(
-      "!!wl reviewed <id> false && wl update <id> --status open --stage plan_complete && wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'",
+      "!!wl reviewed <id> false && wl update <id> --priority critical --status open --stage plan_complete && wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'",
     );
 
     // And each assignee chord resolves to its own distinct command.
@@ -364,7 +364,7 @@ describe('bundled assignee chords in shortcuts.json (WL-0MWHV7Y5J0043AIH)', () =
       "!!wl reviewed <id> false && wl audit-set <id> --ready-to-close yes --summary 'Approved by manual review'",
     );
     expect(registry.lookupChordEntry(['a', 'r'], 'list')?.command).toBe(
-      "!!wl reviewed <id> false && wl update <id> --status open --stage plan_complete && wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'",
+      "!!wl reviewed <id> false && wl update <id> --priority critical --status open --stage plan_complete && wl audit-set <id> --ready-to-close no --summary 'Rejected by manual review. <reason>'",
     );
     expect(registry.getChordByLeader('o', 'list').map((e) => e.chord.join(',')).sort()).toEqual([
       'o,a',

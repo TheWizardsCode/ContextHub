@@ -1013,14 +1013,21 @@ describe('worker tick — every fail-closed case restores today\'s behaviour (AC
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
   });
 
-  it('a saturated prefill gate blocks the relaxation', async () => {
+  it('a saturated prefill gate refuses at the proxy probe (capacity is never relaxed)', async () => {
+    // WL-0MXAH6G4V004B6GN: capacity is the proxy's verdict, enforced by the
+    // dry-run probe before the claim. The relaxed eligibility band may still
+    // select the pinned audit candidate, but the probe refusal stops the
+    // spawn — the relaxation never bypasses capacity.
     const { result, deps } = await tickThroughBand({
       status: { ...threeSlotPoolStatus(1), local_max_concurrent_prefills: 1, local_prefills_in_flight: 1 },
-      deps: baseDeps(),
+      deps: baseDeps({
+        probeLocalAdmission: vi
+          .fn()
+          .mockResolvedValue({ status: 'refused', reason: 'prefill_budget_exceeded', retryAfterS: 30 }),
+      }),
     });
 
     expect(result.dispatched).toBe(false);
-    expect(deps.getNextAuditCandidate).not.toHaveBeenCalled();
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
   });
 
@@ -1244,10 +1251,6 @@ describe('downtimeLeafAuditImmediate — opt-in race-accepting leaf admission', 
 
   it.each<[string, Record<string, unknown>]>([
     ['live contention', { contention_queue_depth: 1 }],
-    [
-      'a saturated prefill gate',
-      { local_max_concurrent_prefills: 1, local_prefills_in_flight: 1 },
-    ],
   ])('ON never relaxes past %s', async (_name, overrides) => {
     const { worker, deps } = makeWorker({
       status: { ...threeSlotPoolStatus(1), ...overrides },

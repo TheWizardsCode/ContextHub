@@ -118,13 +118,24 @@ export async function resolveInteractiveDispatchPriority(
 /**
  * Resolve the dependency blockers of a work item via `wl dep list`
  * (F3, decision Q3). The outbound `depends-on` edges of the queried item
- * are its blockers; the dep-list edges carry only id/title/status/
- * priority, so each blocker is enriched via `wl show` to obtain the full
- * stage/risk/effort/sortIndex fields the frontier resolution needs
- * (stage→skill mapping + implement caps, Q2). THROWS on a wl or parse
- * failure — the caller's fail-closed catch converts it into a strike
- * (`{ok:false}`), so a dependency look-up failure never masquerades as an
- * empty frontier (AC5: no silent fall-through).
+ * are its blockers. A LOCAL edge carries only id/title/status/priority, so
+ * it is enriched via `wl show` to obtain the full stage/risk/effort/sortIndex
+ * fields the frontier resolution needs (stage→skill mapping + implement caps,
+ * Q2).
+ *
+ * A FOREIGN (cross-project) edge is answered by the EDGE ITSELF: the sibling
+ * project's item lives in another store, so `wl show` against this store
+ * cannot see it — calling it read as a lookup failure and aborted every tick
+ * on a terminal foreign blocker (WL-0MXFE9LYA0064APG, parent
+ * WL-0MXEYU9EW005P9GI). `wl dep list` already resolves the foreign target and
+ * reports its own `status`/`stage`, so the candidate is built from those. An
+ * `unresolved` edge (the sibling store was read and holds no such item) is
+ * reported as `deleted` and is therefore terminal; an `unavailable` (or
+ * missing) resolution is NOT trustworthy and fails closed here.
+ *
+ * THROWS on a wl or parse failure — the caller's fail-closed catch converts it
+ * into a strike (`{ok:false}`), so a dependency look-up failure never
+ * masquerades as an empty frontier (AC5: no silent fall-through).
  */
 async function fetchCriticalBlockers(cwd: string, itemId: string): Promise<CriticalCandidate[]> {
   const { stdout } = await withTransientRetry(() => getExecFileAsync()(
@@ -136,6 +147,24 @@ async function fetchCriticalBlockers(cwd: string, itemId: string): Promise<Criti
   if (blockerRefs === null) throw new Error('wl dep list parse failure');
   const blockers: CriticalCandidate[] = [];
   for (const ref of blockerRefs) {
+    if (ref.foreign === true) {
+      // Only a state that actually answered for the target can stand in for
+      // the (impossible) cross-store `wl show`.
+      if (ref.foreign_dependency !== 'resolved' && ref.foreign_dependency !== 'unresolved') {
+        throw new Error(
+          `wl dep list foreign edge ${ref.id} cannot be resolved ` +
+            `(state: ${ref.foreign_dependency ?? 'missing'})`,
+        );
+      }
+      blockers.push({
+        id: ref.id,
+        title: ref.title,
+        status: ref.status,
+        stage: ref.stage ?? '',
+        priority: ref.priority,
+      });
+      continue;
+    }
     const { stdout: showOut } = await withTransientRetry(() => getExecFileAsync()(
       'wl',
       buildWlArgs(['show', ref.id, '--json']),

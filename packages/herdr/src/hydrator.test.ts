@@ -486,10 +486,26 @@ describe('decideDemotion', () => {
     });
   });
 
-  it('releases an otherwise-stuck item to open at intake_complete (AC3 else-branch)', () => {
+  it('releases an otherwise-stuck item to open, preserving the highest compatible stage', () => {
+    // AC3 else-branch: preserve stage via compatibleStage, not hard-coded intake_complete
+    // (WL-0MX3UUY4N009PRJP — plan_complete lost between herdr dispatches)
     expect(decideDemotion(inProgress('plan_complete'), { hasActivePane: false, blocked: false })).toEqual({
       status: 'open',
+      stage: 'plan_complete',
+    });
+  });
+
+  it('releases an item at intake_complete to open/intake_complete (no regression)', () => {
+    expect(decideDemotion(inProgress('intake_complete'), { hasActivePane: false, blocked: false })).toEqual({
+      status: 'open',
       stage: 'intake_complete',
+    });
+  });
+
+  it('releases an item at idea to open/idea (no regression)', () => {
+    expect(decideDemotion(inProgress('idea'), { hasActivePane: false, blocked: false })).toEqual({
+      status: 'open',
+      stage: 'idea',
     });
   });
 
@@ -588,13 +604,13 @@ describe('runHydrationOnce', () => {
     expect(applied).toEqual([{ id: WL, status: 'completed', stage: 'in_review' }]);
   });
 
-  it('demotes a pane-less plain item to open at intake_complete (AC3 else-branch)', async () => {
+  it('demotes a pane-less plain item to open, preserving plan_complete (AC3 else-branch)', async () => {
     const { deps, applied } = makeDeps({
       listInProgressItems: async () => [staleItem()],
       listActivePanes: async () => [],
     });
     await runHydrationOnce(deps);
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 
   it('keeps an item whose pane title carries the item ID (agent_status irrelevant)', async () => {
@@ -691,7 +707,7 @@ describe('runHydrationOnce', () => {
     });
     const result = await runHydrationOnce(deps);
     expect(result.demoted).toBe(1);
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 
   it('demotes multiple stuck items independently', async () => {
@@ -707,7 +723,7 @@ describe('runHydrationOnce', () => {
     expect(result.demoted).toBe(2);
     expect(applied).toEqual([
       { id: WL, status: 'completed', stage: 'in_review' },
-      { id: other, status: 'open', stage: 'intake_complete' },
+      { id: other, status: 'open', stage: 'plan_complete' },
     ]);
   });
 });
@@ -767,7 +783,7 @@ describe('live claim holder probe (orchestration)', () => {
 
     await runHydrationOnce(deps);
 
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
     expect(
       logs.some((l) =>
         l.includes(`[hydrator] released ${WL}:`) && l.includes('(no pane, claim holder dead)'),
@@ -1125,7 +1141,7 @@ describe('claim grace window (AC5)', () => {
     // Once the window has passed, today's rule applies unchanged.
     expect(result).toMatchObject({ ok: true, considered: 1, demoted: 1 });
     expect(applied).toHaveLength(1);
-    expect(applied[0]).toMatchObject({ id: WL, status: 'open', stage: 'intake_complete' });
+    expect(applied[0]).toMatchObject({ id: WL, status: 'open', stage: 'plan_complete' });
     // "Exactly as today": the deciding signal is unchanged — no new
     // grace-only suppression of the no-pane release, and the same comment
     // text rides the demotion.
@@ -1536,7 +1552,7 @@ describe('release clears the scheduling hold', () => {
     await runHydrationOnce(deps);
 
     expect(applied).toEqual([
-      { id: WL, status: 'open', stage: 'intake_complete' },
+      { id: WL, status: 'open', stage: 'plan_complete' },
     ]);
     // The release log line keeps the deciding signal AND names the claim age
     // and window when a release is allowed past the grace window (parent
@@ -1545,7 +1561,7 @@ describe('release clears the scheduling hold', () => {
     expect(
       logs.some(
         (line) =>
-          line.includes(`[hydrator] released ${WL}: in-progress/plan_complete → open/intake_complete (no matching pane)`) &&
+          line.includes(`[hydrator] released ${WL}: in-progress/plan_complete → open/plan_complete (no matching pane)`) &&
           line.includes('claim age') &&
           line.includes('past grace window'),
       ),
@@ -1623,7 +1639,7 @@ describe('createHydratorRunner', () => {
     const run = createHydratorRunner(deps, { isVisible: async () => true });
     const result = await run();
     expect(result).toMatchObject({ ok: true, demoted: 1 });
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 
   it('runs immediately on the hidden→visible focus-resume (no interval wait)', async () => {
@@ -1645,7 +1661,7 @@ describe('createHydratorRunner', () => {
     visible = true;
     const result = await run();
     expect(result).toMatchObject({ ok: true, demoted: 1 });
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 });
 
@@ -1780,7 +1796,7 @@ describe('batched dependency reads (F4)', () => {
     const result = await runHydrationOnce(deps);
 
     expect(result.demoted).toBe(1);
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 
   it('aborts the run when the batched dep read exceeds its budget', async () => {
@@ -1816,7 +1832,7 @@ describe('batched dependency reads (F4)', () => {
 
     expect(perItem).toHaveBeenCalledTimes(1);
     expect(result.demoted).toBe(1);
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 
   it('batches deps only within the per-tick cap', async () => {
@@ -1901,7 +1917,7 @@ describe('pane-title matching (verification)', () => {
 
     expect(result.ok).toBe(true);
     expect(result.demoted).toBe(1);
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 });
 
@@ -1919,7 +1935,7 @@ describe('workspace scoping at orchestration level', () => {
     await runHydrationOnce(deps, 'wCurrent');
 
     // Pane exists but in the wrong workspace → item demoted.
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 
   it('keeps an item when a matching pane is in the current workspace', async () => {
@@ -2129,7 +2145,7 @@ describe('cross-workspace demotion evidence (parent AC1/AC3/AC4)', () => {
     expect(applied[0]).toMatchObject({
       id: REPRODUCED,
       status: 'open',
-      stage: 'intake_complete',
+      stage: 'plan_complete',
       previousAssignee: 'dispatcher',
       reason: 'released because no matching pane',
     });
@@ -2310,7 +2326,7 @@ describe('closed pane clears the in-progress marker (cadence re-evaluation)', ()
     const result2 = await run();
     expect(result2?.ok).toBe(true);
     expect(result2?.demoted).toBe(1);
-    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'intake_complete' }]);
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
   });
 });
 

@@ -248,6 +248,19 @@ export interface CoordinationLogEntry {
     itemsRead: number;
   };
   /**
+   * Per-project offer spreading (WL-0MXBZ1O7K001WI0X AC6): recorded on a
+   * successful `operation: 'checkin'` entry whose computation suppressed its
+   * implement/audit candidates because the project already had a live
+   * implement/audit dispatch and offerable plan/intake work. `gate` is the
+   * stable attribution token; `itemIds` names the suppressed candidates.
+   * Additive/optional — the `offers` payload and every earlier entry shape are
+   * unchanged.
+   */
+  suppressedImplementOrAudit?: {
+    gate: 'active-implement-or-audit-in-project';
+    itemIds: string[];
+  };
+  /**
    * Per-project fairness accounting (WL-0MWKY141H002LULI, parent
    * WL-0MWKE9VF800101V9 AC3): the root `selectLeastRecentlyServed` put first
    * this tick. Recorded on EVERY dispatch decision (successful dispatch and

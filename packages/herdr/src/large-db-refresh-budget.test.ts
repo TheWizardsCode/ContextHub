@@ -473,6 +473,58 @@ describe('large-DB budget policy', () => {
     expect(quiet.violations.join('\n')).toContain('peakRssPerSpawnMb');
   });
 
+  it('does not fail the wall event-loop bound on a contended host, and gates the CPU-attributed reading', () => {
+    // WL-0MXIHQE8R001UC87: the 1 ms probe counts OS descheduling as "blocked",
+    // so a host-contended run inflated the wall reading (measured 561.6 ms vs a
+    // 309 ms limit on unchanged code) and reddened the suite, which filed a
+    // critical test-failure item and blocked a release. The wall reading only
+    // describes the plugin on a host measured QUIET in-window (the existing RSS
+    // policy, WL-0MWJNQ6S6006H5HH); the load-independent gate is the
+    // CPU-attributed (on-CPU) reading, the same one the spawn-burst ratchet
+    // uses (WL-0MVMSE5LN003KCPQ).
+    const contended = evaluateLargeDbBudget(
+      syntheticInput({
+        refresh: { eventLoopBlockingP95Ms: 561.6, eventLoopBusyBlockingP95Ms: 45 },
+        hostConditions: contendedHost(),
+      }),
+      syntheticBudget(),
+    );
+    expect(contended.violations).toEqual([]);
+    expect(contended.ok).toBe(true);
+    const wall = contended.checks.find((entry) => entry.metric === 'eventLoopBlockingP95Ms');
+    expect(wall?.ok).toBe(true);
+    // The reading is still reported, with its limit and the relaxation named.
+    expect(wall?.measured).toBe(561.6);
+    expect(wall?.detail).toContain('reported not gated');
+    const busy = contended.checks.find((entry) => entry.metric === 'eventLoopBusyBlockingP95Ms');
+    expect(busy?.ok).toBe(true);
+    expect(busy?.measured).toBe(45);
+
+    // A real synchronous regression (on-CPU blocking) still fails on a
+    // contended host: the CPU-attributed reading is always gated.
+    const regression = evaluateLargeDbBudget(
+      syntheticInput({
+        refresh: { eventLoopBlockingP95Ms: 561.6, eventLoopBusyBlockingP95Ms: 400 },
+        hostConditions: contendedHost(),
+      }),
+      syntheticBudget(),
+    );
+    expect(regression.ok).toBe(false);
+    expect(regression.violations.join('\n')).toContain('eventLoopBusyBlockingP95Ms');
+
+    // A QUIET host keeps the tight wall gate: the same wall reading is a
+    // violation when the host was measured quiet.
+    const quiet = evaluateLargeDbBudget(
+      syntheticInput({
+        refresh: { eventLoopBlockingP95Ms: 561.6, eventLoopBusyBlockingP95Ms: 45 },
+        hostConditions: quietHost(),
+      }),
+      syntheticBudget(),
+    );
+    expect(quiet.ok).toBe(false);
+    expect(quiet.violations.join('\n')).toContain('eventLoopBlockingP95Ms');
+  });
+
   it('flags a write → reflect regression beyond the documented headroom', () => {
     const evaluation = evaluateLargeDbBudget(
       syntheticInput({ writeToReflect: { p95ReflectMs: 4000 } }),
@@ -628,6 +680,12 @@ describe('large-DB refresh budget — measured ratchet', { timeout: 300_000 }, (
     expect(report.samples).toBe(budget.regression.refreshSamples);
     expect(report.refresh.p95WallMs).toBeGreaterThan(0);
     expect(report.refresh.p95CpuMs).toBeGreaterThan(0);
+    // WL-0MXIHQE8R001UC87: the CPU-attributed (on-CPU) event-loop reading is
+    // reported alongside the wall one, so the gate can be load-independent.
+    expect(report.refresh.eventLoopBusyBlockingP95Ms).toBeGreaterThanOrEqual(0);
+    expect(report.refresh.eventLoopBusyBlockingP95Ms).toBeLessThanOrEqual(
+      report.refresh.eventLoopBlockingP95Ms,
+    );
     expect(report.dataset.items).toBe(profile?.scale.items);
     expect(report.samplesDetail.length).toBe(report.samples);
 
@@ -644,8 +702,11 @@ describe('large-DB refresh budget — measured ratchet', { timeout: 300_000 }, (
           : 'cpu n/a';
       console.warn(
         `[large-db] host contended (load/core ${load.start.toFixed(2)} -> ` +
-          `${load.max.toFixed(2)} max, ${cpu}) — RSS checks reported not gated ` +
-          `(pane aggregate ${report.pane.aggregateRssMb} MB); CPU time remains the gate`,
+          `${load.max.toFixed(2)} max, ${cpu}) — absolute event-loop and RSS checks ` +
+          `reported not gated ` +
+          `(wall ${report.refresh.eventLoopBlockingP95Ms} ms, on-CPU ` +
+          `${report.refresh.eventLoopBusyBlockingP95Ms} ms, ` +
+          `pane aggregate ${report.pane.aggregateRssMb} MB); CPU time remains the gate`,
       );
     }
     expect(evaluation.violations, evaluation.violations.join('\n')).toEqual([]);

@@ -131,14 +131,16 @@ function budgetRefusal(
 // ── AC1: the shared allow-list predicate ──────────────────────────────
 
 describe('continuable-hold predicate (WL-0MWBT76WY00298AY AC1)', () => {
-  it('is true for exactly the lost-claim and host-budget refusal tokens', () => {
+  it('is true for exactly the lost-claim, host-budget and dependency-lookup tokens', () => {
+    expect(isContinuableHoldOutcome({ reason: 'dependency-lookup-failed' })).toBe(true);
     for (const reason of LOST_CLAIM_REASONS) {
       expect(isContinuableHoldOutcome({ reason })).toBe(true);
     }
     for (const reason of HOST_BUDGET_HOLD_REASONS) {
       expect(isContinuableHoldOutcome({ reason })).toBe(true);
     }
-    // The allow-list is the union of the two documented families.
+    // The allow-list is the union of the three documented families
+    // (dependency-lookup holds are additive, WL-0MXFE9MVF002AX4Y AC1).
     expect(LOST_CLAIM_REASONS.size + HOST_BUDGET_HOLD_REASONS.size).toBe(10);
     expect([...HOST_BUDGET_HOLD_REASONS]).toEqual([
       'host-budget-implement',

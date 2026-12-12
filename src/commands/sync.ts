@@ -7,8 +7,13 @@ import type { PluginContext } from '../plugin-types.js';
 import type { SyncOptions, SyncDebugOptions } from '../cli-types.js';
 import type { WorkItem, Comment, DependencyEdge, AcceptanceCriterion } from '../types.js';
 import type { GitTarget, SyncResult } from '../sync.js';
-import { getRemoteDataFileContent, getRemoteDataFileContentWithRef, gitPushDataFileToBranch, mergeWorkItems, mergeComments, mergeDependencyEdges, assertDataFileInCwdRepo, filterRemoteDataByPrefix, enforceAuthorIdentityGate, getConfiguredUserEmail, getRemoteTrackingRefSha, writeLastSyncedRef, replayRemoteDeltaChain } from '../sync.js';
+import { getRemoteDataFileContent, getRemoteDataFileContentWithRef, gitPushDataFileToBranch, mergeWorkItems, mergeComments, mergeDependencyEdges, assertDataFileInCwdRepo, filterRemoteDataByPrefix, enforceAuthorIdentityGate, getConfiguredUserEmail, getRemoteTrackingRefSha, readLastSyncedRef, writeLastSyncedRef, replayRemoteDeltaChain } from '../sync.js';
 import { enforcePushAuthorIdentity } from '../sync/author-identity.js';
+// `isAncestorOf` is the delta-tip lineage probe (WL-0MXF5GLUX000E8HY). It is
+// imported from its family module rather than the frozen `../sync.js` barrel
+// surface (tests/sync/sync.split-baseline.json): like `escapeShellArg` and
+// `enforcePushAuthorIdentity` above, it is internal plumbing, not public API.
+import { isAncestorOf } from '../sync/refs.js';
 import { DEFAULT_GIT_REMOTE, DEFAULT_GIT_BRANCH } from '../sync-defaults.js';
 import { importFromJsonlContent } from '../jsonl.js';
 import { mergeAuditResults } from '../sync.js';
@@ -593,17 +598,57 @@ export async function performSync(
   // Gating on the dirty count prevents the divergence force-full from
   // breaking the normal delta path (sync-delta-push/fallback/convergence
   // tests, WL-0MTH1HTTG0033JM9).
+  //
+  // Delta-tip awareness (WL-0MXF5GLUX000E8HY AC1/AC3): the count comparison is
+  // only meaningful against a FULL-STATE tip. A delta tip carries just the
+  // changed records, so its counts describe the change set — not the remote
+  // store — and comparing them with the full local store reported divergence
+  // on every cycle after a delta push (`localComments (23k) > remoteComments
+  // (0) && dirty.comments === 0` is always true then; the `dirty` guard cannot
+  // help because the delta push has already advanced the watermarks). That
+  // false positive forced a full 33k-record snapshot on every other cycle,
+  // holding the mutation lock long enough to time out concurrent mutations.
+  // A delta tip is therefore judged by lineage instead (below); `undefined`
+  // (legacy headerless) keeps the count comparison, so the
+  // WL-0MTGGGP2000642JS repair still works for legacy remotes (AC4d) — a
+  // `remoteSyncKind === 'full'` gate would silently disable it.
   const dirty = db.countDirtyRecords();
   let divergenceDetected = false;
-  if (remoteContent !== null && localItems.length > remoteItems.length && dirty.items === 0) {
-    // Remote has data but fewer items than local, and no dirty item could
-    // carry the missing records — genuine divergence.
-    divergenceDetected = true;
-    logLine(`Divergence detected: local has ${localItems.length} items, remote has ${remoteItems.length} — forcing full snapshot`);
+  if (remoteContent !== null && remoteSyncKind !== 'delta') {
+    if (localItems.length > remoteItems.length && dirty.items === 0) {
+      // Remote has data but fewer items than local, and no dirty item could
+      // carry the missing records — genuine divergence.
+      divergenceDetected = true;
+      logLine(`Divergence detected: local has ${localItems.length} items, remote has ${remoteItems.length} — forcing full snapshot`);
+    }
+    if (localComments.length > remoteComments.length && dirty.comments === 0) {
+      divergenceDetected = true;
+      logLine(`Divergence detected: local has ${localComments.length} comments, remote has ${remoteComments.length} — forcing full snapshot`);
+    }
   }
-  if (remoteContent !== null && localComments.length > remoteComments.length && dirty.comments === 0) {
-    divergenceDetected = true;
-    logLine(`Divergence detected: local has ${localComments.length} comments, remote has ${remoteComments.length} — forcing full snapshot`);
+  if (remoteContent !== null && remoteSyncKind === 'delta') {
+    // A delta tip is a subset of the remote state by construction, so counts
+    // prove nothing. What it CAN reveal is a rewritten remote chain: if the
+    // tip no longer descends from the ref we last synced, our records are gone
+    // from the remote history (foreign full-snapshot rewrite / force push)
+    // and only a full snapshot repairs it (AC4b). One cheap local git call
+    // (`git merge-base --is-ancestor`) — no history walk, no 33k-record parse,
+    // which is why replaying the delta chain as the comparison baseline was
+    // rejected. An absent/unresolvable last-synced-ref or a failed probe fails
+    // OPEN (log it, never force): an unjustified full snapshot is exactly the
+    // storm this check fixes.
+    const lastSyncedRef = readLastSyncedRef(options.file);
+    if (!lastSyncedRef) {
+      logLine('Delta-tip lineage unknown: no last-synced-ref recorded — skipping the divergence judgement');
+    } else {
+      const verdict = await isAncestorOf(lastSyncedRef, remoteContentResult.remoteTrackingRef);
+      if (verdict === 'not-ancestor') {
+        divergenceDetected = true;
+        logLine(`Divergence detected: the remote delta tip does not descend from the last synced ref ${lastSyncedRef} — forcing full snapshot`);
+      } else if (verdict === 'unknown') {
+        logLine(`Delta-tip lineage unknown: could not resolve ${lastSyncedRef} against the remote tip — skipping the divergence judgement`);
+      }
+    }
   }
   if (divergenceDetected) {
     needsFullSnapshot = true;
@@ -611,7 +656,7 @@ export async function performSync(
     if (!isJsonMode && !isSilent) {
       console.warn(
         `\n⚠  Sync divergence detected: the local store holds ${localItems.length} work items / ${localComments.length} comments while the remote tip has ${remoteItems.length} / ${remoteComments.length}. ` +
-        `The remote is missing local records (watermark divergence, WL-0MTGGGP2000642JS). ` +
+        `The remote is missing local records (${remoteSyncKind === 'delta' ? 'the remote delta chain no longer descends from the last synced ref' : 'watermark divergence, WL-0MTGGGP2000642JS'}). ` +
         `Exporting a full snapshot so the remote converges to the local state.`
       );
     }

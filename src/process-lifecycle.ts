@@ -103,18 +103,23 @@ export function registerProcess(pid: number, worktreePath: string): void {
 }
 
 /**
- * Attempt to kill a single PID, with process group fallback.
+ * Send a signal to a process and, where the platform supports it, its whole
+ * process group.
  *
- * Tries `process.kill(-pid, signal)` first (process group kill on POSIX).
- * If that fails with EPERM or ESRCH (no process group or permission denied),
- * falls back to `process.kill(pid, signal)` (individual process kill).
+ * Tries `process.kill(-pid, signal)` first (process group kill on POSIX,
+ * which requires the target to lead its own group — spawn it with
+ * `detached: true`). If that fails with EPERM or ESRCH (no process group or
+ * permission denied), falls back to `process.kill(pid, signal)` (individual
+ * process kill).
  *
  * Errors from the final kill call are silently ignored — ESRCH means the
- * process is already dead, EPERM means we don't have permission.
+ * process is already dead, EPERM means we don't have permission. Windows has
+ * no POSIX process groups; callers that need a tree kill there must use
+ * `taskkill /T` instead.
  *
  * @returns true if the kill was attempted (even if the process was already dead)
  */
-function tryKillOne(pid: number, signal: string): boolean {
+export function killProcessGroup(pid: number, signal: string = 'SIGTERM'): boolean {
   // First attempt: process group kill
   try {
     process.kill(-pid, signal as any);
@@ -157,7 +162,7 @@ export function killProcessesForWorktree(
   if (!pids || pids.size === 0) return;
 
   for (const pid of pids) {
-    tryKillOne(pid, signal);
+    killProcessGroup(pid, signal);
   }
 
   // Clean up registry
@@ -189,7 +194,7 @@ export function killAllTracked(signal: string = 'SIGTERM'): void {
 
   // Kill each PID
   for (const pid of allPids) {
-    tryKillOne(pid, signal);
+    killProcessGroup(pid, signal);
   }
 
   // Clear everything
@@ -263,7 +268,7 @@ export function startWatchdog(
       if (!pidMeta.has(pid)) continue;
       const meta = pidMeta.get(pid)!;
 
-      tryKillOne(pid, 'SIGTERM');
+      killProcessGroup(pid, 'SIGTERM');
 
       // Remove from registry
       pidMeta.delete(pid);

@@ -25,6 +25,74 @@ do to a child's status/stage, and how a producer recovers a demoted child — is
 documented in [audit-child-lifecycle.md](./audit-child-lifecycle.md)
 (WL-0MX58L8GA003HXM6).
 
+## Dispatcher diagnostics: TUI vs CLI (WL-0MX7YMCBH002L1LQ)
+
+The downtime dispatcher runs **in the same process and pty as the interactive
+worklist pane** (`src/start.ts` → `index.ts main()` → `runWorklistTui`). Its
+diagnostic lines (host-budget skips, audit-tier skips, budget-reconciliation
+failures, pane spawn/lifecycle warnings, local-starved warnings) therefore must
+**not** be written straight to `process.stderr` while the TUI owns the
+terminal: a hidden pane's auto-refresh is visibility-gated, so stray stderr
+writes would sit on screen instead of being repainted away.
+
+### The `DispatcherDiagnosticSink` seam
+
+Every dispatcher diagnostic is emitted through an injectable sink
+(`packages/herdr/src/downtime-worker.diagnostic-sink.ts`):
+
+```ts
+export type DispatcherDiagnosticSink = (message: string) => void;
+```
+
+- **Message contract:** the sink receives the diagnostic **body only** — no
+  `[worklog-plugin] ` prefix and no trailing newline. The default sink adds both.
+- **Default sink:** `defaultDispatcherDiagnosticLog` writes
+  `[worklog-plugin] <message>\n` to `process.stderr` (byte-identical to the
+  historical direct writes), so standalone/CLI callers are unchanged.
+- **Resolution:** modules with a deps bag use `sinkFromDeps(deps)` (reads
+  `deps.diagnostics`, else the default). Standalone helpers
+  (`logHostAuditSaturation`, `emitHostBudgetSkipLine`, `paneLifecycleWarn`,
+  `observeDispatchedPaneOutcome`) take the sink (or the deps bag) as an optional
+  argument defaulting to the stderr sink.
+
+The sites routed through the seam live in the six dispatch modules
+(`downtime-worker.orchestrator-dispatch.ts`, `.dispatch.ts`,
+`.dispatch-claims.ts`, `.budget-reconcile.ts`, `.route-outcome.ts`, `.pane.ts`);
+no `process.stderr.write` remains in them.
+
+### TUI-owned sink → bounded durable log
+
+`index.ts main()` (the interactive path only) injects a TUI-owned sink built by
+`createBoundedLogSink(<cwd>/.worklog/downtime-console.log)`:
+
+- Diagnostics are **appended** to `.worklog/downtime-console.log` in the same
+  `[worklog-plugin] …\n` form, **not** to the pane's pty.
+- The file is **bounded**: past a 512 KiB soft cap it is rotated in place to its
+  most recent ~half, so it can never grow without bound.
+- **Fail-closed:** any filesystem error is swallowed — a broken log never crashes
+  the dispatcher or blocks a dispatch.
+
+CLI/standalone entrypoints never reach `main()`, so they keep the default stderr
+sink.
+
+### Observability of record is unchanged
+
+The seeded decision/dispatch logs remain the source of truth:
+`.worklog/downtime-coordination.log` (decision entries, including the
+`host-budget-*` refusals) and `.worklog/downtime-dispatches.log` (dispatch
+markers). `downtime-console.log` is an **additional** human-facing channel for
+the dispatcher's stderr-style diagnostics; suppressing the pty copy discards
+nothing indispensable.
+
+### Immediate repaint on focus regain
+
+While a pane is hidden its auto-refresh/sync are visibility-gated
+(`createGatedTick`), so a stale frame can linger. On the hidden → visible
+transition, `worklist.ts` `onPaneFocused` now calls `render()` **synchronously**
+to paint the last-known (clean) frame **before** `doRefresh(true)` kicks the
+async `wl` fetch — so the operator sees a clean list immediately instead of
+waiting seconds for the fetch to land. The refresh then repaints with fresh data.
+
 ## Module layout (WL-0MVF3F9A7000HKP7)
 
 `packages/herdr/src/downtime-worker.ts` is a **thin barrel** — a module-level
@@ -37,10 +105,12 @@ below; each one carries a doc comment stating its single responsibility.
 |---|---|---|
 | `downtime-worker.constants.ts` | Tuning constants, floors/maxima, tier ordering and decision helpers | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, `DOWNTIME_AUDIT_STALE_WINDOW_MS`, `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` (+ `HERDR_AUDIT_LEAK_GRACE_WINDOW_MS` override), `withTransientRetry`; re-exports `decisionHeaderToken` |
 | `downtime-worker.decision-token.ts` | The short, stable header token for a no-dispatch reason (extracted from `downtime-worker.constants.ts` to stay under the split family's 1,000-line ceiling) | `decisionHeaderToken` |
+| `downtime-worker.proxy-refusal-tokens.ts` | The ONE proxy refusal-reason → decision-log token mapping (the log's vocabulary of record never moves; the proxy's open reason is preserved verbatim in `proxyReason`) | `PROXY_REFUSAL_TOKEN_MAP`, `mapProxyRefusalReason`, `NEUTRAL_PROXY_REFUSAL_TOKEN`, `DOCUMENTED_PROXY_ADMIT_REASONS` |
 | `downtime-worker.types.ts` | Pure-data type surface (status/slot/poller, candidates, claim/result, config/worker) | `LlamaStatus`, `DowntimeCandidate`, `DowntimeStage`, `RunningPanesResult`, `HerdrPaneRecord` |
 | `downtime-worker.clamps.ts` | The ten `clampDowntime*` settings normalisers (floors/ceilings) | `clampDowntimePollInterval`, `clampDowntimeAuditBatchMax`, … |
-| `downtime-worker.idle.ts` | Idle evaluation, idle-duration tracker, per-slot tracker, prefill pacing | `evaluateIdle`, `isIdleStatus`, `createIdleTracker`, `createPerSlotIdleTracker`, `evaluatePrefillPacing` |
+| `downtime-worker.idle.ts` | Idle evaluation, idle-duration tracker, per-slot tracker | `evaluateIdle`, `isIdleStatus`, `createIdleTracker`, `createPerSlotIdleTracker` |
 | `downtime-worker.poller.ts` | One `GET {proxyUrl}/llama/local/status` poll (fail-closed parse) | `parseLlamaStatus`, `fetchLocalStatus`, `createDowntimePoller` |
+| `downtime-worker.admission-probe.ts` | The DRY-RUN local admission probe: ask the proxy for its OWN verdict (`POST /llama/local/reserve` + `dry_run: true`) without claiming a ticket; fail-open, no ContextHub-side capacity arithmetic | `createLocalAdmissionProbe`, `buildAdmissionProbeRequest`, `parseAdmissionProbeResponse`, `AdmissionProbeOutcome` |
 | `downtime-worker.parsers.ts` | Raw `wl` CLI stdout → typed candidates/results | `parseNextCandidatesOutput`, `parseAuditCandidatesOutput`, `parseShowItemOutput`, `skillKindFromPrompt` |
 | `downtime-worker.selection.ts` | Per-tier candidate selection, rotation, critical-first, dependency frontier | `selectNextCandidate`, `selectAuditCandidate`, `selectWithRotation`, `resolveDependencyFrontier` |
 | `downtime-worker.pane.ts` | Pane identity, in-flight resolution, spawn invocation, pane-lifecycle monitor | `buildDowntimePaneArgs`, `spawnDowntimePane`, `monitorDispatchedPanes`, `parseHerdrPaneListOutput` |
@@ -56,7 +126,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor) and the fail-safe placeholder root-pane cleanup | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
-| `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s) | `createLocalReserver`, `parseLocalReservationResponse` |
+| `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s, proxy-published sizing) | `createLocalReserver`, `parseLocalReservationResponse`, `buildLocalReservationRequest`, `estimateReservationTokens` |
 | `downtime-worker.audit-availability.contract.ts` | The proxy audit-availability read's WIRE types + fail-closed parser (shipped path + numeric `0`/`1` verdict, sibling proxy item `LP-0MW95FYMH006XYNK`) | `parseAuditAvailabilityResponse`, `AuditAvailability`, `AUDIT_BUDGET_SATURATED_REASON`, `AUDIT_BUDGET_UNKNOWN_REASON` |
 | `downtime-worker.audit-availability.ts` | The fail-closed audit-availability `GET` client — one bounded call, one typed outcome; consumed by the audit pre-check and admission (WL-0MWAMSDNW000SL0E) | `createAuditAvailabilityClient` |
 | `downtime-worker.stalled-resume.ts` | Prefer resuming a stalled pane in place over opening a new one | `resumeStalledWorkIfAble` |
@@ -207,6 +277,71 @@ Contract:
 The check-in writes the nominees as the v2 `offers` array (canonical bucket
 order `implement` → `audit` → `prep`) with `workItemId` mirroring the first
 offer, so a v1-era leader keeps reading exactly one offer.
+
+### Per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X)
+
+The host dispatch budget for `implement` (2) and `audit` (1) is
+**machine-wide**, but every project's check-in used to offer an
+implement/audit nominee regardless of whether that project was already running
+one. A single active project could therefore absorb the shared
+implement/audit budget while other projects with ready work sat idle.
+
+**The rule.** When a project root already has a **live implement or audit
+dispatch** *and* at least one **offerable plan or intake item** exists, the
+project's check-in offers **only its prep work**: the single offer and the
+`offers` payload fall through to the `prep` bucket, and no `implement` or
+`audit` nominee is advertised. When the project has **no** offerable plan or
+intake item, its implement/audit candidates stay eligible — the machine budget
+is never left idle. That is the "nothing else to do" fallback, not an
+implement-first ladder: the existing bucket order and the leader's
+`drainAwareRank` precedence are unchanged (producer Q3 = A).
+
+**Liveness is the host-budget ledger's own rule.** "Running" is a
+host-dispatch ledger entry whose `root` is the project, whose `kind` is
+`implement` or `audit`, and whose confirmed `paneId` is in the machine-wide
+**LIVE** pane projection: non-terminal agent status, not a
+finished-session/`</end_session>` pane (`liveBudgetPanesFromRecords`), and a
+heartbeat inside the 2 h stale window. A dispatch marker alone never counts
+(markers outlive panes), a pane-less ledger entry never counts, and a stale
+entry never counts (producer Q2 = A).
+
+**Plan/intake are never suppressed.** A plan or intake offer is subject to the
+unchanged gates (producer review, marker, attempt budget, cooldown, freeze,
+dependency, in-flight) and is offered whenever it would otherwise be offered.
+`risk-effort` is also a prep-bucket kind but does **not** satisfy the fallback:
+the rule reads "no plan or intake available" literally, so a project whose only
+prep work is `risk-effort` keeps offering implement/audit. That is a documented,
+cheap-to-reverse assumption.
+
+**Critical implement/audit escalations are deferred, not dropped.** While the
+project is active, a critical implement/audit escalation waits for the window
+scan: if offerable plan/intake work exists it yields to that prep offer (AC1);
+if not, the critical offer is returned unchanged (the AC3 fallback, same
+single-offer/no-nominees entry shape as before). Critical prep escalations are
+never suppressed.
+
+**Cheap and fail-open.** The activity read joins the **local ledger file** to
+the LIVE projection of the machine-wide pane read the offer computation already
+performs (`resolveInFlightPanes` returns the records), so there is **one head
+read and one pane read per check-in** — no extra `wl` or `herdr` subprocess. An
+unreadable ledger, an unresolvable coordination dir or an unavailable pane read
+resolves "not active", i.e. exactly today's behaviour.
+
+**Attribution.** The suppression is ONE additional step over the unchanged
+filter chain and records the stable token
+`active-implement-or-audit-in-project`. It is surfaced on the successful
+check-in log line as `suppressedImplementOrAudit: { gate, itemIds }` (the token
+is also a `DispatchGateToken`). The gate can never be the only hold — it fires
+only when a prep offer survives — so it has no dedicated `EmptyOfferReason` and
+the empty-offer attribution and the 60-minute `no-candidate` cooldown are
+unchanged.
+
+**Tests.** `coordination-dispatch.test.ts` covers AC1–AC6 end-to-end
+(suppression, inactive/unchanged, nothing-else fallback, plan/intake
+unaffected, terminal/pane-less/stale/unreadable/unavailable fail-open, the
+attribution token and the deferred critical escalation);
+`host-dispatch-budget.test.ts` pins the per-root live helper and
+`host-dispatch-budget.live-panes.test.ts` the live pane-id projection.
 
 ### Prep-supply buckets (WL-0MWTBJ5N1005BNXZ, child of WL-0MWTAD1KM0081UUD)
 
@@ -1541,8 +1676,9 @@ What does **not** change (parent constraints, pinned by
 recorded on its own rung (`auditBudgetHold`), and `resolveTerminalOutcome`
 (`downtime-worker.terminal-reason.ts`) folds the holds in the fixed precedence
 `code-freeze → CPU → review-queue → non-terminal cooldown → attempt budget →
-in-flight → leaf-audit pin → **audit budget** → host budget →
-lease-capability-absent → no-candidate`. A tick whose only surviving hold is
+in-flight → leaf-audit pin → **audit budget** → host budget → dependency
+lookup → lease-capability-absent → no-candidate`. A tick whose only surviving
+hold is
 the audit refusal therefore reports **`audit-budget-saturated`** (or the
 fail-closed `audit-budget-unknown`, with the failing exchange on `detail`) —
 never `no-candidate`, never a strike, cooldown or attempt-budget charge.
@@ -2376,6 +2512,95 @@ records `slotsDetailStale` / `slotCountsStale` on its decision entry.
 
 ### Prefill serialisation pacing (LP-0MVGDUUV3001XFRJ, WL-0MVHSZRZQ00482QX)
 
+> **Superseded decision seam (WL-0MXAH6G4V004B6GN).** The dispatcher no longer
+> re-derives a prefill-ETA / capacity verdict from the advisory
+> `/llama/local/status` fields below. The proxy OWNS the local-capacity
+> verdict, so the dispatcher asks it directly with a **dry-run admission
+> probe** and NEVER compares a status number against a ContextHub-side budget.
+>
+> - **Probe module:** `downtime-worker.admission-probe.ts`
+>   (`createLocalAdmissionProbe`, `buildAdmissionProbeRequest`,
+>   `parseAdmissionProbeResponse`). One call = one
+>   `POST {proxyUrl}/llama/local/reserve` with `dry_run: true`; the proxy
+>   answers `200 {admit:true, dry_run:true, reason, …}` (no ticket) or
+>   `429 {admit:false, reason, retry_after_s, …}`. The probe body reuses the
+>   reserve sizing (the proxy-published reference size, the pane's actual
+>   priority, unknown cache, and the documented `estimated_tokens`) and adds no
+>   budget field.
+> - **Where it runs:** in the claim seam (`dispatchClaimedTier`), AFTER
+>   candidate eligibility (`classifyItemForDispatch`) and BEFORE the CAS
+>   claim. A refusal therefore costs no claim/rollback churn, and an
+>   eligibility-only refusal (assignee hold, `needsProducerReview`) makes
+>   **no** proxy call at all. A `remote-ok` dispatch never probes (it cannot
+>   consume local capacity).
+> - **Pre-filter, not authority:** the existing reserve ticket remains the
+>   authority at spawn time. The probe answers for NOW, while the pane's first
+>   request lands 20–60 s later, so it can never replace the ticket.
+> - **Reason vocabulary is preserved:** the probe's refusal reason is the
+>   proxy's own (`prefill-budget`/`eta`/`queue-full`/…). It is mapped onto the
+>   decision-log token of record (`prefill-gate` / `prefill-cap` /
+>   `prefill-eta` / `capacity-saturated`) by
+>   `downtime-worker.proxy-refusal-tokens.ts`, with the proxy reason preserved
+>   verbatim in `proxyReason`, so operator tooling keeps the same tokens.
+> - **Fail-open:** `timeout`, `network`, a non-2xx status, an unparseable body
+>   or a **legacy** proxy without dry-run support (a `2xx` that does not echo
+>   `dry_run: true`) all dispatch exactly as today, with a non-blocking
+>   `capacity-probe-unavailable` observation naming the failing exchange
+>   (`capacityProbeReason`: `timeout` / `network` / `bad-body` /
+>   `http-<status>` / `legacy`). A legacy proxy that minted a real ticket for
+>   the probe request has it best-effort cancelled (it is TTL-bound anyway).
+> - **Shadow evidence was a ONE-OFF migration step, not a standing
+>   requirement** (WL-0MXANPQKI002I9EY option 2'a, producer answer Q2=A;
+>   retired by WL-0MXARIGRV009VZBV). To validate the flip, the dry-run probe's
+>   ADMITTED verdict was briefly recorded as ordinary decision evidence (a
+>   non-blocking `capacity-probe-admitted` observation carrying the proxy's
+>   `projected_wait_s` / `budget_s` / `busy_slots` verbatim), so both verdicts
+>   could be compared side by side over a documented window. That comparison
+>   existed to **validate the flip**, not to run forever: the shipped dry-run
+>   probe already answers both verdicts, so once the window's count was
+>   recorded the instrument was removed. **Steady state records NO admitted
+>   verdict** — an ordinary admission carries no `capacityProbe` field and no
+>   `capacity-probe-admitted` observation.
+>
+>   The documented window and its observed count (evidence for the flip):
+>   `2026-12-06T01:09:48Z` → `2026-12-06T13:52:33Z` (12.71 h continuous) on
+>   build `d30d33ab5`, **85 comparable decisions, 52 agreements, 33
+>   disagreements** (10 *dispatcher-refused-but-proxy-admitted*, 23
+>   *dispatcher-admitted-but-proxy-refused*). Full accounting and method:
+>   WL-0MXARIFVC008BVDF. The epic AC3 record is on WL-0MXAH6CKM009F96K.
+>
+>   **Final evidence contract:** refusal evidence
+>   (`capacityProbe.verdict: 'refused'` + `proxyReason` + `projectedWaitS`) and
+>   fail-open evidence (`capacity-probe-unavailable` + `capacityProbeReason`)
+>   are recorded permanently; an admitted verdict is **not**.
+>
+>   **Re-running a one-off window next time.** A future migration can repeat
+>   the measurement without re-deriving it: `scripts/downtime-shadow-window.ts`
+>   replays the legacy prefill-pacing gate over the retained
+>   `.worklog/downtime-coordination.log*` files and classifies every decision
+>   carrying a `capacityProbeVerdict`, asserting
+>   `agreements + disagreements == comparable`. Run
+>   `npx tsx scripts/downtime-shadow-window.ts <worklog-root>`. Re-enable the
+>   admitted-verdict evidence only for the duration of such a window, then
+>   retire it again.
+> - **No numeric budget introduced:** an absent proxy field is simply absent
+>   evidence — the probe never substitutes a ContextHub default. A refusal's
+>   `projected_wait_s` is carried as evidence only; no admitted-side number is
+>   recorded or compared.
+> - **Deleted modules/functions:** `evaluatePrefillPacing`, `queueEtaTerm`,
+>   `hasOccupancyEvidence` and `isSlotBusyWithPrefill` (and the `PrefillPacing`
+>   type) are gone; the `prefill_budget_seconds` / `queue_eta*` status fields
+>   remain WIRE-SHAPE PARSING only (`parseLlamaStatus`) with no comparison
+>   against a budget anywhere in ContextHub.
+> - **Tier minimums stay local (eligibility, not capacity):** the audit
+>   tier's ≥ 2 slot rule and the single-pane ≥ 1 rule are SLOT-COUNT
+>   requirements evaluated against the trusted `countFreeUnownedSlots` budget
+>   — they are not a capacity verdict and are never delegated to the proxy.
+>   `downtime-worker.audit-tier.test.ts` pins that choice.
+
+_The historical prefill-pacing rationale below is retained for context; its
+arithmetic is no longer executed._
+
 **Problem:** the proxy serialises local prefills (`local_max_concurrent_prefills`,
 default `1`), but the dispatcher used the free-slot count as its only
 concurrency budget. With two free slots it could launch two downtime panes;
@@ -2518,12 +2743,36 @@ The proxy adds an atomic reservation handshake:
 
 ```
 POST {proxyUrl}/llama/local/reserve
-     { "expected_tokens": <n>, "priority": "interactive" | "background",
+     { "estimated_tokens": <n>, "priority": "low" | "medium" | "high",
        "cache_state": "warm" | "cold" | "unknown" }
 
-200  -> { "ticket_id": "<id>", "ttl_s": <seconds> }      # granted
+200  -> { "reservation_id": "<id>", "ttl_s": <seconds> }      # granted
 429  -> { "reason": "<open vocabulary>", "retry_after_s": <seconds> }  # refused
 ```
+
+**Sizing (WL-0MXAH6HKX003DBQP).** The request is priced from the prompt
+size the PROXY itself publishes, not a dispatcher-private constant. Every
+`/llama/local/status` poll carries `prefill_eta_reference_tokens` — the median
+of the proxy's recent observed dispatch prompts, and the size its published
+cold `prefill_eta_seconds` bound is computed from — and the dispatcher sends
+that value as `estimated_tokens` (via the poller's `lastStatus()` snapshot, so
+no second status request is made). The value is clamped into the band measured
+from 868 logged downtime-dispatched sessions (2026-09-05 → 2026-12-05):
+p10 5,431 / p90 9,625 tokens, rounded to **5,400–9,600**. The clamp keeps a
+reference drawn from interactive traffic (the live proxy published 19,330 on
+2026-12-05) or a fresh proxy's 32k configured default from over-pricing every
+dispatched pane, while the per-kind medians all sit inside the band. A legacy
+proxy that serves no reference field falls back to the documented
+`DEFAULT_LOCAL_RESERVATION_ESTIMATED_TOKENS` (8,192, also inside the band);
+the same sizing drives the dry-run admission probe, so the probe and the
+ticket price the identical request.
+
+**Priority (WL-0MXAH6HKX003DBQP).** `priority` is the pane's ACTUAL request
+priority (`mapDowntimeRequestPriority` of the work item's priority — the same
+mapping that feeds `HERDR_REQUEST_PRIORITY`), i.e. the proxy's `low|medium|high`
+alphabet. The old fixed `"background"` was not a proxy priority at all:
+`parse_priority` silently treated it as `medium`, so the handshake never priced
+the priority it claimed.
 
 **Dispatch gate.** After winning the CAS claim and **before** the success
 marker and the pane spawn, `dispatchClaimedTier` asks for ONE ticket:
@@ -4694,9 +4943,17 @@ what surfaces the `429` class to the pane. To reproduce a deferral:
    `"preference":"local-preferred"` and `"route":"local"` with no
    `fallbackReason`.
 
-The refused attempts have **no** route-log line — `after_provider_response`
-does not fire when the provider throws on a non-2xx — so the proxy log is the
-only record of the deferral itself; the route log records the admitted turn.
+A refused attempt **does** write a route-log line — `after_provider_response`
+fires for every HTTP response, including 4xx/5xx — **when the response carries**
+`X-Local-Route` / `X-Local-Fallback-Reason`. The proxy emits `X-Local-Route:
+refused` (with `X-Local-Fallback-Reason` such as
+`prefill_eta_exceeds_deadline`) on a 429 refusal, so the hook parses the
+headers and appends a `route:"refused"` line to the log. The observed 2026-12-02
+capture confirms this, recording
+`{"route":"refused","fallbackReason":"prefill_eta_exceeds_deadline"}`.
+A refused line **is not part of the local/remote split**: `isLocalRoute` and
+`isRemoteRoute` both ignore `route:"refused"`, so it does not affect the
+computed split.
 
 > **Headless is not exempt.** The route log is written from the extension's
 > `after_provider_response` hook in whichever pi mode is running: a headless
@@ -4705,8 +4962,9 @@ only record of the deferral itself; the route log records the admitted turn.
 > mode, in `--mode json` — the `spawnBackgroundPi` shape — and with a
 > `.worklog/worktrees/…` session cwd; WL-0MVTN5M3E007DU9Z). Two absences are
 > expected and must **not** be read as a headless limitation: a run whose
-> attempts were all refused writes no line (no admitted response, so the hook
-> never fires — see the paragraph above), and a run terminated during its
+> responses carry no route headers writes no line (the hook writes only when
+> `X-Local-Route` or `X-Local-Fallback-Reason` is present — pi reports empty
+> headers for some providers/transports), and a run terminated during its
 > deferral wait writes none for the abandoned turn. When a dispatched
 > (headless) turn shows no line, check its session JSONL: a last message with
 > `stopReason: "error"` / `429` means the turn never completed, rather than
@@ -5004,14 +5262,29 @@ to the next candidate ONLY for an allow-listed **continuable hold**:
   whose audit budget refused (`audit-budget-unknown` + `detail: 'http-404'`)
   must say so, never `host-budget-implement` (a broken proxy contract is not
   an ambient implement-cap statement).
+- **failed dependency read** — `dependency-lookup-failed`
+  (WL-0MXFE9MVF002AX4Y): the one candidate whose outbound `depends-on`
+  edges could not be READ (`wl dep list` threw or answered unparseably) is
+  still refused — fail closed, it is never dispatched on an untrustworthy
+  read — but the failure is scoped to that item, so the scan records the hold
+  on `HeadScanHolds.dependencyLookup` (and the leader records it as a
+  per-offer `offerRejections` token) and steps to the next candidate/root. A
+  failed read for one item must never abort the tick (the motivating
+  regression: one foreign blocker starved the whole schedule).
+  `dependency-blocked` — a LIVE edge — stays terminal for the tick exactly as
+  before: it is a fact about the item, not a broken read.
 
 Everything else is **terminal/strike-worthy** and returns immediately, ending
 the tick exactly as before: `wl-error`, `spawn-failed`, `marker-write-failed`,
-`anchor-unavailable`, … The rule lives in ONE allow-list predicate
-(`isContinuableHoldOutcome`, `downtime-worker.dispatch-contract.ts`) used
-identically by `dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It
-is deliberately an allow-list, not a deny-list, so a new refusal class must be
-added explicitly and can never be swallowed into a silent retry loop.
+`anchor-unavailable`, `dependency-blocked`, … The rule lives in ONE allow-list
+predicate (`isContinuableHoldOutcome`,
+`downtime-worker.dispatch-contract.ts`) used identically by
+`dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It is
+deliberately an allow-list, not a deny-list, so a new refusal class must be
+added explicitly and can never be swallowed into a silent retry loop. When
+nothing else dispatches, each recorded hold keeps its own neutral terminal
+reason — a failed dependency read reports `dependency-lookup-failed`, never
+`no-candidate`, so no empty-backlog cooldown is armed for a broken read.
 
 The audit-batch continuation is the one exception to "keep scanning": while a
 batch is armed, a budget refusal records the hold and **ends the batch** — it
@@ -6254,12 +6527,43 @@ caller resolves through that helper — they cannot drift:
 | Offer computation — normal pass | `computeMostImportantItem` | rejects a dependency-blocked critical item with the `dependency-blocked` gate token |
 | Own-backlog fallback / audit-batch continuation / registered-root sweep | `dispatchFromOwnHead` (`downtime-worker.head-scan.ts`) | skips a dependency-blocked critical item; the blocker is dispatched from its own root's head |
 
-**Fail closed.** A `wl dep list` failure (thrown lookup or the legacy `null`
-signal) produces **no dispatch** and is recorded with the stable
-`dependency-lookup-failed` reason — the dispatcher never falls through to a
-silent wrong target. The offer path surfaces the same token as its
-`EmptyOfferAttribution.reason`. A chain that legitimately bottoms in closed /
-non-dispatchable items simply dispatches nothing at that candidate.
+**Fail closed for the item, continuable for the tick**
+(WL-0MXFE9MVF002AX4Y). A `wl dep list` failure (thrown lookup or the legacy
+`null` signal) produces **no dispatch of that item** and is recorded with the
+stable `dependency-lookup-failed` reason — the dispatcher never falls through
+to a silent wrong target. Because the failure is scoped to ONE candidate, it is
+a **continuable hold**, not a tick abort: the scan records it
+(`HeadScanHolds.dependencyLookup` on a head scan, a per-offer
+`offerRejections` token in the leader's offer loop) and steps to the next
+candidate/root, so one broken item can never starve the fleet. When nothing
+else dispatches, the tick still reports `dependency-lookup-failed` — never
+`no-candidate`, so no empty-backlog cooldown is armed for a broken read. The
+offer path surfaces the same token as its `EmptyOfferAttribution.reason`. A
+chain that legitimately bottoms in closed / non-dispatchable items simply
+dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) stays
+terminal for the tick exactly as before.
+
+**Foreign (cross-project) blockers are read from the edge, not from
+`wl show`** (WL-0MXFE9LYA0064APG). A blocker whose id belongs to a sibling
+project's store never appears in THIS store, so a `wl show` against the
+local store can only report "not found" — the old read turned every foreign
+blocker into `dependency-lookup-failed` and starved the whole schedule.
+`wl dep list <id> --json` already resolves a foreign target and reports its
+own `status` and `stage`, so `fetchCriticalBlockers` builds the
+`CriticalCandidate` from those edge fields and runs **no `wl show`** for a
+`foreign: true` edge. The distinction that matters:
+
+| Foreign edge | Read | Outcome |
+| --- | --- | --- |
+| `foreign_dependency: resolved`, terminal `status`/`stage` | answered by the edge | not an active blocker → dispatch proceeds |
+| `foreign_dependency: resolved`, live `status`/`stage` | answered by the edge | `isActiveBlocker` → `dependency-blocked` |
+| `foreign_dependency: unresolved` (sibling store read, item absent — reported `deleted`) | answered by the edge | terminal → dispatch proceeds |
+| `foreign_dependency: unavailable` or absent | **not trustworthy** | `dependency-lookup-failed` (fail closed) |
+
+A foreign-edge read is therefore only ever "failed" when the resolution
+itself is untrustworthy — never merely because the item is foreign. Local
+edges keep the `wl show` enrichment (the frontier walk needs
+risk/effort/sortIndex), and a local `wl show` parse failure still throws.
 
 **Display is untouched.** No candidate is removed from the Herdr head or the
 worklist: the guard only decides whether a *dispatch/offer* happens, so the
@@ -6283,9 +6587,12 @@ candidate's outbound `depends-on` edges through the new
 | AUDIT kind | exempt — it re-checks freshness (`hasFreshAudit`) and audits terminal items | — |
 
 Both refusals are **neutral**: no CAS claim, no marker, no pane, no
-try-strike and no non-terminal cooldown. The leader's offer loop returns the
-token instead of falling through to `no-candidate` (which would arm the
-no-candidate cooldown), so the next idle tick simply re-checks.
+try-strike and no non-terminal cooldown. `dependency-blocked` ends the tick on
+its token; `dependency-lookup-failed` is a **continuable hold** — the leader
+records it on the decision entry, steps to the next offer/root and only
+reports the token when nothing else dispatches (never `no-candidate`, which
+would arm the empty-backlog cooldown). Either way the next idle tick simply
+re-checks.
 
 **One read per candidate per tick.** Each dispatch entry point creates ONE
 `DependencyRecheckMemo` and passes it to `dispatchClaimedTier`; the F2
@@ -7119,9 +7426,10 @@ settings file (`~/.config/herdr/worklog-plugin.json`,
 `downtimePollIntervalMs` / `downtimeIdleThresholdMs`) and are clamped on
 load (see `clampDowntimePollInterval` / `clampDowntimeIdleThresholdMs` in
 `downtime-worker.clamps.ts`). The **superseded** rationale for the old 75 s
-threshold — that it exceeded the 1-minute slot-exhaustion cooldown so existing
-sessions could reclaim the slot before a new work item was dispatched — was
-refuted by the 48 h local-Qwen study (WL-0MUV0VEFW007ZBB7): the 45–60 s knee is
+threshold (raised to 75 s by WL-0MUV0VEFW007ZBB7) — that it exceeded the
+1-minute slot-exhaustion cooldown so existing sessions could reclaim the slot
+before a new work item was dispatched — was refuted by the 48 h local-Qwen
+study (WL-0MX4UR6LO009OIC1): the 45–60 s knee is
 flat, so 75 s's extra 15 s bought only ~1 pp of collision reduction while
 discarding ~half the quiet windows. The shipped 60 s threshold sits at the top
 of that measured knee; the per-threshold numbers are the hazard table in
@@ -7378,6 +7686,14 @@ strings: `soft-deleted`, `producer-review`, `assignee-hold`,
 audit budget refused the audit offer — the per-offer counterpart of the
 `auditBudgetHold` terminal hold, WL-0MWDDHVF2004PTYX AC5), `wl-error`.
 
+`active-implement-or-audit-in-project` is the per-project offer-spreading gate
+(WL-0MXBZ1O7K001WI0X): an implement/audit candidate refused because the project
+already has a live implement/audit dispatch and an offerable plan/intake item.
+It is recorded on the SUCCESSFUL check-in line as
+`suppressedImplementOrAudit: { gate, itemIds }` rather than in an empty-offer
+summary — the gate fires only when prep work is offered, so it can never be the
+sole hold and never drives the `no-candidate` cooldown.
+
 **The result semantics are unchanged.** A fully-held window is still
 `noCandidate` (the 60-minute no-candidate cooldown behaves exactly as before,
 and the genuinely-empty-backlog path is byte-identical); only the explanation
@@ -7516,10 +7832,15 @@ fields:
 | `retryAfterS` | The refusal's `retry_after_s` deferral advice (refusals only). |
 | `reservationReleased` | `true` when a granted ticket could not be forwarded to a pane (marker/spawn failure) — the ticket is treated as released/expired and never reused. |
 
-A refusal uses the proxy's own reason as the entry `reason` (and therefore as
-the header blocking token): `reserved-fallback`, `prefill-gate` (shared with
-the pacing stop — the same underlying gate), `queue-full`, or any future
-reason the proxy introduces (the vocabulary is open and never branched on).
+A refusal records the proxy's own reason VERBATIM in `reservationReason`
+while the entry's `reason` is the grouped `reservation-refused` token (header
+`reservation-lost`), so a lost reservation race is never confused with
+herdr's own pacing. The proxy's reason vocabulary is open
+(`reserved-fallback`, `prefill-gate` — shared with the pacing stop, the same
+underlying gate — `queue-full`, and any future reason); it is mapped onto the
+decision log's token of record by
+[the refusal-reason mapping](#decision-log-vocabulary-proxy-refusal-reasons-wl-0mxah6guu001fixl),
+never branched on.
 Fail-open dispatches (older proxy: 404/500/timeout) record none of these
 fields, so the log shape is unchanged for a pre-feature proxy.
 
@@ -7529,6 +7850,89 @@ fields, so the log shape is unchanged for a pre-feature proxy.
  "ownerPresent":false,"runningPanes":1,"contentionDepth":0,
  "admit":false,"retryAfterS":12,"projectedWaitS":12,
  "at":"2026-10-24T02:00:00.000Z"}
+```
+
+### Decision-log vocabulary: proxy refusal reasons (WL-0MXAH6GUU001FIXL)
+
+The dispatcher is moving its capacity verdict onto the proxy (parent epic
+WL-0MXAH6CKM009F96K), so proxy admission refusals now reach the decision log.
+Two vocabularies answer "why was this dispatch not admitted?" and only ONE of
+them may be authoritative for tooling:
+
+- the **decision log's vocabulary of record** — the short, stable tokens in
+  this document (`prefill-gate`, `prefill-cap`, `prefill-eta`,
+  `capacity-saturated`, `queue-full`, `reserved-fallback`, …). Operator
+  tooling, the audit worked example, the capacity-starvation tracker and
+  `packages/herdr/scripts/leaf-audit-decision-log-scenario.ts` read it, and
+  historical comparisons depend on it not moving. **This is the authoritative
+  vocabulary for the log.**
+- the **proxy's OPEN refusal vocabulary** (`eta_exceeds_budget`,
+  `prefill_eta_exceeds_deadline`, `prefill_eta_exceeds_safety_budget`,
+  `prefill_eta_exceeds_capacity`, `prefill_budget_exceeded`,
+  `context_too_large`, …). It is allowed to grow version to version, so it is
+  **authoritative only for diagnosis**: it is preserved verbatim in the
+  adjacent `proxyReason` evidence field and never becomes the entry's
+  `reason`.
+
+The single mapping table lives in one module
+(`packages/herdr/src/downtime-worker.proxy-refusal-tokens.ts`,
+`PROXY_REFUSAL_TOKEN_MAP`); `recordDecision` applies it, so no seam can leak a
+proxy token into the log.
+
+| Proxy refusal reason | Decision-log token | Why that token |
+|---|---|---|
+| `prefill-gate` | `prefill-gate` | Identity: the proxy's gate and the pacing stop are the same underlying gate |
+| `queue-full` | `queue-full` | Identity: an existing reserve-handshake refusal |
+| `reserved-fallback` | `reserved-fallback` | Identity: an existing reserve-handshake refusal |
+| `eta_exceeds_budget` | `prefill-eta` | Temporal: the projected wait does not fit the admission bound |
+| `eta_exceeds_budget_direct` | `prefill-eta` | Temporal: the same bound, labelled on the free-slot path |
+| `prefill_eta_exceeds_deadline` | `prefill-eta` | Temporal: projected time-to-first-byte reaches the prefill deadline |
+| `prefill_eta_exceeds_safety_budget` | `prefill-eta` | Temporal: the deadline-relative safety budget bound |
+| `prefill_budget_exceeded` | `prefill-cap` | Capacity: the proxy's own flat cap on the prefill it would run |
+| `prefill_eta_exceeds_capacity` | `capacity-saturated` | Capacity: the prompt cannot finish inside the deadline's token capacity |
+| `context_too_large` | `capacity-saturated` | Capacity: the physical KV-slot / per-entry context ceiling |
+| *(any other reason)* | `proxy-refused` | Documented neutral fallback — a vocabulary gap, reported at WARN |
+
+The proxy's ADMIT-side reasons (`within_budget`, `insufficient_samples`,
+`no_budget`, `policy_off`) have no row on purpose: they can never accompany a
+`429`, so seeing one as a decision reason is a contract surprise and is
+reported as an unmapped gap rather than mapped to a refusal token.
+
+**What the log line looks like.** An identity mapping is byte-shape-identical
+to today — the entry's `reason` is the proxy's reason, with **no** new field,
+so historical queries for `prefill-gate` / `prefill-cap` / `prefill-eta` keep
+matching. A rewritten mapping adds `proxyReason` (the proxy's reason,
+verbatim) and keeps the mapped token as `reason`; an unmapped reason adds
+`proxyReasonUnmapped: true` and records `reason: "proxy-refused"`.
+
+```json
+{"kind":"decision","operation":"no-dispatch","instanceId":"…",
+ "reason":"prefill-eta","proxyReason":"prefill_eta_exceeds_deadline",
+ "freeSlots":1,"totalSlots":4,"at":"2026-12-05T02:00:00.000Z"}
+```
+
+**Adding a new proxy reason.** When the proxy introduces a refusal reason:
+
+1. add a row to `PROXY_REFUSAL_TOKEN_MAP` (the module's doc comment groups the
+   rows as identity / temporal / capacity and states the rationale),
+2. add the row to this table,
+3. add it to the documented-set fixture in
+   `packages/herdr/src/downtime-worker.proxy-refusal-tokens.test.ts` (that test
+   fails until the table and the documented set agree), and
+4. do **not** invent a new decision-log token: reuse the token that names the
+   same operator-visible situation, or the neutral `proxy-refused` fallback if
+   there is genuinely no equivalent yet.
+
+Until step 1 happens, the reason is still safe: it is logged under
+`proxy-refused` with its verbatim value and a WARN naming the file to extend,
+and it is deliberately NOT a member of `CAPACITY_REFUSAL_REASONS`, so an
+unknown reason can never fake a capacity-starvation episode.
+
+```json
+{"kind":"decision","operation":"no-dispatch","instanceId":"…",
+ "reason":"proxy-refused","proxyReason":"a_reason_invented_tomorrow",
+ "proxyReasonUnmapped":true,"freeSlots":1,"totalSlots":4,
+ "at":"2026-12-05T02:00:00.000Z"}
 ```
 
 ### `DowntimeErrorEvent` fields (per-strike error log entries)

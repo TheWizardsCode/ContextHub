@@ -31,6 +31,7 @@
 
 import { HOST_BUDGET_RECONCILE_INTERVAL_MS } from './host-dispatch-budget.reconcile.js';
 import { recordDecision } from './downtime-worker.orchestrator-dispatch.js';
+import { sinkFromDeps } from './downtime-worker.diagnostic-sink.js';
 import type {
   OrchestratorConfig,
   OrchestratorContext,
@@ -138,8 +139,8 @@ export async function reconcileHostBudgetPass(
 
   const summary = outcome.failures.map((failure) => `${failure.op}:${failure.message}`).join(', ');
   try {
-    process.stderr.write(
-      `[worklog-plugin] Downtime budget reconciliation failed — ${summary}\n`,
+    (sinkFromDeps(deps))(
+      `Downtime budget reconciliation failed — ${summary}`,
     );
   } catch {
     // fail-safe: a stderr failure must never crash the worker

@@ -29,14 +29,18 @@
  * (IMPLEMENT tier) or `HeadScanHolds.auditBudget` (AUDIT tier, carrying the
  * failing exchange on `detail`, WL-0MWDDHVF2004PTYX) and the scan
  * continues, so `dispatchFromRegisteredRoots` crosses to the next root when
- * a root only offers refused candidates. The audit-batch continuation is
- * the one exception: it records the hold and ends the batch (never hops).
- * Every other outcome (`wl-error`, `spawn-failed`, `marker-write-failed`,
- * `anchor-unavailable`, …) returns immediately, preserving the caller's
- * strike/skip semantics. In the caller's terminal-reason composition
- * `HeadScanHolds.auditBudget` sits ABOVE `HeadScanHolds.hostBudget` (after
- * code-freeze → CPU → review → cooldown → attempt-budget → in-flight →
- * leaf-audit pin), and `hostBudget` is LAST (before `no-candidate`).
+ * a root only offers refused candidates. A failed dependency READ
+ * (`dependency-lookup-failed`, WL-0MXFE9MVF002AX4Y) is likewise recorded on
+ * `HeadScanHolds.dependencyLookup` and stepped over: the ITEM still fails
+ * closed, but one broken read can never abort the tick. The audit-batch
+ * continuation is the one exception: it records the hold and ends the batch
+ * (never hops). Every other outcome (`wl-error`, `spawn-failed`,
+ * `marker-write-failed`, `anchor-unavailable`, `dependency-blocked`, …)
+ * returns immediately, preserving the caller's strike/skip semantics. In the
+ * caller's terminal-reason composition `HeadScanHolds.auditBudget` sits ABOVE
+ * `HeadScanHolds.hostBudget` (after code-freeze → CPU → review → cooldown →
+ * attempt-budget → in-flight → leaf-audit pin), `hostBudget` comes next, and
+ * `dependencyLookup` is LAST (before `no-candidate`).
  */
 
 import { orderRootsLeastRecentlyServed } from './downtime-round-robin-by-root.js';
@@ -59,6 +63,7 @@ import {
 import { dispatchClaimedTier } from './downtime-worker.dispatch-claims.js';
 import { resolveHeadDependencyFrontier } from './downtime-worker.dispatch-filter.js';
 import {
+  DEPENDENCY_LOOKUP_FAILED_REASON,
   memoizeBlockerFetcher,
   type DependencyRecheckMemo,
 } from './downtime-worker.claim-dependency-guard.js';
@@ -130,6 +135,18 @@ export interface HeadScanHolds {
    * the failing exchange on a fail-closed read (AC3).
    */
   auditBudget?: { reason: string; budget?: { live: number; max: number }; detail?: string };
+  /**
+   * Failed dependency READ recorded by this scan (WL-0MXFE9MVF002AX4Y AC4).
+   *
+   * `dependency-lookup-failed` is scoped to ONE candidate: its outbound
+   * `depends-on` edges could not be read, so the item itself still fails
+   * closed (never dispatched on an untrustworthy read) while the scan records
+   * the hold here and steps to the next candidate/root. When nothing else
+   * dispatches, the caller reports this token instead of `no-candidate`, so no
+   * empty-backlog cooldown is armed for a broken read. Sits just above the
+   * `no-candidate` rung in the caller's terminal chain.
+   */
+  dependencyLookup?: { reason: string };
 }
 
 /**
@@ -306,14 +323,20 @@ export async function dispatchFromOwnHead(
     // redirect to the nearest open blocker; this scan (own-backlog fallback,
     // audit-batch continuation, registered-root sweep) SKIPS the blocked item so
     // the same bug cannot reappear on a foreign root. A lookup failure fails the
-    // scan CLOSED with the stable `dependency-lookup-failed` reason.
+    // ITEM closed with the stable `dependency-lookup-failed` reason, but — since
+    // the failure is scoped to one candidate — the hold is recorded and the scan
+    // steps to the next candidate/root (WL-0MXFE9MVF002AX4Y AC4) instead of
+    // aborting the whole tick.
     if (item.priority === 'critical' && fetchBlockers !== undefined) {
       const guarded = await resolveHeadDependencyFrontier(
         { item, kind },
         fetchBlockers,
         ctx.root,
       );
-      if (!guarded.ok) return { dispatched: false, reason: guarded.reason };
+      if (!guarded.ok) {
+        ctx.holds.dependencyLookup ??= { reason: guarded.reason };
+        continue;
+      }
       if (guarded.target === null || guarded.target.item.id !== item.id) continue;
     }
     const marker = ownMarkerMaps[kind]?.get(item.id);
@@ -418,6 +441,14 @@ export async function dispatchFromOwnHead(
     // semantics are preserved. Only the allow-listed continuable holds below
     // may step to the next candidate (AC1/AC7).
     if (!isContinuableHoldOutcome(outcome)) return outcome;
+    if (outcome.reason === DEPENDENCY_LOOKUP_FAILED_REASON) {
+      // A failed dependency READ for ONE candidate (WL-0MXFE9MVF002AX4Y AC4):
+      // the item is never dispatched on an untrustworthy read, but the failure
+      // is candidate-scoped, so record the hold on the scan holds and keep
+      // scanning (the next candidate/root may read its own edges fine).
+      ctx.holds.dependencyLookup ??= { reason: outcome.reason as string };
+      continue;
+    }
     if (isHostBudgetHoldReason(outcome.reason)) {
       // Machine-wide budget refusal (WL-0MWBT76WY00298AY AC2): NEUTRAL — no
       // strike, no cooldown, no attempt budget. Record the FIRST refusal and

@@ -48,6 +48,11 @@ import { readCoordinationLogEntries, type CoordinationLogEntry } from './downtim
 import { readCurrentDispatchRun } from './downtime-run-ledger.js';
 import { defaultSettings } from './settings.js';
 import {
+  HOST_BUDGET_STALE_WINDOW_MS,
+  budgetLedgerPath,
+  reserve,
+} from './host-dispatch-budget.js';
+import {
   writeCoordinationFile,
   readCoordinationFile,
   getEntry,
@@ -1645,6 +1650,401 @@ describe('runCoordinationCheckIn', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+// ── Per-project offer spreading (WL-0MXBZ1O7K001WI0X) ────────────────
+//
+// A project that is already running a LIVE implement/audit dispatch (a
+// host-dispatch ledger entry rooted at the project with a live pane) only
+// offers its prep work (plan/intake), so the machine's shared implement/audit
+// budget is spread across the projects active on the host. When the project
+// has no offerable plan/intake item, the implement/audit offer is kept — the
+// budget is never left idle. Plan/intake offers are never suppressed, and
+// every unavailable input fails OPEN (today's behaviour).
+
+describe('per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X)', () => {
+  let liveRoot: string;
+
+  beforeEach(() => {
+    liveRoot = mkdtempSync(join(tmpdir(), 'herdr-active-project-'));
+  });
+
+  afterEach(() => {
+    rmSync(liveRoot, { recursive: true, force: true });
+  });
+
+  /** A live `working` implement pane (the label suffix carries the item id). */
+  const livePane = (paneId = 'w1:p1', itemId = 'WL-LIVE') => ({
+    paneId,
+    label: `Downtime triggered implement Live work - ${itemId}`,
+    agent: 'pi',
+    agentStatus: 'working',
+  });
+
+  const panesRead = (...records: Array<ReturnType<typeof livePane>>) => ({
+    ok: true as const,
+    count: records.length,
+    paneIds: records.map((r) => r.paneId),
+    records,
+  });
+
+  /** Seed one host-budget ledger entry in the check-in's coordination dir. */
+  function seedLedgerEntry(
+    opts: {
+      kind?: 'implement' | 'audit';
+      root?: string;
+      /** `null` seeds a PANE-LESS entry; omitted defaults to `w1:p1`. */
+      paneId?: string | null;
+      stale?: boolean;
+    } = {},
+  ): void {
+    const kind = opts.kind ?? 'implement';
+    const paneId = opts.paneId === undefined ? 'w1:p1' : opts.paneId;
+    reserve(
+      {
+        kind,
+        itemId: `WL-${kind.toUpperCase()}-LIVE`,
+        instanceId: 'inst-live',
+        root: opts.root ?? liveRoot,
+        ...(paneId !== null ? { paneId } : {}),
+      },
+      {
+        dir: testDir,
+        ...(opts.stale === true
+          ? { now: Date.now() - HOST_BUDGET_STALE_WINDOW_MS - 60_000 }
+          : {}),
+      },
+    );
+  }
+
+  const implementItem = (id = 'WL-IMP') =>
+    headItem({ id, stage: 'plan_complete', status: 'open', risk: 'Low', effort: 'S' });
+  const auditItem = (id = 'WL-AUD') =>
+    headItem({
+      id,
+      stage: 'in_review',
+      status: 'completed',
+      updatedAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+  const planItem = (id = 'WL-PREP') => headItem({ id, stage: 'intake_complete', status: 'open' });
+  const riskEffortItem = (id = 'WL-RE') => headItem({ id, stage: 'plan_complete', status: 'open' });
+  const criticalImplementItem = (id = 'WL-CRIT') =>
+    headItem({
+      id,
+      stage: 'plan_complete',
+      status: 'open',
+      priority: 'critical',
+      risk: 'Low',
+      effort: 'S',
+      sortIndex: 0,
+    });
+
+  const runCheckIn = (
+    deps: DowntimeWorkerDeps,
+    records: ReturnType<typeof panesRead> | { ok: false } = panesRead(livePane()),
+  ) => {
+    const withPanes = {
+      ...deps,
+      getRunningDowntimePanes: vi.fn().mockResolvedValue(records),
+    } as DowntimeWorkerDeps;
+    return runCoordinationCheckIn(withPanes, {
+      cwd: liveRoot,
+      coordinationDir: testDir,
+      instanceId: 'inst-active',
+    });
+  };
+
+  /** The latest check-in coordination-log entry for the live root (writes are fire-and-forget). */
+  async function lastCheckinEntry(): Promise<Record<string, unknown>> {
+    let last: Record<string, unknown> | undefined;
+    await vi.waitFor(async () => {
+      const entries = await readCoordinationLogEntries(liveRoot);
+      const checkins = entries.filter((entry) => entry.operation === 'checkin');
+      expect(checkins.length).toBeGreaterThan(0);
+      last = checkins[checkins.length - 1] as unknown as Record<string, unknown>;
+    });
+    return last as Record<string, unknown>;
+  }
+
+  const offersOf = (instanceId = 'inst-active') =>
+    (getEntry(testDir, instanceId) as unknown as {
+      offers?: Array<{ kind: string; workItemId: string }>;
+    } | null)?.offers;
+
+  it('AC1: a live implement in the project suppresses implement AND audit offers — the offer/nominees are prep', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    const result = await runCheckIn(deps);
+
+    expect(result.offered).toBe('WL-PREP');
+    expect(getEntry(testDir, 'inst-active')?.workItemId).toBe('WL-PREP');
+    // Both implement and audit buckets are ABSENT; only the prep offer remains.
+    expect(offersOf()).toEqual([{ kind: 'prep', workItemId: 'WL-PREP' }]);
+  });
+
+  it('AC6: the suppression is recorded with the stable attribution token on the check-in line', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    const logged = await lastCheckinEntry();
+    expect(logged.suppressedImplementOrAudit).toEqual({
+      gate: 'active-implement-or-audit-in-project',
+      itemIds: ['WL-IMP', 'WL-AUD'],
+    });
+    // The empty-offer attribution is untouched: this check-in offered work.
+    expect(logged.reason).toBeUndefined();
+    expect(logged.workItemId).toBe('WL-PREP');
+  });
+
+  it('AC1/AC6: the offer computation reports the suppression token and prep-only nominees', async () => {
+    seedLedgerEntry({ kind: 'audit', paneId: 'w1:p2' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    const result = await computeMostImportantItem(
+      {
+        ...deps,
+        getRunningDowntimePanes: vi.fn().mockResolvedValue(panesRead(livePane('w1:p2'))),
+      } as never,
+      liveRoot,
+      Date.now(),
+      20,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      testDir,
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok || !('candidate' in result)) throw new Error('expected an offer');
+    expect(result.kind).toBe('plan');
+    expect(result.candidate.id).toBe('WL-PREP');
+    expect(result.nominees).toEqual([{ kind: 'prep', workItemId: 'WL-PREP' }]);
+    expect(result.suppressedImplementOrAudit).toEqual({
+      gate: 'active-implement-or-audit-in-project',
+      itemIds: ['WL-IMP', 'WL-AUD'],
+    });
+  });
+
+  it('AC2: with NO live implement/audit in the project the offers are unchanged (implement/audit/prep)', async () => {
+    // No ledger entry at all.
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    expect(offersOf()).toEqual([
+      { kind: 'implement', workItemId: 'WL-IMP' },
+      { kind: 'audit', workItemId: 'WL-AUD' },
+      { kind: 'prep', workItemId: 'WL-PREP' },
+    ]);
+    expect((await lastCheckinEntry()).suppressedImplementOrAudit).toBeUndefined();
+  });
+
+  it('AC2/AC5: a ledger entry rooted at a DIFFERENT project does not suppress', async () => {
+    seedLedgerEntry({ kind: 'implement', root: '/some/other/root' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    expect(offersOf()).toEqual([
+      { kind: 'implement', workItemId: 'WL-IMP' },
+      { kind: 'audit', workItemId: 'WL-AUD' },
+      { kind: 'prep', workItemId: 'WL-PREP' },
+    ]);
+  });
+
+  it('AC3: a live implement with NO plan/intake work keeps the implement and audit offers (budget never idle)', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem()],
+      }),
+    });
+
+    const result = await runCheckIn(deps);
+
+    expect(result.offered).toBe('WL-IMP');
+    expect(offersOf()).toEqual([
+      { kind: 'implement', workItemId: 'WL-IMP' },
+      { kind: 'audit', workItemId: 'WL-AUD' },
+    ]);
+  });
+
+  it('AC3: a risk-effort prep item does NOT satisfy the fallback — implement stays offered', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), riskEffortItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    expect(offersOf()?.map((offer) => offer.kind)).toContain('implement');
+  });
+
+  it('AC3: a deferred CRITICAL implement escalation is still offered when no plan/intake exists', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [criticalImplementItem()],
+      }),
+    });
+
+    const result = await runCheckIn(deps);
+
+    expect(result.offered).toBe('WL-CRIT');
+    expect(getEntry(testDir, 'inst-active')?.workItemId).toBe('WL-CRIT');
+  });
+
+  it('AC1: a deferred CRITICAL implement escalation yields to offerable prep work', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [criticalImplementItem(), planItem()],
+      }),
+    });
+
+    const result = await runCheckIn(deps);
+
+    expect(result.offered).toBe('WL-PREP');
+    expect(offersOf()).toEqual([{ kind: 'prep', workItemId: 'WL-PREP' }]);
+  });
+
+  it('AC4: plan/intake offers are never suppressed by a live implement', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({ ok: true, items: [planItem()] }),
+    });
+
+    const result = await runCheckIn(deps);
+
+    expect(result.offered).toBe('WL-PREP');
+    expect(offersOf()).toEqual([{ kind: 'prep', workItemId: 'WL-PREP' }]);
+  });
+
+  it('AC5: a TERMINAL pane (done/exited) does not count — offers unchanged', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps, panesRead({ ...livePane(), agentStatus: 'done' }));
+
+    expect(offersOf()).toEqual([
+      { kind: 'implement', workItemId: 'WL-IMP' },
+      { kind: 'audit', workItemId: 'WL-AUD' },
+      { kind: 'prep', workItemId: 'WL-PREP' },
+    ]);
+  });
+
+  it('AC5: a PANE-LESS ledger entry does not count — offers unchanged', async () => {
+    seedLedgerEntry({ kind: 'implement', paneId: null });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    expect(offersOf()?.map((offer) => offer.kind)).toEqual(['implement', 'audit', 'prep']);
+  });
+
+  it('AC5: a STALE ledger entry does not count — offers unchanged', async () => {
+    seedLedgerEntry({ kind: 'implement', stale: true });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    expect(offersOf()?.map((offer) => offer.kind)).toEqual(['implement', 'audit', 'prep']);
+  });
+
+  it('AC5: an UNREADABLE ledger fails open — offers unchanged', async () => {
+    writeFileSync(budgetLedgerPath(testDir), '{ not valid json', 'utf8');
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps);
+
+    expect(offersOf()?.map((offer) => offer.kind)).toEqual(['implement', 'audit', 'prep']);
+  });
+
+  it('AC5: an UNAVAILABLE pane read fails open — offers unchanged', async () => {
+    seedLedgerEntry({ kind: 'implement' });
+    const deps = makeCoordinationDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({
+        ok: true,
+        items: [implementItem(), auditItem(), planItem()],
+      }),
+    });
+
+    await runCheckIn(deps, { ok: false });
+
+    expect(offersOf()?.map((offer) => offer.kind)).toEqual(['implement', 'audit', 'prep']);
+  });
+
+  it('AC2: an existing (pre-change) ledger-free check-in is byte-identical — one head read, no extra ledger/pane read', async () => {
+    // The gate is inert without a live implement/audit: the same single head
+    // read the pre-change offer path performed is all that happens when the
+    // three buckets are in the window.
+    const getHerdrListHead = vi.fn().mockResolvedValue({
+      ok: true,
+      items: [implementItem(), auditItem(), planItem()],
+    });
+    const deps = makeCoordinationDeps({ getHerdrListHead });
+
+    await runCheckIn(deps);
+
+    expect(getHerdrListHead).toHaveBeenCalledTimes(1);
   });
 });
 

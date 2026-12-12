@@ -13,7 +13,8 @@
  */
 
 import * as childProcess from 'child_process';
-import { contextExec, type TrackedExecResult } from '../process-lifecycle.js';
+import { contextExec, killProcessGroup, type TrackedExecResult } from '../process-lifecycle.js';
+import { loadConfigRelaxed, resolveSyncFetchTimeoutMs } from '../config.js';
 
 /**
  * Git exports GIT_DIR (and GIT_WORK_TREE / GIT_INDEX_FILE) when it invokes
@@ -41,6 +42,183 @@ export async function gitExecAsync(
 }
 
 export const execAsync = gitExecAsync;
+
+/** Default grace between SIGTERM and SIGKILL when a fetch bound expires. */
+export const DEFAULT_FETCH_KILL_GRACE_MS = 5_000;
+
+/** Options for {@link boundedGitExecAsync}. */
+export interface BoundedGitExecOptions {
+  cwd?: string;
+  /** Wall-clock bound in ms. Defaults to the resolved `syncFetchTimeoutMs`. */
+  timeoutMs?: number;
+  /** Grace between SIGTERM and SIGKILL in ms (default 5000). */
+  graceMs?: number;
+}
+
+/**
+ * Raised when a bounded git command exceeds its wall-clock bound.
+ *
+ * The message names the exact command, the timeout used and the config knobs
+ * so the CLI diagnostic is actionable (WL-0MXB2H10H006BYTQ AC3). It is a
+ * distinct class so callers such as `fetchTargetRef` can rethrow it unchanged
+ * instead of swallowing it as a generic fetch failure.
+ */
+export class GitTimeoutError extends Error {
+  readonly command: string;
+  readonly timeoutMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+
+  constructor(
+    command: string,
+    timeoutMs: number,
+    output?: { stdout?: string; stderr?: string }
+  ) {
+    super(
+      `${command} timed out after ${timeoutMs} ms ` +
+        `(syncFetchTimeoutMs / WL_SYNC_FETCH_TIMEOUT_MS)`
+    );
+    this.name = 'GitTimeoutError';
+    this.command = command;
+    this.timeoutMs = timeoutMs;
+    this.stdout = output?.stdout ?? '';
+    this.stderr = output?.stderr ?? '';
+  }
+}
+
+/**
+ * Terminate a spawned process tree.
+ *
+ * On POSIX the child was spawned detached, so it leads its own process group;
+ * a negative-PID signal reaches every descendant (the shell and the git
+ * process it launched). On Windows there are no POSIX groups, so
+ * `taskkill /T /F` walks and kills the tree instead. Best-effort: a process
+ * that is already gone makes the kill a no-op.
+ */
+function terminateProcessTree(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try {
+      childProcess.spawnSync(
+        'taskkill',
+        ['/PID', String(pid), '/T', ...(signal === 'SIGKILL' ? ['/F'] : [])],
+        { stdio: 'ignore', windowsHide: true }
+      );
+    } catch {
+      // Best-effort: the process may already have exited.
+    }
+    return;
+  }
+  killProcessGroup(pid, signal);
+}
+
+/**
+ * Execute a git command under a wall-clock bound, killing the whole process
+ * tree if the bound expires (WL-0MXB2H10H006BYTQ).
+ *
+ * Intended for the blocking network calls that can stall indefinitely
+ * (`git fetch`, `git ls-remote`), never for local fast calls such as
+ * `rev-parse`, `show-ref` or `show`. On expiry the tree is sent SIGTERM, then
+ * SIGKILL after a short grace period, so no orphaned `git fetch` survives to
+ * hold `.git/FETCH_HEAD.lock`.
+ *
+ * The bound is a stall bound, not a throughput ceiling: a slow but progressing
+ * command that finishes within the bound resolves normally.
+ */
+export async function boundedGitExecAsync(
+  command: string,
+  options: BoundedGitExecOptions = {}
+): Promise<TrackedExecResult> {
+  const timeoutMs = options.timeoutMs ?? resolveSyncFetchTimeoutMs(loadConfigRelaxed());
+  const graceMs = options.graceMs ?? DEFAULT_FETCH_KILL_GRACE_MS;
+  const childEnv = sanitizeGitEnv(process.env);
+  const isWindows = process.platform === 'win32';
+
+  return await new Promise<TrackedExecResult>((resolve, reject) => {
+    const child = childProcess.spawn(command, [], {
+      cwd: options.cwd,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: true,
+      // POSIX: lead a new process group so the whole tree can be signalled.
+      detached: !isWindows,
+      windowsHide: true,
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardStopTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimers = (): void => {
+      if (wallClockTimer) clearTimeout(wallClockTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (hardStopTimer) clearTimeout(hardStopTimer);
+    };
+
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      fn();
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+
+    const timeoutError = (): GitTimeoutError =>
+      new GitTimeoutError(command, timeoutMs, { stdout, stderr });
+
+    wallClockTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      // Ask the whole tree to stop, then force it after the grace period.
+      terminateProcessTree(child.pid ?? 0, 'SIGTERM');
+      graceTimer = setTimeout(() => {
+        if (settled) return;
+        terminateProcessTree(child.pid ?? 0, 'SIGKILL');
+        // Guarantee a bounded return even if `close` never fires because a
+        // surviving descendant still holds the stdio pipes.
+        hardStopTimer = setTimeout(() => {
+          settle(() => reject(timeoutError()));
+        }, 1_000);
+      }, graceMs);
+    }, timeoutMs);
+
+    child.on('error', (error: Error) => {
+      settle(() => reject(error));
+    });
+
+    child.on('close', (code: number | null) => {
+      if (timedOut) {
+        settle(() => reject(timeoutError()));
+        return;
+      }
+      if (code === 0) {
+        settle(() => resolve({ stdout, stderr, exitCode: 0 }));
+        return;
+      }
+      settle(() => {
+        const error = new Error(
+          `Command failed with exit code ${code}: ${command}\n${stderr}`
+        ) as Error & { stdout: string; stderr: string; code: number | null };
+        error.stdout = stdout;
+        error.stderr = stderr;
+        error.code = code;
+        reject(error);
+      });
+    });
+  });
+}
 
 // git show of large JSONL can exceed Node's exec() maxBuffer.
 // Use spawn to stream the output when reading remote content.

@@ -25,7 +25,9 @@ import {
 import {
   DEFAULT_RESERVATION_TTL_SECONDS,
   buildLocalReservationRequest,
+  readLocalReservationSizing,
 } from './downtime-worker.local-reservation.js';
+import { evaluateAdmissionProbe } from './downtime-worker.admission-probe.js';
 import { buildDowntimePrompt } from './downtime-worker.prompts.js';
 import { TIER_EXPECTED } from './downtime-worker.gates.js';
 import {
@@ -38,6 +40,7 @@ import {
 } from './pane-label.js';
 import { resolveScheduledPromptPriority, type ScheduledPrompt } from './scheduled-prompts.js';
 import { withHostIdentity } from './host-identity.js';
+import { sinkFromDeps } from './downtime-worker.diagnostic-sink.js';
 import type { DispatcherAnchor } from './dispatcher-anchor.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
 import {
@@ -60,10 +63,8 @@ import type {
 } from './downtime-worker.types.js';
 
 /**
- * Roll back a failed dispatch's CAS claim (WL-0MT32F908002YFFA) without ever
- * crashing the worker: `deps.rollbackClaim` is contracted never to throw, but
- * a throwing stub/regression must be swallowed here too (fail-closed — the
- * item simply stays claimed, no worse than the pre-fix state).
+ * Roll back a failed dispatch's CAS claim (WL-0MT32F908002YFFA), swallowing a
+ * throwing stub (fail-closed: the item simply stays claimed).
  */
 export async function rollbackClaimForFailure(
   deps: DowntimeDispatchDeps,
@@ -268,6 +269,9 @@ export async function dispatchClaimedTier(
     opts.localPreferenceMode,
   );
   const localPreference = resolvedLocalPreference?.preference ?? opts.localPreference;
+  const reservationSizing = readLocalReservationSizing(deps);
+  const probeGate = await evaluateAdmissionProbe(deps.probeLocalAdmission, localPreference, candidate, reservationSizing);
+  if (probeGate.refusal !== undefined) return probeGate.refusal;
   // Cross-root claim (WL-0MTQ14W7L003II5A): opts.cwd is the item's worklog
   // root — the coordination leader passes the OFFER's root so the CAS claim
   // lands in the item's own database (never the leader's module override).
@@ -320,9 +324,7 @@ export async function dispatchClaimedTier(
   //     today, with no ticket, but record WHICH exchange failed (AC4) so a
   //     broken contract can never look like an old proxy (AC3 preserved).
   //
-  // A granted ticket is single-use: when it cannot be forwarded (a later
-  // marker/spawn failure) it is recorded as released/expired and the next
-  // idle period asks for a fresh one — it is never reused or leaked.
+  // A granted ticket is single-use: a marker/spawn failure releases it; the next idle period asks afresh.
   let reservation: DowntimeReservationEvidence | undefined;
   let reservationTicketId: string | undefined;
   let reservationUnavailableReason: string | undefined;
@@ -337,7 +339,7 @@ export async function dispatchClaimedTier(
     } else {
       let reserveResult: LocalReservationResult | null = null;
       try {
-        reserveResult = await deps.reserveLocalCapacity(buildLocalReservationRequest(candidate));
+        reserveResult = await deps.reserveLocalCapacity(buildLocalReservationRequest(candidate, reservationSizing));
       } catch {
         reserveResult = null; // fail-open: a throwing client never blocks dispatch
       }
@@ -669,9 +671,7 @@ export async function dispatchClaimedTier(
       try {
         const fresh = await deps.hasFreshAudit(candidate.id, opts.cwd);
         if (fresh) {
-          process.stderr.write(
-            `[worklog-plugin] Downtime spawn-failed skip: fresh audit recorded during interim (item ${candidate.id})\n`,
-          );
+          sinkFromDeps(deps)(`Downtime spawn-failed skip: fresh audit recorded during interim (item ${candidate.id})`);
           // Skip the failure trace — the pane was dispatched against a stale
           // candidate; do NOT log as a failure.
           return {
@@ -763,7 +763,7 @@ export async function dispatchClaimedTier(
       : {}),
   }));
 
-  return { dispatched: true, candidate, kind, ...(budgetReliefEvidence !== undefined ? { budgetRelief: budgetReliefEvidence } : {}) };
+  return { dispatched: true, candidate, kind, ...(budgetReliefEvidence !== undefined ? { budgetRelief: budgetReliefEvidence } : {}), ...(probeGate.evidence !== undefined ? { capacityProbe: probeGate.evidence } : {}) };
 }
 
 /**

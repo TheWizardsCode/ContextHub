@@ -104,9 +104,11 @@ export interface PluginSettings {
   /** Minimum continuous idle duration before dispatch (ms). */
   downtimeIdleThresholdMs: number;
   /**
-   * Required free slots; 0 = all slots, or a positive integer N (default 2
-   * of 3 — spare-capacity dispatch, at least one slot reserved for the
-   * operator session).
+   * Required free slots; 0 = all slots free, or a positive integer CEILING N
+   * (default 2). The EFFECTIVE requirement is resolved against the live pool
+   * as `min(N, total_slots - 1)` so one slot always stays reserved for the
+   * operator session: **1-of-2 at the shipped two-slot pool**, 2-of-3 if the
+   * pool returns to three slots (WL-0MX4TH1IZ002M5DU).
    */
   downtimeRequiredFreeSlots: number;
   /** Poll interval for the proxy status endpoint (hard floor 10s). */

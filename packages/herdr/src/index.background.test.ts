@@ -15,6 +15,7 @@ import {
   spawnBackgroundPi,
   formatBackgroundFailure,
 } from './index.js';
+import { retryBackgroundShell } from './index.background.js';
 import { setupHostCpuPin } from './index.fixtures.js';
 
 setupHostCpuPin();
@@ -228,5 +229,162 @@ describe('spawnBackgroundPi — request priority env (WL-0MVF3PYO3000EVJ3 AC3)',
         env: expect.objectContaining({ HERDR_REQUEST_PRIORITY: 'high' }),
       }),
     );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// Bounded retry + durable final-failure signal for a no-pane dispatch
+// (WL-0MXF5H3OE00106SL; AC1/AC3/AC4/AC5a-c)
+// ─────────────────────────────────────────────────────────────────────
+
+/** The stderr text `wl` emits when the mutation lock cannot be acquired. */
+const LOCK_TIMEOUT_EXCERPT = [
+  'Error: Failed to acquire file lock /home/u/project/.worklog/mutation.lock after 30000ms timeout',
+  "Run 'wl unlock' to remove a stale lock.",
+].join('\n');
+
+interface FakeRetryTimer {
+  fn: () => void;
+  ms: number;
+  unref: ReturnType<typeof vi.fn>;
+}
+
+describe('retryBackgroundShell — bounded retry, durable failure notice', () => {
+  /**
+   * Build an injectable harness: fake `spawn` capturing one exit handler per
+   * attempt, fake timers recorded in dispatch order, and spies for the two
+   * terminal callbacks the TUI wiring supplies.
+   */
+  function harness(excerpt: string | null = LOCK_TIMEOUT_EXCERPT) {
+    const exitHandlers: Array<(code: number | null, signal: string | null) => void> = [];
+    const spawnFn = vi.fn(() => {
+      const child = {
+        unref: vi.fn(),
+        on: vi.fn((event: string, cb: (code: number | null, signal: string | null) => void) => {
+          if (event === 'exit') exitHandlers.push(cb);
+          return child;
+        }),
+      };
+      return child as never;
+    });
+    const timers: FakeRetryTimer[] = [];
+    const setTimeoutFn = vi.fn((fn: () => void, ms: number) => {
+      const timer: FakeRetryTimer = { fn, ms, unref: vi.fn() };
+      timers.push(timer);
+      return timer;
+    });
+    const onExit = vi.fn();
+    const onFinalFailure = vi.fn();
+    const readLogExcerpt = vi.fn(() => excerpt);
+    return {
+      exitHandlers,
+      spawnFn,
+      timers,
+      setTimeoutFn,
+      onExit,
+      onFinalFailure,
+      readLogExcerpt,
+      deps: {
+        spawn: spawnFn as never,
+        openSync: () => 7,
+        setTimeout: setTimeoutFn as never,
+        onExit,
+        onFinalFailure,
+        readLogExcerpt,
+      },
+    };
+  }
+
+  it('refreshes exactly once on success and never notifies (AC4, AC5c)', () => {
+    const h = harness();
+    retryBackgroundShell('wl update WL-1 --priority critical', '/project', '/tmp/log', h.deps);
+    expect(h.spawnFn).toHaveBeenCalledTimes(1);
+
+    h.exitHandlers[0](0, null);
+
+    expect(h.onExit).toHaveBeenCalledTimes(1);
+    expect(h.onExit).toHaveBeenCalledWith(0, null);
+    expect(h.onFinalFailure).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('retries an idempotent `wl update` after 2s then 5s — three attempts in total (AC3)', () => {
+    const h = harness();
+    retryBackgroundShell('wl update WL-1 --priority critical', '/project', '/tmp/log', h.deps);
+
+    // Attempt 1 fails: no operator feedback yet, one unref'd retry scheduled.
+    h.exitHandlers[0](1, null);
+    expect(h.onFinalFailure).not.toHaveBeenCalled();
+    expect(h.onExit).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0].ms).toBe(2_000);
+    expect(h.timers[0].unref).toHaveBeenCalled();
+
+    // Attempt 2 fails: retry once more after 5s.
+    h.timers[0].fn();
+    expect(h.spawnFn).toHaveBeenCalledTimes(2);
+    h.exitHandlers[1](1, null);
+    expect(h.onFinalFailure).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1].ms).toBe(5_000);
+
+    // Attempt 3 fails: the retries are exhausted — report once, then refresh.
+    h.timers[1].fn();
+    expect(h.spawnFn).toHaveBeenCalledTimes(3);
+    h.exitHandlers[2](1, null);
+
+    expect(h.timers).toHaveLength(2); // no fourth attempt
+    expect(h.onFinalFailure).toHaveBeenCalledTimes(1);
+    const [classification, logPath] = h.onFinalFailure.mock.calls[0];
+    expect(classification.kind).toBe('lock-timeout');
+    expect(classification.body).toMatch(/busy/i);
+    expect(logPath).toBe('/tmp/log');
+    // The notice is set BEFORE the refresh so the overlay paints on that tick.
+    expect(h.onFinalFailure.mock.invocationCallOrder[0])
+      .toBeLessThan(h.onExit.mock.invocationCallOrder[0]);
+    expect(h.onExit).toHaveBeenCalledWith(1, null);
+  });
+
+  it('reuses the same command and log path for every retry attempt (append, one log)', () => {
+    const h = harness();
+    retryBackgroundShell('wl update WL-1 --priority low', '/project', '/tmp/log', h.deps);
+    h.exitHandlers[0](1, null);
+    h.timers[0].fn();
+    h.exitHandlers[1](1, null);
+    h.timers[1].fn();
+
+    const commands = h.spawnFn.mock.calls.map((call) => (call as unknown[])[1]);
+    expect(commands).toEqual([
+      ['-c', 'wl update WL-1 --priority low'],
+      ['-c', 'wl update WL-1 --priority low'],
+      ['-c', 'wl update WL-1 --priority low'],
+    ]);
+  });
+
+  it('fails fast into the notice for a non-idempotent command (AC3)', () => {
+    const h = harness(null);
+    retryBackgroundShell('wl create "new item" --json', '/project', '/tmp/log', h.deps);
+    h.exitHandlers[0](1, null);
+
+    expect(h.timers).toHaveLength(0);
+    expect(h.spawnFn).toHaveBeenCalledTimes(1);
+    expect(h.onFinalFailure).toHaveBeenCalledTimes(1);
+    expect(h.onFinalFailure.mock.calls[0][0].kind).toBe('generic');
+    expect(h.onExit).toHaveBeenCalledWith(1, null);
+  });
+
+  it('classifies from the log excerpt of the final attempt (AC5b)', () => {
+    const h = harness(LOCK_TIMEOUT_EXCERPT);
+    retryBackgroundShell('wl update WL-1 --priority critical', '/project', '/tmp/log', h.deps);
+    h.exitHandlers[0](1, null);
+    h.timers[0].fn();
+    h.exitHandlers[1](1, null);
+    h.timers[1].fn();
+    h.exitHandlers[2](1, null);
+
+    expect(h.readLogExcerpt).toHaveBeenCalledWith('/tmp/log');
+    const classification = h.onFinalFailure.mock.calls[0][0];
+    expect(classification.kind).toBe('lock-timeout');
+    expect(classification.body).not.toMatch(/wl unlock/i);
   });
 });

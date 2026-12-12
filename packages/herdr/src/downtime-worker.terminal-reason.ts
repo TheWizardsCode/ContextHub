@@ -10,14 +10,18 @@
  * sibling of the offer-selection module rather than a second gate definition.
  *
  * Precedence (module contract; WL-0MWBT76WY00298AY AC5, extended by
- * WL-0MWDDHVF2004PTYX AC2 and WL-0MWJE9MIR005SBQK AC4): `code-freeze` → CPU →
- * review-queue → non-terminal cooldown → attempt budget → in-flight →
- * leaf-audit pin → AUDIT budget → host budget → lease-capability-absent →
- * `no-candidate`. The audit-budget rung sits ABOVE the host-budget
+ * WL-0MWDDHVF2004PTYX AC2, WL-0MWJE9MIR005SBQK AC4 and
+ * WL-0MXFE9MVF002AX4Y AC3): `code-freeze` → CPU → review-queue → non-terminal
+ * cooldown → attempt budget → in-flight → leaf-audit pin → AUDIT budget →
+ * host budget → dependency lookup → lease-capability-absent → `no-candidate`.
+ * The audit-budget rung sits ABOVE the host-budget
  * rung because an audit refusal with `detail: 'http-404'` is a BROKEN PROXY
  * CONTRACT, not the weakest ambient statement — it must never be masked by
- * `host-budget-implement`. The host-budget rung stays last: it is the weakest,
- * most ambient statement ("some budgeted candidate was refused this tick").
+ * `host-budget-implement`. The host-budget rung stays below it: it is the
+ * weakest budget statement ("some budgeted candidate was refused this tick").
+ * The dependency-lookup rung sits just above `no-candidate`: a failed
+ * `wl dep list` read is item-scoped, so it only reports when nothing else
+ * dispatched — but it must never be read as an empty backlog (no cooldown).
  * Any stronger hold that also fired keeps its own reason; with no other hold,
  * the neutral refusal (its `{live, max}` evidence, and the failing exchange on
  * `detail` for an audit-budget refusal) is reported instead of `no-candidate`,
@@ -152,6 +156,15 @@ export function resolveTerminalOutcome(input: TerminalReasonInput): DowntimeDisp
   // so the operator can see WHY the audit was not dispatched.
   if (input.leaseCapabilityHold) {
     return { dispatched: false, reason: LEASE_CAPABILITY_ABSENT_REASON };
+  }
+  // Failed dependency read (WL-0MXFE9MVF002AX4Y AC3): one candidate's outbound
+  // `depends-on` lookup could not be trusted, so it was refused (fail closed)
+  // and the tick stepped on. With nothing else dispatched, report the stable
+  // token — never `no-candidate` (which would arm the empty-backlog cooldown
+  // for a broken read). Item-scoped, so it sits just above `no-candidate`.
+  const ownDependency = ownHeadHolds.dependencyLookup;
+  if (ownDependency !== undefined) {
+    return { dispatched: false, reason: ownDependency.reason };
   }
   return { dispatched: false, reason: 'no-candidate' };
 }

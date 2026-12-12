@@ -53,7 +53,9 @@ npm start
 
 ### Audit field on updates
 
-`PUT /items/:id` (and the prefixed variant) accepts an `audit` body field containing structured audit text whose first non-empty line is `Ready to close: Yes` or `Ready to close: No`. The audit is routed to the `audit_results` table (the sole source of truth for audit state). When the verdict is `Ready to close: No` and the item is in `in_review` (status `completed`), the item is automatically reverted to `open`/`plan_complete` (priority preserved) and the response includes a `reverted` field (`{ item, from: { status, stage }, to: { status, stage } }`) — consistent with the CLI audit write paths. See docs/AUDIT_STATUS.md.
+`PUT /items/:id` (and the prefixed variant) accepts an `audit` body field containing structured audit text whose first non-empty line is `Ready to close: Yes` or `Ready to close: No`. The audit is routed to the `audit_results` table (the sole source of truth for audit state). When the verdict is `Ready to close: No` and the item is in `in_review` (status `completed`), the item is reverted to `open`/`plan_complete` (priority preserved) and the response includes a `reverted` field (`{ item, from: { status, stage }, to: { status, stage } }`) — consistent with the CLI audit write paths.
+
+Delivered work is never demoted by an audit verdict. If the persisted audit report carries a positive merge-gate marker, or every direct child is already `completed`/`in_review`, the lifecycle is preserved: the response carries `lifecyclePreserved: true` and `lifecyclePreservedReason: "delivered"` (no `reverted` field), and a provenance comment records the verdict, the prior lifecycle and the evidence. Send `demoteDelivered: true` in the body to override the gate deliberately (the demotion comment then records that it was intentional). A lifecycle failure is surfaced as `lifecycleFailure` without failing the request. See docs/AUDIT_STATUS.md.
 
 ## Scheduling: `startOn`
 

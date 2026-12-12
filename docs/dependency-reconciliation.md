@@ -56,7 +56,57 @@ reads its `outbound` slice.
 
 6. **Status update**: If no active blockers remain and the dependent is currently `blocked`, its status is set to `open`. If active blockers exist and the dependent is not already `blocked`, its status is set to `blocked`.
 
+   A `blocked → open` clear is **never silent** — it writes an item comment naming the reason and the actor (see [No silent clears](#no-silent-clears-wl-0mx8yzb7w001oas3)).
+
 7. **Cascade**: The status update on the dependent itself triggers another round of reconciliation via `saveWorkItem()`, so chain dependencies (A blocks B blocks C) resolve transitively.
+
+## No silent clears (WL-0MX8YZB7W001OAS3)
+
+An active blocker must never vanish silently. Two rules apply to every
+`blocked → open` clear, covering both the local and the cross-project case:
+
+1. **Every clear is auditable.** A clear writes an item comment (the same
+durable shape as the hydrator's release audit comment,
+[`WL-0MVWDB7F2003SORI`](./dev/herdr-hydrator.md#release-trail-wl-0mvwdb7f2003sori)),
+naming the **reason** (`no active blockers remain`) and the **actor**. The
+actor defaults to `wl`; a caller may pass `ReconcileOptions.actor` (for example
+the operator identity). The comment is idempotent: an identical existing
+comment is not duplicated, so a repeated reconcile of an already-explained state
+does not add history rows. A comment write is best-effort and never blocks the
+status write.
+2. **A clear is withheld while an undiscoverable foreign blocker may remain.**
+   A foreign dependency whose prefix no discovered project owns (`unavailable`
+   with `discoveredProject: false`) stays a **non-blocking coordination note**
+   by default — the D3 fail-safe and `tests/cross-repo-gating.test.ts` F6 are
+   **not** reversed. Because `hasActiveBlockers()` cannot see such an edge, a
+   `blocked` item whose only remaining edge is that note would otherwise clear
+   silently. The reconcilers therefore **withhold** the clear: the item stays
+   `blocked` and a comment names the undiscoverable dependency, its prefix, and
+   the remediation (`wl project add <PREFIX> --git-url <url>`) or the removal
+   path (`wl dep rm <item> <id>`).
+
+   Clearing despite such an edge is a **deliberate acknowledgement**, not an
+   accident of absence:
+
+   - the operator resolves or dismisses the sibling, then removes the edge with
+     `wl dep rm` (the existing CLI is the acknowledgement — there is no separate
+     `wl dep ack` surface), after which the reconciler clears normally and
+     audits it; or
+   - a programmatic caller passes
+     `ReconcileOptions.acknowledgeUndiscoverableForeign: true` to the
+     `reconcileBlockedStatus` / `reconcileDependentStatus` /
+     `reconcileDependentsForTarget` façade members; the resulting clear comment
+     records that the undiscoverable dependency was acknowledged.
+
+   A **discovered** but unreadable store and an `unresolved` (readable store,
+   absent item) still block as before — only the undiscoverable-prefix branch is
+   affected, and it remains non-blocking until a clear is deliberately resolved.
+
+Both guarantees preserve the existing contracts: an explicit `--status` write
+still wins over the derived reconcile (`WL-0MVTVYXZD002NDMP`), and a blocker
+that legitimately completes or is deleted still unblocks its dependents
+promptly (`WL-0MRNM8EBD000C2P1`) — it just becomes explicable from the item
+alone.
 
 ## Behaviour Summary
 
@@ -73,6 +123,8 @@ reads its `outbound` slice.
 | Close already-closed blocker | No-op (idempotent) |
 | Move blocker to `in_review` multiple times | No-op (idempotent) |
 | Dependent is completed/deleted | No status change (already terminal) |
+| Any clear of a `blocked` dependent | An item comment records the reason and the actor |
+| Clear while an undiscoverable foreign edge remains | Withheld: dependent stays `blocked` and is commented |
 
 > **Note:** The `in_review` stage is treated as non-blocking for **dependency edges only**.
 > Parent/child relationships are not affected by this change — a child item moving to

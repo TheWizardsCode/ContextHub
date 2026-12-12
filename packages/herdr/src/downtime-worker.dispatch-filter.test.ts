@@ -18,7 +18,8 @@ import { describe, expect, it } from 'vitest';
 
 import { classifyItemForDispatch } from './downtime-worker.gates.js';
 import { selectCriticalFirstCandidates } from './downtime-worker.dispatch-filter.js';
-import type { DowntimeHerdrItem } from './downtime-worker.js';
+import { decideDemotion } from './hydrator.js';
+import type { DowntimeHerdrItem, DowntimeItemInfo } from './downtime-worker.js';
 
 const NOW = Date.parse('2026-11-23T13:00:00.000Z');
 
@@ -80,5 +81,40 @@ describe('code-freeze split-by-skill (AC1)', () => {
     const held = critical({ id: 'C-NPR', stage: 'plan_complete', needsProducerReview: true });
     expect(selectCriticalFirstCandidates([held], NOW, false)).toEqual([]);
     expect(selectCriticalFirstCandidates([held], NOW, true)).toEqual([]);
+  });
+});
+
+// ── Stage survives demotion into the correct dispatch tier ────────────────
+// WL-0MX3UUY4N009PRJP (parent AC3 / planned child 4): a pane-less release of
+// an in-progress/plan_complete item must leave it open/plan_complete so the
+// dispatcher selects the IMPLEMENT tier. Before the fix the hydrator demoted
+// it to open/intake_complete, which classifies to PLAN — so /skill:plan re-ran
+// over unchanged content on every dispatch cycle.
+describe('demotion feeds the dispatch tier (WL-0MX3UUY4N009PRJP)', () => {
+  /** Demote an in-progress item at `stage`, then classify the released item. */
+  function demoteThenClassify(stage: string): string | null {
+    const decision = decideDemotion(
+      { id: 'C-DEMOTED', status: 'in-progress', stage },
+      { hasActivePane: false, blocked: false, held: false, withinGraceWindow: false },
+    );
+    if (decision === null) throw new Error('expected a demotion decision');
+    const released: DowntimeItemInfo = {
+      id: 'C-DEMOTED',
+      title: 'Demoted item',
+      status: decision.status,
+      stage: decision.stage,
+      priority: 'critical',
+      risk: 'Low',
+      effort: 'S',
+    };
+    return classifyItemForDispatch(released, NOW);
+  }
+
+  it('routes a demoted plan_complete item to implement, never back to plan', () => {
+    expect(demoteThenClassify('plan_complete')).toBe('implement');
+  });
+
+  it('keeps an intake_complete item at the plan tier (no regression)', () => {
+    expect(demoteThenClassify('intake_complete')).toBe('plan');
   });
 });

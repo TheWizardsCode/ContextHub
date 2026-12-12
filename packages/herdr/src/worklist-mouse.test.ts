@@ -150,8 +150,18 @@ import {
   createDragState,
   mapMouseDrag,
   runWorklistTui,
+  isExpandIconHit,
+  isHeadingRow,
+  formatItemLine,
 } from './worklist.js';
-import type { ParsedMouseEvent, MouseAction, MouseClickState, MouseDragState, TermSize } from './worklist.js';
+import type {
+  ParsedMouseEvent,
+  MouseAction,
+  MouseClickState,
+  MouseDispatchOutcome,
+  MouseDragState,
+  TermSize,
+} from './worklist.js';
 import type { WorkItem } from './fetcher.js';
 import { setExecFileAsync, resetExecFileAsync } from './fetcher.js';
 
@@ -1129,5 +1139,307 @@ describe('runWorklistTui — Alt+m mouse-tracking toggle (WL-0MT0AP2LR000JFWN)',
     } finally {
       restore();
     }
+  });
+});
+// ── Expand-icon cell clicks (WL-0MXGKW6Z9008S9K9) ──────────────────────
+// Enter and double-click ALWAYS open the detail view; the ▶/▼ arrow is a
+// real clickable control that toggles expand/collapse. The toggle is applied
+// on the matching release, so a press-and-drag that starts on the arrow still
+// scrolls without toggling.
+
+/** Item shaped like a hierarchy row (optional depth / children data). */
+function makeTreeItem(
+  id: string,
+  opts: {
+    depth?: number;
+    childCount?: number;
+    children?: WorkItem[];
+    group?: number;
+    groupLabel?: string;
+  } = {},
+): WorkItem {
+  const item: WorkItem = { id, title: `Item ${id}`, status: 'open' };
+  if (opts.depth !== undefined) item.depth = opts.depth;
+  if (opts.childCount !== undefined) item.childCount = opts.childCount;
+  if (opts.children !== undefined) item.children = opts.children;
+  if (opts.group !== undefined) (item as any).group = opts.group;
+  if (opts.groupLabel !== undefined) (item as any).groupLabel = opts.groupLabel;
+  return item;
+}
+
+describe('isExpandIconHit — expand-icon cell hit-test (WL-0MXGKW6Z9008S9K9)', () => {
+  it('hits the two icon columns of a depth-0 row (display columns 3–4)', () => {
+    const parent = makeTreeItem('P', {
+      childCount: 1,
+      children: [makeTreeItem('C', { depth: 1 })],
+    });
+    const state = new WorkItemListState([parent], TERM_80x24);
+    const row = state.getDisplayRows()[0];
+    expect(isExpandIconHit(row, 1)).toBe(false); // selection prefix
+    expect(isExpandIconHit(row, 2)).toBe(false); // selection prefix
+    expect(isExpandIconHit(row, 3)).toBe(true); // '▶'
+    expect(isExpandIconHit(row, 4)).toBe(true); // trailing cell of the 2-cell icon
+    expect(isExpandIconHit(row, 5)).toBe(false); // icon prefix
+  });
+
+  it('shifts the icon cell with depth indentation (depth 1 → display columns 5–6)', () => {
+    const parent = makeTreeItem('P', {
+      childCount: 1,
+      children: [
+        makeTreeItem('C', {
+          depth: 1,
+          childCount: 1,
+          children: [makeTreeItem('G', { depth: 2 })],
+        }),
+      ],
+    });
+    const state = new WorkItemListState([parent], TERM_80x24);
+    state.toggleExpand('P');
+    const child = state.getDisplayRows()[1];
+    expect(isExpandIconHit(child, 3)).toBe(false); // child's selection prefix
+    expect(isExpandIconHit(child, 4)).toBe(false);
+    expect(isExpandIconHit(child, 5)).toBe(true); // '▶'
+    expect(isExpandIconHit(child, 6)).toBe(true);
+    expect(isExpandIconHit(child, 7)).toBe(false); // icon prefix
+  });
+
+  it('shifts again at depth 2 (display columns 7–8)', () => {
+    const parent = makeTreeItem('P', {
+      childCount: 1,
+      children: [
+        makeTreeItem('C', {
+          depth: 1,
+          childCount: 1,
+          children: [makeTreeItem('G', { depth: 2, childCount: 1, children: [makeTreeItem('T', { depth: 3 })] })],
+        }),
+      ],
+    });
+    const state = new WorkItemListState([parent], TERM_80x24);
+    state.toggleExpand('P');
+    state.toggleExpand('C');
+    const grandchild = state.getDisplayRows()[2];
+    expect(isExpandIconHit(grandchild, 6)).toBe(false);
+    expect(isExpandIconHit(grandchild, 7)).toBe(true);
+    expect(isExpandIconHit(grandchild, 8)).toBe(true);
+    expect(isExpandIconHit(grandchild, 9)).toBe(false);
+  });
+
+  it('never hits a row without children (the cell renders two spaces)', () => {
+    const state = new WorkItemListState([makeTreeItem('A')], TERM_80x24);
+    const row = state.getDisplayRows()[0];
+    expect(isExpandIconHit(row, 3)).toBe(false);
+    expect(isExpandIconHit(row, 4)).toBe(false);
+  });
+
+  it('keeps the same icon cell with icons disabled (noIcons mode)', () => {
+    const parent = makeTreeItem('P', {
+      childCount: 1,
+      children: [makeTreeItem('C', { depth: 1 })],
+    });
+    const state = new WorkItemListState([parent], TERM_80x24);
+    const row = state.getDisplayRows()[0];
+    if (isHeadingRow(row)) throw new Error('expected an item row');
+    const plain = formatItemLine({ ...row, _expanded: false }, 80, false, true)
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    // The 2-cell selection prefix occupies columns 1-2 and the 2-cell expand
+    // arrow columns 3-4 — the icon prefix width never shifts the cell.
+    expect(plain.slice(2, 4)).toBe('▶ ');
+    expect(isExpandIconHit(row, 3)).toBe(true);
+    expect(isExpandIconHit(row, 4)).toBe(true);
+  });
+
+  it('never hits a group heading row (heading arrows stay out of scope)', () => {
+    const state = new WorkItemListState(
+      [makeTreeItem('A', { group: 1, groupLabel: 'G1' })],
+      TERM_80x24,
+    );
+    const heading = state.getDisplayRows()[0];
+    expect(isHeadingRow(heading)).toBe(true);
+    expect(isExpandIconHit(heading, 3)).toBe(false);
+    expect(isExpandIconHit(heading, 4)).toBe(false);
+  });
+});
+
+describe('mapMouseToAction — expand-icon cell clicks (WL-0MXGKW6Z9008S9K9)', () => {
+  /** Parent (two loaded children) as display row index 0 → list row y=2. */
+  const parentState = (): WorkItemListState =>
+    new WorkItemListState(
+      [
+        makeTreeItem('P', {
+          childCount: 2,
+          children: [makeTreeItem('C1', { depth: 1 }), makeTreeItem('C2', { depth: 1 })],
+        }),
+      ],
+      TERM_80x24,
+    );
+
+  it('maps a click on the icon cell of a parent row to toggle-expand', () => {
+    const state = parentState();
+    expect(mapMouseToAction(state, press(0, 3, 2), TERM_80x24)).toEqual({ type: 'toggle-expand', index: 0 });
+    expect(mapMouseToAction(state, press(0, 4, 2), TERM_80x24)).toEqual({ type: 'toggle-expand', index: 0 });
+  });
+
+  it('keeps a single click elsewhere on the same row a plain select-row', () => {
+    const state = parentState();
+    expect(mapMouseToAction(state, press(0, 1, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+    expect(mapMouseToAction(state, press(0, 2, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+    expect(mapMouseToAction(state, press(0, 5, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+    expect(mapMouseToAction(state, press(0, 40, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+  });
+
+  it('keeps the icon cell a plain select for a row without children', () => {
+    const state = new WorkItemListState([makeTreeItem('A')], TERM_80x24);
+    expect(mapMouseToAction(state, press(0, 3, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+    expect(mapMouseToAction(state, press(0, 4, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+  });
+
+  it('keeps a click on a heading row a plain select (heading arrows are out of scope)', () => {
+    const state = new WorkItemListState(
+      [makeTreeItem('A', { group: 1, groupLabel: 'G1' })],
+      TERM_80x24,
+    );
+    expect(mapMouseToAction(state, press(0, 3, 2), TERM_80x24)).toEqual({ type: 'select-row', index: 0 });
+  });
+
+  it('opens the detail view on a double-click in the icon cell (double-click always opens)', () => {
+    const state = parentState();
+    const click: MouseClickState = { lastClick: { x: 3, y: 2, at: 1000 }, now: 1300 };
+    expect(mapMouseToAction(state, press(0, 3, 2), TERM_80x24, click)).toEqual({ type: 'open-detail' });
+  });
+
+  it('maps a click on a nested row icon cell using its depth indentation', () => {
+    const state = new WorkItemListState(
+      [
+        makeTreeItem('P', {
+          childCount: 1,
+          children: [
+            makeTreeItem('C1', {
+              depth: 1,
+              childCount: 1,
+              children: [makeTreeItem('G1', { depth: 2 })],
+            }),
+          ],
+        }),
+      ],
+      TERM_80x24,
+    );
+    state.toggleExpand('P');
+    // Display rows: [P, C1]; C1 is list row y=3, at depth 1 its icon cell is
+    // display columns 5–6 (columns 3–4 belong to its selection prefix).
+    expect(mapMouseToAction(state, press(0, 5, 3), TERM_80x24)).toEqual({ type: 'toggle-expand', index: 1 });
+    expect(mapMouseToAction(state, press(0, 6, 3), TERM_80x24)).toEqual({ type: 'toggle-expand', index: 1 });
+    expect(mapMouseToAction(state, press(0, 3, 3), TERM_80x24)).toEqual({ type: 'select-row', index: 1 });
+    expect(mapMouseToAction(state, press(0, 4, 3), TERM_80x24)).toEqual({ type: 'select-row', index: 1 });
+  });
+});
+
+describe('handleMouseInput — expand-icon click applies on release (WL-0MXGKW6Z9008S9K9)', () => {
+  const click0 = (): MouseClickState => ({ lastClick: null, now: 0 });
+
+  const parentState = (): WorkItemListState =>
+    new WorkItemListState(
+      [
+        makeTreeItem('P', {
+          childCount: 2,
+          children: [makeTreeItem('C1', { depth: 1 }), makeTreeItem('C2', { depth: 1 })],
+        }),
+      ],
+      TERM_80x24,
+    );
+
+  it('selects the row on press and toggles expansion on release', () => {
+    const state = parentState();
+    const click = click0();
+    const drag = createDragState();
+    expect(handleMouseInput(state, '\x1b[<0;3;2M', TERM_80x24, click, drag)).toBe(true);
+    expect(state.selectedIndex).toBe(0);
+    expect(state.isExpanded('P')).toBe(false); // press only selects
+    expect(state.mode).toBe('list');
+
+    handleMouseInput(state, '\x1b[<0;3;2m', TERM_80x24, click, drag);
+    expect(state.isExpanded('P')).toBe(true); // release toggles
+    expect(state.mode).toBe('list'); // never opens detail
+  });
+
+  it('collapses an expanded parent on a second icon click', () => {
+    const state = parentState();
+    const click = click0();
+    const drag = createDragState();
+    state.toggleExpand('P');
+    handleMouseInput(state, '\x1b[<0;3;2M', TERM_80x24, click, drag);
+    handleMouseInput(state, '\x1b[<0;3;2m', TERM_80x24, click, drag);
+    expect(state.isExpanded('P')).toBe(false);
+    expect(state.mode).toBe('list');
+  });
+
+  it('records the toggle action so the caller can fetch children on demand', () => {
+    const state = parentState();
+    const click = click0();
+    const drag = createDragState();
+    const outcome: MouseDispatchOutcome = { action: null };
+    handleMouseInput(state, '\x1b[<0;3;2M', TERM_80x24, click, drag, outcome);
+    expect(outcome.action).toBeNull(); // press: selection only
+    handleMouseInput(state, '\x1b[<0;3;2m', TERM_80x24, click, drag, outcome);
+    expect(outcome.action).toEqual({ type: 'toggle-expand', index: 0 });
+  });
+
+  it('a press-and-drag starting in the icon cell scrolls without toggling', () => {
+    const items: WorkItem[] = [
+      makeTreeItem('P', {
+        childCount: 2,
+        children: [makeTreeItem('C1', { depth: 1 }), makeTreeItem('C2', { depth: 1 })],
+      }),
+      ...Array.from({ length: 30 }, (_, i) => makeTreeItem(`X${i}`)),
+    ];
+    const state = new WorkItemListState(items, TERM_80x24);
+    const click = click0();
+    const drag = createDragState();
+    const prePressSelection = state.selectedIndex;
+
+    handleMouseInput(state, '\x1b[<0;3;2M', TERM_80x24, click, drag); // press on the icon
+    handleMouseInput(state, '\x1b[<32;3;3M', TERM_80x24, click, drag); // drag 1 row
+    handleMouseInput(state, '\x1b[<32;3;4M', TERM_80x24, click, drag); // drag 2 rows
+    handleMouseInput(state, '\x1b[<0;3;4m', TERM_80x24, click, drag); // release
+
+    expect(state.isExpanded('P')).toBe(false); // the drag never toggles
+    expect(state.scrollOffset).toBeGreaterThan(0); // it scrolls instead
+    expect(state.selectedIndex).toBe(prePressSelection); // pre-press selection restored
+    expect(state.mode).toBe('list');
+  });
+
+  it('a click on the icon cell of a childless row only selects', () => {
+    const state = new WorkItemListState([makeTreeItem('A'), makeTreeItem('B')], TERM_80x24);
+    const click = click0();
+    const drag = createDragState();
+    handleMouseInput(state, '\x1b[<0;3;2M', TERM_80x24, click, drag);
+    handleMouseInput(state, '\x1b[<0;3;2m', TERM_80x24, click, drag);
+    expect(state.selectedIndex).toBe(0);
+    expect(state.mode).toBe('list');
+    expect(state.getFlattenedItems().map((i) => i.id)).toEqual(['A', 'B']);
+  });
+
+  it('a release without a preceding icon press never toggles the selection', () => {
+    const state = parentState();
+    const click = click0();
+    const drag = createDragState();
+    // A stray release (no press) is inert.
+    expect(handleMouseInput(state, '\x1b[<0;3;2m', TERM_80x24, click, drag)).toBe(true);
+    expect(state.isExpanded('P')).toBe(false);
+    // Another press elsewhere supersedes a pending icon toggle.
+    handleMouseInput(state, '\x1b[<0;3;2M', TERM_80x24, click, drag); // press icon → pending
+    handleMouseInput(state, '\x1b[<0;40;2M', TERM_80x24, click, drag); // press elsewhere → supersedes
+    handleMouseInput(state, '\x1b[<0;40;2m', TERM_80x24, click, drag); // release elsewhere
+    expect(state.isExpanded('P')).toBe(false);
+  });
+
+  it('double-clicking a parent with children opens the detail view (never a toggle)', () => {
+    const state = parentState();
+    const click = click0();
+    const drag = createDragState();
+    handleMouseInput(state, '\x1b[<0;40;2M', TERM_80x24, click, drag); // press on the title
+    handleMouseInput(state, '\x1b[<0;40;2M', TERM_80x24, click, drag); // second press → open-detail
+    expect(state.mode).toBe('detail');
+    expect(state.detailItem?.id).toBe('P');
+    expect(state.isExpanded('P')).toBe(false);
   });
 });

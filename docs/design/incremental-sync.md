@@ -223,6 +223,31 @@ If **no** record is dirty AND a full snapshot is not due, skip export+push
 entirely (write an empty delta is avoided). This preserves/narrows the existing
 `last-sync-time` optimization.
 
+### 5.5 Divergence repair — which tips may be compared
+
+A full-snapshot repair exists for the case where the remote is *missing* local
+records (the watermarks assume they were published when they were not —
+WL-0MTGGGP2000642JS). It forces `needsFull = true` when the local store holds
+more records than the remote tip. That comparison is **full-tip only**:
+
+- **Full or legacy headerless tip** → compare item/comment counts against the
+  local store, and only when the corresponding dirty count is zero (a pending
+  delta push legitimately makes the local store the larger side).
+- **Delta tip** → counts describe only the change set, never the remote store,
+  so they are not compared. After a delta push the watermarks have already
+  advanced (`dirty.comments === 0`) while the tip carries no comments at all —
+  comparing would report divergence on *every* cycle and force a full snapshot
+  each time (a full/delta storm that starved the mutation lock;
+  WL-0MXF5GLUX000E8HY). Instead the tip is judged by **lineage**: one bounded
+  `git merge-base --is-ancestor <last-synced-ref> <remote-tip>`. A tip that no
+  longer descends from the ref we last synced means the remote chain was
+  rewritten (force push / foreign full snapshot) and only a full snapshot
+  recovers the local records. A missing or unresolvable `last-synced-ref` fails
+  **open** — no judgement, no forced full snapshot.
+
+Replaying the delta chain to reconstruct a comparison baseline was rejected:
+it parses the anchor full snapshot (33k records) on every delta sync.
+
 ## 6. Pull/merge path & fallback
 
 ### 6.1 Read path
