@@ -533,3 +533,115 @@ describe('Sync divergence detection — delta tips (WL-0MXF5GLUX000E8HY)', () =>
     }
   }, 180000);
 });
+
+// ─────────────────────────────────────────────────────────────────────
+// Lineage verdict logging (WL-0MXIGURSG0026BS0)
+//
+// Every divergence decision — including each delta-tip lineage verdict — must
+// be logged with its reason. The `ancestor` (healthy, no-divergence) verdict
+// used to fall through silently, so a probe that ran and said "fine" looked
+// identical in the sync log to a probe that never ran. These cases pin exactly
+// one log line per branch, so a silent fall-through cannot recur.
+// ─────────────────────────────────────────────────────────────────────
+describe('Sync divergence detection — lineage verdict logging (WL-0MXIGURSG0026BS0)', () => {
+  let s: RealSetup;
+  let logMark = 0;
+
+  beforeEach(() => {
+    s = setupRealProject();
+  });
+
+  afterEach(() => {
+    fs.rmSync(s.root, { recursive: true, force: true });
+  });
+
+  function markLog(): void {
+    logMark = readSyncLog(s.local).length;
+  }
+
+  function appendedLog(): string {
+    return readSyncLog(s.local).slice(logMark);
+  }
+
+  /** full sync → one dirty item → delta sync; leaves a delta tip to judge. */
+  function reachDeltaTip(): { alpha: string; beta: string } {
+    const alpha = createRealItem(s.local, 'Alpha');
+    const beta = createRealItem(s.local, 'Beta');
+
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('full');
+
+    const upd = cliRun(s.local, ['--json', 'update', beta, '--priority', 'high']);
+    expect(upd.status, upd.stderr).toBe(0);
+    const second = cliRun(s.local, ['--json', 'sync']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('delta');
+    return { alpha, beta };
+  }
+
+  it('logs the positive `ancestor` verdict instead of falling through silently', () => {
+    reachDeltaTip();
+    const tipBefore = remoteTip(s.local);
+
+    // Nothing dirty → zero-change fast path, but the lineage probe still runs
+    // first and must report its positive verdict.
+    markLog();
+    const third = cliRun(s.local, ['sync']);
+    expect(third.status, third.stderr).toBe(0);
+
+    const log = appendedLog();
+    // AC: the `ancestor` verdict is logged, naming the evidence.
+    expect(log).toContain('Delta-tip lineage confirmed');
+    expect(log).toContain('descends from the last synced ref');
+    // ...and it is a non-decision: no divergence, no forced snapshot.
+    expect(log).not.toContain('Divergence detected');
+
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(tipBefore.sha);
+    expect(after.kind).toBe('delta');
+  }, 180000);
+
+  it('logs the `unknown` verdict when no last-synced-ref is recorded', () => {
+    reachDeltaTip();
+    const tipBefore = remoteTip(s.local);
+    fs.rmSync(path.join(s.local, '.worklog', 'last-synced-ref'), { force: true });
+
+    markLog();
+    const third = cliRun(s.local, ['sync']);
+    expect(third.status, third.stderr).toBe(0);
+
+    const log = appendedLog();
+    expect(log).toContain('Delta-tip lineage unknown: no last-synced-ref recorded');
+    expect(log).not.toContain('Divergence detected');
+
+    // Fail open: an unjustified full snapshot must never be forced.
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(tipBefore.sha);
+    expect(after.kind).toBe('delta');
+  }, 180000);
+
+  it('logs the `unknown` verdict when the last-synced-ref cannot be resolved', () => {
+    reachDeltaTip();
+    const tipBefore = remoteTip(s.local);
+    // A syntactically valid SHA that exists in no repository: the probe exits
+    // >1, which must fail open (log `unknown`, never force a full snapshot).
+    fs.writeFileSync(
+      path.join(s.local, '.worklog', 'last-synced-ref'),
+      'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n',
+      'utf8',
+    );
+
+    markLog();
+    const third = cliRun(s.local, ['sync']);
+    expect(third.status, third.stderr).toBe(0);
+
+    const log = appendedLog();
+    expect(log).toContain('Delta-tip lineage unknown: could not resolve');
+    expect(log).not.toContain('Divergence detected');
+
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(tipBefore.sha);
+    expect(after.kind).toBe('delta');
+  }, 180000);
+});

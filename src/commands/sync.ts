@@ -642,11 +642,27 @@ export async function performSync(
       logLine('Delta-tip lineage unknown: no last-synced-ref recorded — skipping the divergence judgement');
     } else {
       const verdict = await isAncestorOf(lastSyncedRef, remoteContentResult.remoteTrackingRef);
-      if (verdict === 'not-ancestor') {
-        divergenceDetected = true;
-        logLine(`Divergence detected: the remote delta tip does not descend from the last synced ref ${lastSyncedRef} — forcing full snapshot`);
-      } else if (verdict === 'unknown') {
-        logLine(`Delta-tip lineage unknown: could not resolve ${lastSyncedRef} against the remote tip — skipping the divergence judgement`);
+      // Every verdict is logged, including the healthy `ancestor` one: each
+      // divergence decision (and each deliberate non-decision) must carry its
+      // reason so a silent fall-through cannot recur (WL-0MXIGURSG0026BS0).
+      // The `default` arm keeps that true if `AncestryVerdict` ever grows a
+      // new member — the `never` assignment makes an unhandled verdict a
+      // compile error, and it is still logged rather than skipped at runtime.
+      switch (verdict) {
+        case 'ancestor':
+          logLine(`Delta-tip lineage confirmed: the remote delta tip descends from the last synced ref ${lastSyncedRef} — no divergence`);
+          break;
+        case 'not-ancestor':
+          divergenceDetected = true;
+          logLine(`Divergence detected: the remote delta tip does not descend from the last synced ref ${lastSyncedRef} — forcing full snapshot`);
+          break;
+        case 'unknown':
+          logLine(`Delta-tip lineage unknown: could not resolve ${lastSyncedRef} against the remote tip — skipping the divergence judgement`);
+          break;
+        default: {
+          const unreachable: never = verdict;
+          logLine(`Delta-tip lineage unknown: unexpected verdict ${JSON.stringify(unreachable)} — skipping the divergence judgement`);
+        }
       }
     }
   }
