@@ -3,10 +3,12 @@
   "$comment": "Startup import budget (parent AC1, WL-0MVFNMSRW002FI6B). Ratchet: a module added to the static import graph of src/cli.ts (or to the fast path's dynamic-import set, or its runtime module union) fails tests/cli/startup-import-budget.test.ts; regenerate deliberately with `npm run benchmark:wl-startup -- --target <src|dist> --update-budget` (removals are improvements and must be recorded the same way).",
   "entry": "src/cli.ts",
   "importGraph": {
-    "moduleCount": 4,
+    "moduleCount": 6,
     "modules": [
       "src/argv-normalize.ts",
       "src/cli.ts",
+      "src/lib/build-freshness.ts",
+      "src/lib/stale-build-guard.ts",
       "src/spawn-counter.ts",
       "src/version.ts"
     ],
@@ -120,6 +122,8 @@
   "fastPathRuntimeModules": [
     "src/argv-normalize.ts",
     "src/cli.ts",
+    "src/lib/build-freshness.ts",
+    "src/lib/stale-build-guard.ts",
     "src/process-lifecycle.ts",
     "src/read-cache-cli.ts",
     "src/read-cache.ts",

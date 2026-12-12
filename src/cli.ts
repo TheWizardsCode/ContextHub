@@ -21,6 +21,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname as pathDirname, join as pathJoin, sep as pathSep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeFieldsArgv, extractCommandFromArgv } from './argv-normalize.js';
+import { staleBuildWarning } from './lib/stale-build-guard.js';
 import { recordSpawn } from './spawn-counter.js';
 import { WORKLOG_VERSION } from './version.js';
 
@@ -383,6 +384,14 @@ const _wantsVersion =
   (_fastArgv.includes('--version') || _fastArgv.includes('-V'));
 
 if (_invokedAsEntry && _wantsVersion) {
+  // ── Stale-build warning (WL-0MXIH5KHF003QTFG) ─────────────────────────
+  // The version string is baked into the same build it identifies, so it
+  // cannot reveal that `/usr/local/bin/wl` is running stale code. Warn on
+  // **stderr only** — `--version --json` parsers read stdout — and only here:
+  // the cache-hit fast path stays free of the `src/` walk, and the heavy path
+  // keeps its stderr clean for scripts. `WL_IGNORE_STALE_BUILD=1` opts out.
+  const _staleBuild = staleBuildWarning();
+  if (_staleBuild !== null) process.stderr.write(`${_staleBuild}\n`);
   recordSpawn('version');
   process.stdout.write(`${WORKLOG_VERSION}\n`, () => process.exit(0));
   // Safety net if the flush callback never fires.
