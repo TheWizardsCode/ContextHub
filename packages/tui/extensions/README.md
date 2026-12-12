@@ -429,14 +429,20 @@ hint instead of retrying on the plain exponential schedule:
 
 The server hint is resolved from two sources, in precedence order:
 
-1. **Response headers** (`after_provider_response` / `fetch` capture). Pi's
-   `openai-completions` provider throws on a non-2xx response *before* the
-   `after_provider_response` extension event fires, and the resulting
-   assistant error message drops the header. The recovery module therefore
-   installs a transparent `globalThis.fetch` wrapper
-   (`createRetryHintCapturingFetch()`) that records the parsed
-   `Retry-After` / `Retry-After-Ms` header for 429/5xx responses and clears it
-   on 2xx. This is the source that works for the llm-proxy startup ramp.
+1. **Response headers and body** (transport `fetch` capture;
+   `after_provider_response` for the route log). The recovery module installs a
+   transparent `globalThis.fetch` wrapper (`createRetryHintCapturingFetch()`)
+   that records the parsed `Retry-After` / `Retry-After-Ms` header for 429/5xx
+   responses and clears it on 2xx. It remains the source that works for the
+   llm-proxy startup ramp because it observes the untouched `Response` — the
+   headers *and* the bounded refusal body — whereas the SDK folds a proxy
+   refusal into an assistant error message (`429 "Local admission refused"`)
+   that drops `retryable` / `retry_after`; it also covers a provider that
+   throws before any extension event can observe the response. Note the event
+   itself is not skipped on errors: `after_provider_response` fires for every
+   HTTP response, 4xx/5xx and retried attempts included (WL-0MX6SPC00009IT5X —
+   see "Per-turn Local Preference and Route Log" below), so the route log sees
+   refused attempts too.
 2. **Assistant error message** (`parseServerRetryDelayMs()`), for providers
    that fold the hint into the error text (e.g. a JSON body containing
    `retry_after`). Real llm-proxy startup-ramp messages do **not** carry this
