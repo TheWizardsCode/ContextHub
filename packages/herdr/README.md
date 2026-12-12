@@ -2933,12 +2933,16 @@ refresh. An item keeps its `group`/`groupLabel` **verbatim** while
 
 Everything else is a material move and re-places the item: it joins the
 **lowest-numbered conflict-free existing group** of its section, else opens a
-new group number. Existing groups are never renumbered or compacted — an
-emptied group's number is simply the next free one, reused by the next new
-group — and `In Review` stays the single global section pinned last. So set
-churn moves nobody else, and only a real change to the item itself can move
-it. `updatedAt`, comments, audits, assignee changes and description prose
-outside the Key Files section never move it.
+new group number. Existing groups are never renumbered or compacted, and a
+freed number is reused only **below** the sections that render after it: a new
+group takes the lowest free number above every group whose section renders
+before its own (band order, then `Group N` → `Idea` → `Other`), so a medium
+group can never inherit a number freed by an emptied *high* group and jump
+above it (WL-0MXHUOV2K0018RZI AC5) — a freed number inside the section's own
+range is still reused. `In Review` stays the single global section pinned
+last. So set churn moves nobody else, and only a real change to the item
+itself can move it. `updatedAt`, comments, audits, assignee changes and
+description prose outside the Key Files section never move it.
 
 Scope and fallbacks: the guarantee applies to the **default selection list**;
 the stage / priority / future filtered views and the expanded child reads are

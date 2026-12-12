@@ -1279,6 +1279,35 @@ describe('sticky placement — an item keeps its place across refreshes (WL-0MXH
     expect(third.placements.get('WL-X')!.group).toBe(1);
   });
 
+  it('AC5: a new lower-band group never takes a number freed above it (band-first order holds)', () => {
+    // Two conflicting high items open groups 1 and 2; a medium item opens
+    // group 3; the review queue is pinned last (4).
+    const highA = makeItem('WL-HA', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const highB = makeItem('WL-HB', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/shared.ts`' });
+    const medA = makeItem('WL-MA', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/med.ts`' });
+    const review = makeItem('WL-R', { stage: 'in_review', priority: 'high', status: 'completed' });
+    const first = refresh([highA, highB, medA, review]);
+    expect(first.placements.get('WL-HA')!.group).toBe(1);
+    expect(first.placements.get('WL-HB')!.group).toBe(2);
+    expect(first.placements.get('WL-MA')!.group).toBe(3);
+
+    // WL-HA disappears (group 1 empties, number 1 is free again) and a new
+    // medium-band item conflicting with WL-MA needs its own group. Allocating
+    // the globally lowest free number (1) would render the medium section ABOVE
+    // High Group 2 — inverting band-first order (WL-0MXHUOV2K0018RZI AC5).
+    const medNew = makeItem('WL-MB', { stage: 'plan_complete', priority: 'medium', description: '**Key Files:**\n- `src/med.ts`' });
+    const second = refresh([highB, medA, medNew, review], first.placements);
+    const newGroup = second.placements.get('WL-MB')!.group;
+    expect(newGroup, 'a medium group must never sit above a high group').toBeGreaterThan(
+      second.placements.get('WL-HB')!.group,
+    );
+    // Existing placements are untouched (no renumbering).
+    expect(second.placements.get('WL-HB')!.group).toBe(2);
+    expect(second.placements.get('WL-MA')!.group).toBe(3);
+    // …and the review queue still renders last.
+    expect(second.placements.get('WL-R')!.group).toBeGreaterThan(newGroup);
+  });
+
   it('AC4: In Review stays a single global section pinned last, even when a band group is added', () => {
     const before = [
       makeItem('WL-H1', { stage: 'plan_complete', priority: 'high', description: '**Key Files:**\n- `src/x.ts`' }),

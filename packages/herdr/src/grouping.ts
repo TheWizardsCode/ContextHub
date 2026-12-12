@@ -636,8 +636,37 @@ function stickyPlacements(
   }, undefined);
 
   /** Smallest group number no section currently holds (an emptied number is reused). */
-  const nextGroupNumber = (): number => {
-    let candidate = 1;
+  /**
+   * Render rank of a section: bands in display order, then the band's
+   * `Group N` → `Idea` → `Other` sub-sections, with `In Review` last. Mirrors
+   * the order {@link assignItemGroups} assigns numbers in.
+   */
+  const sectionRank = (sectionKey: string): number => {
+    if (sectionKey === IN_REVIEW_SECTION) return PRIORITY_BANDS.length * 3;
+    const kind = sectionKey.split(':')[1];
+    const kindRank = kind === 'idea' ? 1 : kind === 'other' ? 2 : 0;
+    return PRIORITY_BANDS.indexOf(bandOfSection(sectionKey)) * 3 + kindRank;
+  };
+
+  /**
+   * Next display group number for `sectionKey`.
+   *
+   * Group numbers carry the display order, so a new group may only take a free
+   * number BELOW every section that renders after it: the floor is the highest
+   * number held by a section that renders before `sectionKey`. Without that
+   * floor, an emptied higher-band group freed its number and the next new
+   * lower-band group took it, rendering medium work ABOVE high work — the
+   * band-first inversion audited under WL-0MXHUOV2K0018RZI AC5. A free number
+   * inside the section's own range is still reused, so collapse state (keyed by
+   * group number) keeps pointing at the same work.
+   */
+  const nextGroupNumber = (sectionKey: string): number => {
+    const rank = sectionRank(sectionKey);
+    let floor = 0;
+    for (const group of groups.values()) {
+      if (sectionRank(group.sectionKey) < rank) floor = Math.max(floor, group.group);
+    }
+    let candidate = floor + 1;
     while (groups.has(candidate)) candidate += 1;
     return candidate;
   };
@@ -720,7 +749,7 @@ function stickyPlacements(
       // (they never split on Key Files) or open it with the band's fixed label.
       const existing = sectionGroups(descriptor.sectionKey)[0];
       const label = `${BAND_LABELS[bandOfSection(descriptor.sectionKey)]} ${kind === 'idea' ? 'Idea' : 'Other'}`;
-      adopt(existing ?? openGroup(descriptor, nextGroupNumber(), label), descriptor);
+      adopt(existing ?? openGroup(descriptor, nextGroupNumber(descriptor.sectionKey), label), descriptor);
       continue;
     }
 
@@ -738,7 +767,7 @@ function stickyPlacements(
       continue;
     }
     const label = `${BAND_LABELS[bandOfSection(descriptor.sectionKey)]} Group ${nextGroupLabelNumber(descriptor.sectionKey)}`;
-    adopt(openGroup(descriptor, nextGroupNumber(), label), descriptor);
+    adopt(openGroup(descriptor, nextGroupNumber(descriptor.sectionKey), label), descriptor);
   }
 
   // ── 3. In Review: one global section, pinned after every band ──
