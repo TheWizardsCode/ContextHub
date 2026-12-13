@@ -9,7 +9,22 @@ import * as os from 'os';
 import * as childProcess from 'child_process';
 import { acquireFileLock, releaseFileLock, withFileLock, getLockPathForJsonl, isFileLockHeld, _resetLockState, formatLockAge, sleepSync, LockBusyError } from '../src/file-lock.js';
 import type { FileLockInfo } from '../src/file-lock.js';
+import * as fileLockModule from '../src/file-lock.js';
 import { createTempDir, cleanupTempDir } from './test-utils.js';
+
+/**
+ * Activation gate for the publishing-lock path rows (WL-0MXIH8TNB004QPE8).
+ *
+ * `getLockPathForPublish` is added by the implementation child
+ * WL-0MXIH9I7B002GJN0; until it exists these rows are collected but skipped so
+ * `dev` never carries a red suite. The probe is a runtime check of the module
+ * surface, so the rows go live automatically once the export lands — see the
+ * contract in `tests/mutation-lock.test.ts`.
+ */
+const getLockPathForPublish = (fileLockModule as unknown as {
+  getLockPathForPublish?: (jsonlPath: string) => string;
+}).getLockPathForPublish as ((jsonlPath: string) => string) | undefined;
+const describePublishLockPath = typeof getLockPathForPublish === 'function' ? describe : describe.skip;
 
 describe('file-lock', () => {
   let tempDir: string;
@@ -35,6 +50,43 @@ describe('file-lock', () => {
 
     it('should work with relative paths', () => {
       expect(getLockPathForJsonl('data.jsonl')).toBe('data.jsonl.lock');
+    });
+  });
+
+  describePublishLockPath('getLockPathForPublish', () => {
+    it('should append .publish.lock, distinct from the mutation lock path', () => {
+      expect(getLockPathForPublish!('/path/to/worklog-data.jsonl')).toBe('/path/to/worklog-data.jsonl.publish.lock');
+      expect(getLockPathForPublish!('/path/to/worklog-data.jsonl'))
+        .not.toBe(getLockPathForJsonl('/path/to/worklog-data.jsonl'));
+    });
+
+    it('should be stable for relative and absolute store paths', () => {
+      expect(getLockPathForPublish!('data.jsonl')).toBe('data.jsonl.publish.lock');
+      expect(getLockPathForPublish!('/abs/store/worklog-data.jsonl')).toBe('/abs/store/worklog-data.jsonl.publish.lock');
+
+      // Idempotent: the derivation depends only on the argument, not on cwd
+      // or on earlier calls.
+      expect(getLockPathForPublish!('data.jsonl')).toBe(getLockPathForPublish!('data.jsonl'));
+    });
+
+    it('should not touch the filesystem (pure path derivation)', () => {
+      const derived = getLockPathForPublish!(path.join(tempDir, 'nested', 'worklog-data.jsonl'));
+
+      expect(fs.existsSync(derived)).toBe(false);
+      expect(fs.existsSync(path.dirname(derived))).toBe(false);
+    });
+
+    it('should create the lock directory when acquired through withFileLock', () => {
+      // `withFileLock` owns directory creation, so the new name inherits it —
+      // a store whose .worklog directory does not exist yet still locks.
+      const derived = getLockPathForPublish!(path.join(tempDir, 'created', 'worklog-data.jsonl'));
+
+      withFileLock(derived, () => {
+        expect(fs.existsSync(derived)).toBe(true);
+        expect(isFileLockHeld(derived)).toBe(true);
+      }, { timeout: 1000 });
+
+      expect(fs.existsSync(derived)).toBe(false);
     });
   });
 
