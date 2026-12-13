@@ -110,6 +110,92 @@ every small-delta push is the main SorraAgents store, and the remote commits
 alternate `full`/`delta` on the store's own cycle. The full snapshot itself is
 always complete (~34k records).
 
+## Live re-verification after the rebuild (WL-0MXIH78DG004DAX6, 2026-12-12T22:57Z)
+
+The deployment-gap remediation ran on 2026-12-12: the installed build was
+rebuilt from current `src/` and the live SorraAgents store was then synced with
+that binary.
+
+### Rebuild and relink
+
+`npm run build` in the main checkout `/home/rgardler/projects/ContextHub`
+(chains `build:shared`, `build:herdr`, `tsc`, `generate-version.cjs`) exited 0
+on 2026-12-12, writing `dist/cli.js` at 22:56:27Z.
+
+| Measurement | Before | After |
+|---|---|---|
+| `dist/cli.js` mtime | 2026-12-12T15:50:57Z | 2026-12-12T22:56:27Z |
+| `src/**/*.ts` newer than `dist/cli.js` | 20 | 1 (`src/version.ts`) |
+| Same, excluding generated sources | 20 | 0 |
+| `readlink -f /usr/local/bin/wl` | `…/ContextHub/dist/cli.js` | unchanged |
+| `wl --version` | `1.5.0` | `1.5.0` (from `src/version.ts`) |
+
+The one "newer" file is `src/version.ts`, which `generate-version.cjs`
+rewrites **after** `tsc`, so it is always newer than the build; it is a
+generated source that `isGeneratedSource()` excludes, and the non-generated
+count — the comparison the guard actually uses — is 0. The link chain is
+`/usr/local/bin/wl` → `/usr/local/lib/node_modules/worklog` →
+`/home/rgardler/projects/ContextHub` → `dist/cli.js`, so no relink was needed.
+
+The stale-build guard is present in the rebuilt artefact: `dist/cli.js` calls
+`staleBuildWarning()` on the `--version` fast path, and a controlled probe
+(touching a non-generated `src/` file — content unchanged) made the running
+`wl --version` print the warning on **stderr** while stdout stayed exactly
+`1.5.0`; `WL_IGNORE_STALE_BUILD=1` silenced it. The source mtime was restored
+afterwards, so the checkout is unmodified and the guard is silent again.
+
+### Sync 1 — 2026-12-12T22:57:16Z–22:58:52Z
+
+```text
+Local state: 5351 work items, 21207 comments
+Remote state: 5351 work items, 21204 comments
+Remote sync kind: full
+Sync summary itemsAdded=0 itemsUpdated=944 itemsUnchanged=4407
+Sync phase timings: pull=8130.7ms persist-items=57562ms persist-comments=6477.5ms export=3011.8ms push=15310ms
+```
+
+No `Divergence detected` line and no `Delta-tip lineage` line. The pulled tip
+was a `full` snapshot carrying the whole store (5351 items / 21204 comments),
+so the count-based branch was reachable and did not fire, and the delta-tip
+lineage branch could not run. The push published a `delta` tip (`0ee32b5f2`,
+parent `c2a9e6637` — the pulled full tip; the recorded `last-synced-ref`
+`c2a9e6637` is an ancestor of it).
+
+### Sync 2 — 2026-12-12T23:01:30Z–23:02:30Z (the delta-tip cycle)
+
+```text
+Local state: 5351 work items, 21210 comments
+Remote state: 497 work items, 3 comments
+Remote sync kind: delta
+Sync summary itemsAdded=0 itemsUpdated=494 itemsUnchanged=4857
+Sync phase timings: pull=4308.7ms persist-items=33188ms persist-comments=2786.6ms export=3451ms push=14919.7ms
+```
+
+This is the cycle the false positive used to break: a delta tip reporting a
+497-record change set against a 5351-item local store. **No divergence fired**
+and no full snapshot was forced by divergence. The lineage judgement ran and
+logged nothing — the silent `ancestor` verdict documented above.
+
+The push was a 50.9 MB `full` snapshot (`23533e8bd`, parent `0ee32b5f2`), but
+not because of divergence: the delta cadence was due
+(`DEFAULT_FULL_SNAPSHOT_EVERY_N = 10`, `DEFAULT_DELTA_SIZE_THRESHOLD = 1 MB`;
+the `__delta_count__` / `__delta_bytes__` rows in `last_export_timestamps`
+reset to 0 after a full export, which is what they read now). The export took
+3.5 s and the push 15 s, not the 620 s of the original storm, and the remote is
+once again a complete snapshot (`sync debug`: remote 5351 items / 21210
+comments / 50,968,183 bytes).
+
+### What this adds to the conclusions
+
+- The delta-tip divergence false positive does **not** fire on the rebuilt
+  binary against the live store — 0 `Divergence detected` lines across both
+  cycles, including the delta-tip cycle that used to storm.
+- A 50 MB full export still happens on the **cadence**, not on divergence; a
+  cadence-driven full export is expected behaviour, and it must not be
+  mistaken for the storm when reading the log.
+- The remote is a complete full snapshot again, so the "8 items / 4 comments"
+  remote symptom is not reproduced.
+
 ## Conclusions
 
 - **Current source is fixed:** a rebuilt `wl` does not force a full snapshot on
@@ -119,6 +205,8 @@ always complete (~34k records).
 - **AC2 answered:** no peer publishes a near-empty full snapshot; the counts are
   a delta tip's change set. The remaining shrink-protection work belongs to
   WL-0MXIGVMQQ007LCVT / WL-0MXIGUY0B008JJFK.
-- **Deployment gap:** the live storm is the stale installed build. Rebuilding
-  and installing current `dist/` is the immediate remediation (sibling
-  WL-0MXI99CRR0030TC9).
+- **Deployment gap:** the live storm was the stale installed build. The
+  installed `dist/` has been rebuilt from current `src/` and the live store
+  re-synced cleanly (see the re-verification above, WL-0MXIH78DG004DAX6);
+  keeping the rebuild/relink procedure explicit is the remaining follow-up
+  (WL-0MXIH6IE0007NN60).
