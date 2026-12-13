@@ -74,6 +74,14 @@ export function getSyncDefaults(config?: ReturnType<typeof loadConfig>) {
 export const DEFAULT_FULL_SNAPSHOT_EVERY_N = 10;
 export const DEFAULT_DELTA_SIZE_THRESHOLD = 1_000_000;
 
+// Fail-closed shrink guard (WL-0MXIGUY0B008JJFK): a full snapshot that would
+// carry less than 1/SHRINK_GUARD_RATIO of a populated remote's records is
+// refused unless the operator explicitly overrides it with --accept-shrink.
+// Remotes below SHRINK_GUARD_MIN_REMOTE_RECORDS are considered tiny and are
+// never guarded (a fresh/small project re-anchoring its own remote is normal).
+export const SHRINK_GUARD_MIN_REMOTE_RECORDS = 100;
+export const SHRINK_GUARD_RATIO = 10;
+
 export async function performSync(
   dataPath: string,
   getDatabase: (prefix?: string) => any,
@@ -90,6 +98,8 @@ export async function performSync(
     allowForeignAuthor?: boolean;
     allowedAuthors?: string[] | null | boolean;
     acceptRegressions?: boolean;
+    /** Allow a full snapshot that would shrink a populated remote by an order of magnitude (deliberate shrink). */
+    acceptShrink?: boolean;
     /** Incident-only: allow a one-off sentinel-author push (never bypasses empty-email). */
     allowSentinelAuthor?: boolean;
   }
@@ -179,6 +189,10 @@ export async function performSync(
 
   let remoteItems: WorkItem[] = [];
   let remoteComments: Comment[] = [];
+  // Raw record counts on the remote tip BEFORE the cross-project prefix filter.
+  // The shrink guard compares the snapshot it would push against these (a
+  // filtered remote must not silently lose its foreign records either).
+  let remoteRawCounts = { items: 0, comments: 0 };
   let remoteEdges: DependencyEdge[] = [];
   let remoteCriteria: AcceptanceCriterion[] = [];
 
@@ -269,6 +283,10 @@ export async function performSync(
     // pre-fix code: foreign items cannot re-enter even if a sync reaches the
     // merge step with a polluted remote snapshot.
     if (!brokenDeltaChain) {
+      remoteRawCounts = {
+        items: remoteData.items.length,
+        comments: remoteData.comments.length,
+      };
       const configForPrefix = loadConfig();
       const projectPrefix = (options.prefix || configForPrefix?.prefix || 'WI').toUpperCase();
       const filtered = filterRemoteDataByPrefix(
@@ -468,6 +486,101 @@ export async function performSync(
       console.log(`\n${line}`);
     }
   }
+  // Delta vs full export decision (WL-0MT2KY0RQ008F50Q AC1, §5.1-§5.4):
+  //
+  // - First sync / no baseline (no watermarks ever recorded) → full snapshot
+  // - Full snapshot cadence due (delta count/bytes threshold, §5.3) → full
+  // - WL_DELTA_EXPORT_DISABLED=1 → full
+  // - Nothing on remote base (ref not yet created / first push onto a remote)
+  //   → full, so readers always have a full snapshot to anchor on
+  // - Otherwise → delta (incremental) export
+  //
+  // Resolved before the persist below because the shrink guard must be able to
+  // refuse a dangerous full snapshot WITHOUT writing anything locally. These
+  // reads are pure (watermarks + cadence metadata), so evaluating them earlier
+  // changes no behaviour.
+  const lastTs = db.getLastExportTimestamps();
+  const deltaDisabled = process.env.WL_DELTA_EXPORT_DISABLED === '1';
+  const hasBaseline = Boolean(
+    lastTs.workitems || lastTs.comments || lastTs.edges || lastTs.audit_results
+  );
+  const deltaMeta = db.getDeltaSyncMetadata();
+  const fullSnapshotEveryN =
+    config?.syncFullSnapshotEveryN ?? DEFAULT_FULL_SNAPSHOT_EVERY_N;
+  const deltaSizeThreshold =
+    config?.syncDeltaSizeThreshold ?? DEFAULT_DELTA_SIZE_THRESHOLD;
+  const fullSnapshotDue =
+    // 0 disables the count-based cadence; a non-positive bytes threshold is
+    // corrected to the default.
+    (fullSnapshotEveryN > 0 &&
+      deltaMeta.deltaSyncCount >= fullSnapshotEveryN) ||
+    (deltaSizeThreshold > 0 && deltaMeta.deltaBytes >= deltaSizeThreshold);
+  let needsFullSnapshot =
+    !hasBaseline || fullSnapshotDue || deltaDisabled || remoteContent === null;
+
+  // ── Fail-closed shrink guard (WL-0MXIGUY0B008JJFK) ──────────────────────
+  //
+  // A full snapshot rebuilt from a partial/near-empty local store must never
+  // overwrite a populated remote: a store whose pull was filtered (cross-
+  // project prefix) or failed would export only its few records, replacing a
+  // large remote with an order-of-magnitude smaller snapshot (the incident
+  // where the remote kept reverting to eight items). The divergence check
+  // below repairs `local > remote`; it cannot see `local < remote` because the
+  // missing records are not in this store.
+  //
+  // Compare the record count the snapshot WOULD carry (the merged set, before
+  // it is persisted) with the remote tip's raw count and refuse when the
+  // remote is populated (>= 100 records) and the snapshot would carry less
+  // than a tenth of it. Only a full-state tip is comparable (a delta tip
+  // carries just the change set — `undefined` is a legacy headerless FULL
+  // snapshot), and only a full snapshot can shrink a remote. Runs BEFORE the
+  // persist so a refusal leaves local state untouched; the throw reaches the
+  // command layer, which reports it (exit 1). `--accept-shrink` is the
+  // explicit, audit-logged override for a deliberate mass-delete / re-anchor.
+  if (
+    options.push &&
+    needsFullSnapshot &&
+    remoteContent !== null &&
+    remoteSyncKind !== 'delta' &&
+    !brokenDeltaChain
+  ) {
+    const snapshotItems = itemsToPersist.length;
+    const snapshotComments = commentMergeResult.merged.length;
+    const snapshotRecords = snapshotItems + snapshotComments;
+    const remoteRecords = remoteRawCounts.items + remoteRawCounts.comments;
+    if (
+      remoteRecords >= SHRINK_GUARD_MIN_REMOTE_RECORDS &&
+      snapshotRecords * SHRINK_GUARD_RATIO < remoteRecords
+    ) {
+      if (options.acceptShrink) {
+        const bypass =
+          `Shrink guard BYPASSED via --accept-shrink: the full snapshot carries ` +
+          `${snapshotItems} work item(s) / ${snapshotComments} comment(s) while the ` +
+          `remote holds ${remoteRawCounts.items} / ${remoteRawCounts.comments} — ` +
+          `shrinking it deliberately.`;
+        logLine(bypass);
+        if (!isJsonMode && !isSilent) {
+          console.warn(`\n⚠  ${bypass}`);
+        }
+      } else {
+        const detail =
+          `Refusing to push a full snapshot that would shrink a populated remote: ` +
+          `the local store would push ${snapshotItems} work item(s) / ${snapshotComments} comment(s), ` +
+          `but the remote holds ${remoteRawCounts.items} / ${remoteRawCounts.comments} ` +
+          `(fewer than 1/${SHRINK_GUARD_RATIO} of the remote's records). ` +
+          `Nothing was pushed and local state is untouched. ` +
+          `This usually means the local store is partial (a fresh clone whose pull was filtered or failed, ` +
+          `a cross-project remote, or a recovered/corrupt store). ` +
+          `Re-run with --accept-shrink to overwrite the remote deliberately after verifying the local store.`;
+        logLine(`Shrink guard: ${detail}`);
+        if (!isJsonMode && !isSilent) {
+          console.warn(`\n⚠  ${detail}`);
+        }
+        throw new Error(detail);
+      }
+    }
+  }
+
   // Persist the merged pull result. Delta remotes are merged onto the local
   // base non-destructively (upsert by ID — local records absent from the
   // delta are untouched, AC2/AC5); full snapshots (and legacy headerless
@@ -546,17 +659,6 @@ export async function performSync(
     }
   };
 
-  // Delta vs full export decision (WL-0MT2KY0RQ008F50Q AC1, §5.1-§5.4):
-  //
-  // - First sync / no baseline (no watermarks ever recorded) → full snapshot
-  // - Full snapshot cadence due (delta count/bytes threshold, §5.3) → full
-  // - WL_DELTA_EXPORT_DISABLED=1 → full
-  // - Nothing on remote base (ref not yet created / first push onto a remote)
-  //   → full, so readers always have a full snapshot to anchor on
-  // - Otherwise → delta (incremental) export
-  const lastTs = db.getLastExportTimestamps();
-  const deltaDisabled = process.env.WL_DELTA_EXPORT_DISABLED === '1';
-
   // Fail-closed (WL-0MT2KZ5GJ000OJIP §6.2/AC5): when the remote delta chain
   // is unrepairable we must NOT push anything — a full snapshot rebuilt from
   // an empty/partial local store would overwrite a populated remote with less
@@ -569,23 +671,6 @@ export async function performSync(
       'Manual intervention required (e.g. force a full snapshot from a trusted store).'
     );
   }
-
-  const hasBaseline = Boolean(
-    lastTs.workitems || lastTs.comments || lastTs.edges || lastTs.audit_results
-  );
-  const deltaMeta = db.getDeltaSyncMetadata();
-  const fullSnapshotEveryN =
-    config?.syncFullSnapshotEveryN ?? DEFAULT_FULL_SNAPSHOT_EVERY_N;
-  const deltaSizeThreshold =
-    config?.syncDeltaSizeThreshold ?? DEFAULT_DELTA_SIZE_THRESHOLD;
-  const fullSnapshotDue =
-    // 0 disables the count-based cadence; a non-positive bytes threshold is
-    // corrected to the default.
-    (fullSnapshotEveryN > 0 &&
-      deltaMeta.deltaSyncCount >= fullSnapshotEveryN) ||
-    (deltaSizeThreshold > 0 && deltaMeta.deltaBytes >= deltaSizeThreshold);
-  let needsFullSnapshot =
-    !hasBaseline || fullSnapshotDue || deltaDisabled || remoteContent === null;
 
   // Divergence detection (WL-0MTGGGP2000642JS §4.1/AC1-AC2):
   // When the local store holds more records than the remote tip, the watermark
@@ -962,6 +1047,7 @@ export default function register(ctx: PluginContext): void {
     .option('--allow-foreign-author', 'Allow any author (allow-all override for sync author gate; syncAllowedAuthors: [] default, list, null/true allow-all). Never bypasses empty-email gate; overrides syncAllowedAuthors/syncAllowForeignAuthor config')
     .option('--allow-sentinel-author', 'Incident remediation only: allow a one-off push even when git user.email is an incident-era sentinel identity (e.g. t@t.com). Never bypasses the empty-email refusal; does not modify syncAllowedAuthors; the bypass is audit-logged')
     .option('--accept-regressions', 'Accept regressions: allow remote defaults to overwrite local non-default values (regression guard bypass)')
+    .option('--accept-shrink', 'Allow a full snapshot that would shrink a populated remote by an order of magnitude — deliberate mass-delete/re-anchor override for the fail-closed shrink guard')
     .option('--if-idle', 'Skip (exit 0) if another sync is already in progress — lock-aware guard for auto-sync spawners; prevents process pile-up under lock contention')
     .option('--no-re-sort', 'Skip automatic re-sort after sync')
     .option('--re-sort-sync', 'Force a synchronous re-sort after sync', false)
@@ -982,6 +1068,8 @@ export default function register(ctx: PluginContext): void {
       const allowSentinelAuthor = options.allowSentinelAuthor === true;
       // Regression guard override: CLI flag wins over default (default false).
       const acceptRegressions = options.acceptRegressions ?? false;
+      // Shrink-guard override: only an explicit flag bypasses the fail-closed guard.
+      const acceptShrink = options.acceptShrink === true;
       
       // Re-sort control options (apply once after batch completes)
       const reSortNo = Boolean((options as any).noReSort) || false;
@@ -1006,6 +1094,7 @@ export default function register(ctx: PluginContext): void {
               allowForeignAuthor,
               allowedAuthors,
               acceptRegressions,
+              acceptShrink,
               allowSentinelAuthor
             }),
           options.ifIdle ? { skipIfLocked: true } : undefined

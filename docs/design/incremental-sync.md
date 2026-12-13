@@ -248,6 +248,29 @@ more records than the remote tip. That comparison is **full-tip only**:
 Replaying the delta chain to reconstruct a comparison baseline was rejected:
 it parses the anchor full snapshot (33k records) on every delta sync.
 
+### 5.6 Fail-closed shrink guard
+
+§5.5 repairs a remote that is **missing** local records. The reverse failure is
+just as destructive: a full snapshot rebuilt from a partial or near-empty local
+store pushing fewer records over a **populated** remote, shrinking it by an
+order of magnitude (the incident where the remote kept reverting to eight items).
+A count comparison cannot repair that — the missing records are simply not in
+this store — so the push fails closed instead.
+
+Before the pull result is persisted, the sync compares the record count the
+full snapshot **would** carry (the merged set) with the remote tip's raw count
+(items + comments, before the cross-project prefix filter):
+
+- Only a **full or legacy headerless** tip is comparable; a delta tip carries
+  just the change set, and only a full snapshot can shrink the remote.
+- The remote must hold at least **100 records** — smaller stores are treated as
+  unpopulated and are never guarded.
+- The snapshot is refused when it would carry **less than one tenth** of the
+  remote's records. The refusal happens before any local write, so local state
+  is untouched and the remote tip is unchanged.
+- `wl sync --accept-shrink` is the explicit, audit-logged override for a
+deliberate mass-delete or re-anchor.
+
 ## 6. Pull/merge path & fallback
 
 ### 6.1 Read path

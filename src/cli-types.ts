@@ -208,6 +208,8 @@ export interface SyncOptions {
   allowSentinelAuthor?: boolean;
   /** Accept regressions: allow remote defaults to overwrite local non-default values */
   acceptRegressions?: boolean;
+  /** Allow a full snapshot that would shrink a populated remote by an order of magnitude (deliberate shrink) */
+  acceptShrink?: boolean;
 }
 
 export interface SyncDebugOptions {

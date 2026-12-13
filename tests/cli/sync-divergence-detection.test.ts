@@ -733,3 +733,172 @@ describe('Sync divergence detection — lineage verdict logging (WL-0MXIGURSG002
     }, 180000);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────
+// Fail-closed shrink guard (WL-0MXIGUY0B008JJFK)
+//
+// The divergence check above repairs `local > remote`. It cannot see the
+// opposite failure: a full snapshot rebuilt from a partial/near-empty local
+// store pushing fewer records over a POPULATED remote, shrinking it by an
+// order of magnitude (the incident where the remote kept reverting to eight
+// items). These cases pin the fail-closed guard: a full snapshot that would
+// carry less than a tenth of a populated remote (>= 100 records) is refused,
+// local state and the remote tip are untouched, and the explicit
+// `--accept-shrink` override permits a deliberate shrink. A legitimate full
+// snapshot (equal/larger, an empty remote, or a remote below the populated
+// threshold) still pushes.
+// ─────────────────────────────────────────────────────────────────────
+
+const SYNC_FULL_HEADER = JSON.stringify({ __worklog_sync__: { version: 1, kind: 'full' } });
+
+/** Local row counts straight from the SQLite store (no cache, no CLI). */
+function localRecordCounts(local: string): { items: number; comments: number } {
+  const db = new Database(path.join(local, '.worklog', 'worklog.db'), { readonly: true });
+  const items = (db.prepare('SELECT COUNT(*) AS n FROM workitems').get() as { n: number }).n;
+  const comments = (db.prepare('SELECT COUNT(*) AS n FROM comments').get() as { n: number }).n;
+  db.close();
+  return { items, comments };
+}
+
+/** Force the remote ref to a FULL snapshot carrying `count` records of `prefix`. */
+function pushFullRemoteRecords(s: RealSetup, prefix: string, count: number): void {
+  const timestamp = '2024-01-01T00:00:00.000Z';
+  const lines = [SYNC_FULL_HEADER];
+  for (let i = 0; i < count; i++) {
+    lines.push(itemRecordLine(
+      `${prefix}-REC-${String(i).padStart(4, '0')}`,
+      `Remote record ${i}`,
+      timestamp,
+    ));
+  }
+  forcePushRemote(s, lines);
+}
+
+describe('Sync divergence detection — fail-closed shrink guard (WL-0MXIGUY0B008JJFK)', () => {
+  let s: RealSetup;
+
+  beforeEach(() => {
+    s = setupRealProject();
+  });
+
+  afterEach(() => {
+    fs.rmSync(s.root, { recursive: true, force: true });
+  });
+
+  it('AC1: refuses a full snapshot that would shrink a populated remote by an order of magnitude', () => {
+    // Local store: two own-prefix items, never exported (no baseline), so the
+    // sync would push a FULL snapshot.
+    const localIds = [
+      createRealItem(s.local, 'Local one'),
+      createRealItem(s.local, 'Local two'),
+    ];
+    // Remote: 120 foreign-prefix records. The prefix filter keeps them out of
+    // the local merge, so the snapshot the sync would push holds only the two
+    // local items — an order of magnitude below the populated remote.
+    pushFullRemoteRecords(s, 'OTH', 120);
+    const before = remoteTip(s.local);
+    const localBefore = localRecordCounts(s.local);
+    expect(localBefore.items).toBe(2);
+    expect(localBefore.comments).toBe(0);
+
+    const res = cliRun(s.local, ['sync']);
+
+    // AC1: the push is refused (non-zero exit) with an actionable error that
+    // names both counts and the override flag.
+    expect(res.status, res.stderr).not.toBe(0);
+    expect(res.stderr).toContain('Refusing to push a full snapshot');
+    expect(res.stderr).toContain('2 work item');
+    expect(res.stderr).toContain('120');
+    expect(res.stderr).toContain('--accept-shrink');
+
+    // The decision is auditable from the sync log alone.
+    expect(readSyncLog(s.local)).toContain('Shrink guard:');
+
+    // AC1: local state is untouched (no pull was persisted, nothing exported).
+    const localAfter = localRecordCounts(s.local);
+    expect(localAfter).toEqual(localBefore);
+    expect(fs.existsSync(path.join(s.local, '.worklog', 'worklog-data.jsonl'))).toBe(false);
+
+    // AC1: remote tip SHA is unchanged — the populated remote was not reduced.
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(before.sha);
+    expect(after.kind).toBe('full');
+    expect(after.payload).toContain('OTH-REC-0000');
+    for (const id of localIds) {
+      expect(after.payload).not.toContain(id);
+    }
+  }, 180000);
+
+  it('AC2: a legitimate full snapshot (local merged records larger than the remote) still pushes', () => {
+    // Remote: 120 own-prefix records, all merged into the local store, so the
+    // full snapshot carries the whole converged set (>= the remote) — pushing
+    // it grows the remote and must never be refused.
+    pushFullRemoteRecords(s, 'DIV', 120);
+    const localId = createRealItem(s.local, 'Local own record');
+
+    const res = cliRun(s.local, ['--json', 'sync']);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stderr).not.toContain('Shrink guard');
+
+    const after = remoteTip(s.local);
+    expect(after.kind).toBe('full');
+    expect(after.payload).toContain('DIV-REC-0000');
+    expect(after.payload).toContain('DIV-REC-0119');
+    expect(after.payload).toContain(localId);
+  }, 180000);
+
+  it('AC2: an empty remote still receives a full snapshot', () => {
+    const localId = createRealItem(s.local, 'First record');
+
+    const res = cliRun(s.local, ['--json', 'sync']);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stderr).not.toContain('Shrink guard');
+
+    const after = remoteTip(s.local);
+    expect(after.kind).toBe('full');
+    expect(after.payload).toContain(localId);
+  }, 180000);
+
+  it('AC2: a remote below the populated threshold is not guarded (tiny stores are ignored)', () => {
+    // 99 remote records is below the >= 100 populated threshold: a legitimate
+    // small-store re-anchor/clean-up must not be blocked.
+    pushFullRemoteRecords(s, 'OTH', 99);
+    const localId = createRealItem(s.local, 'Only local record');
+    const before = remoteTip(s.local);
+
+    const res = cliRun(s.local, ['--json', 'sync']);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stderr).not.toContain('Shrink guard');
+
+    const after = remoteTip(s.local);
+    expect(after.sha).not.toBe(before.sha);
+    expect(after.kind).toBe('full');
+    expect(after.payload).toContain(localId);
+    expect(after.payload).not.toContain('OTH-REC-0000');
+  }, 180000);
+
+  it('AC3: --accept-shrink allows a deliberate shrink and logs the bypass', () => {
+    const localIds = [
+      createRealItem(s.local, 'Deliberate one'),
+      createRealItem(s.local, 'Deliberate two'),
+    ];
+    pushFullRemoteRecords(s, 'OTH', 120);
+    const before = remoteTip(s.local);
+
+    const res = cliRun(s.local, ['--json', 'sync', '--accept-shrink']);
+    expect(res.status, res.stderr).toBe(0);
+
+    // The deliberate override is audit-logged, never silent.
+    expect(readSyncLog(s.local)).toContain('Shrink guard BYPASSED via --accept-shrink');
+
+    // The full snapshot is written: the populated remote is now the small
+    // local set (the requested shrink), a new tip, and no foreign records.
+    const after = remoteTip(s.local);
+    expect(after.sha).not.toBe(before.sha);
+    expect(after.kind).toBe('full');
+    for (const id of localIds) {
+      expect(after.payload).toContain(id);
+    }
+    expect(after.payload).not.toContain('OTH-REC-0000');
+  }, 180000);
+});
