@@ -49,6 +49,16 @@
  * identical to the Python implementation. `json.dumps` semantics are covered
  * by tests; the arrangement of the payload mirrors the Python source.
  *
+ * **One AC-row source (WL-0MXJ4XM3Q000C46J).** The schema-3 payload hashes the
+ * same ordered rows the audit skill hashes: the item's persisted
+ * `acceptance_criteria` table rows when present, otherwise the criteria parsed
+ * out of the description prose (the legacy path, rows with `id`/`status`
+ * `null` and a zero-based `position`). Every fingerprint call site obtains its
+ * rows through {@link resolveFingerprintAcceptanceCriteria} — never by passing
+ * raw table rows and never by omitting the description — so a
+ * description-only item digest agrees with the runner's prose fallback
+ * (`shared.tree_coverage.fetch_acceptance_criteria`).
+ *
  * **Fail-on-skew contract.** A digest is only meaningful against an installed
  * audit skill built to the same schema. The parity test
  * (`tests/unit/audit-fingerprint-parity.test.ts`) probes the installed helper's
@@ -74,6 +84,7 @@
 
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
+import { extractAcceptanceCriteria } from '@worklog/shared/acceptance-criteria';
 
 /** Result of a git invocation. A non-zero exit is `ok: false`, never thrown. */
 export interface GitResult {
@@ -463,6 +474,52 @@ function fingerprintAcceptanceCriteriaRows(
 }
 
 /**
+ * Inputs for {@link resolveFingerprintAcceptanceCriteria}.
+ *
+ * Structural, so a database `AcceptanceCriterion[]` and a parsed prose row
+ * list both fit.
+ */
+export interface FingerprintAcceptanceCriteriaSource {
+  /** The item's persisted AC table rows, when it has any. */
+  acceptanceCriteria?: readonly FingerprintAcceptanceCriterion[] | null;
+  /** The item description, parsed for the prose fallback when the table is empty. */
+  description?: string | null;
+}
+
+/**
+ * Resolve the ordered AC rows the schema-3 payload hashes — table first,
+ * prose fallback (WL-0MXJ4XM3Q000C46J).
+ *
+ * Mirrors `audit_runner._fingerprint_ac_rows` over
+ * `shared.tree_coverage.fetch_acceptance_criteria`:
+ *
+ * * the item's persisted rows win whenever it has at least one, hashed
+ *   exactly as stored (`id`, `position`, `text`, `status`);
+ * * otherwise the `## Acceptance Criteria` prose is parsed with the shared
+ *   `extractAcceptanceCriteria` (never a second parser), yielding
+ *   `{id: null, position: <0-based>, text, status: null}` per criterion;
+ * * an item with neither hashes the empty list.
+ *
+ * Pure and I/O-free: it only parses the description string, so it adds no git
+ * invocation (or any other subprocess) to the `wl list` read path. The prose
+ * parse only runs for an item with a stored fingerprint and no table rows.
+ */
+export function resolveFingerprintAcceptanceCriteria(
+  source: FingerprintAcceptanceCriteriaSource,
+): FingerprintAcceptanceCriterion[] {
+  const rows = source.acceptanceCriteria;
+  if (rows && rows.length > 0) return [...rows];
+  const description = source.description;
+  if (!description) return [];
+  return extractAcceptanceCriteria(description).map((text, position) => ({
+    id: null,
+    position,
+    text,
+    status: null,
+  }));
+}
+
+/**
  * Compute the canonical content fingerprint for a work item.
  *
  * Hashes only the item's own content — never git state, comments or lifecycle
@@ -472,7 +529,10 @@ function fingerprintAcceptanceCriteriaRows(
  * * schema 3 (default): `title_hash` + `description_hash` + the item's ordered
  *   `acceptance_criteria` rows, so re-wording, re-ordering or re-statusing a
  *   criterion invalidates a stored audit exactly as a `description` edit does
- *   (WL-0MWXJH6GF004A7KF).
+ *   (WL-0MWXJH6GF004A7KF). Callers resolve `acceptanceCriteria` through
+ *   {@link resolveFingerprintAcceptanceCriteria} so a row-less item hashes its
+ *   description prose instead of an empty list
+ *   (WL-0MXJ4XM3Q000C46J).
  * * schema 2 (transition only): the legacy item-data-only payload, byte for
  *   byte, so a peer still declaring schema 2 can be compared against it.
  *

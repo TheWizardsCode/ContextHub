@@ -26,7 +26,7 @@ import { humanFormatWorkItem, resolveFormat, extractFilePaths } from './helpers.
 import { canValidateStatusStage, validateStatusStageCompatibility, validateStatusStageInput } from './status-stage-validation.js';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
-import { computeContentFingerprint } from '../audit-fingerprint.js';
+import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from '../audit-lifecycle.js';
 import { loadStatusStageRules, normalizeStatusValue } from '../status-stage-rules.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
@@ -411,15 +411,20 @@ export default function register(ctx: PluginContext): void {
           // title/description, the audit is stored against the content it was
           // performed on and is therefore immediately stale (fail-safe →
           // re-audit), never falsely fresh. Schema 3 hashes the ordered AC
-          // rows, so they must be threaded through here exactly as the read
-          // path does (WL-0MWXJH6GF004A7KF).
+          // rows, so they are threaded through the shared resolver here
+          // exactly as the read path does — table first, description-prose
+          // fallback for a row-less item (WL-0MWXJH6GF004A7KF,
+          // WL-0MXJ4XM3Q000C46J).
           const fingerprint =
             options.auditFingerprint ??
             extractAuditFingerprint(auditEntry.text) ??
             computeContentFingerprint({
               title: current.title,
               description: current.description,
-              acceptanceCriteria: db.getAcceptanceCriteria(current.id),
+              acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+                acceptanceCriteria: db.getAcceptanceCriteria(current.id),
+                description: current.description,
+              }),
             });
           try {
             db.saveAuditResult({

@@ -8,7 +8,7 @@ import { CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, WorkItemStatus
 import { exportToJsonlAsync, importFromJsonl, getDefaultDataPath } from './jsonl.js';
 import { loadConfig } from './config.js';
 import { buildAuditEntry, extractAuditFingerprint, hasAcceptanceCriteria, resolveAuditAuthor } from './audit.js';
-import { computeContentFingerprint } from './audit-fingerprint.js';
+import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from './audit-fingerprint.js';
 import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from './audit-lifecycle.js';
 import { getConfiguredUserEmail } from './sync.js';
 
@@ -30,14 +30,19 @@ function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDa
     // (WL-0MVYUJZBS0094OJJ) records the new item's content fingerprint so a
     // create-time audit participates in the content-fingerprint freshness
     // gate. The item does not exist yet and `create` persists no acceptance
-    // criterion rows, so the read-time fingerprint hashes the same empty row
-    // list (parity by construction).
+    // criterion rows, so the shared resolver falls back to the description's
+    // `## Acceptance Criteria` prose — the same rows the read-time fingerprint
+    // parses for this item, so parity holds by construction
+    // (WL-0MXJ4XM3Q000C46J).
     const fingerprint =
       (input as any).auditFingerprint ??
       extractAuditFingerprint(entry.text) ??
       computeContentFingerprint({
         title: input.title,
         description: input.description,
+        acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+          description: input.description,
+        }),
       });
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;
@@ -70,7 +75,10 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
     // on purpose: an audit written in the same request as a title/description
     // edit is stored against the content it was performed on and is therefore
     // immediately stale (fail-safe → re-audit), never falsely fresh — the same
-    // contract as `wl update --audit-text`.
+    // contract as `wl update --audit-text`. Schema 3 hashes the ordered AC
+    // rows too, so they are resolved through the shared resolver — table
+    // first, description-prose fallback for a row-less item — exactly as the
+    // read path does (WL-0MWXJH6GF004A7KF, WL-0MXJ4XM3Q000C46J).
     const current = db.get(itemId);
     const fingerprint =
       (input as any).auditFingerprint ??
@@ -78,7 +86,10 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
       computeContentFingerprint({
         title: current?.title ?? (input as any).title,
         description: current?.description ?? (input as any).description,
-        acceptanceCriteria: current ? db.getAcceptanceCriteria(current.id) : undefined,
+        acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+          acceptanceCriteria: current ? db.getAcceptanceCriteria(current.id) : undefined,
+          description: current?.description ?? (input as any).description,
+        }),
       });
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;

@@ -8,7 +8,7 @@
 import type { PluginContext } from '../plugin-types.js';
 import { promises as fs } from 'fs';
 import { extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText, resolveAuditAuthor } from '../audit.js';
-import { computeContentFingerprint } from '../audit-fingerprint.js';
+import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { applyAuditLifecycle } from '../audit-lifecycle.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
 
@@ -188,8 +188,10 @@ export default function register(ctx: PluginContext): void {
       // re-timestamp) wrongly marks an unchanged manual approval stale. The
       // explicit inputs above always win; this never overrides them and never
       // backfills an existing audit. Schema 3 hashes the item's ordered AC rows
-      // too, so they are read here for the same reason the `wl list` read path
-      // reads them (WL-0MWXJH6GF004A7KF).
+      // too, so they are resolved through the shared resolver here for the same
+      // reason the `wl list` read path is — table first, description-prose
+      // fallback for a row-less item (WL-0MWXJH6GF004A7KF,
+      // WL-0MXJ4XM3Q000C46J).
       const fingerprint =
         options.fingerprint ??
         extractAuditFingerprint(rawOutput) ??
@@ -197,7 +199,10 @@ export default function register(ctx: PluginContext): void {
         computeContentFingerprint({
           title: item.title,
           description: item.description,
-          acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+          acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+            acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+            description: item.description,
+          }),
         });
 
       try {

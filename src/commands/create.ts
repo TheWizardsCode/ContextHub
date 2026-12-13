@@ -10,7 +10,7 @@ import { canValidateStatusStage, validateStatusStageCompatibility, validateStatu
 import { promises as fs } from 'fs';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
-import { computeContentFingerprint } from '../audit-fingerprint.js';
+import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
 import { isAutomationAuthoredChild } from '../automation.js';
@@ -243,10 +243,13 @@ export default function register(ctx: PluginContext): void {
         // item's content fingerprint. The final fallback
         // (WL-0MVYUJZBS0094OJJ) lets a create-time audit participate in the
         // content-fingerprint freshness gate instead of degrading to the 60 s
-        // time gate. The item does not exist yet, so there are no acceptance
-        // criterion rows to hash when the audit is written; a `--stage
-        // in_review` create back-fills rows from the description, so that case
-        // recomputes the digest after the item and its rows exist (below).
+        // time gate. The item does not exist yet and `create` persists no
+        // acceptance criterion rows, so the shared resolver falls back to the
+        // description's `## Acceptance Criteria` prose — the same rows the
+        // read-time fingerprint parses for this item, so parity holds by
+        // construction (WL-0MXJ4XM3Q000C46J). A `--stage in_review` create
+        // back-fills rows from the description, so that case recomputes the
+        // digest after the item and its rows exist (below).
         createAuditFingerprintDerived =
           options.auditFingerprint === undefined &&
           extractAuditFingerprint(auditEntry.text) === null;
@@ -256,6 +259,7 @@ export default function register(ctx: PluginContext): void {
           computeContentFingerprint({
             title: options.title,
             description,
+            acceptanceCriteria: resolveFingerprintAcceptanceCriteria({ description }),
           });
         auditResultData = {
           workItemId: '', // Will be set after item creation
@@ -340,7 +344,10 @@ export default function register(ctx: PluginContext): void {
           auditResultData.fingerprint = computeContentFingerprint({
             title: item.title,
             description: item.description,
-            acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+            acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+              acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+              description: item.description,
+            }),
           });
         }
         db.saveAuditResult(auditResultData);
