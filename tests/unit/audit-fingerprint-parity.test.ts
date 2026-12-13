@@ -39,6 +39,13 @@
  * digest identically on the `wl` side and the runner's prose fallback. It is
  * RED-pinned with `it.fails` until the prose resolver lands and self-activates
  * afterwards — see the block's own header.
+ *
+ * The closing blocks drive the audit runner's **child-reuse** path against a
+ * temp worklog: a session-persisted child audit must be reused (`ready`)
+ * rather than re-screened, and the in-main-slot pending-screens signal must
+ * clear once every emitted child screen is serviced (WL-0MXLZN6E1000Z8UE,
+ * WL-0MXJ4XFZK003QVUX). They execute the runner's own decision functions, so
+ * no `pi` LLM call is involved and the outcome is deterministic.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -925,5 +932,378 @@ describe('session-persisted child reuse honours the recorded schema (WL-0MXLZN6E
       expect(oracle.withoutSchema?.[0]).toBe(2);
       expect(oracle.currentSchema2).not.toBe(shown.audit.fingerprint);
     },
+  );
+});
+
+/**
+ * In-main-slot child reuse converges (WL-0MXJ4XFZK003QVUX).
+ *
+ * The runner's in-main-slot child gate is reproduced end to end against a temp
+ * worklog holding a parent plus two description-only children. The harness
+ * executes the runner's OWN decision sequence — no `pi` call — and persists the
+ * pending-screens signal exactly as report assembly does:
+ *
+ *  1. `_read_pending_screens_signal` reads the previous run's signal.
+ *  2. For each child, `_get_child_audit_verdict` consults the persisted audit
+ *     record (`wl audit-show`), resolves its declared `fingerprintSchema`,
+ *     recomputes the content digest and returns `(verdict, reason, auditedAt)`.
+ *  3. A child resolving a verdict collects `_child_acs_from_own_audit` (its own
+ *     audit table, else the prose criteria marked `met`); an unresolved child
+ *     keeps the in-main-slot `partial` + "main-session review" placeholder that
+ *     `_pending_main_slot_child_ids` detects.
+ *  4. `_pending_main_slot_child_ids` is the single pending-resolution point.
+ *  5. `_write_pending_screens_signal` writes/removes
+ *     `<parent>.pending-screens.json` (the runner does this at report time), so
+ *     an empty pending set removes the file.
+ *  6. `_assemble_issue_report` renders the final report; the literal
+ *     "Child screens pending" line appears only while the set is non-empty.
+ *
+ * The harness therefore proves convergence without a live `pi` run. The one
+ * remaining live step (running the parent audit through `pi` after servicing
+ * the emitted screens) is recorded as a documented limitation on the work
+ * item.
+ */
+
+interface InMainSlotGateRun {
+  /** `childId -> (verdict, reason, auditedAt)` from `_get_child_audit_verdict`. */
+  verdicts: Record<string, [boolean | null, string, string | null]>;
+  /** `_pending_main_slot_child_ids` over the resolved child results. */
+  pending: string[];
+  /** `pending_child_screens` in the persisted signal, or null when absent. */
+  signalPending: string[] | null;
+  /** Whether the assembled report carries the "Child screens pending" line. */
+  reportHasPendingLine: boolean;
+}
+
+interface InMainSlotFixture {
+  parent: { id: string; title: string; description: string };
+  parentAcs: Array<{ text: string; verdict: string; evidence: string }>;
+  children: Array<{
+    id: string;
+    title: string;
+    description: string;
+    status: string;
+    stage: string;
+    criteria: string[];
+  }>;
+}
+
+/**
+ * Run the runner's in-main-slot child gate sequence against the store in *dir*.
+ *
+ * The custom runner rewrites `wl` calls to this checkout's CLI entry (the same
+ * `cliInvocation()` used by `runnerDigests`) and `_run_wl` injects
+ * `--worklog-dir`, so every read targets the temp store. `AUDIT_CHECKPOINT_DIR`
+ * is dropped from the child environment so the signal lands in the documented
+ * default `<owning_root>/.worklog/audit-checkpoints`.
+ */
+function inMainSlotGateRun(dir: string, fixture: InMainSlotFixture): InMainSlotGateRun {
+  const fixtureFile = path.join(dir, 'in-main-slot-gate.json');
+  fs.writeFileSync(
+    fixtureFile,
+    JSON.stringify({
+      ...fixture,
+      worklog_dir: path.join(dir, '.worklog'),
+      owning_root: dir,
+    }),
+  );
+
+  const script = path.join(dir, 'in-main-slot-gate.py');
+  fs.writeFileSync(
+    script,
+    [
+      'import json, subprocess, sys',
+      'from pathlib import Path',
+      'sys.path.insert(0, sys.argv[2])',
+      'import audit_runner as ar',
+      'fixture = json.loads(open(sys.argv[1], encoding="utf-8").read())',
+      'cli_argv = json.loads(sys.argv[3])',
+      'def runner(cmd, **kwargs):',
+      '    argv = list(cmd)',
+      '    if argv and argv[0] == "wl":',
+      '        argv = cli_argv + argv[1:]',
+      '    return subprocess.run(argv, check=False, text=True, capture_output=True, **kwargs)',
+      'worklog_dir = fixture["worklog_dir"]',
+      'owning_root = fixture["owning_root"]',
+      'parent_id = fixture["parent"]["id"]',
+      'gate = {"verdicts": {}, "pending": [], "signalPending": None,',
+      '        "reportHasPendingLine": False}',
+      '# 1. The previous run\'s pending signal, read before this run rewrites it.',
+      'stale_pending_ids = ar._read_pending_screens_signal(parent_id, owning_root)',
+      '# 2-3. The Phase 1 child-verdict reuse pre-pass.',
+      'child_results = []',
+      'for child in fixture["children"]:',
+      '    verdict, reason, audited_at = ar._get_child_audit_verdict(',
+      '        runner, child["id"], worklog_dir=worklog_dir, child=child)',
+      '    gate["verdicts"][child["id"]] = [verdict, reason, audited_at]',
+      '    if verdict is not None:',
+      '        ac_results = ar._child_acs_from_own_audit(',
+      '            child, runner, worklog_dir=worklog_dir)',
+      '        child_results.append({',
+      '            "id": child["id"], "title": child["title"],',
+      '            "status": child.get("status", "open"),',
+      '            "stage": child.get("stage", ""),',
+      '            "ac_results": ac_results,',
+      '            "child_audit_ready": verdict is True,',
+      '            "child_audit_not_ready": verdict is False,',
+      '            "reused_from": audited_at,',
+      '        })',
+      '    else:',
+      '        # Unserviced screen: the in-main-slot Phase 1 placeholder.',
+      '        child_results.append({',
+      '            "id": child["id"], "title": child["title"],',
+      '            "status": child.get("status", "open"),',
+      '            "stage": child.get("stage", ""),',
+      '            "ac_results": [',
+      '                {"text": text, "verdict": ar.VERDICT_PARTIAL,',
+      '                 "evidence": ar.MAIN_SLOT_PENDING_EVIDENCE}',
+      '                for text in child.get("criteria", [])',
+      '            ],',
+      '        })',
+      '# 4. The single pending-resolution point.',
+      'gate["pending"] = ar._pending_main_slot_child_ids(child_results)',
+      '# 5. Persist/clear the resumable signal exactly as report assembly does.',
+      'ar._write_pending_screens_signal(gate["pending"], parent_id, owning_root)',
+      'checkpoint_dir = ar.resolve_checkpoint_dir(owning_root)',
+      'signal = Path(checkpoint_dir) / (',
+      '    parent_id + ar.PENDING_SCREENS_SIGNAL_SUFFIX)',
+      'gate["signalPending"] = (',
+      '    json.loads(signal.read_text(encoding="utf-8"))',
+      '    .get("pending_child_screens")',
+      '    if signal.is_file() else None)',
+      '# 6. The final report\'s "Child screens pending" gate line.',
+      'report = ar._assemble_issue_report(',
+      '    fixture["parent"], fixture["parentAcs"], child_results,',
+      '    stale_pending_ids=stale_pending_ids)',
+      'gate["reportHasPendingLine"] = "Child screens pending" in report',
+      'print(json.dumps(gate))',
+    ].join('\n'),
+  );
+
+  const env = { ...process.env };
+  delete env.AUDIT_CHECKPOINT_DIR;
+  const output = execFileSync(
+    'python3',
+    [script, fixtureFile, AUDIT_SCRIPTS as string, JSON.stringify(cliInvocation())],
+    { encoding: 'utf8', env },
+  ).trim();
+  return JSON.parse(output) as InMainSlotGateRun;
+}
+
+describe('in-main-slot child reuse converges (WL-0MXJ4XFZK003QVUX)', () => {
+  let state: { tempDir: string; originalCwd: string };
+
+  beforeEach(() => {
+    state = enterTempDir();
+    writeConfig(state.tempDir, 'In-main-slot child reuse', 'TEST');
+    writeInitSemaphore(state.tempDir);
+  });
+
+  afterEach(() => {
+    leaveTempDir(state);
+  });
+
+  /** Create the parent plus two description-only child items. */
+  async function createFixture(): Promise<{
+    parent: { id: string; title: string; description: string };
+    children: Array<{ id: string; title: string; description: string }>;
+    signalPath: string;
+  }> {
+    const parentTitle = 'In-main-slot parent';
+    const parentDescription = '# In-main-slot parent\n\nParent of two prose-only children.\n';
+    const parentFile = path.join(state.tempDir, 'parent.md');
+    fs.writeFileSync(parentFile, parentDescription);
+    const parent = JSON.parse(
+      (
+        await execAsync(
+          `tsx ${cliPath} --json create -t "${parentTitle}" --description-file ${parentFile}`,
+        )
+      ).stdout,
+    ).workItem as { id: string; title: string; description: string };
+
+    const children: Array<{ id: string; title: string; description: string }> = [];
+    for (const title of ['Child one', 'Child two']) {
+      const descriptionFile = path.join(
+        state.tempDir,
+        `${title.replace(/\s+/g, '-').toLowerCase()}.md`,
+      );
+      fs.writeFileSync(descriptionFile, DESCRIPTION_ONLY_DESCRIPTION);
+      const child = JSON.parse(
+        (
+          await execAsync(
+            `tsx ${cliPath} --json create -t "${title}" --parent ${parent.id} --description-file ${descriptionFile}`,
+          )
+        ).stdout,
+      ).workItem as { id: string; title: string; description: string };
+      // The premise: the criteria live only in the description prose, so the
+      // AC table has zero rows and the runner takes its prose fallback.
+      const acTable = JSON.parse(
+        (await execAsync(`tsx ${cliPath} --json ac show ${child.id}`)).stdout,
+      ) as { count: number };
+      expect(acTable.count, 'the fixture must have zero AC table rows').toBe(0);
+      children.push(child);
+    }
+
+    return {
+      parent,
+      children,
+      signalPath: path.join(
+        state.tempDir,
+        '.worklog',
+        'audit-checkpoints',
+        `${parent.id}.pending-screens.json`,
+      ),
+    };
+  }
+
+  /** Persist a session-persisted child audit (no embedded fingerprint line). */
+  async function serviceChild(childId: string): Promise<{ auditedAt: string }> {
+    const reportFile = path.join(state.tempDir, `${childId}-audit.md`);
+    fs.writeFileSync(
+      reportFile,
+      'Ready to close: Yes\n\nAll criteria on the child are acceptable.\n',
+    );
+    await execAsync(
+      `tsx ${cliPath} --json audit-set ${childId} --ready-to-close yes --audit-file ${reportFile}`,
+    );
+    const shown = JSON.parse(
+      (await execAsync(`tsx ${cliPath} --json audit-show ${childId}`)).stdout,
+    ) as { audit: { fingerprintSchema: number | null; auditedAt: string } };
+    // The wl side records the formula, which is what makes reuse possible.
+    expect(shown.audit.fingerprintSchema).toBe(3);
+    return { auditedAt: shown.audit.auditedAt };
+  }
+
+  /**
+   * Re-read the children from the store, as the runner's Phase 1 does via
+   * `wl show --children` before passing `child` into the reuse gate.
+   */
+  async function refreshChildren(
+    children: Array<{ id: string; title: string; description: string }>,
+  ): Promise<Array<{ id: string; title: string; description: string }>> {
+    const refreshed: Array<{ id: string; title: string; description: string }> = [];
+    for (const child of children) {
+      const shown = JSON.parse(
+        (await execAsync(`tsx ${cliPath} --json show ${child.id}`)).stdout,
+      ).workItem as { id: string; title: string; description: string };
+      refreshed.push({
+        id: shown.id,
+        title: shown.title,
+        description: shown.description,
+      });
+    }
+    return refreshed;
+  }
+
+  function gateFixture(fixture: {
+    parent: { id: string; title: string; description: string };
+    children: Array<{ id: string; title: string; description: string }>;
+  }): InMainSlotFixture {
+    return {
+      parent: fixture.parent,
+      parentAcs: [
+        {
+          text: 'The parent is acceptable.',
+          verdict: 'met',
+          evidence: 'Fixture parent criterion.',
+        },
+      ],
+      children: fixture.children.map((child) => ({
+        ...child,
+        status: 'open',
+        stage: '',
+        criteria: DESCRIPTION_ONLY_CRITERIA,
+      })),
+    };
+  }
+
+  it.skipIf(OUTCOME.kind !== 'ok')(
+    'reuses both unchanged children and clears the pending-screens signal (AC1, AC3)',
+    async () => {
+      const { parent, children, signalPath } = await createFixture();
+      const ids = children.map((c) => c.id);
+
+      // Pre-service run: both screens are emitted and the signal is written.
+      const before = inMainSlotGateRun(state.tempDir, gateFixture({ parent, children }));
+      expect(before.verdicts[ids[0]][1]).toBe('no_audit');
+      expect(before.verdicts[ids[1]][1]).toBe('no_audit');
+      expect(before.pending.sort()).toEqual([...ids].sort());
+      expect(before.signalPending?.sort()).toEqual([...ids].sort());
+      expect(before.reportHasPendingLine).toBe(true);
+      expect(fs.existsSync(signalPath)).toBe(true);
+
+      // Service both emitted screens through the documented command.
+      const audited = await Promise.all(ids.map((id) => serviceChild(id)));
+
+      // Post-service run: every screen is serviced, so the gate converges.
+      const after = inMainSlotGateRun(state.tempDir, gateFixture({ parent, children }));
+
+      // AC1 — unchanged description-only children are reused, with auditedAt.
+      ids.forEach((id, index) => {
+        expect(after.verdicts[id]).toEqual([true, 'ready', audited[index].auditedAt]);
+      });
+      expect(after.pending).toEqual([]);
+
+      // AC1/AC3 — the signal is cleared and the report carries no pending line.
+      expect(after.signalPending).toBeNull();
+      expect(fs.existsSync(signalPath)).toBe(false);
+      expect(after.reportHasPendingLine).toBe(false);
+    },
+    // The python oracle plus several CLI spawns exceed the 30s default under
+    // full-suite load; the same budget the sibling CLI-heavy suites use.
+    120000,
+  );
+
+  it.skipIf(OUTCOME.kind !== 'ok')(
+    'reports stale after a serviced child description changes (AC2)',
+    async () => {
+      const { parent, children, signalPath } = await createFixture();
+      const [childA, childB] = children;
+
+      // Service both screens so the baseline run converges.
+      const auditedA = await serviceChild(childA.id);
+      const auditedB = await serviceChild(childB.id);
+      const converged = inMainSlotGateRun(
+        state.tempDir,
+        gateFixture({ parent, children }),
+      );
+      expect(converged.pending).toEqual([]);
+      expect(converged.reportHasPendingLine).toBe(false);
+
+      // Change one serviced child's description: the stored audit must not be
+      // blanket-trusted. The other child's verdict still resolves.
+      const changedFile = path.join(state.tempDir, 'child-two-changed.md');
+      fs.writeFileSync(
+        changedFile,
+        DESCRIPTION_ONLY_DESCRIPTION.replace(
+          'This item keeps its acceptance criteria in the description prose only.',
+          'This item was edited after its audit and must be re-screened.',
+        ),
+      );
+      await execAsync(
+        `tsx ${cliPath} --json update ${childB.id} --description-file ${changedFile}`,
+      );
+
+      // Re-read the children so the gate sees the edited description (the
+      // runner passes the item it fetched, not a cached copy).
+      const refreshed = await refreshChildren(children);
+      expect(refreshed[1].description).not.toBe(childB.description);
+
+      const after = inMainSlotGateRun(
+        state.tempDir,
+        gateFixture({ parent, children: refreshed }),
+      );
+
+      // AC2 — the edited child is stale; the untouched child is still ready.
+      expect(after.verdicts[childB.id]).toEqual([null, 'stale', auditedB.auditedAt]);
+      expect(after.verdicts[childA.id]).toEqual([true, 'ready', auditedA.auditedAt]);
+
+      // Only the still-stale screen remains pending, so it is re-emitted.
+      expect(after.pending).toEqual([childB.id]);
+      expect(after.signalPending).toEqual([childB.id]);
+      expect(after.reportHasPendingLine).toBe(true);
+      expect(fs.existsSync(signalPath)).toBe(true);
+    },
+    120000,
   );
 });
