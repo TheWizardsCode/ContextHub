@@ -242,6 +242,12 @@ describe('push wall-clock bound', () => {
         { encoding: 'utf-8', env: fixtureGitEnv() }
       ).trim();
       expect(remoteRef).toMatch(/^[0-9a-f]{7,}$/);
+      // The push layer never deletes the caller's data file — deletion of the
+      // ephemeral JSONL is the command layer's job once the push succeeds
+      // (src/commands/sync.ts). That half of AC5(c) is asserted end-to-end in
+      // tests/cli/delete-auto-sync.test.ts ('a successful push must delete the
+      // local ephemeral JSONL'); asserting an absence here would test the wrong
+      // layer.
       expect(fs.existsSync(repos.dataPath)).toBe(true);
     },
     30_000
