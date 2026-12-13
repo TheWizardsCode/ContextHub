@@ -535,6 +535,159 @@ describe('Sync divergence detection — delta tips (WL-0MXF5GLUX000E8HY)', () =>
 });
 
 // ─────────────────────────────────────────────────────────────────────
+// Count branch unreachable for a delta tip (WL-0MXIGUMJH00106YS)
+//
+// WL-0MXF5GLUX000E8HY established that a delta tip is judged by lineage,
+// not record counts. This suite pins the residual false positive that item
+// tracks: the COUNT-based divergence branch in `src/commands/sync.ts` must
+// never be reachable for a delta tip, even when the tip's item/comment
+// counts sit far below the local store and no record is dirty — exactly the
+// shape that used to force a full snapshot on every cycle.
+//
+// Negative control (so the absence assertions cannot pass vacuously):
+// the same local-vs-remote count relationship is driven against a FULL
+// remote tip, and there the very same `local has …, remote has …` log lines
+// MUST appear and a full snapshot must be forced. The absence assertions in
+// the delta case therefore only hold because the count branch is gated out
+// for delta tips — if that gate regressed, the control's exact log strings
+// would appear in the delta case and the test would fail. The delta case
+// additionally asserts the lineage-decision log line is present, proving the
+// divergence judgement ran (silence is not what is being pinned).
+// ─────────────────────────────────────────────────────────────────────
+
+/** The count branch's item decision line: `local has N items, remote has M`, in either the forced-snapshot (`— forcing full snapshot`) or the dirty-guard-skip (`but N dirty item(s) …`) variant. */
+const COUNT_BRANCH_ITEMS_LINE = /local has \d+ items, remote has \d+/;
+/** The count branch's comment decision line: `local has N comments, remote has M`, in either variant. */
+const COUNT_BRANCH_COMMENTS_LINE = /local has \d+ comments, remote has \d+/;
+
+describe('Sync divergence detection — delta tip never reaches the count branch (WL-0MXIGUMJH00106YS)', () => {
+  let s: RealSetup;
+  let logMark = 0;
+
+  beforeEach(() => {
+    s = setupRealProject();
+  });
+
+  afterEach(() => {
+    fs.rmSync(s.root, { recursive: true, force: true });
+  });
+
+  /** Mark the current end of the sync log so a test can inspect only its own lines. */
+  function markLog(): void {
+    logMark = readSyncLog(s.local).length;
+  }
+
+  function appendedLog(): string {
+    return readSyncLog(s.local).slice(logMark);
+  }
+
+  it('AC: a delta tip far below the local counts never runs the count-based divergence branch', () => {
+    // Local: 3 items + 1 comment. Delta tip after two syncs: 1 item, 0
+    // comments — counts far below the local store, nothing dirty.
+    const alpha = createRealItem(s.local, 'Alpha');
+    const beta = createRealItem(s.local, 'Beta');
+    createRealItem(s.local, 'Gamma');
+    const cmt = cliRun(s.local, ['--json', 'comment', 'add', alpha, '-a', 'tester', '-c', 'alpha note']);
+    expect(cmt.status, cmt.stderr).toBe(0);
+
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('full');
+
+    // One dirty item → the delta tip carries exactly that one item, 0 comments.
+    const upd = cliRun(s.local, ['--json', 'update', beta, '--priority', 'high']);
+    expect(upd.status, upd.stderr).toBe(0);
+    const second = cliRun(s.local, ['--json', 'sync']);
+    expect(second.status, second.stderr).toBe(0);
+    const deltaTip = remoteTip(s.local);
+    expect(deltaTip.kind).toBe('delta');
+
+    // Precondition (non-vacuity): the local store really does hold far more
+    // records than the delta tip, and nothing is dirty — the exact shape that
+    // used to trip the count branch into forcing a full snapshot.
+    const localCounts = localRecordCounts(s.local);
+    expect(localCounts.items).toBeGreaterThanOrEqual(3);
+    expect(localCounts.comments).toBeGreaterThanOrEqual(1);
+    const tipItems = deltaTip.payload.split('\n').filter(line => line.trim() !== '').length;
+    expect(tipItems).toBeLessThan(localCounts.items);
+    // "Nothing dirty" is asserted below via the §5.4 zero-change fast path:
+    // it only engages when dirty.total === 0, so reaching it proves the
+    // store is clean while the count relationship still holds.
+
+    markLog();
+    const third = cliRun(s.local, ['sync']);
+    expect(third.status, third.stderr).toBe(0);
+
+    const log = appendedLog();
+    // AC: the count-based divergence message is absent for a delta tip —
+    // neither the forced-snapshot nor the dirty-guard-skip variant may run.
+    expect(log).not.toMatch(COUNT_BRANCH_ITEMS_LINE);
+    expect(log).not.toMatch(COUNT_BRANCH_COMMENTS_LINE);
+    expect(log).not.toContain('Divergence detected');
+    // Non-vacuity: the divergence judgement DID run — it chose lineage for a
+    // delta tip (silence is not the pinned behaviour), and nothing forced.
+    expect(log).toContain('Delta-tip divergence: judged by lineage');
+    expect(log).toContain('Delta-tip lineage confirmed');
+    expect(third.stderr).not.toContain('Sync divergence detected');
+    // §5.4 zero-change fast path: nothing exported, nothing pushed.
+    expect(third.stdout).toContain('No changes to sync');
+
+    // AC: no full snapshot was pushed — the remote tip is byte-identical and
+    // still a delta.
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(deltaTip.sha);
+    expect(after.kind).toBe('delta');
+  }, 180000);
+
+  it('negative control: the same count relationship against a FULL tip DOES emit the count-branch lines', () => {
+    // Identical local store shape as the delta case above (3 items + 1
+    // comment, nothing dirty), but the remote is a FULL tip carrying ONE
+    // foreign-prefix record — so the post-filter remote counts sit far below
+    // the local counts exactly as in the delta case.
+    const alpha = createRealItem(s.local, 'Alpha');
+    createRealItem(s.local, 'Beta');
+    createRealItem(s.local, 'Gamma');
+    const cmt = cliRun(s.local, ['--json', 'comment', 'add', alpha, '-a', 'tester', '-c', 'alpha note']);
+    expect(cmt.status, cmt.stderr).toBe(0);
+
+    // Baseline sync so the local records are exported and the watermarks
+    // advance: with no baseline every record counts as dirty and the count
+    // branch would take its dirty-guard skip arm instead of the divergence
+    // arm. The foreign full tip then carries counts far below the (now
+    // clean) local store, exactly like the delta tip in the case above.
+    const first = cliRun(s.local, ['--json', 'sync']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(remoteTip(s.local).kind).toBe('full');
+
+    forcePushRemote(s, [
+      SYNC_FULL_HEADER,
+      itemRecordLine('OTH-FOREIGN-0001', 'Foreign full record', '2024-01-01T00:00:00.000Z'),
+    ]);
+
+    markLog();
+    const res = cliRun(s.local, ['sync']);
+    expect(res.status, res.stderr).toBe(0);
+
+    const log = appendedLog();
+    // Control: with a FULL tip the count branch runs and emits the exact log
+    // lines the delta case above asserts absent — proving those assertions
+    // target the real count-branch output and cannot pass vacuously.
+    expect(log).toMatch(COUNT_BRANCH_ITEMS_LINE);
+    expect(log).toMatch(COUNT_BRANCH_COMMENTS_LINE);
+    expect(log).toContain('Divergence detected: local has');
+    expect(res.stderr).toContain('Sync divergence detected');
+
+    // Self-healing: the forced full snapshot re-anchors the remote with every
+    // local record; the foreign record is filtered out of the merge.
+    const repaired = remoteTip(s.local);
+    expect(repaired.kind).toBe('full');
+    expect(repaired.payload).toContain(alpha);
+    expect(repaired.payload).toContain('alpha note');
+    expect(repaired.payload).not.toContain('OTH-FOREIGN-0001');
+  }, 180000);
+});
+
+// ─────────────────────────────────────────────────────────────────────
 // Lineage verdict logging (WL-0MXIGURSG0026BS0)
 //
 // Every divergence decision — including each delta-tip lineage verdict — must
