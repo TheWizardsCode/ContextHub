@@ -33,13 +33,20 @@
  * how a skewed install shipped green and produced the false-stale audit badge
  * (LP-0MVKSXR4P001V0CM). A `fail` outcome now turns this file red on the
  * machine running the suite (WL-0MVOE11V60050Q6Y AC1/AC2).
+ *
+ * The final block pins the **description-only** case (WL-0MXJ4XEBT00183JE): an
+ * item whose criteria live only in the `## Acceptance Criteria` prose must
+ * digest identically on the `wl` side and the runner's prose fallback. It is
+ * RED-pinned with `it.fails` until the prose resolver lands and self-activates
+ * afterwards — see the block's own header.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 import {
   computeContentFingerprint,
   canonicalJson,
@@ -55,7 +62,17 @@ import {
   type InstalledContractOutcome,
 } from '../../src/audit-fingerprint-installed.js';
 import { isAuditFresh } from '@worklog/shared/icons';
+import { extractAcceptanceCriteria } from '@worklog/shared/acceptance-criteria';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
+import {
+  cliPath,
+  enterTempDir,
+  execAsync,
+  leaveTempDir,
+  writeConfig,
+  writeInitSemaphore,
+} from '../cli/cli-helpers.js';
+import { cliInvocation } from '../cli/cli-bundle.js';
 
 const AUDIT_SCRIPTS = findAuditScripts();
 const PYTHON = pythonAvailable();
@@ -501,5 +518,248 @@ describe('fingerprint schema skew is never fresh (WL-0MVS2PQ7C005IFA2)', () => {
     const muchLater = '2026-10-20T13:00:00.000Z';
     expect(isAuditFresh(auditedAt, muchLater)).toBe(false);
     expect(isAuditFresh(auditedAt, muchLater, current, current)).toBe(true);
+  });
+});
+
+/**
+ * Description-only AC parity (WL-0MXJ4XEBT00183JE, parent WL-0MXIVZJ3Z004PX8J).
+ *
+ * Most work items keep their acceptance criteria in the `## Acceptance
+ * Criteria` prose section and have **zero** `acceptance_criteria` table rows.
+ * `wl`'s stored digest hashed the table rows only (an empty list), while the
+ * audit runner hashes what it parses out of the description
+ * (`shared.tree_coverage.fetch_acceptance_criteria`, prose fallback) whenever
+ * `acceptance_criteria` is omitted — so the two digests could never match and
+ * every session-persisted child audit read as stale.
+ *
+ * This suite pins both halves of the contract end to end:
+ *
+ * * the digest `wl` actually stores (`wl audit-set` → `wl audit-show --json`
+ *   → `audit.fingerprint`) equals
+ *   `audit_runner._compute_content_fingerprint(..., acceptance_criteria=None)`
+ *   at schema 3 — the runner's prose fallback. If the TS and Python prose
+ *   readers ever disagree on a marker, the digests diverge and this same
+ *   assertion names the drift.
+ * * the schema-2 (description-only) formula still agrees with the runner's,
+ *   byte for byte, so a prose fallback cannot leak into the legacy formula.
+ *   `wl` stores exactly one digest, at the current schema 3; the schema-2 half
+ *   therefore compares the runner against the same `computeContentFingerprint`
+ *   entry point `wl` computes for a schema-2 peer.
+ *
+ * **Red-first pin.** The zero-row skew still ships, so the parity spec lands
+ * red without turning the tree red: it runs as `it.fails` while the prose
+ * fallback is absent from `src/audit-fingerprint.ts` and self-activates to a
+ * plain `it` the moment the sibling implementation item
+ * (WL-0MXJ4XM3Q000C46J) imports the shared `extractAcceptanceCriteria` parser
+ * there. If the resolver lands on a different path, flip `it.fails` to `it` by
+ * hand. The observed pre-fix digests are recorded on the work item.
+ */
+
+const DESCRIPTION_ONLY_TITLE = 'Description-only parity fixture';
+
+/**
+ * AC3 marker coverage: both readers must recognise `1. `, `1) `, `- ` and
+ * `+ `, and a deeper-indented marker is nested detail — never a criterion and
+ * never appended to its parent.
+ */
+const DESCRIPTION_ONLY_DESCRIPTION = [
+  '# Description-only parity fixture',
+  '',
+  'This item keeps its acceptance criteria in the description prose only.',
+  '',
+  '## Key Files',
+  '',
+  '- `src/audit-fingerprint.ts`',
+  '',
+  '## Acceptance Criteria',
+  '',
+  '1. The first criterion uses an ordered dot marker.',
+  '1) The second criterion uses an ordered paren marker.',
+  '- The third criterion uses a dash bullet.',
+  '   - Nested detail that must not become a criterion.',
+  '+ The fourth criterion uses a plus bullet.',
+].join('\n');
+
+const DESCRIPTION_ONLY_CRITERIA = [
+  'The first criterion uses an ordered dot marker.',
+  'The second criterion uses an ordered paren marker.',
+  'The third criterion uses a dash bullet.',
+  'The fourth criterion uses a plus bullet.',
+];
+
+/**
+ * Self-activating red pin: `it.fails` until the wl fingerprint module imports
+ * the shared prose parser (the sibling resolver item's contract), plain `it`
+ * afterwards. A filesystem read (not an import) so the file still loads while
+ * the resolver is absent.
+ */
+const FINGERPRINT_MODULE_SOURCE = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  'src',
+  'audit-fingerprint.ts',
+);
+
+const PROSE_RESOLVER_PRESENT = ((): boolean => {
+  try {
+    return fs
+      .readFileSync(FINGERPRINT_MODULE_SOURCE, 'utf8')
+      .includes('extractAcceptanceCriteria');
+  } catch {
+    return false;
+  }
+})();
+
+const paritySpec = PROSE_RESOLVER_PRESENT ? it : it.fails;
+
+interface RunnerDigests {
+  schema2: string | null;
+  schema3: string | null;
+}
+
+/**
+ * Compute the audit skill's schema-2 and schema-3 digests for *workItem*.
+ *
+ * The runner is called **without** `acceptance_criteria=` so it takes its own
+ * prose fallback (`fetch_acceptance_criteria`), exactly as it does for a real
+ * description-only item. The custom runner rewrites `wl` calls to this
+ * checkout's CLI entry (`cliInvocation()` — the pre-compiled bundle when the
+ * harness has built it, otherwise `node tsx src/cli.ts`, the same entry either
+ * way) so the store under test is the current source, not the host's
+ * installed build; `--worklog-dir` is injected by the runner itself and
+ * pointed at the temp store.
+ */
+function runnerDigests(
+  dir: string,
+  workItem: { id: string; title: string; description: string },
+): RunnerDigests {
+  const fixtureFile = path.join(dir, 'description-only.json');
+  fs.writeFileSync(
+    fixtureFile,
+    JSON.stringify({
+      work_item: workItem,
+      worklog_dir: path.join(dir, '.worklog'),
+    }),
+  );
+
+  const script = path.join(dir, 'description-only.py');
+  fs.writeFileSync(
+    script,
+    [
+      'import json, subprocess, sys',
+      'sys.path.insert(0, sys.argv[2])',
+      'import audit_runner as ar',
+      'fixture = json.loads(open(sys.argv[1], encoding="utf-8").read())',
+      'cli_argv = json.loads(sys.argv[3])',
+      'def runner(cmd, **kwargs):',
+      '    argv = list(cmd)',
+      '    if argv and argv[0] == "wl":',
+      '        argv = cli_argv + argv[1:]',
+      '    return subprocess.run(argv, check=False, text=True, capture_output=True, **kwargs)',
+      'item = fixture["work_item"]',
+      'out = {}',
+      'for schema in (2, 3):',
+      '    out["schema%d" % schema] = ar._compute_content_fingerprint(',
+      '        runner, item["id"],',
+      '        worklog_dir=fixture["worklog_dir"],',
+      '        work_item=item,',
+      '        schema=schema)',
+      'print(json.dumps(out))',
+    ].join('\n'),
+  );
+
+  const output = execFileSync(
+    'python3',
+    [script, fixtureFile, AUDIT_SCRIPTS as string, JSON.stringify(cliInvocation())],
+    { encoding: 'utf8' },
+  ).trim();
+  return JSON.parse(output) as RunnerDigests;
+}
+
+describe('description-only acceptance criteria parity (WL-0MXJ4XEBT00183JE)', () => {
+  it('the fixture exercises every prose marker both readers support', () => {
+    // Green before and after the fix: the digest assertion below is what
+    // catches TS/Python drift, this one pins the fixture's marker coverage so
+    // a later edit cannot silently reduce it.
+    expect(extractAcceptanceCriteria(DESCRIPTION_ONLY_DESCRIPTION)).toEqual(
+      DESCRIPTION_ONLY_CRITERIA,
+    );
+  });
+
+  describe('stored digest vs the runner prose fallback', () => {
+    let state: { tempDir: string; originalCwd: string };
+
+    beforeEach(() => {
+      state = enterTempDir();
+      writeConfig(state.tempDir, 'Description-only parity', 'TEST');
+      writeInitSemaphore(state.tempDir);
+    });
+
+    afterEach(() => {
+      leaveTempDir(state);
+    });
+
+    paritySpec.skipIf(OUTCOME.kind !== 'ok')(
+      'stores the same digest as the runner for a description-only item (schema 2 and 3)',
+      async () => {
+        const descriptionFile = path.join(state.tempDir, 'description-only.md');
+        fs.writeFileSync(descriptionFile, DESCRIPTION_ONLY_DESCRIPTION);
+
+        const created = JSON.parse(
+          (
+            await execAsync(
+              `tsx ${cliPath} --json create -t "${DESCRIPTION_ONLY_TITLE}" --description-file ${descriptionFile}`,
+            )
+          ).stdout,
+        ) as { workItem: { id: string } };
+        const itemId = created.workItem.id;
+
+        // The premise: zero acceptance-criteria table rows, prose only.
+        const acTable = JSON.parse(
+          (await execAsync(`tsx ${cliPath} --json ac show ${itemId}`)).stdout,
+        ) as { count: number };
+        expect(acTable.count, 'the fixture must have zero table rows').toBe(0);
+
+        // The digest `wl` writes for this item.
+        await execAsync(
+          `tsx ${cliPath} --json audit-set ${itemId} --ready-to-close yes --summary "Ready to close: Yes"`,
+        );
+        const stored = (
+          JSON.parse(
+            (await execAsync(`tsx ${cliPath} --json audit-show ${itemId}`)).stdout,
+          ) as { audit: { fingerprint: string | null } }
+        ).audit.fingerprint;
+        expect(stored).toMatch(/^[0-9a-f]{64}$/);
+
+        const workItem = {
+          id: itemId,
+          title: DESCRIPTION_ONLY_TITLE,
+          description: DESCRIPTION_ONLY_DESCRIPTION,
+        };
+        const digests = runnerDigests(state.tempDir, workItem);
+        const wlSchema2 = computeContentFingerprint({
+          title: workItem.title,
+          description: workItem.description,
+          acceptanceCriteria: [],
+          schema: 2,
+        });
+
+        // Schema 3 — the zero-row skew: pre-fix `stored` hashes `[]` and the
+        // runner hashes the four parsed prose rows, so this is the assertion
+        // that starts red and goes green when the resolver lands.
+        expect(digests.schema3).toMatch(/^[0-9a-f]{64}$/);
+        expect(
+          stored,
+          'wl stored digest must equal the runner prose-fallback digest',
+        ).toBe(digests.schema3);
+
+        // Schema 2 — description-only on both sides, unchanged by the fix.
+        expect(wlSchema2).toMatch(/^[0-9a-f]{64}$/);
+        expect(wlSchema2, 'schema 2 stays the description-only formula').toBe(
+          digests.schema2,
+        );
+      },
+    );
   });
 });
