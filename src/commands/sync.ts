@@ -39,6 +39,12 @@ import {
   type PushHeartbeat,
 } from '../sync/push-progress.js';
 import { invalidateCacheForWrite } from '../read-cache-cli.js';
+import {
+  SHRINK_GUARD_MIN_REMOTE_RECORDS,
+  SHRINK_GUARD_RATIO,
+  describeShrinkShortfalls,
+  evaluateFullSnapshotShrink,
+} from '../sync/shrink-guard.js';
 
 const execAsync = contextExec;
 
@@ -74,13 +80,15 @@ export function getSyncDefaults(config?: ReturnType<typeof loadConfig>) {
 export const DEFAULT_FULL_SNAPSHOT_EVERY_N = 10;
 export const DEFAULT_DELTA_SIZE_THRESHOLD = 1_000_000;
 
-// Fail-closed shrink guard (WL-0MXIGUY0B008JJFK): a full snapshot that would
-// carry less than 1/SHRINK_GUARD_RATIO of a populated remote's records is
-// refused unless the operator explicitly overrides it with --accept-shrink.
-// Remotes below SHRINK_GUARD_MIN_REMOTE_RECORDS are considered tiny and are
-// never guarded (a fresh/small project re-anchoring its own remote is normal).
-export const SHRINK_GUARD_MIN_REMOTE_RECORDS = 100;
-export const SHRINK_GUARD_RATIO = 10;
+// Fail-closed shrink guard (WL-0MXIGUY0B008JJFK, per-record-type comparison
+// WL-0MXIGVMQQ007LCVT): a full snapshot that would carry less than
+// 1/SHRINK_GUARD_RATIO of a populated remote's records is refused unless the
+// operator explicitly overrides it with --accept-shrink. Remotes below
+// SHRINK_GUARD_MIN_REMOTE_RECORDS are considered tiny and are never guarded (a
+// fresh/small project re-anchoring its own remote is normal). The thresholds
+// and the decision live in `../sync/shrink-guard.js`; re-exported here for
+// callers that already import them from the command module.
+export { SHRINK_GUARD_MIN_REMOTE_RECORDS, SHRINK_GUARD_RATIO };
 
 export async function performSync(
   dataPath: string,
@@ -528,14 +536,17 @@ export async function performSync(
   // below repairs `local > remote`; it cannot see `local < remote` because the
   // missing records are not in this store.
   //
-  // Compare the record count the snapshot WOULD carry (the merged set, before
-  // it is persisted) with the remote tip's raw count and refuse when the
-  // remote is populated (>= 100 records) and the snapshot would carry less
-  // than a tenth of it. Only a full-state tip is comparable (a delta tip
-  // carries just the change set — `undefined` is a legacy headerless FULL
-  // snapshot), and only a full snapshot can shrink a remote. Runs BEFORE the
-  // persist so a refusal leaves local state untouched; the throw reaches the
-  // command layer, which reports it (exit 1). `--accept-shrink` is the
+  // Compare the record counts the snapshot WOULD carry (the merged set, before
+  // it is persisted) with the remote tip's raw counts and refuse when the
+  // remote is populated (>= 100 records OF THAT TYPE) and the snapshot would
+  // carry less than a tenth of them. The comparison is per record type: an
+  // aggregate check lets a snapshot that lost every item slip through when its
+  // comment count lifts the total above the ratio, wiping the populated type
+  // all the same (WL-0MXIGVMQQ007LCVT). Only a full-state tip is comparable (a
+  // delta tip carries just the change set — `undefined` is a legacy headerless
+  // FULL snapshot), and only a full snapshot can shrink a remote. Runs BEFORE
+  // the persist so a refusal leaves local state untouched; the throw reaches
+  // the command layer, which reports it (exit 1). `--accept-shrink` is the
   // explicit, audit-logged override for a deliberate mass-delete / re-anchor.
   if (
     options.push &&
@@ -544,20 +555,16 @@ export async function performSync(
     remoteSyncKind !== 'delta' &&
     !brokenDeltaChain
   ) {
-    const snapshotItems = itemsToPersist.length;
-    const snapshotComments = commentMergeResult.merged.length;
-    const snapshotRecords = snapshotItems + snapshotComments;
-    const remoteRecords = remoteRawCounts.items + remoteRawCounts.comments;
-    if (
-      remoteRecords >= SHRINK_GUARD_MIN_REMOTE_RECORDS &&
-      snapshotRecords * SHRINK_GUARD_RATIO < remoteRecords
-    ) {
+    const verdict = evaluateFullSnapshotShrink(
+      { items: itemsToPersist.length, comments: commentMergeResult.merged.length },
+      remoteRawCounts,
+    );
+    if (verdict.refused) {
+      const shortfall = describeShrinkShortfalls(verdict.shortfalls);
       if (options.acceptShrink) {
         const bypass =
           `Shrink guard BYPASSED via --accept-shrink: the full snapshot carries ` +
-          `${snapshotItems} work item(s) / ${snapshotComments} comment(s) while the ` +
-          `remote holds ${remoteRawCounts.items} / ${remoteRawCounts.comments} — ` +
-          `shrinking it deliberately.`;
+          `${shortfall} — shrinking the remote deliberately.`;
         logLine(bypass);
         if (!isJsonMode && !isSilent) {
           console.warn(`\n⚠  ${bypass}`);
@@ -565,9 +572,8 @@ export async function performSync(
       } else {
         const detail =
           `Refusing to push a full snapshot that would shrink a populated remote: ` +
-          `the local store would push ${snapshotItems} work item(s) / ${snapshotComments} comment(s), ` +
-          `but the remote holds ${remoteRawCounts.items} / ${remoteRawCounts.comments} ` +
-          `(fewer than 1/${SHRINK_GUARD_RATIO} of the remote's records). ` +
+          `the snapshot would carry ${shortfall} ` +
+          `(fewer than 1/${SHRINK_GUARD_RATIO} of that record type). ` +
           `Nothing was pushed and local state is untouched. ` +
           `This usually means the local store is partial (a fresh clone whose pull was filtered or failed, ` +
           `a cross-project remote, or a recovered/corrupt store). ` +

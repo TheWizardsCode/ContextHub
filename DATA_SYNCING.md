@@ -47,9 +47,10 @@ Worklog stores work items and comments in `.worklog/worklog-data.jsonl` (the mos
 >
 > **Shrink guard (fail closed):** a full snapshot rebuilt from a partial or
 > near-empty local store is refused when it would carry less than a tenth of a
-> populated remote (>= 100 records), because it would overwrite that remote with
-> an order of magnitude fewer records. The refusal happens before any local
-> write, so local state and the remote tip are untouched. Use
+> populated remote (>= 100 records of that record type, compared per type) —
+> because it would overwrite that remote with an order of magnitude fewer
+> records. The refusal happens before any local write, so local state and the
+> remote tip are untouched. Use
 > `wl sync --accept-shrink` to deliberately shrink the remote after verifying the
 > local store (a mass-delete or re-anchor); the bypass is written to the sync
 > log. See [docs/design/incremental-sync.md](docs/design/incremental-sync.md#56-fail-closed-shrink-guard).

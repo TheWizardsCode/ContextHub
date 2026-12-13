@@ -257,17 +257,21 @@ order of magnitude (the incident where the remote kept reverting to eight items)
 A count comparison cannot repair that — the missing records are simply not in
 this store — so the push fails closed instead.
 
-Before the pull result is persisted, the sync compares the record count the
-full snapshot **would** carry (the merged set) with the remote tip's raw count
-(items + comments, before the cross-project prefix filter):
+Before the pull result is persisted, the sync compares the record counts the
+full snapshot **would** carry (the merged set) with the remote tip's raw counts
+(items and comments, before the cross-project prefix filter). The comparison is
+**per record type** — an aggregate total would let a snapshot that lost every
+item slip through whenever its comment count happened to lift the sum above the
+ratio, wiping the populated type all the same:
 
 - Only a **full or legacy headerless** tip is comparable; a delta tip carries
   just the change set, and only a full snapshot can shrink the remote.
-- The remote must hold at least **100 records** — smaller stores are treated as
-  unpopulated and are never guarded.
-- The snapshot is refused when it would carry **less than one tenth** of the
-  remote's records. The refusal happens before any local write, so local state
-  is untouched and the remote tip is unchanged.
+- A record type must hold at least **100 records** on the remote — smaller
+  counts are treated as unpopulated and are never guarded.
+- The snapshot is refused when it would carry, **for any populated record
+  type**, less than one tenth of that type on the remote; the error names each
+  offending type's counts. The refusal happens before any local write, so local
+  state is untouched and the remote tip is unchanged.
 - `wl sync --accept-shrink` is the explicit, audit-logged override for a
 deliberate mass-delete or re-anchor.
 

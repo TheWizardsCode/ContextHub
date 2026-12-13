@@ -829,6 +829,31 @@ describe('Sync divergence detection — fail-closed shrink guard (WL-0MXIGUY0B00
     }
   }, 180000);
 
+  it('AC1: refuses a snapshot that would wipe a populated item type even when comments mask the total', () => {
+    // Per-record-type guard (WL-0MXIGVMQQ007LCVT): 13 snapshot records against
+    // 120 remote records is ~10.8%, so a mixed items+comments sum would let the
+    // push through — and every remote item would be lost.
+    const localId = createRealItem(s.local, 'Surviving local item');
+    for (let i = 0; i < 12; i++) {
+      const cmt = cliRun(s.local, ['--json', 'comment', 'add', localId, '-a', 'tester', '-c', `note ${i}`]);
+      expect(cmt.status, cmt.stderr).toBe(0);
+    }
+    pushFullRemoteRecords(s, 'OTH', 120);
+    const before = remoteTip(s.local);
+
+    const res = cliRun(s.local, ['sync']);
+
+    expect(res.status, res.stderr).not.toBe(0);
+    expect(res.stderr).toContain('Refusing to push a full snapshot');
+    expect(res.stderr).toContain('1 work item');
+    expect(res.stderr).toContain('120');
+
+    const after = remoteTip(s.local);
+    expect(after.sha).toBe(before.sha);
+    expect(after.payload).toContain('OTH-REC-0000');
+    expect(after.payload).not.toContain(localId);
+  }, 180000);
+
   it('AC2: a legitimate full snapshot (local merged records larger than the remote) still pushes', () => {
     // Remote: 120 own-prefix records, all merged into the local store, so the
     // full snapshot carries the whole converged set (>= the remote) — pushing
