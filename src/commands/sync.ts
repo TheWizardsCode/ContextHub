@@ -619,19 +619,40 @@ export async function performSync(
   // `remoteSyncKind === 'full'` gate would silently disable it.
   const dirty = db.countDirtyRecords();
   let divergenceDetected = false;
+  // Divergence logging contract (WL-0MXIGVFSP008BCDF): every path through the
+  // judgement below must log its decision and reason — a forced snapshot
+  // (`Divergence detected: ...`), a deliberate non-decision
+  // (`Divergence check skipped: ...`) or a delta-tip decision/verdict
+  // (`Delta-tip ...`). A branch that stays silent is a bug: from
+  // `.worklog/logs/sync.log` alone an operator must be able to tell why a full
+  // snapshot was (or was not) forced. The skip lines deliberately avoid the
+  // exact phrase "Divergence detected" so a forced snapshot stays
+  // unambiguously greppable.
   if (remoteContent !== null && remoteSyncKind !== 'delta') {
-    if (localItems.length > remoteItems.length && dirty.items === 0) {
-      // Remote has data but fewer items than local, and no dirty item could
-      // carry the missing records — genuine divergence.
-      divergenceDetected = true;
-      logLine(`Divergence detected: local has ${localItems.length} items, remote has ${remoteItems.length} — forcing full snapshot`);
+    if (localItems.length > remoteItems.length) {
+      if (dirty.items === 0) {
+        // Remote has data but fewer items than local, and no dirty item could
+        // carry the missing records — genuine divergence.
+        divergenceDetected = true;
+        logLine(`Divergence detected: local has ${localItems.length} items, remote has ${remoteItems.length} — forcing full snapshot`);
+      } else {
+        logLine(`Divergence check skipped: local has ${localItems.length} items, remote has ${remoteItems.length}, but ${dirty.items} dirty item(s) will carry the missing records via the delta export — no full snapshot needed`);
+      }
     }
-    if (localComments.length > remoteComments.length && dirty.comments === 0) {
-      divergenceDetected = true;
-      logLine(`Divergence detected: local has ${localComments.length} comments, remote has ${remoteComments.length} — forcing full snapshot`);
+    if (localComments.length > remoteComments.length) {
+      if (dirty.comments === 0) {
+        divergenceDetected = true;
+        logLine(`Divergence detected: local has ${localComments.length} comments, remote has ${remoteComments.length} — forcing full snapshot`);
+      } else {
+        logLine(`Divergence check skipped: local has ${localComments.length} comments, remote has ${remoteComments.length}, but ${dirty.comments} dirty comment(s) will carry the missing records via the delta export — no full snapshot needed`);
+      }
     }
   }
   if (remoteContent !== null && remoteSyncKind === 'delta') {
+    // Log the decision itself, not just its verdict (AC1): a delta tip carries
+    // only the change set, so record counts cannot describe the remote state
+    // and the count comparison above is deliberately skipped.
+    logLine('Delta-tip divergence: judged by lineage, not record counts (a delta tip carries only the change set, so its counts cannot describe the remote store)');
     // A delta tip is a subset of the remote state by construction, so counts
     // prove nothing. What it CAN reveal is a rewritten remote chain: if the
     // tip no longer descends from the ref we last synced, our records are gone

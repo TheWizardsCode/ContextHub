@@ -644,4 +644,92 @@ describe('Sync divergence detection — lineage verdict logging (WL-0MXIGURSG002
     expect(after.sha).toBe(tipBefore.sha);
     expect(after.kind).toBe('delta');
   }, 180000);
+
+  // ───────────────────────────────────────────────────────────────────
+  // Positive verdict + deliberate-skip logging (WL-0MXIGVFSP008BCDF)
+  //
+  // AC1 names "delta tip judged by lineage" as one of the decisions that
+  // must be logged, and requires every branch that skips divergence to say
+  // why. These cases pin the decision line (not just the verdict) and the
+  // count branch's dirty-guard skip, so neither can regress to silence.
+  // ───────────────────────────────────────────────────────────────────
+  describe('judged-by-lineage and dirty-guard skip logging (WL-0MXIGVFSP008BCDF)', () => {
+    it('logs the decision to judge a delta tip by lineage, before the verdict', () => {
+      reachDeltaTip();
+
+      markLog();
+      const third = cliRun(s.local, ['sync']);
+      expect(third.status, third.stderr).toBe(0);
+
+      const log = appendedLog();
+      // The decision itself is logged, with its reason: a delta tip carries
+      // only the change set, so record counts cannot describe the remote.
+      expect(log).toContain('judged by lineage');
+      expect(log).toContain('change set');
+
+      // Ordering: the decision line precedes the verdict it justifies.
+      const decisionAt = log.indexOf('judged by lineage');
+      const verdictAt = log.indexOf('Delta-tip lineage confirmed');
+      expect(decisionAt).toBeGreaterThanOrEqual(0);
+      expect(verdictAt).toBeGreaterThan(decisionAt);
+
+      // ...and it is a non-decision: no divergence, no forced snapshot.
+      expect(log).not.toContain('Divergence detected');
+    }, 180000);
+
+    it('logs why the item count check skips divergence when a dirty item carries the shortfall', () => {
+      createRealItem(s.local, 'Alpha');
+      createRealItem(s.local, 'Beta');
+      const first = cliRun(s.local, ['--json', 'sync']);
+      expect(first.status, first.stderr).toBe(0);
+      expect(remoteTip(s.local).kind).toBe('full');
+
+      // Local now holds one item more than the remote full tip, and that item
+      // is dirty: the delta export carries it, so a full snapshot would be
+      // the wrong repair. The skip must still state its reason.
+      const gamma = createRealItem(s.local, 'Gamma');
+
+      markLog();
+      const second = cliRun(s.local, ['--json', 'sync']);
+      expect(second.status, second.stderr).toBe(0);
+
+      const log = appendedLog();
+      expect(log).toContain('Divergence check skipped');
+      expect(log).toContain('dirty item');
+      expect(log).not.toContain('Divergence detected');
+      expect(second.stderr).not.toContain('Sync divergence detected');
+
+      // The dirty item reached the remote via the delta export — no full
+      // snapshot, so the remote tip stays a delta carrying just the change.
+      const after = remoteTip(s.local);
+      expect(after.kind).toBe('delta');
+      expect(after.payload).toContain(gamma);
+    }, 180000);
+
+    it('logs why the comment count check skips divergence when a dirty comment carries the shortfall', () => {
+      const alpha = createRealItem(s.local, 'Alpha');
+      const first = cliRun(s.local, ['--json', 'sync']);
+      expect(first.status, first.stderr).toBe(0);
+      expect(remoteTip(s.local).kind).toBe('full');
+
+      // Local holds one comment more than the remote full tip, and that
+      // comment is dirty: the delta export carries it.
+      const cmt = cliRun(s.local, ['--json', 'comment', 'add', alpha, '-a', 'tester', '-c', 'alpha note']);
+      expect(cmt.status, cmt.stderr).toBe(0);
+
+      markLog();
+      const second = cliRun(s.local, ['--json', 'sync']);
+      expect(second.status, second.stderr).toBe(0);
+
+      const log = appendedLog();
+      expect(log).toContain('Divergence check skipped');
+      expect(log).toContain('dirty comment');
+      expect(log).not.toContain('Divergence detected');
+      expect(second.stderr).not.toContain('Sync divergence detected');
+
+      const after = remoteTip(s.local);
+      expect(after.kind).toBe('delta');
+      expect(after.payload).toContain('alpha note');
+    }, 180000);
+  });
 });
