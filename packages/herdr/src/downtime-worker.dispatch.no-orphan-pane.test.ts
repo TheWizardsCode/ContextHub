@@ -33,9 +33,20 @@
  * `downtime-worker.fixtures.ts`; no setup logic is re-implemented here.
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { dispatchDowntimeWork } from './downtime-worker.js';
 import { makeDeps } from './downtime-worker.fixtures.js';
+import { dispatchScheduledPrompt } from './downtime-worker.dispatch-claims.js';
+import {
+  DISPATCHER_ANCHOR_FILE,
+  DISPATCHER_ROOT_TAB_LABEL,
+  DISPATCHER_WORKSPACE_LABEL,
+  getDispatcherAnchor,
+} from './dispatcher-anchor.js';
+import { FakeDispatcherWorkspaceTopology } from './__fixtures__/fake-dispatcher-workspace.js';
 
 const IMPLEMENT_CANDIDATE = {
   id: 'WL-ABC',
@@ -405,5 +416,78 @@ describe('no orphaned placeholder pane — cleanup fail-safety (WL-0MW5JE0SZ0057
     );
     // Closing the persisted Dispatcher anchor would re-provision a blank pane.
     expect(deps.closePane).not.toHaveBeenCalled();
+  });
+});
+
+// ── AC1 (WL-0MXHFE77X003GJX7): the Dispatcher workspace keeps no empty tab ──
+//
+// The consumer-facing half of the initial-terminal removal: after a scheduled
+// dispatch succeeds, a tab read of the `Dispatcher` workspace must show the live
+// Pi session pane and NO empty terminal tab left over from provisioning.
+// Committed RED (`it.fails`) — the repo's documented TDD pattern — and flipped
+// to plain `it(` by the implementation child (WL-0MXHFEBNT007UPFW).
+//
+// Driven through the real `getDispatcherAnchor` (provisioning + persistence) over
+// the fake herdr topology, so the tab state asserted is the consequence of the
+// production close, not of a mock's call log.
+
+describe('no empty Dispatcher terminal tab after a scheduled dispatch (WL-0MXHFE77X003GJX7)', () => {
+  const PROMPT = {
+    id: '/skill:refactor',
+    prompt: '/skill:refactor',
+    intervalDays: 3,
+    lastTriggeredAt: null,
+    priority: 'high' as const,
+  };
+
+  let coordinationDir: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    coordinationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-empty-tab-'));
+    saved = process.env.HERDR_COORDINATION_DIR;
+    process.env.HERDR_COORDINATION_DIR = coordinationDir;
+  });
+
+  afterEach(() => {
+    if (saved !== undefined) process.env.HERDR_COORDINATION_DIR = saved;
+    else delete process.env.HERDR_COORDINATION_DIR;
+    try {
+      fs.rmSync(coordinationDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch {
+      // best effort: a leftover tmp dir is debris, not a verdict
+    }
+  });
+
+  it.fails('[red] AC1: no empty terminal tab remains beside the live Pi session pane', async () => {
+    const topology = new FakeDispatcherWorkspaceTopology();
+    const deps = makeDeps({
+      getDispatcherAnchor: (cwd: string) => getDispatcherAnchor(cwd, topology.anchorDeps()),
+      getRunningDowntimePanes: vi.fn(async () => topology.runningPanesResult()),
+      closePane: vi.fn(async (paneId: string) => topology.closePane(paneId)),
+      spawnAgentPane: vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
+        const paneId = topology.spawnSiblingPane(
+          spawnOpts.anchorId ?? '',
+          `Downtime ${PROMPT.id}`,
+        );
+        return { ok: true as const, paneId };
+      }),
+    });
+
+    const outcome = await dispatchScheduledPrompt(deps, PROMPT, { model: 'plan', cwd: '/repo' });
+    expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
+
+    const workspaceId = topology.calls.createWorkspace[0]?.workspaceId;
+    expect(workspaceId).toBeDefined();
+    const tabs = await topology.listTabs(workspaceId);
+    expect(tabs).not.toBeNull();
+
+    // Red witness: exactly one tab remains — the `Downtime` tab — and it holds
+    // only the live Pi session pane. An empty terminal tab would show up here as
+    // a tab whose pane list is empty (or as a second, blank-labelled tab).
+    expect(tabs?.map((tab) => tab.label)).toEqual([DISPATCHER_ROOT_TAB_LABEL]);
+    const livePaneId = topology.downtimePanes()[0]?.paneId;
+    expect(topology.paneIdsOfTab(workspaceId!, tabs![0].tabId)).toEqual([livePaneId]);
+    expect(topology.calls.createWorkspace[0].label).toBe(DISPATCHER_WORKSPACE_LABEL);
   });
 });

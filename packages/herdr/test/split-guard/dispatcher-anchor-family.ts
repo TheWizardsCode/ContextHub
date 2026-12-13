@@ -131,10 +131,13 @@ export const DISPATCHER_ANCHOR_RUNTIME_CYCLE_BASELINE: readonly (readonly string
  * `downtime-worker.dispatch-claims.ts` and imports the anchor types only.
  */
 export const KNOWN_CONSUMER_FILES: readonly string[] = [
+  'packages/herdr/src/__fixtures__/fake-dispatcher-workspace.ts',
   'packages/herdr/src/dispatcher-anchor.test.ts',
+  'packages/herdr/src/downtime-worker.dispatch-claims.test.ts',
   'packages/herdr/src/downtime-worker.dispatch-claims.ts',
   'packages/herdr/src/downtime-worker.dispatch-contract.ts',
   'packages/herdr/src/downtime-worker.dispatch-placement.ts',
+  'packages/herdr/src/downtime-worker.dispatch.no-orphan-pane.test.ts',
   'packages/herdr/src/downtime-worker.worker-contract.ts',
   'packages/herdr/src/hydrator.ts',
   'packages/herdr/src/index.anchor-resolvers.ts',

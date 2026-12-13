@@ -215,6 +215,88 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
   });
 });
 
+// ── Dispatcher initial-terminal capture (WL-0MXHFE77X003GJX7 AC1) ───────
+//
+// `herdr workspace create` always auto-provisions a bash root pane, which
+// provisioning adopts into the `Downtime` tab and persists as the anchor. That
+// root pane is the workspace's **initial terminal**, and the scheduled-dispatch
+// success path must be able to name it later WITHOUT guessing from a tab label
+// (WL-0MXHFEBNT007UPFW). Provisioning therefore records the id it received from
+// `createWorkspace` alongside the anchor as `initialTerminalPaneId`.
+//
+// Committed RED (`it.fails`) — the repo's documented TDD pattern — because the
+// field does not exist on the pre-change tree; the implementation child flips
+// each `it.fails(` to `it(`. NOTE for that child: the additive field also makes
+// the *exact-shape* assertions above (`expect(got).toEqual({ paneId, workspaceId })`
+// in "AC2 idempotent provisioning", "AC4 closed-pane auto-reprovision", the
+// root-pane-adoption specs and the dormant-adoption specs) need the new key
+// added — they are anchor-shape assertions, not tab-root placeholder
+// expectations, so extending them preserves their intent.
+
+describe('Dispatcher initial-terminal capture (WL-0MXHFE77X003GJX7 AC1)', () => {
+  /** Anchor with the additive capture field, read without relying on the type. */
+  const capture = (anchor: unknown): string | undefined =>
+    (anchor as { initialTerminalPaneId?: string } | null)?.initialTerminalPaneId;
+
+  it.fails(
+    '[red] AC1: fresh provisioning records the auto-provisioned root pane id',
+    async () => {
+      const deps: DispatcherAnchorDeps = {
+        createWorkspace: vi.fn(async () => ({ workspaceId: 'wD', paneId: 'wD:p1' })),
+        isPaneAlive: vi.fn(async () => true),
+        movePaneToNewTab: vi.fn(async () => true),
+      };
+
+      const got = await getDispatcherAnchor(tmpDir, deps);
+
+      // The captured id IS the root pane `createWorkspace` returned — the pane
+      // adopted into the `Downtime` tab, never a tab-label guess.
+      expect(capture(got)).toBe('wD:p1');
+      expect(capture(readPersisted())).toBe('wD:p1');
+    },
+  );
+
+  it.fails(
+    '[red] AC1: the captured id survives the readAnchor round-trip (next dispatch sees it)',
+    async () => {
+      const createWorkspace = vi.fn(async () => ({ workspaceId: 'wD', paneId: 'wD:p1' }));
+      await getDispatcherAnchor(tmpDir, {
+        createWorkspace,
+        isPaneAlive: vi.fn(async () => true),
+        movePaneToNewTab: vi.fn(async () => true),
+      });
+
+      // A later dispatch re-reads the persisted anchor; provisioning must NOT
+      // run again, and the capture must still be readable from the file.
+      const second = await getDispatcherAnchor(tmpDir, {
+        createWorkspace: vi.fn(async () => {
+          throw new Error('should not re-provision a live anchor');
+        }),
+        isPaneAlive: vi.fn(async () => true),
+      });
+
+      expect(capture(second)).toBe('wD:p1');
+    },
+  );
+
+  it.fails(
+    '[red] AC1: a stale-pane re-provision captures the REPLACEMENT root pane id',
+    async () => {
+      writePersisted({ paneId: 'wD:OLD', workspaceId: 'wD' });
+
+      const got = await getDispatcherAnchor(tmpDir, {
+        createWorkspace: vi.fn(async () => ({ workspaceId: 'wD2', paneId: 'wD2:p1' })),
+        isPaneAlive: vi.fn(async () => false),
+        movePaneToNewTab: vi.fn(async () => true),
+      });
+
+      // The old capture must not survive onto a replacement workspace.
+      expect(capture(got)).toBe('wD2:p1');
+      expect(capture(readPersisted())).toBe('wD2:p1');
+    },
+  );
+});
+
 // ── herdr CLI parsers ──────────────────────────────────────────────────
 
 describe('tab/pane CLI parsers', () => {
