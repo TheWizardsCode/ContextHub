@@ -12,15 +12,19 @@
  * them are startable and which are still held (with the dependency-edge
  * targets holding each one); `collectChildHolds` builds the held-parent map for
  * a candidate pool; `filterBlockedCandidates` is the stage-8 gate the pipeline
- * calls (own blockers plus the derived child hold).
+ * calls (own blockers plus the derived child hold); `withChildReadiness` and
+ * `collectChildHoldViews` project that derivation onto the `child_readiness`
+ * evidence a selection result and the batch `held_items` summary carry
+ * (WL-0MXHSMWIH000MNG7).
  *
  * The hold is a **read-time derivation**: nothing is written, so unblocking
  * one child makes the next read offer the epic again.
  *
  * ## Boundary
  *
- * **Belongs here.** The child-readiness derivation and the candidate-hold gate
- * built on it. Reads the store through `WorklogDatabaseContext` and the shared
+ * **Belongs here.** The child-readiness derivation, the candidate-hold gate
+ * built on it and the evidence projection (`ChildReadinessView`) that reports
+ * it. Reads the store through `WorklogDatabaseContext` and the shared
  * `EdgeCache`; writes nothing.
  *
  * **Does NOT belong here.** Dependency-edge CRUD, blocker predicates and
@@ -34,14 +38,17 @@
  * at 700 lines each and this concern belongs to neither slice.
  */
 
-import { WorkItem, WorkItemStatus } from '../types.js';
-import { EdgeCache, WorklogDatabaseContext } from './context.js';
+import { ChildReadinessView, NextWorkItemResult, WorkItem, WorkItemStatus } from '../types.js';
+import { EdgeCache, WorklogDatabaseContext, buildEdgeCache } from './context.js';
 import {
   getActiveDependencyBlockers,
   getForeignDependencyViews,
   hasActiveBlockers,
 } from './dependencies.js';
 import { getNonClosedChildren } from './hierarchy.js';
+// Shared soft-delete predicate, so the batch evidence reads the same
+// "soft-deleted" definition as every other read (WL-0MW7S20IC001F3AP).
+import { isSoftDeleted } from './work-items.js';
 
 /** A direct child that {@link getChildReadiness} reports as holding its parent. */
 export interface HeldChild {
@@ -197,5 +204,66 @@ export function filterBlockedCandidates(
   return pool.filter(
     item =>
       !hasActiveBlockers(ctx, item.id, edgeCache) && !childHolds.has(item.id),
+  );
+}
+
+/**
+ * Project a derived readiness onto the wire shape `next` emits.
+ *
+ * The view carries ids and edge targets only (no titles, no prose), so a
+ * consumer — the CLI, the worklist feed or the herdr dispatcher — renders the
+ * hold itself.
+ */
+export function toChildReadinessView(
+  parentId: string,
+  readiness: ChildReadiness,
+): ChildReadinessView {
+  return { id: parentId, holding_children: readiness.holdingChildren };
+}
+
+/**
+ * Attach the derived child-readiness evidence to a selection result.
+ *
+ * Mirrors `withForeignDependencies` in `next-pipeline.ts`: the key is omitted
+ * entirely when the item has no child-derived hold (a leaf, an epic with a
+ * startable child, or a closed one), so output for every other item is
+ * byte-identical to the shape before the child-readiness gate.
+ */
+export function withChildReadiness(
+  ctx: WorklogDatabaseContext,
+  result: NextWorkItemResult,
+  edgeCache?: EdgeCache,
+): NextWorkItemResult {
+  const workItem = result.workItem;
+  if (!workItem) return result;
+  const hold = collectChildHolds(ctx, [workItem], edgeCache).get(workItem.id);
+  if (!hold) return result;
+  return { ...result, child_readiness: toChildReadinessView(workItem.id, hold) };
+}
+
+/**
+ * Every open item currently held by child readiness, as wire views — the
+ * batch `held_items` evidence `wl next -n N --json` carries beside its feed.
+ *
+ * Closed and soft-deleted rows are never reported: a completed epic cannot be
+ * held from work, and reporting it would turn the evidence into noise.
+ *
+ * A caller-supplied `edgeCache` is reused; otherwise one batched cache is
+ * built here so the store-wide scan never degrades into per-item reads.
+ */
+export function collectChildHoldViews(
+  ctx: WorklogDatabaseContext,
+  items: WorkItem[],
+  edgeCache?: EdgeCache,
+): ChildReadinessView[] {
+  const cache = edgeCache ?? buildEdgeCache(ctx, items);
+  const open = items.filter(
+    item =>
+      !isSoftDeleted(item) &&
+      item.status !== 'completed' &&
+      item.stage !== 'done',
+  );
+  return [...collectChildHolds(ctx, open, cache)].map(([id, readiness]) =>
+    toChildReadinessView(id, readiness),
   );
 }

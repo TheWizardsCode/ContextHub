@@ -58,9 +58,10 @@ import { handleCriticalEscalation } from './critical-escalation.js';
 // never selected while `wl update` rejects it. `work-items.ts` imports only
 // context/types/status-stage-rules, so this sibling import is acyclic.
 import { isSoftDeleted } from './work-items.js';
-// Stage-8 candidate gate (own blockers + derived child readiness), kept in its
-// own module so this slice stays inside the 700-line extraction target.
-import { filterBlockedCandidates } from './child-readiness.js';
+// Stage-8 candidate gate (own blockers + derived child readiness) and the
+// `child_readiness` evidence attachment, kept in its own module so this slice
+// stays inside the 700-line extraction target.
+import { filterBlockedCandidates, withChildReadiness } from './child-readiness.js';
 /**
  * Consolidated filter pipeline for wl next candidate selection.
  *
@@ -265,10 +266,10 @@ export function resolveBlockerToRoot(
 }
 
 /**
- * Attach the shared foreign-dependency view to a selection result.
- *
- * The key is omitted entirely when the item has no foreign edges, so output
- * for items without cross-project edges stays byte-identical to before.
+ * Attach the shared evidence views to a selection result: the foreign-
+ * dependency view, then the derived child-readiness hold (`child_readiness`).
+ * Each key is omitted entirely when absent, so unrelated output stays
+ * byte-identical to the pre-evidence shape.
  */
 function withForeignDependencies(
   ctx: WorklogDatabaseContext,
@@ -277,8 +278,8 @@ function withForeignDependencies(
 ): NextWorkItemResult {
   if (!result.workItem) return result;
   const foreignDependencies = getForeignDependencyViews(ctx, result.workItem.id, edgeCache);
-  if (foreignDependencies.length === 0) return result;
-  return { ...result, foreign_dependencies: foreignDependencies };
+  const withForeign = foreignDependencies.length === 0 ? result : { ...result, foreign_dependencies: foreignDependencies };
+  return withChildReadiness(ctx, withForeign, edgeCache);
 }
 
 /**

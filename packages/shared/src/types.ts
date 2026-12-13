@@ -621,6 +621,29 @@ export interface ForeignDependencyView {
 }
 
 /**
+ * Derived child-readiness evidence for a held parent (epic).
+ *
+ * An epic's readiness is derived from its children at read time: when every
+ * non-closed child is itself held, the epic is not offered as startable work.
+ * This view names the hold instead of leaving a bare `blocked`, so a
+ * deliberately inspected epic (`wl next --include-blocked`) and the batch
+ * `held_items` summary can explain themselves.
+ *
+ * Ids and edge targets only — no prose composed in the data layer.
+ */
+export interface ChildReadinessView {
+  /** The held parent (epic) work-item id. */
+  id: string;
+  /** Every child still holding the parent, with the edge targets doing it. */
+  holding_children: Array<{
+    id: string;
+    status: WorkItemStatus;
+    /** Dependency-edge target ids (local or foreign) holding the child. */
+    blockers: string[];
+  }>;
+}
+
+/**
  * Result of finding the next work item with selection reason
  */
 export interface NextWorkItemResult {
@@ -632,6 +655,12 @@ export interface NextWorkItemResult {
    * edges is byte-identical to the pre-cross-repo shape).
    */
   foreign_dependencies?: ForeignDependencyView[];
+  /**
+   * The item's own child-derived hold, present only when its children are all
+   * held (so output for every other item is byte-identical to the shape before
+   * the child-readiness gate).
+   */
+  child_readiness?: ChildReadinessView;
 }
 
 /**

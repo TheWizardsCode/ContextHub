@@ -43,8 +43,10 @@
  * green.
  *   - the gate child (WL-0MXHSMW1T0094AQ7) turned those pins green and flipped
  *     them to plain `it(...)`;
- *   - the evidence child (WL-0MXHSMWIH000MNG7) still owns the remaining
- *     `it.fails(...)` pin: the `child_readiness` key on the selection result.
+ *   - the evidence child (WL-0MXHSMWIH000MNG7) turned the last pin — the
+ *     `child_readiness` key on the selection result — green and flipped it too.
+ * Its CLI-visible half (batch `held_items`, human output) lives in
+ * `tests/next-child-readiness-evidence.test.ts`.
  * The always-green harness controls at the bottom keep a broken fixture (or a
  * vacuous spy) from hiding behind a pin.
  *
@@ -435,9 +437,9 @@ describe('wl next — epic child readiness', () => {
     },
   );
 
-  // ── RED pin: the evidence (evidence child WL-0MXHSMWIH000MNG7) ──────
+  // ── the evidence (evidence child WL-0MXHSMWIH000MNG7) ──────────────
 
-  it.fails(
+  it(
     'returns the held epic under --include-blocked with its child_readiness evidence',
     () => {
       const epic = makeEpic(db, 'Held inspectable epic');
@@ -459,6 +461,47 @@ describe('wl next — epic child readiness', () => {
       });
     },
   );
+
+  // ── the batch evidence surface (evidence child WL-0MXHSMWIH000MNG7) ──
+
+  it('reports every held epic as batch held-item evidence', () => {
+    const heldEpic = makeEpic(db, 'Held epic');
+    const blocker = makeOpenItem(db, 'Prerequisite');
+    const held = makeBlockedChild(db, heldEpic.id, 'Held child', blocker.id);
+
+    // A second epic with a startable child is not evidence: its hold is empty.
+    const startableEpic = makeEpic(db, 'Startable epic');
+    makeChild(db, startableEpic.id, 'Startable child');
+
+    expect(db.getChildReadinessHolds()).toEqual([
+      {
+        id: heldEpic.id,
+        holding_children: [{ id: held.id, status: 'blocked', blockers: [blocker.id] }],
+      },
+    ]);
+  });
+
+  it('builds the batch evidence from one batched cache, not per-item store reads', () => {
+    const epic = makeEpic(db, 'Held epic');
+    const blocker = makeOpenItem(db, 'Prerequisite');
+    const held = makeBlockedChild(db, epic.id, 'Held child', blocker.id);
+
+    const ctx = contextOf(db);
+    const itemReads = vi.spyOn(ctx.store, 'getWorkItem');
+    const views = db.getChildReadinessHolds();
+
+    expect(views).toEqual([
+      {
+        id: epic.id,
+        holding_children: [{ id: held.id, status: 'blocked', blockers: [blocker.id] }],
+      },
+    ]);
+    expect(
+      itemReads.mock.calls
+        .map(([itemId]) => itemId)
+        .filter((itemId) => itemId === held.id),
+    ).toEqual([]);
+  });
 
   // ── always-green harness controls ───────────────────────────────────
 

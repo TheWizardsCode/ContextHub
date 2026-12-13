@@ -32,6 +32,7 @@ export {
   type NextWorkItemResult,
   type ForeignDependencyState,
   type ForeignDependencyView,
+  type ChildReadinessView,
   type ShowJsonOutput,
   type DemotedParent,
   type RevertedItem,

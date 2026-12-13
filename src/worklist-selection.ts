@@ -19,7 +19,7 @@
  */
 
 import type { WorklogDatabase } from './database.js';
-import type { ForeignDependencyView, WorkItem } from './types.js';
+import type { ChildReadinessView, ForeignDependencyView, WorkItem } from './types.js';
 import { extractFilePaths, type GroupAssignment } from './commands/helpers.js';
 import { assignItemGroups, compareGroupedItems } from './commands/grouping.js';
 import { resolveNotStartedFilter } from './not-started.js';
@@ -47,6 +47,12 @@ export interface BrowseFeedEntry {
    * has at least one cross-project edge (cross-repo gating, AC3).
    */
   foreign_dependencies?: ForeignDependencyView[];
+  /**
+   * The item's own child-derived hold. Present only when the epic's children
+   * are all held (WL-0MXHSMWIH000MNG7); carried through untouched so `next`
+   * and `worklist` explain the same hold.
+   */
+  child_readiness?: ChildReadinessView;
   /** 1-indexed parallel-safe group (only when more than one item was requested). */
   group?: number;
   /** Human-readable group label (only when more than one item was requested). */
@@ -99,6 +105,12 @@ export interface BrowseFeedSelection {
   note: string;
   /** True when parallel-safe groups were assigned (`count > 1`). */
   groupsEnabled: boolean;
+  /**
+   * Every open epic held by child readiness in this store, as evidence views.
+   * Emitted beside the batch feed (`held_items`) so a held epic that the gate
+   * excluded still explains itself; empty means the key is omitted.
+   */
+  heldItems: ChildReadinessView[];
 }
 
 /** Normalise a `groups` option to a usable maximum (default 3, minimum 1). */
@@ -219,6 +231,16 @@ export function selectBrowseFeed(
     };
   };
 
+  // ── Held-epic evidence (one batched read, batch feed only) ────────
+  // The gate excluded these epics from the feed, so the batch payload names
+  // them beside it (WL-0MXHSMWIH000MNG7). The single-item shape never carries
+  // `held_items`, so the scan is skipped there. Guarded for partial test
+  // doubles that implement only the selection surface.
+  const heldItems: ChildReadinessView[] =
+    count > 1 && typeof (db as any).getChildReadinessHolds === 'function'
+      ? (db as any).getChildReadinessHolds()
+      : [];
+
   const results: BrowseFeedEntry[] = rawResults.map((result: any) => ({
     ...result,
     workItem: enrichWorkItem(result?.workItem),
@@ -262,5 +284,5 @@ export function selectBrowseFeed(
     );
   }
 
-  return { results, items, requested: count, note, groupsEnabled };
+  return { results, items, requested: count, note, groupsEnabled, heldItems };
 }
