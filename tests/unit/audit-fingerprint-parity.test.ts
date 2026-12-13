@@ -763,3 +763,167 @@ describe('description-only acceptance criteria parity (WL-0MXJ4XEBT00183JE)', ()
     );
   });
 });
+
+/**
+ * Session-persisted child reuse honours the recorded digest schema
+ * (WL-0MXLZN6E1000Z8UE).
+ *
+ * `wl audit-set --audit-file` stores the item's schema-3 content digest but the
+ * report itself carries no embedded `Audit content fingerprint:` line. The
+ * audit runner therefore reads the digest from the audit RECORD
+ * (`audit.fingerprint`) and re-derives it under the schema the record declares
+ * (`audit.fingerprintSchema`). A record without that declaration defaults to
+ * schema 2, whose description-only digest can never equal the stored schema-3
+ * digest — so an unchanged child is reported `stale` and the in-main-slot
+ * screen never converges.
+ *
+ * This oracle drives the runner's own functions against a real `wl` store:
+ *
+ *  - `_resolve_stored_content_fingerprint` must resolve `(3, <stored digest>)`
+ *    from the record, and still default to schema 2 when the declaration is
+ *    stripped (the pre-fix shape);
+ *  - `_get_child_audit_verdict` must return `(True, 'ready', audited_at)` for
+ *    the unchanged child, proving the verdict is reused rather than
+ *    re-screened.
+ */
+
+interface ChildReuseOracle {
+  resolved: [number, string] | null;
+  withoutSchema: [number, string] | null;
+  verdict: [boolean | null, string, string | null];
+  currentSchema3: string | null;
+  currentSchema2: string | null;
+}
+
+/**
+ * Run the runner's session-persisted reuse path against the store in *dir*.
+ *
+ * The custom runner rewrites `wl` calls to this checkout's CLI entry (the
+ * same `cliInvocation()` used by `runnerDigests`), and `_run_wl` injects
+ * `--worklog-dir` so every read targets the temp store.
+ */
+function childReuseOracle(dir: string, childId: string, audit: unknown): ChildReuseOracle {
+  const fixtureFile = path.join(dir, 'child-reuse.json');
+  fs.writeFileSync(
+    fixtureFile,
+    JSON.stringify({
+      child_id: childId,
+      worklog_dir: path.join(dir, '.worklog'),
+      audit,
+    }),
+  );
+
+  const script = path.join(dir, 'child-reuse.py');
+  fs.writeFileSync(
+    script,
+    [
+      'import json, subprocess, sys',
+      'sys.path.insert(0, sys.argv[2])',
+      'import audit_runner as ar',
+      'fixture = json.loads(open(sys.argv[1], encoding="utf-8").read())',
+      'cli_argv = json.loads(sys.argv[3])',
+      'def runner(cmd, **kwargs):',
+      '    argv = list(cmd)',
+      '    if argv and argv[0] == "wl":',
+      '        argv = cli_argv + argv[1:]',
+      '    return subprocess.run(argv, check=False, text=True, capture_output=True, **kwargs)',
+      'audit = fixture["audit"]',
+      'raw = audit["rawOutput"]',
+      'resolved = ar._resolve_stored_content_fingerprint(raw, audit)',
+      'without_schema = dict(audit)',
+      'without_schema.pop("fingerprintSchema", None)',
+      'legacy = ar._resolve_stored_content_fingerprint(raw, without_schema)',
+      'verdict = ar._get_child_audit_verdict(',
+      '    runner, fixture["child_id"], worklog_dir=fixture["worklog_dir"])',
+      'print(json.dumps({',
+      '    "resolved": list(resolved) if resolved is not None else None,',
+      '    "withoutSchema": list(legacy) if legacy is not None else None,',
+      '    "verdict": list(verdict),',
+      '    "currentSchema3": ar._compute_content_fingerprint(',
+      '        runner, fixture["child_id"],',
+      '        worklog_dir=fixture["worklog_dir"], schema=3),',
+      '    "currentSchema2": ar._compute_content_fingerprint(',
+      '        runner, fixture["child_id"],',
+      '        worklog_dir=fixture["worklog_dir"], schema=2),',
+      '}))',
+    ].join('\n'),
+  );
+
+  const output = execFileSync(
+    'python3',
+    [script, fixtureFile, AUDIT_SCRIPTS as string, JSON.stringify(cliInvocation())],
+    { encoding: 'utf8' },
+  ).trim();
+  return JSON.parse(output) as ChildReuseOracle;
+}
+
+describe('session-persisted child reuse honours the recorded schema (WL-0MXLZN6E1000Z8UE)', () => {
+  let state: { tempDir: string; originalCwd: string };
+
+  beforeEach(() => {
+    state = enterTempDir();
+    writeConfig(state.tempDir, 'Child reuse schema', 'TEST');
+    writeInitSemaphore(state.tempDir);
+  });
+
+  afterEach(() => {
+    leaveTempDir(state);
+  });
+
+  it.skipIf(OUTCOME.kind !== 'ok')(
+    'reuses the verdict when the record declares schema 3 (AC2)',
+    async () => {
+      const descriptionFile = path.join(state.tempDir, 'child-description.md');
+      fs.writeFileSync(descriptionFile, DESCRIPTION_ONLY_DESCRIPTION);
+      const created = JSON.parse(
+        (
+          await execAsync(
+            `tsx ${cliPath} --json create -t "${DESCRIPTION_ONLY_TITLE}" --description-file ${descriptionFile}`,
+          )
+        ).stdout,
+      ) as { workItem: { id: string } };
+      const childId = created.workItem.id;
+
+      // A session-persisted report: no embedded `Audit content fingerprint:`
+      // line, so the runner must read the digest from the audit record.
+      const reportFile = path.join(state.tempDir, 'child-audit.md');
+      fs.writeFileSync(
+        reportFile,
+        'Ready to close: Yes\n\nAll criteria on the child are acceptable.\n',
+      );
+      await execAsync(
+        `tsx ${cliPath} --json audit-set ${childId} --ready-to-close yes --audit-file ${reportFile}`,
+      );
+
+      const shown = JSON.parse(
+        (await execAsync(`tsx ${cliPath} --json audit-show ${childId}`)).stdout,
+      ) as {
+        audit: {
+          fingerprint: string | null;
+          fingerprintSchema: number | null;
+          auditedAt: string;
+          rawOutput: string | null;
+        };
+      };
+      expect(shown.audit.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(shown.audit.fingerprintSchema).toBe(3);
+
+      const oracle = childReuseOracle(state.tempDir, childId, shown.audit);
+
+      // The record's declared schema is honoured: resolve (3, stored digest).
+      expect(oracle.resolved).toEqual([3, shown.audit.fingerprint]);
+      // And the runner's current schema-3 digest equals the stored one.
+      expect(oracle.currentSchema3).toBe(shown.audit.fingerprint);
+
+      // The unchanged child is reused, not re-screened.
+      expect(oracle.verdict[0]).toBe(true);
+      expect(oracle.verdict[1]).toBe('ready');
+      expect(oracle.verdict[2]).toBe(shown.audit.auditedAt);
+
+      // Pre-fix shape (no declared schema) fails safe to schema 2, whose
+      // description-only digest can never match the stored schema-3 digest.
+      expect(oracle.withoutSchema?.[0]).toBe(2);
+      expect(oracle.currentSchema2).not.toBe(shown.audit.fingerprint);
+    },
+  );
+});

@@ -8,7 +8,7 @@ import { CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, WorkItemStatus
 import { exportToJsonlAsync, importFromJsonl, getDefaultDataPath } from './jsonl.js';
 import { loadConfig } from './config.js';
 import { buildAuditEntry, extractAuditFingerprint, hasAcceptanceCriteria, resolveAuditAuthor } from './audit.js';
-import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from './audit-fingerprint.js';
+import { AUDIT_CONTENT_FINGERPRINT_SCHEMA, computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from './audit-fingerprint.js';
 import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from './audit-lifecycle.js';
 import { getConfiguredUserEmail } from './sync.js';
 
@@ -20,7 +20,7 @@ function parseBooleanOption(value: unknown): boolean | undefined {
   return undefined;
 }
 
-function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDatabase): { input: CreateWorkItemInput; auditResult: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null } | null } {
+function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDatabase): { input: CreateWorkItemInput; auditResult: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null } | null } {
   const rawAudit = (input as any).audit;
   if (typeof rawAudit === 'string') {
     const entry = buildAuditEntry(rawAudit, undefined, { hasAcceptanceCriteria: hasAcceptanceCriteria(input.description) });
@@ -34,9 +34,10 @@ function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDa
     // `## Acceptance Criteria` prose — the same rows the read-time fingerprint
     // parses for this item, so parity holds by construction
     // (WL-0MXJ4XM3Q000C46J).
+    const explicitFingerprint =
+      (input as any).auditFingerprint ?? extractAuditFingerprint(entry.text);
     const fingerprint =
-      (input as any).auditFingerprint ??
-      extractAuditFingerprint(entry.text) ??
+      explicitFingerprint ??
       computeContentFingerprint({
         title: input.title,
         description: input.description,
@@ -44,6 +45,10 @@ function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDa
           description: input.description,
         }),
       });
+    // A schema is recorded only for a digest `wl` computed here; an
+    // explicit/embedded digest has no provenance (WL-0MXLZN6E1000Z8UE).
+    const fingerprintSchema =
+      explicitFingerprint == null && fingerprint ? AUDIT_CONTENT_FINGERPRINT_SCHEMA : null;
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;
     delete (cleanedInput as any).auditFingerprint;
@@ -57,13 +62,14 @@ function normalizeCreateInputWithAudit(input: CreateWorkItemInput, db: WorklogDa
         rawOutput: null,
         author: entry.author,
         fingerprint,
+        fingerprintSchema,
       },
     };
   }
   return { input, auditResult: null };
 }
 
-function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: string, db: WorklogDatabase): { input: UpdateWorkItemInput; auditResult: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null } | null } {
+function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: string, db: WorklogDatabase): { input: UpdateWorkItemInput; auditResult: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null } | null } {
   const rawAudit = (input as any).audit;
   if (typeof rawAudit === 'string') {
     const entry = buildAuditEntry(rawAudit, undefined, { hasAcceptanceCriteria: hasAcceptanceCriteria((input as any).description) });
@@ -80,9 +86,10 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
     // first, description-prose fallback for a row-less item — exactly as the
     // read path does (WL-0MWXJH6GF004A7KF, WL-0MXJ4XM3Q000C46J).
     const current = db.get(itemId);
+    const explicitFingerprint =
+      (input as any).auditFingerprint ?? extractAuditFingerprint(entry.text);
     const fingerprint =
-      (input as any).auditFingerprint ??
-      extractAuditFingerprint(entry.text) ??
+      explicitFingerprint ??
       computeContentFingerprint({
         title: current?.title ?? (input as any).title,
         description: current?.description ?? (input as any).description,
@@ -91,6 +98,10 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
           description: current?.description ?? (input as any).description,
         }),
       });
+    // A schema is recorded only for a digest `wl` computed here; an
+    // explicit/embedded digest has no provenance (WL-0MXLZN6E1000Z8UE).
+    const fingerprintSchema =
+      explicitFingerprint == null && fingerprint ? AUDIT_CONTENT_FINGERPRINT_SCHEMA : null;
     const cleanedInput = { ...input };
     delete (cleanedInput as any).audit;
     delete (cleanedInput as any).auditFingerprint;
@@ -105,6 +116,7 @@ function normalizeUpdateInputWithAudit(input: UpdateWorkItemInput, itemId: strin
         rawOutput: null,
         author: entry.author,
         fingerprint,
+        fingerprintSchema,
       },
     };
   }
@@ -120,7 +132,7 @@ function hasAuditField(input: unknown): boolean {
  * Write an audit result to the audit_results table.
  * This is the sole source of truth for audit state.
  */
-function writeAuditResult(db: WorklogDatabase, auditResult: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null }): void {
+function writeAuditResult(db: WorklogDatabase, auditResult: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null }): void {
   try {
     db.saveAuditResult(auditResult);
   } catch (_e) {

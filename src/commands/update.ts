@@ -26,7 +26,7 @@ import { humanFormatWorkItem, resolveFormat, extractFilePaths } from './helpers.
 import { canValidateStatusStage, validateStatusStageCompatibility, validateStatusStageInput } from './status-stage-validation.js';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
-import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
+import { AUDIT_CONTENT_FINGERPRINT_SCHEMA, computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from '../audit-lifecycle.js';
 import { loadStatusStageRules, normalizeStatusValue } from '../status-stage-rules.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
@@ -415,9 +415,10 @@ export default function register(ctx: PluginContext): void {
           // exactly as the read path does — table first, description-prose
           // fallback for a row-less item (WL-0MWXJH6GF004A7KF,
           // WL-0MXJ4XM3Q000C46J).
+          const explicitFingerprint =
+            options.auditFingerprint ?? extractAuditFingerprint(auditEntry.text);
           const fingerprint =
-            options.auditFingerprint ??
-            extractAuditFingerprint(auditEntry.text) ??
+            explicitFingerprint ??
             computeContentFingerprint({
               title: current.title,
               description: current.description,
@@ -426,6 +427,12 @@ export default function register(ctx: PluginContext): void {
                 description: current.description,
               }),
             });
+          // A schema is recorded only for a digest `wl` computed here; an
+          // explicit/embedded digest has no provenance (WL-0MXLZN6E1000Z8UE).
+          const fingerprintSchema =
+            explicitFingerprint == null && fingerprint
+              ? AUDIT_CONTENT_FINGERPRINT_SCHEMA
+              : null;
           try {
             db.saveAuditResult({
               workItemId: normalizedId,
@@ -435,6 +442,7 @@ export default function register(ctx: PluginContext): void {
               rawOutput: prevRawOutput,
               author: auditEntry.author,
               fingerprint,
+              fingerprintSchema,
             });
             auditWritten = true;
             auditEntryForOutput = auditEntry;

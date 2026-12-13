@@ -398,7 +398,7 @@ export class WorklogDatabase {
   // ── Audit Results ────────────────────────────────────────────────
 
   /** Save or update the audit result for a work item. Implementation in `./database/audit.js` (WL-0MVOBP2Q2002ZYCF). */
-  saveAuditResult(audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null }): void {
+  saveAuditResult(audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null }): void {
     auditModule.saveAuditResult(this.ctx, audit);
   }
 
@@ -411,7 +411,7 @@ export class WorklogDatabase {
   }
 
   /** Get the audit result for a work item (null when none). Implementation in `./database/audit.js` (WL-0MVOBP2Q2002ZYCF). */
-  getAuditResult(workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null } | null {
+  getAuditResult(workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null; fingerprintSchema: number | null } | null {
     return auditModule.getAuditResult(this.ctx, workItemId);
   }
 

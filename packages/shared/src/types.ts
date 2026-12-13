@@ -13,6 +13,11 @@ export type WorkItemEffortLevel = 'XS' | 'S' | 'M' | 'L' | 'XL';
  * This is the sole source of truth for audit state.
  * fingerprint: optional content-fingerprint for the content-based freshness
  * gate (WL-0MUBVH5S0008NQ9K). When absent, the legacy 60 s time gate applies.
+ * fingerprintSchema: the formula that produced `fingerprint` (WL-0MXLZN6E1000Z8UE).
+ * A digest's formula is not derivable from the digest itself, so the producer
+ * records it. Set to 3 when `wl` computed the digest in the same write; unset
+ * (`null`) for an explicit/embedded digest with no provenance, and for every
+ * legacy row, so the runner fails safe to a re-audit.
  */
 export interface AuditResult {
   workItemId: string;
@@ -22,6 +27,7 @@ export interface AuditResult {
   rawOutput: string | null;
   author: string | null;
   fingerprint?: string | null;
+  fingerprintSchema?: number | null;
 }
 
 /**

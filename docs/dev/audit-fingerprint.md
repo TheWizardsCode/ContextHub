@@ -162,6 +162,29 @@ The automated audit-skill path is unchanged: `persist_audit.py` supplies the
 fingerprint explicitly (flag or embedded report line), so resolution stops at
 step 1 or 2.
 
+### The audit record declares its digest's schema (`fingerprintSchema`)
+
+The digest's formula cannot be derived from the digest itself, so `wl` records
+it beside the digest in `audit_results.fingerprint_schema` and exposes it as
+`audit.fingerprintSchema` from `wl audit-show --json`
+(`WL-0MXLZN6E1000Z8UE`). `fingerprint` is unchanged and never renamed.
+
+- A digest `wl` **computed** during this write records schema `3` — the
+  current formula. A consumer (the audit skill's
+  `_resolve_stored_content_fingerprint`) re-derives the digest under the
+  declared schema, so a session-persisted report with no embedded fingerprint
+  line (`wl audit-set --audit-file`) is reused instead of defaulting to schema
+  2 and reading the unchanged item as stale.
+- An **explicit** `--fingerprint` / `--audit-fingerprint` value, or an embedded
+  `Audit content fingerprint:` line, has no schema provenance: the schema is
+  left unset, so the consumer fails safe to a re-audit rather than trusting a
+  guess.
+- A legacy row's schema is unset (`NULL`) until it is re-audited. The row stays
+  valid and fails safe. The `20261213-add-audit-fingerprint-schema` migration
+  adds the nullable column to older stores, and the additive store repair does
+  the same on open (sentinel `audit_fingerprint_schema_added`), so the two
+  paths converge and the migration cannot stay pending after a normal open.
+
 ## Parity check and host tooling skew
 
 `tests/unit/audit-fingerprint-parity.test.ts` computes the digest both ways for

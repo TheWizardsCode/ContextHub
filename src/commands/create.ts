@@ -10,7 +10,7 @@ import { canValidateStatusStage, validateStatusStageCompatibility, validateStatu
 import { promises as fs } from 'fs';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
-import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
+import { AUDIT_CONTENT_FINGERPRINT_SCHEMA, computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
 import { isAutomationAuthoredChild } from '../automation.js';
@@ -214,7 +214,7 @@ export default function register(ctx: PluginContext): void {
       }
 
       let auditEntry;
-      let auditResultData: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null } | null = null;
+      let auditResultData: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null } | null = null;
       let createAuditFingerprintDerived = false;
       if (auditTextInput !== undefined) {
         const redacted = redactAuditText(String(auditTextInput));
@@ -250,17 +250,22 @@ export default function register(ctx: PluginContext): void {
         // construction (WL-0MXJ4XM3Q000C46J). A `--stage in_review` create
         // back-fills rows from the description, so that case recomputes the
         // digest after the item and its rows exist (below).
-        createAuditFingerprintDerived =
-          options.auditFingerprint === undefined &&
-          extractAuditFingerprint(auditEntry.text) === null;
+        const explicitFingerprint =
+          options.auditFingerprint ?? extractAuditFingerprint(auditEntry.text);
+        createAuditFingerprintDerived = explicitFingerprint == null;
         const fingerprint =
-          options.auditFingerprint ??
-          extractAuditFingerprint(auditEntry.text) ??
+          explicitFingerprint ??
           computeContentFingerprint({
             title: options.title,
             description,
             acceptanceCriteria: resolveFingerprintAcceptanceCriteria({ description }),
           });
+        // A schema is recorded only for a digest `wl` computed here; an
+        // explicit/embedded digest has no provenance (WL-0MXLZN6E1000Z8UE).
+        const fingerprintSchema =
+          createAuditFingerprintDerived && fingerprint
+            ? AUDIT_CONTENT_FINGERPRINT_SCHEMA
+            : null;
         auditResultData = {
           workItemId: '', // Will be set after item creation
           readyToClose: auditEntry.status === 'Complete',
@@ -269,6 +274,7 @@ export default function register(ctx: PluginContext): void {
           rawOutput: null,
           author: auditEntry.author,
           fingerprint,
+          fingerprintSchema,
         };
       }
 
@@ -349,6 +355,9 @@ export default function register(ctx: PluginContext): void {
               description: item.description,
             }),
           });
+          auditResultData.fingerprintSchema = auditResultData.fingerprint
+            ? AUDIT_CONTENT_FINGERPRINT_SCHEMA
+            : null;
         }
         db.saveAuditResult(auditResultData);
       }

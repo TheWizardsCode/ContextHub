@@ -8,7 +8,7 @@
 import type { PluginContext } from '../plugin-types.js';
 import { promises as fs } from 'fs';
 import { extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText, resolveAuditAuthor } from '../audit.js';
-import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
+import { AUDIT_CONTENT_FINGERPRINT_SCHEMA, computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { applyAuditLifecycle } from '../audit-lifecycle.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
 
@@ -57,6 +57,7 @@ export default function register(ctx: PluginContext): void {
               rawOutput: auditResult.rawOutput,
               author: auditResult.author,
               fingerprint: auditResult.fingerprint,
+              fingerprintSchema: auditResult.fingerprintSchema,
             },
           });
         }
@@ -77,6 +78,9 @@ export default function register(ctx: PluginContext): void {
       }
       if (auditResult.fingerprint) {
         console.log(`  Fingerprint:    ${auditResult.fingerprint}`);
+      }
+      if (auditResult.fingerprintSchema != null) {
+        console.log(`  Fingerprint schema: ${auditResult.fingerprintSchema}`);
       }
       if (auditResult.summary) {
         console.log(`  Summary:`);
@@ -192,10 +196,12 @@ export default function register(ctx: PluginContext): void {
       // reason the `wl list` read path is — table first, description-prose
       // fallback for a row-less item (WL-0MWXJH6GF004A7KF,
       // WL-0MXJ4XM3Q000C46J).
-      const fingerprint =
+      const explicitFingerprint =
         options.fingerprint ??
         extractAuditFingerprint(rawOutput) ??
-        extractAuditFingerprint(summary) ??
+        extractAuditFingerprint(summary);
+      const fingerprint =
+        explicitFingerprint ??
         computeContentFingerprint({
           title: item.title,
           description: item.description,
@@ -204,6 +210,16 @@ export default function register(ctx: PluginContext): void {
             description: item.description,
           }),
         });
+      // Record the digest's formula only when `wl` computed the digest in this
+      // write. An explicit `--fingerprint` or an embedded `Audit content
+      // fingerprint:` line has no provenance, so the schema stays unset and a
+      // consumer fails safe to a re-audit rather than trusting a guess
+      // (WL-0MXLZN6E1000Z8UE).
+      const fingerprintSchema = explicitFingerprint
+        ? null
+        : fingerprint
+          ? AUDIT_CONTENT_FINGERPRINT_SCHEMA
+          : null;
 
       try {
         db.saveAuditResult({
@@ -214,6 +230,7 @@ export default function register(ctx: PluginContext): void {
           rawOutput,
           author,
           fingerprint,
+          fingerprintSchema,
         });
       } catch (err: any) {
         if (options.json || utils.isJsonMode()) {
@@ -287,6 +304,7 @@ export default function register(ctx: PluginContext): void {
             rawOutput,
             author,
             fingerprint,
+            fingerprintSchema,
           },
         });
         return;
@@ -297,6 +315,7 @@ export default function register(ctx: PluginContext): void {
       console.log(`  Audited at:    ${auditedAt}`);
       if (author) console.log(`  Author:        ${author}`);
       if (fingerprint) console.log(`  Fingerprint:   ${fingerprint}`);
+      if (fingerprintSchema != null) console.log(`  Fingerprint schema: ${fingerprintSchema}`);
       if (reverted) {
         console.log(`[${reverted.item.id} reverted from ${reverted.from.status}/${reverted.from.stage} to ${reverted.to.status}/${reverted.to.stage}]`);
         console.log(`  Lifecycle note: ${lifecycle.comment ? 'recorded on the item' : 'NOT recorded (comment write failed)'}`);
