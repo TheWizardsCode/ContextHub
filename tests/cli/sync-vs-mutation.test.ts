@@ -192,9 +192,16 @@ function createItem(local: string, title: string): string {
   return id;
 }
 
-/** Path of the store's advisory lock file (see `getLockPathForJsonl`). */
-function lockPath(local: string): string {
-  return path.join(local, '.worklog', 'worklog-data.jsonl.lock');
+/**
+ * Path of the lock a sync holds during its network phase (see
+ * `getLockPathForPublish`).
+ *
+ * Two-lock model (WL-0MXIH9PRZ003S1B3): a parked `git fetch` runs under the
+ * store's PUBLISHING lock; the mutation lock is released for the network
+ * phases and taken again only for the local snapshot → merge → persist window.
+ */
+function networkLockPath(local: string): string {
+  return path.join(local, '.worklog', 'worklog-data.jsonl.publish.lock');
 }
 
 /**
@@ -207,8 +214,8 @@ function lockPath(local: string): string {
  * authoritative regardless of age, so the back-dated lock is never stolen.
  * Deterministic: no sleeping.
  */
-function backdateLock(local: string): void {
-  const p = lockPath(local);
+function backdateNetworkLock(local: string): void {
+  const p = networkLockPath(local);
   const info = JSON.parse(fs.readFileSync(p, 'utf8'));
   info.acquiredAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   fs.writeFileSync(p, JSON.stringify(info));
@@ -842,8 +849,9 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
     const seed = runCli(s.local, ['--json', 'sync']);
     expect(seed.status, seed.stderr).toBe(0);
 
-    // Park a sync inside `git fetch`: it has taken its local snapshot and is
-    // holding the store lock with a LIVE same-host PID (this test process).
+    // Park a sync inside `git fetch`: it is holding the store's PUBLISHING
+    // lock (the lock that guards the network phase of the two-lock model) with
+    // a LIVE same-host PID.
     const sync = spawnCli(s.local, ['--json', 'sync', '--if-idle'], shimEnv(s));
     await waitForFile(s.marker, 20000);
 
@@ -851,9 +859,9 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
     // DEFAULT_MAX_LOCK_AGE_MS. Before the fix this let a second writer steal
     // the lock mid-sync; after the fix a same-host live PID is authoritative
     // and is never age-expired.
-    backdateLock(s.local);
+    backdateNetworkLock(s.local);
 
-    const held = JSON.parse(fs.readFileSync(lockPath(s.local), 'utf8')) as {
+    const held = JSON.parse(fs.readFileSync(networkLockPath(s.local), 'utf8')) as {
       pid: number;
       hostname: string;
       acquiredAt: string;
@@ -869,18 +877,18 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
 
     // The back-dated lock file is still the parked sync's — it was not
     // unlinked/stolen by the `--if-idle` contender.
-    const afterIdle = JSON.parse(fs.readFileSync(lockPath(s.local), 'utf8')) as {
+    const afterIdle = JSON.parse(fs.readFileSync(networkLockPath(s.local), 'utf8')) as {
       pid: number;
       acquiredAt: string;
     };
     expect(afterIdle.pid).toBe(held.pid);
     expect(afterIdle.acquiredAt).toBe(held.acquiredAt);
 
-    // (2) A mutating command must WAIT on the still-held lock (the normal
-    // path) rather than steal it: it completes only after the sync releases.
-    // We start it while the sync is parked, then release the sync and await
-    // the mutation — its update must be the only write, applied after the
-    // sync's write-back, so nothing is clobbered.
+    // (2) A mutating command must not be clobbered by the sync's snapshot. It
+    // takes only the mutation lock (free during the network phase), so it lands
+    // while the sync is parked; the sync re-reads its merge inputs inside the
+    // mutation window and merges the update instead of writing a stale
+    // pre-fetch snapshot back over it.
     const mutation = (async () => {
       const upd = spawnCli(
         s.local,

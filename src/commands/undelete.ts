@@ -130,21 +130,22 @@ export default function register(ctx: PluginContext): void {
       '--restored-by <restoredBy>',
       'Identity recorded in the audit comment (default: the configured git identity)'
     )
-    .action(async (ids: string[], options: UndeleteOptions) =>
-      withStoreMutationLock(dataPath, async () => {
-        utils.requireInitialized();
+    .action(async (ids: string[], options: UndeleteOptions) => {
+      utils.requireInitialized();
+      const isJsonMode = utils.isJsonMode();
+      const dryRun = options.dryRun === true;
+      const config = utils.getConfig();
+
+      const { anyFailures, restoredCount } = await withStoreMutationLock(dataPath, async () => {
         const db = utils.getDatabase(options.prefix);
-        const isJsonMode = utils.isJsonMode();
 
         // Recursive is the default; only disabled when --no-recursive is set.
         const recursive = options.recursive !== false;
-        const dryRun = options.dryRun === true;
 
         const flagRestoredBy =
           typeof options.restoredBy === 'string' ? options.restoredBy.trim() : '';
         const restoredBy = flagRestoredBy || (await getConfiguredUserEmail()) || 'unknown';
 
-        const config = utils.getConfig();
         const canValidate = canValidateStatusStage(config);
 
         // Validate the requested status once, up front: an unknown or
@@ -471,40 +472,48 @@ export default function register(ctx: PluginContext): void {
           }
         }
 
-        // Auto-sync once, after every id is processed. Skipped for --no-sync,
-        // for --dry-run and when nothing was actually restored — the same
-        // contract `wl delete` uses, so a restore propagates to peers instead
-        // of being undone by the next pull.
-        const skipSync =
-          (options as any).sync === false || (options as any).noSync === true || dryRun;
-        if (!skipSync && restoredCount > 0) {
-          try {
-            const defaults = getSyncDefaults(config || undefined);
-            // Forward the project's author allow-list so the internal identity
-            // gate honours the same identities an explicit `wl sync` does
-            // (WL-0MWRQYK3X007RQ1T); a missing/empty list stays strict.
-            await performSync(dataPath, utils.getDatabase, {
-              file: dataPath,
-              prefix: options.prefix,
-              gitRemote: defaults.gitRemote,
-              gitBranch: defaults.gitBranch,
-              allowForeignAuthor: defaults.allowForeignAuthor,
-              allowedAuthors: defaults.allowedAuthors,
-              push: true,
-              dryRun: false,
-              silent: true,
-              isJsonMode,
-              isVerbose: false,
-            });
-          } catch (syncError) {
-            // Sync failure must not abort the restore — it is already committed
-            // locally. Warn so the operator can sync by hand.
-            const message = syncError instanceof Error ? syncError.message : String(syncError);
-            console.error(`Warning: auto-sync after undelete failed: ${message}`);
-          }
-        }
+        return { anyFailures, restoredCount };
+      });
 
-        if (anyFailures) process.exit(1);
-      }),
-    );
+      // Auto-sync once, after every id is processed, and ONLY after the store
+      // mutation lock is released (WL-0MXIH9PRZ003S1B3, parent
+      // WL-0MXI995OE0058FIY): the restore is already durable locally, so the
+      // network push must not hold the mutation lock — the pathology that froze
+      // every other mutation on the store for the push's duration (RCA
+      // 2026-12-10). `performSync` takes the publishing lock itself, so the
+      // caller must not hold the mutation lock. Skipped for --no-sync, for
+      // --dry-run and when nothing was actually restored — the same contract
+      // `wl delete` uses, so a restore propagates to peers instead of being
+      // undone by the next pull.
+      const skipSync =
+        (options as any).sync === false || (options as any).noSync === true || dryRun;
+      if (!skipSync && restoredCount > 0) {
+        try {
+          const defaults = getSyncDefaults(config || undefined);
+          // Forward the project's author allow-list so the internal identity
+          // gate honours the same identities an explicit `wl sync` does
+          // (WL-0MWRQYK3X007RQ1T); a missing/empty list stays strict.
+          await performSync(dataPath, utils.getDatabase, {
+            file: dataPath,
+            prefix: options.prefix,
+            gitRemote: defaults.gitRemote,
+            gitBranch: defaults.gitBranch,
+            allowForeignAuthor: defaults.allowForeignAuthor,
+            allowedAuthors: defaults.allowedAuthors,
+            push: true,
+            dryRun: false,
+            silent: true,
+            isJsonMode,
+            isVerbose: false,
+          });
+        } catch (syncError) {
+          // Sync failure must not abort the restore — it is already committed
+          // locally. Warn so the operator can sync by hand.
+          const message = syncError instanceof Error ? syncError.message : String(syncError);
+          console.error(`Warning: auto-sync after undelete failed: ${message}`);
+        }
+    }
+
+      if (anyFailures) process.exit(1);
+    });
 }

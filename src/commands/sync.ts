@@ -26,7 +26,8 @@ import { readCurrentClaimRows } from '../claim-hold-read.js';
 import { detectSecondStore, isInsideWorktreeRoot } from '../worklog-paths.js';
 import { displayConflictDetails } from './helpers.js';
 import { createLogFileWriter, getWorklogLogPath, logConflictDetails } from '../logging.js';
-import { withFileLock, getLockPathForJsonl, LockBusyError } from '../file-lock.js';
+import { LockBusyError } from '../file-lock.js';
+import { withStoreMutationLock, withStorePublishLock } from '../mutation-lock.js';
 import * as childProcess from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -96,27 +97,61 @@ export const DEFAULT_DELTA_SIZE_THRESHOLD = 1_000_000;
 // callers that already import them from the command module.
 export { SHRINK_GUARD_MIN_REMOTE_RECORDS, SHRINK_GUARD_RATIO };
 
+export interface PerformSyncOptions {
+  file: string;
+  prefix?: string;
+  gitRemote: string;
+  gitBranch: string;
+  push: boolean;
+  dryRun: boolean;
+  silent?: boolean;
+  isJsonMode?: boolean;
+  isVerbose?: boolean;
+  allowForeignAuthor?: boolean;
+  allowedAuthors?: string[] | null | boolean;
+  acceptRegressions?: boolean;
+  /** Allow a full snapshot that would shrink a populated remote by an order of magnitude (deliberate shrink). */
+  acceptShrink?: boolean;
+  /** Incident-only: allow a one-off sentinel-author push (never bypasses empty-email). */
+  allowSentinelAuthor?: boolean;
+}
+
+/**
+ * Run a sync under the store's two-lock model (WL-0MXIH9PRZ003S1B3, parent
+ * WL-0MXI995OE0058FIY).
+ *
+ * The publishing lock is acquired HERE, before any network work, and is held
+ * for the whole fetch/pull → export → push run. The mutation lock is taken
+ * only inside the local snapshot → merge → persist window and the short
+ * post-push write-back window, so a slow network phase never holds the store
+ * mutation lock (RCA 2026-12-10: a 619 s push froze every other mutating
+ * command on the machine).
+ *
+ * Acquiring both here means no caller has to hold the mutation lock around
+ * `performSync` — and none may: `withStorePublishLock` refuses the reverse
+ * order (publishing inside mutation) with `LockOrderError`, which keeps every
+ * call site on the one deadlock-free global order (publishing → mutation).
+ */
 export async function performSync(
   dataPath: string,
   getDatabase: (prefix?: string) => any,
-  options: {
-    file: string;
-    prefix?: string;
-    gitRemote: string;
-    gitBranch: string;
-    push: boolean;
-    dryRun: boolean;
-    silent?: boolean;
-    isJsonMode?: boolean;
-    isVerbose?: boolean;
-    allowForeignAuthor?: boolean;
-    allowedAuthors?: string[] | null | boolean;
-    acceptRegressions?: boolean;
-    /** Allow a full snapshot that would shrink a populated remote by an order of magnitude (deliberate shrink). */
-    acceptShrink?: boolean;
-    /** Incident-only: allow a one-off sentinel-author push (never bypasses empty-email). */
-    allowSentinelAuthor?: boolean;
-  }
+  options: PerformSyncOptions
+): Promise<SyncResult> {
+  return withStorePublishLock(options.file, () =>
+    performSyncUnderPublishLock(dataPath, getDatabase, options),
+  );
+}
+
+/**
+ * The body of `performSync`, called with the store's publishing lock held.
+ * Network phases run here directly; every local read-modify-write is wrapped
+ * in `withStoreMutationLock` (a permitted nested acquisition: publishing
+ * before mutation).
+ */
+async function performSyncUnderPublishLock(
+  dataPath: string,
+  getDatabase: (prefix?: string) => any,
+  options: PerformSyncOptions
 ): Promise<SyncResult> {
   const isJsonMode = options.isJsonMode ?? false;
   const isVerbose = options.isVerbose ?? false;
@@ -179,15 +214,27 @@ export async function performSync(
   phaseTimer.start('pull');
 
   const db = getDatabase(options.prefix);
-  const localItems = db.getAll();
-  const localComments = db.getAllComments();
-  const localEdges = db.getAllDependencyEdges();
-  const localCriteria = db.getAllAcceptanceCriteria();
-  logLine(`Local state: ${localItems.length} work items, ${localComments.length} comments`);
+  // Pre-fetch local state — used for the progress line, the delta-chain
+  // fallback trigger below (a delta tip with an empty local store cannot be
+  // applied) and the deletion reconciliation in the mutation window. The MERGE
+  // inputs themselves are re-read inside the mutation window after the fetch,
+  // so a mutation that landed during the network phase is merged instead of
+  // being overwritten by this pre-fetch snapshot (WL-0MXIH9PRZ003S1B3 AC2/AC3).
+  const localItemsBeforeFetch: WorkItem[] = db.getAll();
+  const localCommentsBeforeFetch: Comment[] = db.getAllComments();
+  const localEdgesBeforeFetch: DependencyEdge[] = db.getAllDependencyEdges();
+  const localCriteriaBeforeFetch: AcceptanceCriterion[] = db.getAllAcceptanceCriteria();
+  // Export-decision baseline (WL-0MXIH9PRZ003S1B3 AC2/AC5): the dirty count is
+  // sampled BEFORE the network phase, so a mutation that lands during the fetch
+  // is merged into the local store by this run but published by the NEXT sync —
+  // exactly the ordering the single-lock sync gave, where the mutation waited
+  // for the sync to finish rather than riding along with this cycle's export.
+  const dirtyBeforeFetch = db.countDirtyRecords();
+  logLine(`Local state: ${localItemsBeforeFetch.length} work items, ${localCommentsBeforeFetch.length} comments`);
   
   if (!isJsonMode && !isSilent) {
     console.log(`Starting sync for ${options.file}...`);
-    console.log(`Local state: ${localItems.length} work items, ${localComments.length} comments`);
+    console.log(`Local state: ${localItemsBeforeFetch.length} work items, ${localCommentsBeforeFetch.length} comments`);
     
     if (options.dryRun) {
       console.log('\n[DRY RUN MODE - No changes will be made]');
@@ -218,8 +265,6 @@ export async function performSync(
   // the merged set (existing behavior); delta → merge onto the local base
   // non-destructively so local records absent from the delta are kept (AC2).
   let remoteSyncKind: 'full' | 'delta' | undefined;
-
-  const localAudits = db.getAllAuditResults();
 
   const remoteContentResult = await getRemoteDataFileContentWithRef(options.file, gitTarget);
   const remoteContent = remoteContentResult.content;
@@ -253,8 +298,8 @@ export async function performSync(
     remoteSyncKind = remoteData.kind;
     if (
       remoteSyncKind === 'delta' &&
-      localItems.length === 0 &&
-      localComments.length === 0 &&
+      localItemsBeforeFetch.length === 0 &&
+      localCommentsBeforeFetch.length === 0 &&
       remoteContentResult.remoteTrackingRef
     ) {
       const replay = await replayRemoteDeltaChain(
@@ -353,50 +398,9 @@ export async function performSync(
   }
   logLine(`Remote state: ${remoteItems.length} work items, ${remoteComments.length} comments`);
   
-  if (!isJsonMode && !isSilent) {
-    console.log('\nMerging work items...');
-  }
-  const mergeOptions = options.acceptRegressions ? { acceptRegressions: true } : undefined;
-  const itemMergeResult = mergeWorkItems(localItems, remoteItems, mergeOptions);
-  
-  if (!isJsonMode && !isSilent) {
-    console.log('Merging comments...');
-  }
-  const commentMergeResult = mergeComments(localComments, remoteComments);
-  const edgeMergeResult = mergeDependencyEdges(localEdges, remoteEdges || []);
-  const criteriaMergeResult = mergeAcceptanceCriteria(
-    localCriteria,
-    remoteCriteria,
-    localItems,
-    remoteItems,
-  );
-  
-  if (!isJsonMode && !isSilent) {
-    console.log('Merging audit results...');
-  }
-  const auditMergeResult = mergeAuditResults(localAudits, remoteAudits);
-  phaseTimer.end('pull');
-  
-  const itemsAdded = itemMergeResult.merged.length - localItems.length;
-  const itemsUpdated = itemMergeResult.conflicts.filter(c => c.includes('Conflicting fields') || c.includes('Same updatedAt')).length;
-  const itemsUnchanged = Math.max(0, localItems.length - Math.max(0, itemsUpdated));
-  const commentsAdded = commentMergeResult.merged.length - localComments.length;
-  const commentsUnchanged = Math.max(0, localComments.length - Math.max(0, commentsAdded));
-
-  const result: SyncResult = {
-    itemsAdded,
-    itemsUpdated,
-    itemsUnchanged,
-    commentsAdded,
-    commentsUnchanged,
-    conflicts: itemMergeResult.conflicts,
-    conflictDetails: itemMergeResult.conflictDetails
-  };
-  result.phaseTimings = phaseTimer.timings();
-  
-  const finalizeLog = () => {
-    logLine(`Sync summary itemsAdded=${result.itemsAdded} itemsUpdated=${result.itemsUpdated} itemsUnchanged=${result.itemsUnchanged}`);
-    logLine(`Sync summary commentsAdded=${result.commentsAdded} commentsUnchanged=${result.commentsUnchanged}`);
+  const finalizeLog = (summary: SyncResult) => {
+    logLine(`Sync summary itemsAdded=${summary.itemsAdded} itemsUpdated=${summary.itemsUpdated} itemsUnchanged=${summary.itemsUnchanged}`);
+    logLine(`Sync summary commentsAdded=${summary.commentsAdded} commentsUnchanged=${summary.commentsUnchanged}`);
     const timings = phaseTimer.timings();
     logLine(`Sync phase timings: ${formatSyncPhaseTimings(timings)}`);
     // Timing is verbose-only on the console: it never pollutes `--json`
@@ -407,248 +411,515 @@ export async function performSync(
     logLine(`--- sync end ${new Date().toISOString()} ---`);
   };
 
-  if (isJsonMode && !isSilent) {
-    if (options.dryRun) {
-      console.log(JSON.stringify({
-        success: true,
-        dryRun: true,
-        sync: {
-          file: options.file,
-          store: storeInfo,
-          localState: {
-            workItems: localItems.length,
-            comments: localComments.length
-          },
-          remoteState: {
-            workItems: remoteItems.length,
-            comments: remoteComments.length
-          },
-          summary: result
-        }
-      }, null, 2));
-      logConflictDetails(result, itemMergeResult.merged, logLine);
-      finalizeLog();
-      return result;
-    }
-  } else if (!isSilent) {
-    if (isVerbose) {
-      displayConflictDetails(result, itemMergeResult.merged);
-    } else {
-      logLine('Conflict details suppressed (run with --verbose to print).');
-    }
-    
-    console.log('\nSync summary:');
-    console.log(`  Work items added: ${result.itemsAdded}`);
-    console.log(`  Work items updated: ${result.itemsUpdated}`);
-    console.log(`  Work items unchanged: ${result.itemsUnchanged}`);
-    console.log(`  Comments added: ${result.commentsAdded}`);
-    console.log(`  Comments unchanged: ${result.commentsUnchanged}`);
-    console.log(`  Total work items: ${itemMergeResult.merged.length}`);
-    console.log(`  Total comments: ${commentMergeResult.merged.length}`);
-    
-    if (options.dryRun) {
-      console.log('\n[DRY RUN MODE - No changes were made]');
-      logConflictDetails(result, itemMergeResult.merged, logLine);
-      finalizeLog();
-      return result;
-    }
-  }
-  
-  if (options.dryRun) {
-    logConflictDetails(result, itemMergeResult.merged, logLine);
-    finalizeLog();
-    return result;
-  }
-  
-  const config = loadConfig();
-  const autoSyncEnabled = config?.autoSync === true;
-  if (autoSyncEnabled) {
-    db.setAutoSync(false);
-  }
+  // ── Mutation window: re-read → merge → persist ────────────────────────
+  //
+  // The fetch/pull above ran under the PUBLISHING lock only, so ordinary
+  // mutations were free to land while the network phase was in flight. The
+  // merge inputs are therefore re-read HERE, inside the store mutation lock,
+  // immediately before the merge/persist (WL-0MXIH9PRZ003S1B3 AC3): a
+  // mutation that landed during the network phase is merged, not clobbered by
+  // a pre-fetch snapshot. The claim-hold guard, the shrink guard, the
+  // divergence counts and the persist itself run against this same in-window
+  // view; only the export-decision baseline (`dirtyBeforeFetch`) is sampled at
+  // the start, so the mutation is published by the NEXT sync. The lock is
+  // released before the export and push phases, so no network call runs under
+  // the mutation lock.
+  const mutationOutcome = await withStoreMutationLock(options.file, async () => {
+    // Re-read the merge inputs NOW, inside the mutation window (AC3): the
+    // fetch above held only the publishing lock, so these rows may have
+    // changed since the pre-fetch read used for the progress line.
+    const localItems: WorkItem[] = db.getAll();
+    const localComments: Comment[] = db.getAllComments();
+    const localEdges: DependencyEdge[] = db.getAllDependencyEdges();
+    const localCriteria: AcceptanceCriterion[] = db.getAllAcceptanceCriteria();
+    const localAudits: any[] = db.getAllAuditResults();
 
-  // ── Claim-hold guard (SA-0MVE34D9B005TUYJ → SA-0MVKWV2V2006JC8E) ──────
-  //
-  // The merge above works from the local snapshot taken at the *start* of the
-  // sync (before the fetch). A claim that landed during the read→write window
-  // (the window the mutation lock is supposed to close — it can still open
-  // for a **foreign-host** long sync, whose lock is age-expired because its
-  // PID cannot be trusted; a same-host live holder is now authoritative and
-  // never age-expired — SA-0MVL7YG2S009L6PU) is not in that
-  // snapshot, so the merged set can carry the pre-claim row. Persisting it
-  // would revert the claim, and `import()`/`upsertItems()` would then re-stamp
-  // the losing row as the newest row, making the revert permanent.
-  //
-  // Re-read the *current* rows (cache-bypassing: they may have been written by
-  // another process seconds ago) and refuse any downgrade of a held claim,
-  // preserving its status/stage pair and its own timestamps.
-  const claimHoldPolicy = {
-    ttlHours: resolveClaimHoldTtlHours(config),
-  };
-  const currentClaimRows = readCurrentClaimRows(options.file) ?? db.getAll();
-  const claimHold = applyClaimHold(currentClaimRows, itemMergeResult.merged, claimHoldPolicy);
-  const claimHoldDecisions: ClaimHoldDecision[] = claimHold.decisions;
-  const itemsToPersist = claimHold.items;
-  result.claimHolds = claimHoldDecisions;
-  for (const decision of claimHoldDecisions) {
-    const line =
-      `Claim hold: refused downgrade for ${decision.workItemId} ` +
-      `(${decision.fields.join('+')}) ${decision.keptStatus}/${decision.keptStage} ← ` +
-      `${decision.attemptedStatus}/${decision.attemptedStage} ` +
-      `(claim age ${decision.claimAgeHours}h, TTL ${decision.ttlHours}h)`;
-    logLine(line);
-    if (!isJsonMode && !isSilent) {
-      console.log(`\n${line}`);
-    }
-  }
-  // Delta vs full export decision (WL-0MT2KY0RQ008F50Q AC1, §5.1-§5.4):
-  //
-  // - First sync / no baseline (no watermarks ever recorded) → full snapshot
-  // - Full snapshot cadence due (delta count/bytes threshold, §5.3) → full
-  // - WL_DELTA_EXPORT_DISABLED=1 → full
-  // - Nothing on remote base (ref not yet created / first push onto a remote)
-  //   → full, so readers always have a full snapshot to anchor on
-  // - Otherwise → delta (incremental) export
-  //
-  // Resolved before the persist below because the shrink guard must be able to
-  // refuse a dangerous full snapshot WITHOUT writing anything locally. These
-  // reads are pure (watermarks + cadence metadata), so evaluating them earlier
-  // changes no behaviour.
-  const lastTs = db.getLastExportTimestamps();
-  const deltaDisabled = process.env.WL_DELTA_EXPORT_DISABLED === '1';
-  const hasBaseline = Boolean(
-    lastTs.workitems || lastTs.comments || lastTs.edges || lastTs.audit_results
-  );
-  const deltaMeta = db.getDeltaSyncMetadata();
-  const fullSnapshotEveryN =
-    config?.syncFullSnapshotEveryN ?? DEFAULT_FULL_SNAPSHOT_EVERY_N;
-  const deltaSizeThreshold =
-    config?.syncDeltaSizeThreshold ?? DEFAULT_DELTA_SIZE_THRESHOLD;
-  const fullSnapshotDue =
-    // 0 disables the count-based cadence; a non-positive bytes threshold is
-    // corrected to the default.
-    (fullSnapshotEveryN > 0 &&
-      deltaMeta.deltaSyncCount >= fullSnapshotEveryN) ||
-    (deltaSizeThreshold > 0 && deltaMeta.deltaBytes >= deltaSizeThreshold);
-  let needsFullSnapshot =
-    !hasBaseline || fullSnapshotDue || deltaDisabled || remoteContent === null;
-
-  // ── Fail-closed shrink guard (WL-0MXIGUY0B008JJFK) ──────────────────────
-  //
-  // A full snapshot rebuilt from a partial/near-empty local store must never
-  // overwrite a populated remote: a store whose pull was filtered (cross-
-  // project prefix) or failed would export only its few records, replacing a
-  // large remote with an order-of-magnitude smaller snapshot (the incident
-  // where the remote kept reverting to eight items). The divergence check
-  // below repairs `local > remote`; it cannot see `local < remote` because the
-  // missing records are not in this store.
-  //
-  // Compare the record counts the snapshot WOULD carry (the merged set, before
-  // it is persisted) with the remote tip's raw counts and refuse when the
-  // remote is populated (>= 100 records OF THAT TYPE) and the snapshot would
-  // carry less than a tenth of them. The comparison is per record type: an
-  // aggregate check lets a snapshot that lost every item slip through when its
-  // comment count lifts the total above the ratio, wiping the populated type
-  // all the same (WL-0MXIGVMQQ007LCVT). Only a full-state tip is comparable (a
-  // delta tip carries just the change set — `undefined` is a legacy headerless
-  // FULL snapshot), and only a full snapshot can shrink a remote. Runs BEFORE
-  // the persist so a refusal leaves local state untouched; the throw reaches
-  // the command layer, which reports it (exit 1). `--accept-shrink` is the
-  // explicit, audit-logged override for a deliberate mass-delete / re-anchor.
-  if (
-    options.push &&
-    needsFullSnapshot &&
-    remoteContent !== null &&
-    remoteSyncKind !== 'delta' &&
-    !brokenDeltaChain
-  ) {
-    const verdict = evaluateFullSnapshotShrink(
-      { items: itemsToPersist.length, comments: commentMergeResult.merged.length },
-      remoteRawCounts,
+    // Deletion reconciliation (WL-0MXIH9PRZ003S1B3 AC2): comments, dependency
+    // edges and acceptance criteria merge ADDITIVELY (they dedupe by identity
+    // and union the two sides). A record deleted locally while the network phase
+    // was in flight is therefore absent from the re-read below but still present
+    // in the fetched remote copy — merging would resurrect it, silently undoing
+    // the deletion. Records present in the pre-fetch snapshot but gone from the
+    // re-read were deleted during this run's network phase; drop them from the
+    // remote inputs so the deletion wins (the merge helpers are unchanged).
+    const liveCommentIds = new Set(localComments.map(comment => comment.id));
+    const deletedCommentIds = new Set(
+      localCommentsBeforeFetch
+        .map(comment => comment.id)
+        .filter(id => !liveCommentIds.has(id)),
     );
-    if (verdict.refused) {
-      const shortfall = describeShrinkShortfalls(verdict.shortfalls);
-      if (options.acceptShrink) {
-        const bypass =
-          `Shrink guard BYPASSED via --accept-shrink: the full snapshot carries ` +
-          `${shortfall} — shrinking the remote deliberately.`;
-        logLine(bypass);
-        if (!isJsonMode && !isSilent) {
-          console.warn(`\n⚠  ${bypass}`);
-        }
+    const remoteCommentsToMerge =
+      deletedCommentIds.size === 0
+        ? remoteComments
+        : remoteComments.filter(comment => !deletedCommentIds.has(comment.id));
+
+    const edgeKey = (edge: DependencyEdge): string => `${edge.fromId}::${edge.toId}`;
+    const liveEdgeKeys = new Set(localEdges.map(edgeKey));
+    const deletedEdgeKeys = new Set(
+      localEdgesBeforeFetch.map(edgeKey).filter(key => !liveEdgeKeys.has(key)),
+    );
+    const remoteEdgesToMerge =
+      deletedEdgeKeys.size === 0
+        ? remoteEdges || []
+        : (remoteEdges || []).filter(edge => !deletedEdgeKeys.has(edgeKey(edge)));
+
+    const liveCriterionIds = new Set(localCriteria.map(criterion => criterion.id));
+    const deletedCriterionIds = new Set(
+      localCriteriaBeforeFetch
+        .map(criterion => criterion.id)
+        .filter(id => !liveCriterionIds.has(id)),
+    );
+    const remoteCriteriaToMerge =
+      deletedCriterionIds.size === 0
+        ? remoteCriteria
+        : remoteCriteria.filter(criterion => !deletedCriterionIds.has(criterion.id));
+
+    if (!isJsonMode && !isSilent) {
+      console.log('\nMerging work items...');
+    }
+    const mergeOptions = options.acceptRegressions ? { acceptRegressions: true } : undefined;
+    const itemMergeResult = mergeWorkItems(localItems, remoteItems, mergeOptions);
+  
+    if (!isJsonMode && !isSilent) {
+      console.log('Merging comments...');
+    }
+    const commentMergeResult = mergeComments(localComments, remoteCommentsToMerge);
+    const edgeMergeResult = mergeDependencyEdges(localEdges, remoteEdgesToMerge);
+    const criteriaMergeResult = mergeAcceptanceCriteria(
+      localCriteria,
+      remoteCriteriaToMerge,
+      localItems,
+      remoteItems,
+    );
+  
+    if (!isJsonMode && !isSilent) {
+      console.log('Merging audit results...');
+    }
+    const auditMergeResult = mergeAuditResults(localAudits, remoteAudits);
+    phaseTimer.end('pull');
+  
+    const itemsAdded = itemMergeResult.merged.length - localItems.length;
+    const itemsUpdated = itemMergeResult.conflicts.filter(c => c.includes('Conflicting fields') || c.includes('Same updatedAt')).length;
+    const itemsUnchanged = Math.max(0, localItems.length - Math.max(0, itemsUpdated));
+    const commentsAdded = commentMergeResult.merged.length - localComments.length;
+    const commentsUnchanged = Math.max(0, localComments.length - Math.max(0, commentsAdded));
+
+    const result: SyncResult = {
+      itemsAdded,
+      itemsUpdated,
+      itemsUnchanged,
+      commentsAdded,
+      commentsUnchanged,
+      conflicts: itemMergeResult.conflicts,
+      conflictDetails: itemMergeResult.conflictDetails
+    };
+    result.phaseTimings = phaseTimer.timings();
+
+    if (isJsonMode && !isSilent) {
+      if (options.dryRun) {
+        console.log(JSON.stringify({
+          success: true,
+          dryRun: true,
+          sync: {
+            file: options.file,
+            store: storeInfo,
+            localState: {
+              workItems: localItems.length,
+              comments: localComments.length
+            },
+            remoteState: {
+              workItems: remoteItems.length,
+              comments: remoteComments.length
+            },
+            summary: result
+          }
+        }, null, 2));
+        logConflictDetails(result, itemMergeResult.merged, logLine);
+        finalizeLog(result);
+        return { kind: 'dry-run' as const, result };
+      }
+    } else if (!isSilent) {
+      if (isVerbose) {
+        displayConflictDetails(result, itemMergeResult.merged);
       } else {
-        const detail =
-          `Refusing to push a full snapshot that would shrink a populated remote: ` +
-          `the snapshot would carry ${shortfall} ` +
-          `(fewer than 1/${SHRINK_GUARD_RATIO} of that record type). ` +
-          `Nothing was pushed and local state is untouched. ` +
-          `This usually means the local store is partial (a fresh clone whose pull was filtered or failed, ` +
-          `a cross-project remote, or a recovered/corrupt store). ` +
-          `Re-run with --accept-shrink to overwrite the remote deliberately after verifying the local store.`;
-        logLine(`Shrink guard: ${detail}`);
-        if (!isJsonMode && !isSilent) {
-          console.warn(`\n⚠  ${detail}`);
-        }
-        throw new Error(detail);
+        logLine('Conflict details suppressed (run with --verbose to print).');
+      }
+    
+      console.log('\nSync summary:');
+      console.log(`  Work items added: ${result.itemsAdded}`);
+      console.log(`  Work items updated: ${result.itemsUpdated}`);
+      console.log(`  Work items unchanged: ${result.itemsUnchanged}`);
+      console.log(`  Comments added: ${result.commentsAdded}`);
+      console.log(`  Comments unchanged: ${result.commentsUnchanged}`);
+      console.log(`  Total work items: ${itemMergeResult.merged.length}`);
+      console.log(`  Total comments: ${commentMergeResult.merged.length}`);
+    
+      if (options.dryRun) {
+        console.log('\n[DRY RUN MODE - No changes were made]');
+        logConflictDetails(result, itemMergeResult.merged, logLine);
+        finalizeLog(result);
+        return { kind: 'dry-run' as const, result };
       }
     }
-  }
-
-  // Persist the merged pull result. Delta remotes are merged onto the local
-  // base non-destructively (upsert by ID — local records absent from the
-  // delta are untouched, AC2/AC5); full snapshots (and legacy headerless
-  // files) replace local state with the merged set, the existing behavior
-  // (AC3/AC6).
-  if (isVerbose && !isSilent) {
-    console.log(`Remote sync kind: ${remoteSyncKind ?? 'full (legacy headerless)'}`);
-  }
-  logLine(`Remote sync kind: ${remoteSyncKind ?? 'full (legacy headerless)'}`);
-  // Dependency edges the persist could not store (e.g. a `foreign → local`
-  // edge whose owner is not a local item — the schema's `fromId` foreign key
-  // rejects it). Collected from the persist path so the loss is reported
-  // alongside the pre-merge filter's dropped-edge line rather than silently
-  // discarded (WL-0MWXIT6H3006TY2I AC5).
-  let persistDroppedEdges: string[] = [];
-  if (remoteSyncKind === 'delta') {
-    // Delta persist: items + edges, comments, acceptance criteria, audits. The
-    // audit window folds into persist-items (item-derived records) so the
-    // phase set stays the documented five; the timer accumulates both item
-    // windows.
-    phaseTimer.start('persist-items');
-    persistDroppedEdges = db.upsertItems(itemsToPersist, edgeMergeResult.merged).droppedEdges;
-    phaseTimer.end('persist-items');
-    phaseTimer.start('persist-comments');
-    db.upsertComments(commentMergeResult.merged);
-    db.upsertAcceptanceCriteria(criteriaMergeResult.merged);
-    phaseTimer.end('persist-comments');
-    phaseTimer.start('persist-items');
-    db.importAuditResults(auditMergeResult.merged);
-    phaseTimer.end('persist-items');
-  } else {
-    phaseTimer.start('persist-items');
-    persistDroppedEdges = db.import(itemsToPersist, edgeMergeResult.merged, auditMergeResult.merged).droppedEdges;
-    phaseTimer.end('persist-items');
-    phaseTimer.start('persist-comments');
-    db.importComments(commentMergeResult.merged);
-    db.importAcceptanceCriteria(criteriaMergeResult.merged);
-    phaseTimer.end('persist-comments');
-  }
-  result.droppedEdges = persistDroppedEdges;
-  if (persistDroppedEdges.length > 0) {
-    const preview = persistDroppedEdges.slice(0, 5).join(', ');
-    const ellipsis = persistDroppedEdges.length > 5 ? ', …' : '';
-    const line = `Foreign-edge persist: dropped ${persistDroppedEdges.length} edge(s) that cannot be stored locally (${preview}${ellipsis})`;
-    logLine(line);
-    if (!isJsonMode && !isSilent) {
-      console.log(`\n${line}`);
-    }
-  }
-  if (autoSyncEnabled) {
-    db.setAutoSync(true, () => Promise.resolve());
-  }
   
-  if (!isJsonMode && !isSilent) {
-    console.log('\nMerged data saved locally');
+    if (options.dryRun) {
+      logConflictDetails(result, itemMergeResult.merged, logLine);
+      finalizeLog(result);
+      return { kind: 'dry-run' as const, result };
+    }
+  
+    const config = loadConfig();
+    const autoSyncEnabled = config?.autoSync === true;
+    if (autoSyncEnabled) {
+      db.setAutoSync(false);
+    }
+
+    // ── Claim-hold guard (SA-0MVE34D9B005TUYJ → SA-0MVKWV2V2006JC8E) ──────
+    //
+    // The merge above works from the local snapshot re-read inside this
+    // mutation window. A claim can still land inside the read→write window
+    // for a **foreign-host** long sync, whose lock is age-expired because its
+    // PID cannot be trusted (a same-host live holder is authoritative and
+    // never age-expired — SA-0MVL7YG2S009L6PU); its snapshot then predates
+    // the claim, so the merged set can carry the pre-claim row. Persisting it
+    // would revert the claim, and `import()`/`upsertItems()` would then re-stamp
+    // the losing row as the newest row, making the revert permanent.
+    //
+    // Re-read the *current* rows (cache-bypassing: they may have been written by
+    // another process seconds ago) and refuse any downgrade of a held claim,
+    // preserving its status/stage pair and its own timestamps.
+    const claimHoldPolicy = {
+      ttlHours: resolveClaimHoldTtlHours(config),
+    };
+    const currentClaimRows = readCurrentClaimRows(options.file) ?? db.getAll();
+    const claimHold = applyClaimHold(currentClaimRows, itemMergeResult.merged, claimHoldPolicy);
+    const claimHoldDecisions: ClaimHoldDecision[] = claimHold.decisions;
+    const itemsToPersist = claimHold.items;
+    result.claimHolds = claimHoldDecisions;
+    for (const decision of claimHoldDecisions) {
+      const line =
+        `Claim hold: refused downgrade for ${decision.workItemId} ` +
+        `(${decision.fields.join('+')}) ${decision.keptStatus}/${decision.keptStage} ← ` +
+        `${decision.attemptedStatus}/${decision.attemptedStage} ` +
+        `(claim age ${decision.claimAgeHours}h, TTL ${decision.ttlHours}h)`;
+      logLine(line);
+      if (!isJsonMode && !isSilent) {
+        console.log(`\n${line}`);
+      }
+    }
+    // Delta vs full export decision (WL-0MT2KY0RQ008F50Q AC1, §5.1-§5.4):
+    //
+    // - First sync / no baseline (no watermarks ever recorded) → full snapshot
+    // - Full snapshot cadence due (delta count/bytes threshold, §5.3) → full
+    // - WL_DELTA_EXPORT_DISABLED=1 → full
+    // - Nothing on remote base (ref not yet created / first push onto a remote)
+    //   → full, so readers always have a full snapshot to anchor on
+    // - Otherwise → delta (incremental) export
+    //
+    // Resolved before the persist below because the shrink guard must be able to
+    // refuse a dangerous full snapshot WITHOUT writing anything locally. These
+    // reads are pure (watermarks + cadence metadata), so evaluating them earlier
+    // changes no behaviour.
+    const lastTs = db.getLastExportTimestamps();
+    const deltaDisabled = process.env.WL_DELTA_EXPORT_DISABLED === '1';
+    const hasBaseline = Boolean(
+      lastTs.workitems || lastTs.comments || lastTs.edges || lastTs.audit_results
+    );
+    const deltaMeta = db.getDeltaSyncMetadata();
+    const fullSnapshotEveryN =
+      config?.syncFullSnapshotEveryN ?? DEFAULT_FULL_SNAPSHOT_EVERY_N;
+    const deltaSizeThreshold =
+      config?.syncDeltaSizeThreshold ?? DEFAULT_DELTA_SIZE_THRESHOLD;
+    const fullSnapshotDue =
+      // 0 disables the count-based cadence; a non-positive bytes threshold is
+      // corrected to the default.
+      (fullSnapshotEveryN > 0 &&
+        deltaMeta.deltaSyncCount >= fullSnapshotEveryN) ||
+      (deltaSizeThreshold > 0 && deltaMeta.deltaBytes >= deltaSizeThreshold);
+    let needsFullSnapshot =
+      !hasBaseline || fullSnapshotDue || deltaDisabled || remoteContent === null;
+
+    // ── Fail-closed shrink guard (WL-0MXIGUY0B008JJFK) ──────────────────────
+    //
+    // A full snapshot rebuilt from a partial/near-empty local store must never
+    // overwrite a populated remote: a store whose pull was filtered (cross-
+    // project prefix) or failed would export only its few records, replacing a
+    // large remote with an order-of-magnitude smaller snapshot (the incident
+    // where the remote kept reverting to eight items). The divergence check
+    // below repairs `local > remote`; it cannot see `local < remote` because the
+    // missing records are not in this store.
+    //
+    // Compare the record counts the snapshot WOULD carry (the merged set, before
+    // it is persisted) with the remote tip's raw counts and refuse when the
+    // remote is populated (>= 100 records OF THAT TYPE) and the snapshot would
+    // carry less than a tenth of them. The comparison is per record type: an
+    // aggregate check lets a snapshot that lost every item slip through when its
+    // comment count lifts the total above the ratio, wiping the populated type
+    // all the same (WL-0MXIGVMQQ007LCVT). Only a full-state tip is comparable (a
+    // delta tip carries just the change set — `undefined` is a legacy headerless
+    // FULL snapshot), and only a full snapshot can shrink a remote. Runs BEFORE
+    // the persist so a refusal leaves local state untouched; the throw reaches
+    // the command layer, which reports it (exit 1). `--accept-shrink` is the
+    // explicit, audit-logged override for a deliberate mass-delete / re-anchor.
+    if (
+      options.push &&
+      needsFullSnapshot &&
+      remoteContent !== null &&
+      remoteSyncKind !== 'delta' &&
+      !brokenDeltaChain
+    ) {
+      const verdict = evaluateFullSnapshotShrink(
+        { items: itemsToPersist.length, comments: commentMergeResult.merged.length },
+        remoteRawCounts,
+      );
+      if (verdict.refused) {
+        const shortfall = describeShrinkShortfalls(verdict.shortfalls);
+        if (options.acceptShrink) {
+          const bypass =
+            `Shrink guard BYPASSED via --accept-shrink: the full snapshot carries ` +
+            `${shortfall} — shrinking the remote deliberately.`;
+          logLine(bypass);
+          if (!isJsonMode && !isSilent) {
+            console.warn(`\n⚠  ${bypass}`);
+          }
+        } else {
+          const detail =
+            `Refusing to push a full snapshot that would shrink a populated remote: ` +
+            `the snapshot would carry ${shortfall} ` +
+            `(fewer than 1/${SHRINK_GUARD_RATIO} of that record type). ` +
+            `Nothing was pushed and local state is untouched. ` +
+            `This usually means the local store is partial (a fresh clone whose pull was filtered or failed, ` +
+            `a cross-project remote, or a recovered/corrupt store). ` +
+            `Re-run with --accept-shrink to overwrite the remote deliberately after verifying the local store.`;
+          logLine(`Shrink guard: ${detail}`);
+          if (!isJsonMode && !isSilent) {
+            console.warn(`\n⚠  ${detail}`);
+          }
+          throw new Error(detail);
+        }
+      }
+    }
+
+    // Persist the merged pull result. Delta remotes are merged onto the local
+    // base non-destructively (upsert by ID — local records absent from the
+    // delta are untouched, AC2/AC5); full snapshots (and legacy headerless
+    // files) replace local state with the merged set, the existing behavior
+    // (AC3/AC6).
+    if (isVerbose && !isSilent) {
+      console.log(`Remote sync kind: ${remoteSyncKind ?? 'full (legacy headerless)'}`);
+    }
+    logLine(`Remote sync kind: ${remoteSyncKind ?? 'full (legacy headerless)'}`);
+    // Dependency edges the persist could not store (e.g. a `foreign → local`
+    // edge whose owner is not a local item — the schema's `fromId` foreign key
+    // rejects it). Collected from the persist path so the loss is reported
+    // alongside the pre-merge filter's dropped-edge line rather than silently
+    // discarded (WL-0MWXIT6H3006TY2I AC5).
+    let persistDroppedEdges: string[] = [];
+    if (remoteSyncKind === 'delta') {
+      // Delta persist: items + edges, comments, acceptance criteria, audits. The
+      // audit window folds into persist-items (item-derived records) so the
+      // phase set stays the documented five; the timer accumulates both item
+      // windows.
+      phaseTimer.start('persist-items');
+      persistDroppedEdges = db.upsertItems(itemsToPersist, edgeMergeResult.merged).droppedEdges;
+      phaseTimer.end('persist-items');
+      phaseTimer.start('persist-comments');
+      db.upsertComments(commentMergeResult.merged);
+      db.upsertAcceptanceCriteria(criteriaMergeResult.merged);
+      phaseTimer.end('persist-comments');
+      phaseTimer.start('persist-items');
+      db.importAuditResults(auditMergeResult.merged);
+      phaseTimer.end('persist-items');
+    } else {
+      phaseTimer.start('persist-items');
+      persistDroppedEdges = db.import(itemsToPersist, edgeMergeResult.merged, auditMergeResult.merged).droppedEdges;
+      phaseTimer.end('persist-items');
+      phaseTimer.start('persist-comments');
+      db.importComments(commentMergeResult.merged);
+      db.importAcceptanceCriteria(criteriaMergeResult.merged);
+      phaseTimer.end('persist-comments');
+    }
+    result.droppedEdges = persistDroppedEdges;
+    if (persistDroppedEdges.length > 0) {
+      const preview = persistDroppedEdges.slice(0, 5).join(', ');
+      const ellipsis = persistDroppedEdges.length > 5 ? ', …' : '';
+      const line = `Foreign-edge persist: dropped ${persistDroppedEdges.length} edge(s) that cannot be stored locally (${preview}${ellipsis})`;
+      logLine(line);
+      if (!isJsonMode && !isSilent) {
+        console.log(`\n${line}`);
+      }
+    }
+    if (autoSyncEnabled) {
+      db.setAutoSync(true, () => Promise.resolve());
+    }
+  
+    if (!isJsonMode && !isSilent) {
+      console.log('\nMerged data saved locally');
+    }
+
+
+    // Fail-closed (WL-0MT2KZ5GJ000OJIP §6.2/AC5): when the remote delta chain
+    // is unrepairable we must NOT push anything — a full snapshot rebuilt from
+    // an empty/partial local store would overwrite a populated remote with less
+    // data. Throw so the command layer reports the error (exit 1) and local
+    // state stays untouched.
+    if (brokenDeltaChain) {
+      throw new Error(
+        'Unrepairable remote delta chain: the remote ref history contains no full snapshot ' +
+        'base, so the delta tip cannot be applied without data loss. No changes were made. ' +
+        'Manual intervention required (e.g. force a full snapshot from a trusted store).'
+      );
+    }
+
+    // Divergence detection (WL-0MTGGGP2000642JS §4.1/AC1-AC2):
+    // When the local store holds more records than the remote tip, the watermark
+    // heuristic alone cannot detect this — records older than the watermark are
+    // assumed "already synced" even though the remote never received them
+    // (e.g. after a foreign-author full snapshot replaced the remote with fewer
+    // records). Compare local item/comment counts against the remote tip to
+    // detect divergence; when detected, force a full snapshot so the remote
+    // converges to the local state (self-healing, AC2).
+    //
+    // The count mismatch is only treated as divergence when a delta push CANNOT
+    // repair it: if there are dirty records of the same type, the delta export
+    // conveys exactly those new/changed records and the remote converges on the
+    // push (local count legitimately exceeds remote before a delta push).
+    // Gating on the dirty count prevents the divergence force-full from
+    // breaking the normal delta path (sync-delta-push/fallback/convergence
+    // tests, WL-0MTH1HTTG0033JM9).
+    //
+    // Delta-tip awareness (WL-0MXF5GLUX000E8HY AC1/AC3): the count comparison is
+    // only meaningful against a FULL-STATE tip. A delta tip carries just the
+    // changed records, so its counts describe the change set — not the remote
+    // store — and comparing them with the full local store reported divergence
+    // on every cycle after a delta push (`localComments (23k) > remoteComments
+    // (0) && dirty.comments === 0` is always true then; the `dirty` guard cannot
+    // help because the delta push has already advanced the watermarks). That
+    // false positive forced a full 33k-record snapshot on every other cycle,
+    // holding the mutation lock long enough to time out concurrent mutations.
+    // A delta tip is therefore judged by lineage instead (below); `undefined`
+    // (legacy headerless) keeps the count comparison, so the
+    // WL-0MTGGGP2000642JS repair still works for legacy remotes (AC4d) — a
+    // `remoteSyncKind === 'full'` gate would silently disable it.
+    // Sampled before the network phase (see `dirtyBeforeFetch`).
+    const dirty = dirtyBeforeFetch;
+    let divergenceDetected = false;
+    // Divergence logging contract (WL-0MXIGVFSP008BCDF): every path through the
+    // judgement below must log its decision and reason — a forced snapshot
+    // (`Divergence detected: ...`), a deliberate non-decision
+    // (`Divergence check skipped: ...`) or a delta-tip decision/verdict
+    // (`Delta-tip ...`). A branch that stays silent is a bug: from
+    // `.worklog/logs/sync.log` alone an operator must be able to tell why a full
+    // snapshot was (or was not) forced. The skip lines deliberately avoid the
+    // exact phrase "Divergence detected" so a forced snapshot stays
+    // unambiguously greppable.
+    if (remoteContent !== null && remoteSyncKind !== 'delta') {
+      if (localItems.length > remoteItems.length) {
+        if (dirty.items === 0) {
+          // Remote has data but fewer items than local, and no dirty item could
+          // carry the missing records — genuine divergence.
+          divergenceDetected = true;
+          logLine(`Divergence detected: local has ${localItems.length} items, remote has ${remoteItems.length} — forcing full snapshot`);
+        } else {
+          logLine(`Divergence check skipped: local has ${localItems.length} items, remote has ${remoteItems.length}, but ${dirty.items} dirty item(s) will carry the missing records via the delta export — no full snapshot needed`);
+        }
+      }
+      if (localComments.length > remoteComments.length) {
+        if (dirty.comments === 0) {
+          divergenceDetected = true;
+          logLine(`Divergence detected: local has ${localComments.length} comments, remote has ${remoteComments.length} — forcing full snapshot`);
+        } else {
+          logLine(`Divergence check skipped: local has ${localComments.length} comments, remote has ${remoteComments.length}, but ${dirty.comments} dirty comment(s) will carry the missing records via the delta export — no full snapshot needed`);
+        }
+      }
+    }
+    if (remoteContent !== null && remoteSyncKind === 'delta') {
+      // Log the decision itself, not just its verdict (AC1): a delta tip carries
+      // only the change set, so record counts cannot describe the remote state
+      // and the count comparison above is deliberately skipped.
+      logLine('Delta-tip divergence: judged by lineage, not record counts (a delta tip carries only the change set, so its counts cannot describe the remote store)');
+      // A delta tip is a subset of the remote state by construction, so counts
+      // prove nothing. What it CAN reveal is a rewritten remote chain: if the
+      // tip no longer descends from the ref we last synced, our records are gone
+      // from the remote history (foreign full-snapshot rewrite / force push)
+      // and only a full snapshot repairs it (AC4b). One cheap local git call
+      // (`git merge-base --is-ancestor`) — no history walk, no 33k-record parse,
+      // which is why replaying the delta chain as the comparison baseline was
+      // rejected. An absent/unresolvable last-synced-ref or a failed probe fails
+      // OPEN (log it, never force): an unjustified full snapshot is exactly the
+      // storm this check fixes.
+      const lastSyncedRef = readLastSyncedRef(options.file);
+      if (!lastSyncedRef) {
+        logLine('Delta-tip lineage unknown: no last-synced-ref recorded — skipping the divergence judgement');
+      } else {
+        const verdict = await isAncestorOf(lastSyncedRef, remoteContentResult.remoteTrackingRef);
+        // Every verdict is logged, including the healthy `ancestor` one: each
+        // divergence decision (and each deliberate non-decision) must carry its
+        // reason so a silent fall-through cannot recur (WL-0MXIGURSG0026BS0).
+        // The `default` arm keeps that true if `AncestryVerdict` ever grows a
+        // new member — the `never` assignment makes an unhandled verdict a
+        // compile error, and it is still logged rather than skipped at runtime.
+        switch (verdict) {
+          case 'ancestor':
+            logLine(`Delta-tip lineage confirmed: the remote delta tip descends from the last synced ref ${lastSyncedRef} — no divergence`);
+            break;
+          case 'not-ancestor':
+            divergenceDetected = true;
+            logLine(`Divergence detected: the remote delta tip does not descend from the last synced ref ${lastSyncedRef} — forcing full snapshot`);
+            break;
+          case 'unknown':
+            logLine(`Delta-tip lineage unknown: could not resolve ${lastSyncedRef} against the remote tip — skipping the divergence judgement`);
+            break;
+          default: {
+            const unreachable: never = verdict;
+            logLine(`Delta-tip lineage unknown: unexpected verdict ${JSON.stringify(unreachable)} — skipping the divergence judgement`);
+          }
+        }
+      }
+    }
+    if (divergenceDetected) {
+      needsFullSnapshot = true;
+      logLine('Divergence detected — upgrading to full snapshot export');
+      if (!isJsonMode && !isSilent) {
+        console.warn(
+          `\n⚠  Sync divergence detected: the local store holds ${localItems.length} work items / ${localComments.length} comments while the remote tip has ${remoteItems.length} / ${remoteComments.length}. ` +
+          `The remote is missing local records (${remoteSyncKind === 'delta' ? 'the remote delta chain no longer descends from the last synced ref' : 'watermark divergence, WL-0MTGGGP2000642JS'}). ` +
+          `Exporting a full snapshot so the remote converges to the local state.`
+        );
+      }
+    }
+
+    const syncMode: 'full' | 'delta' = needsFullSnapshot ? 'full' : 'delta';
+
+    // §5.4 zero-change fast path: skip export+push entirely when nothing is
+    // dirty and no full snapshot is due (a 0-record delta is useless — the
+    // remote tip would hold an effectively empty file). This preserves the
+    // existing last-sync-time optimization.
+    const zeroChangeFastPath = syncMode === 'delta' && dirty.total === 0 && !divergenceDetected;
+    return {
+      kind: 'persist' as const,
+      result,
+      itemMergeResult,
+      commentMergeResult,
+      claimHoldDecisions,
+      deltaMeta,
+      syncMode,
+      zeroChangeFastPath,
+    };
+  });
+
+  if (mutationOutcome.kind === 'dry-run') {
+    return mutationOutcome.result;
   }
+  const {
+    result,
+    itemMergeResult,
+    commentMergeResult,
+    claimHoldDecisions,
+    deltaMeta,
+    syncMode,
+    zeroChangeFastPath,
+  } = mutationOutcome;
 
   // Ephemeral JSONL pattern: Export SQLite → JSONL → Push → Delete local JSONL
   // JSONL only exists transiently during sync operations
@@ -670,144 +941,6 @@ export async function performSync(
       // ignore handler errors
     }
   };
-
-  // Fail-closed (WL-0MT2KZ5GJ000OJIP §6.2/AC5): when the remote delta chain
-  // is unrepairable we must NOT push anything — a full snapshot rebuilt from
-  // an empty/partial local store would overwrite a populated remote with less
-  // data. Throw so the command layer reports the error (exit 1) and local
-  // state stays untouched.
-  if (brokenDeltaChain) {
-    throw new Error(
-      'Unrepairable remote delta chain: the remote ref history contains no full snapshot ' +
-      'base, so the delta tip cannot be applied without data loss. No changes were made. ' +
-      'Manual intervention required (e.g. force a full snapshot from a trusted store).'
-    );
-  }
-
-  // Divergence detection (WL-0MTGGGP2000642JS §4.1/AC1-AC2):
-  // When the local store holds more records than the remote tip, the watermark
-  // heuristic alone cannot detect this — records older than the watermark are
-  // assumed "already synced" even though the remote never received them
-  // (e.g. after a foreign-author full snapshot replaced the remote with fewer
-  // records). Compare local item/comment counts against the remote tip to
-  // detect divergence; when detected, force a full snapshot so the remote
-  // converges to the local state (self-healing, AC2).
-  //
-  // The count mismatch is only treated as divergence when a delta push CANNOT
-  // repair it: if there are dirty records of the same type, the delta export
-  // conveys exactly those new/changed records and the remote converges on the
-  // push (local count legitimately exceeds remote before a delta push).
-  // Gating on the dirty count prevents the divergence force-full from
-  // breaking the normal delta path (sync-delta-push/fallback/convergence
-  // tests, WL-0MTH1HTTG0033JM9).
-  //
-  // Delta-tip awareness (WL-0MXF5GLUX000E8HY AC1/AC3): the count comparison is
-  // only meaningful against a FULL-STATE tip. A delta tip carries just the
-  // changed records, so its counts describe the change set — not the remote
-  // store — and comparing them with the full local store reported divergence
-  // on every cycle after a delta push (`localComments (23k) > remoteComments
-  // (0) && dirty.comments === 0` is always true then; the `dirty` guard cannot
-  // help because the delta push has already advanced the watermarks). That
-  // false positive forced a full 33k-record snapshot on every other cycle,
-  // holding the mutation lock long enough to time out concurrent mutations.
-  // A delta tip is therefore judged by lineage instead (below); `undefined`
-  // (legacy headerless) keeps the count comparison, so the
-  // WL-0MTGGGP2000642JS repair still works for legacy remotes (AC4d) — a
-  // `remoteSyncKind === 'full'` gate would silently disable it.
-  const dirty = db.countDirtyRecords();
-  let divergenceDetected = false;
-  // Divergence logging contract (WL-0MXIGVFSP008BCDF): every path through the
-  // judgement below must log its decision and reason — a forced snapshot
-  // (`Divergence detected: ...`), a deliberate non-decision
-  // (`Divergence check skipped: ...`) or a delta-tip decision/verdict
-  // (`Delta-tip ...`). A branch that stays silent is a bug: from
-  // `.worklog/logs/sync.log` alone an operator must be able to tell why a full
-  // snapshot was (or was not) forced. The skip lines deliberately avoid the
-  // exact phrase "Divergence detected" so a forced snapshot stays
-  // unambiguously greppable.
-  if (remoteContent !== null && remoteSyncKind !== 'delta') {
-    if (localItems.length > remoteItems.length) {
-      if (dirty.items === 0) {
-        // Remote has data but fewer items than local, and no dirty item could
-        // carry the missing records — genuine divergence.
-        divergenceDetected = true;
-        logLine(`Divergence detected: local has ${localItems.length} items, remote has ${remoteItems.length} — forcing full snapshot`);
-      } else {
-        logLine(`Divergence check skipped: local has ${localItems.length} items, remote has ${remoteItems.length}, but ${dirty.items} dirty item(s) will carry the missing records via the delta export — no full snapshot needed`);
-      }
-    }
-    if (localComments.length > remoteComments.length) {
-      if (dirty.comments === 0) {
-        divergenceDetected = true;
-        logLine(`Divergence detected: local has ${localComments.length} comments, remote has ${remoteComments.length} — forcing full snapshot`);
-      } else {
-        logLine(`Divergence check skipped: local has ${localComments.length} comments, remote has ${remoteComments.length}, but ${dirty.comments} dirty comment(s) will carry the missing records via the delta export — no full snapshot needed`);
-      }
-    }
-  }
-  if (remoteContent !== null && remoteSyncKind === 'delta') {
-    // Log the decision itself, not just its verdict (AC1): a delta tip carries
-    // only the change set, so record counts cannot describe the remote state
-    // and the count comparison above is deliberately skipped.
-    logLine('Delta-tip divergence: judged by lineage, not record counts (a delta tip carries only the change set, so its counts cannot describe the remote store)');
-    // A delta tip is a subset of the remote state by construction, so counts
-    // prove nothing. What it CAN reveal is a rewritten remote chain: if the
-    // tip no longer descends from the ref we last synced, our records are gone
-    // from the remote history (foreign full-snapshot rewrite / force push)
-    // and only a full snapshot repairs it (AC4b). One cheap local git call
-    // (`git merge-base --is-ancestor`) — no history walk, no 33k-record parse,
-    // which is why replaying the delta chain as the comparison baseline was
-    // rejected. An absent/unresolvable last-synced-ref or a failed probe fails
-    // OPEN (log it, never force): an unjustified full snapshot is exactly the
-    // storm this check fixes.
-    const lastSyncedRef = readLastSyncedRef(options.file);
-    if (!lastSyncedRef) {
-      logLine('Delta-tip lineage unknown: no last-synced-ref recorded — skipping the divergence judgement');
-    } else {
-      const verdict = await isAncestorOf(lastSyncedRef, remoteContentResult.remoteTrackingRef);
-      // Every verdict is logged, including the healthy `ancestor` one: each
-      // divergence decision (and each deliberate non-decision) must carry its
-      // reason so a silent fall-through cannot recur (WL-0MXIGURSG0026BS0).
-      // The `default` arm keeps that true if `AncestryVerdict` ever grows a
-      // new member — the `never` assignment makes an unhandled verdict a
-      // compile error, and it is still logged rather than skipped at runtime.
-      switch (verdict) {
-        case 'ancestor':
-          logLine(`Delta-tip lineage confirmed: the remote delta tip descends from the last synced ref ${lastSyncedRef} — no divergence`);
-          break;
-        case 'not-ancestor':
-          divergenceDetected = true;
-          logLine(`Divergence detected: the remote delta tip does not descend from the last synced ref ${lastSyncedRef} — forcing full snapshot`);
-          break;
-        case 'unknown':
-          logLine(`Delta-tip lineage unknown: could not resolve ${lastSyncedRef} against the remote tip — skipping the divergence judgement`);
-          break;
-        default: {
-          const unreachable: never = verdict;
-          logLine(`Delta-tip lineage unknown: unexpected verdict ${JSON.stringify(unreachable)} — skipping the divergence judgement`);
-        }
-      }
-    }
-  }
-  if (divergenceDetected) {
-    needsFullSnapshot = true;
-    logLine('Divergence detected — upgrading to full snapshot export');
-    if (!isJsonMode && !isSilent) {
-      console.warn(
-        `\n⚠  Sync divergence detected: the local store holds ${localItems.length} work items / ${localComments.length} comments while the remote tip has ${remoteItems.length} / ${remoteComments.length}. ` +
-        `The remote is missing local records (${remoteSyncKind === 'delta' ? 'the remote delta chain no longer descends from the last synced ref' : 'watermark divergence, WL-0MTGGGP2000642JS'}). ` +
-        `Exporting a full snapshot so the remote converges to the local state.`
-      );
-    }
-  }
-
-  const syncMode: 'full' | 'delta' = needsFullSnapshot ? 'full' : 'delta';
-
-  // §5.4 zero-change fast path: skip export+push entirely when nothing is
-  // dirty and no full snapshot is due (a 0-record delta is useless — the
-  // remote tip would hold an effectively empty file). This preserves the
-  // existing last-sync-time optimization.
-  const zeroChangeFastPath = syncMode === 'delta' && dirty.total === 0 && !divergenceDetected;
 
   let jsonlPath: string | null = null;
   if (!zeroChangeFastPath) {
@@ -913,34 +1046,43 @@ export async function performSync(
           // AC5: advance the per-type watermarks ONLY after a successful push.
           // (exportForSync never auto-advances; a failed push must not advance
           // the baseline past data that was never published.)
-          const now = new Date().toISOString();
-          db.markLastExportTimestamps({
-            workitems: now,
-            comments: now,
-            edges: now,
-            audit_results: now,
+          //
+          // Post-push local writes run in a SHORT mutation-lock window
+          // (WL-0MXIH9PRZ003S1B3 AC4). The publishing lock is already held
+          // here — the permitted acquisition order (publishing → mutation).
+          // A failed push never reaches this block, so the JSONL is kept for
+          // retry and no watermark is advanced; the export baselines above
+          // were read inside the earlier mutation window.
+          withStoreMutationLock(options.file, () => {
+            const now = new Date().toISOString();
+            db.markLastExportTimestamps({
+              workitems: now,
+              comments: now,
+              edges: now,
+              audit_results: now,
+            });
+
+            // §5.3 cadence tracking: each delta accumulates count + JSONL bytes;
+            // a full snapshot resets the counters.
+            let pushedBytes = 0;
+            try {
+              pushedBytes = fs.statSync(jsonlPath).size;
+            } catch {
+              /* best-effort; keep 0 */
+            }
+            if (syncMode === 'delta') {
+              db.setDeltaSyncMetadata(
+                deltaMeta.deltaSyncCount + 1,
+                deltaMeta.deltaBytes + pushedBytes
+              );
+            } else {
+              db.setDeltaSyncMetadata(0, 0);
+            }
+
+            // Delete local JSONL file after successful push (ephemeral pattern)
+            // Only delete if push succeeded - keep for retry on failure
+            db.deleteLocalJsonl();
           });
-
-          // §5.3 cadence tracking: each delta accumulates count + JSONL bytes;
-          // a full snapshot resets the counters.
-          let pushedBytes = 0;
-          try {
-            pushedBytes = fs.statSync(jsonlPath).size;
-          } catch {
-            /* best-effort; keep 0 */
-          }
-          if (syncMode === 'delta') {
-            db.setDeltaSyncMetadata(
-              deltaMeta.deltaSyncCount + 1,
-              deltaMeta.deltaBytes + pushedBytes
-            );
-          } else {
-            db.setDeltaSyncMetadata(0, 0);
-          }
-
-          // Delete local JSONL file after successful push (ephemeral pattern)
-          // Only delete if push succeeded - keep for retry on failure
-          db.deleteLocalJsonl();
           
           if (!isJsonMode && !isSilent) {
             console.log('Local JSONL file cleaned up (ephemeral pattern)');
@@ -1027,7 +1169,7 @@ export async function performSync(
   }
 
   logConflictDetails(result, itemMergeResult.merged, logLine);
-  finalizeLog();
+  finalizeLog(result);
   
   return result;
 }
@@ -1120,10 +1262,15 @@ export default function register(ctx: PluginContext): void {
       const reSortSync = Boolean((options as any).reSortSync) || false;
 
       try {
-        const lockPath = getLockPathForJsonl(options.file || dataPath);
         const isVerbose = program.opts().verbose;
-        await withFileLock(
-          lockPath,
+        // Two-lock model (WL-0MXIH9PRZ003S1B3 AC5): `performSync` acquires the
+        // store's own locks (publishing → mutation), so no caller holds the
+        // mutation lock around it. The `--if-idle` guard follows the
+        // PUBLISHING lock — a concurrent sync publishing to this store — never
+        // the mutation lock an ordinary command holds; the inner acquisition
+        // in `performSync` is reentrant.
+        await withStorePublishLock(
+          options.file || dataPath,
           () =>
             performSync(dataPath, utils.getDatabase, {
               file: options.file || dataPath,
