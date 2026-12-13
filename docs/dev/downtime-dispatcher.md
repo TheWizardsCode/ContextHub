@@ -234,6 +234,39 @@ No `wl next`/database scoring change is required; the observable contract is
 `browseItemCount`** limit (clamped 1–50) as its *initial* window — see
 *Whole-backlog dispatch window* below.
 
+### Derived epic readiness — inherited through `wl next` (WL-0MXHSMQH40011TG4)
+
+An epic's readiness is derived from its children inside `wl next`'s shared
+stage-8 candidate gate (`filterBlockedCandidates` →
+`packages/shared/src/database/child-readiness.ts`): when every non-closed child
+is itself held — dependency-blocked, or inside an in-progress subtree — the epic
+is not a `wl next` candidate, even though its own `status` stays `open` and it
+owns no blocking edge. The derivation is **read-time only**: no status, stage or
+edge is written and no reconciler exists, so unblocking one child makes the very
+next read offer the epic again. Leaves and epics with a startable child are
+untouched, and `--include-blocked` stays the escape hatch that offers the held
+epic anyway.
+
+What that means for this dispatcher:
+
+- **Stage-filtered tier lookups need no dispatcher change.** `getNextItem` runs
+  `wl next --stage <stage> -n 10 --json` without `--include-blocked`, so a held
+  epic is simply absent from the plan / intake / risk-effort candidate list.
+- **The Herdr list head still shows it.** The head is the selection list
+  (`dispatcher == Herdr list head`), whose browse feed is `wl next …
+  --include-blocked` by the display invariant below (*display includes blocked
+  items*). A child-held epic therefore remains a ranked head item; the
+  dispatch-side exclusion for that path is not part of the `wl next` change and
+  is owned by the end-to-end verification (WL-0MXHSMXF8006QFDL), which either
+  proves the head never offers one or adds the guard.
+- **The held-epic evidence rides the selection payload.** `wl next --json`
+  carries `child_readiness` on a single held result (`{ id, holding_children:
+  [{ id, status, blockers }] }`) and `held_items` on a batch read (`wl next -n
+  N --json`) naming every open held epic with its holding children and their
+  dependency-edge targets. A run report that cites the selection payload names
+  the hold instead of a bare absence; neither key is part of the dispatcher's
+  decision-log fields today.
+
 ### Per-bucket nominees from one head read (parent WL-0MWDDHQON0015T3P AC2/AC3)
 
 A root that offers only ONE item can hide its whole backlog behind a single

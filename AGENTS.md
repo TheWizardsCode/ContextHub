@@ -19,6 +19,26 @@ WL-0MVR8FN1D002SCIR). See
 [docs/dev/downtime-dispatcher.md](./docs/dev/downtime-dispatcher.md) and
 `~/.pi/agent/AGENTS.md`.
 
+### Selection: `wl next` is root-only, and an epic is offered only while a child is startable
+
+`wl next` returns **root items only**: an epic is the unit of work it offers,
+never one of its children, and a child under an `in-progress` ancestor is
+skipped with the whole subtree. An epic's readiness is **derived from its
+children** on every read: when every non-closed child is itself held (dependency
+blocked, or inside an in-progress subtree) the epic is not offered, even though
+its own `status` stays `open` and it owns no blocking edge. The hold is derived,
+never persisted — no `blocked` status write and no reconciler — so unblocking one
+child makes the very next read offer the epic again.
+
+`--include-blocked` is the escape hatch: it offers the held epic anyway and the
+JSON carries `child_readiness` (`{ id, holding_children: [{ id, status,
+blockers }] }`), naming each holding child and the dependency-edge targets doing
+the holding. A batch read (`wl next -n N --json`) reports every open held epic
+beside the feed as `held_items`. Leaves and epics with a startable child are
+unaffected. See `CLI.md` § *Hierarchy-aware selection* and
+[docs/dev/downtime-dispatcher.md](./docs/dev/downtime-dispatcher.md) § *Derived
+epic readiness* for the dispatcher side.
+
 ### Architecture Notes for Agents
 
 Worklog uses **SQLite as the runtime source of truth** with an **ephemeral JSONL pattern** for Git sync:

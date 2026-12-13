@@ -1132,6 +1132,38 @@ Items whose parent (or ancestor) has status `in-progress` are **not** returned �
 
 **An epic's readiness is derived from its children.** An item that has non-closed children but no *startable* child — every child dependency-blocked, or inside an in-progress subtree — is not returned, even though the epic's own `status` stays `open` and it owns no blocking edge. A child blocked by an unresolved cross-project target holds its epic too (fail closed). The hold is a **read-time derivation**: no status, stage or dependency edge is written, so unblocking one child makes the very next read offer the epic again. Pass `--include-blocked` to inspect such an epic anyway; the same gate applies to `wl worklist` and batch mode, and leaves leaves (and items whose children are all closed) untouched.
 
+A worked cycle, with an epic (`PROJ-EPIC`) whose two children each depend on an
+open blocker:
+
+```sh
+# Both children held: the epic is not offered (its blockers compete instead).
+$ wl next --json
+{ "success": true, "workItem": { "id": "PROJ-B1", ... },
+  "reason": "Blocking issue for ... PROJ-C1" }
+
+# Inspect it deliberately: the hold names the children and their edges.
+$ wl next --include-blocked --json
+{ "success": true,
+  "workItem": { "id": "PROJ-EPIC", ... },
+  "child_readiness": { "id": "PROJ-EPIC", "holding_children": [
+    { "id": "PROJ-C1", "status": "blocked", "blockers": ["PROJ-B1"] },
+    { "id": "PROJ-C2", "status": "blocked", "blockers": ["PROJ-B2"] } ] } }
+
+# One blocker reaches a closing stage: the epic is a candidate again, with no
+# write by the hold itself (`child_readiness` is now omitted).
+$ wl next --json
+{ "success": true, "workItem": { "id": "PROJ-EPIC", ... },
+  "reason": "Next open item by sort_index (priority high)" }
+```
+
+A batch read (`wl next -n <count> --json`) reports the held epics beside the
+feed instead, as `held_items` — every open held epic with its
+`holding_children` — so a dispatcher or a report citing the selection payload
+can name what the gate excluded rather than showing a bare absence. The key is
+omitted when nothing is held; the single-item shape never carries `held_items`,
+and an item that is not held never carries `child_readiness`, so every other
+payload stays byte-identical.
+
 In blocker-surfacing and critical-escalation paths, child blockers are never returned directly: a child blocker whose parent is a selectable actionable root is surfaced as that parent instead, and a child blocker whose parent is not selectable is hidden entirely (returning null with a clear reason when no other work is available).
 
 In batch mode (`-n <count>`), children of returned parents are also excluded from subsequent results, ensuring the batch never contains items from the same subtree.
@@ -1208,6 +1240,7 @@ When using `--json` mode with a single item result, the output contains:
   - `auditResult` — the audit readiness value (`true`, `false`, or `null`).
   - `childCount` (integer) — number of direct children for this work item. Items with no children return `0`.
 - `reason` (string) — the selection reason.
+- `child_readiness` (object, optional) — the item's own child-derived hold, present only when its children are all held: `{ id, holding_children: [{ id, status, blockers }] }`, where `blockers` are the dependency-edge target ids holding that child. Only reachable for a held epic, i.e. under `--include-blocked` (see *Hierarchy-aware selection*).
 
 When requesting multiple items (`-n <count>`) with grouping enabled (the default when `-n > 1`), each result entry includes an additional `group` field:
 
@@ -1219,6 +1252,7 @@ When requesting multiple items (`-n <count>`), the output wraps results in:
 - `count` (integer) — number of results returned.
 - `requested` (integer) — the requested count.
 - `results` (array) — array of result objects, each with `workItem` (including `childCount`), `reason`, and optionally `group`.
+- `held_items` (array, optional) — every open epic held by child readiness in the store, as `{ id, holding_children: [{ id, blockers }] }`; omitted when nothing is held. The per-item `results`/`workItems` shape is unchanged.
 - `note` (string, optional) — note about available vs requested counts.
 
 #### Parallel-safe grouping
