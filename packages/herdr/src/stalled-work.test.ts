@@ -25,6 +25,8 @@ import {
   type ResumeStalledPaneDeps,
   type StalledResumeStartOptions,
   type StalledPaneGuards,
+  type StalledLastTurn,
+  type StalledTurnVerdict,
   type StalledScanDeps,
   type StalledScanOptions,
 } from './stalled-work.js';
@@ -99,28 +101,92 @@ function classify(
   return classifyStalledPane(p, i, g, NOW, THRESHOLD);
 }
 
+/**
+ * Every documented pi assistant `stopReason` the predicate distinguishes
+ * (WL-0MXKVE9HP009FA2U AC2). Kept as data so the table below cannot silently
+ * miss one the documentation records.
+ */
+const DOCUMENTED_STOP_REASONS = ['stop', 'toolUse', 'error', 'length', 'aborted'] as const;
+
+interface TurnVerdictRow {
+  /** Row label, interpolated into the `it.each` title. */
+  label: string;
+  /** The last-turn evidence fed to the predicate (absent = null/undefined). */
+  turn: StalledLastTurn | null | undefined;
+  /** The verdict the predicate must return for this evidence. */
+  expected: StalledTurnVerdict;
+}
+
+/**
+ * The exhaustive stop-reason → verdict table (AC1/AC2): the five documented
+ * reasons, absent evidence (null/undefined/no field), and blank, unknown-token,
+ * mixed-case and whitespace-padded values. `error`/`length` are the ONLY
+ * resumable evidence; `toolUse` is deliberately conservative (a working tool
+ * call looks identical and must never be nudged); everything ambiguous is
+ * `unknown`.
+ */
+const TURN_VERDICT_ROWS: TurnVerdictRow[] = [
+  // The five documented stop reasons.
+  { label: 'error — the turn was cut short', turn: { stopReason: 'error' }, expected: 'resumable' },
+  { label: 'length — the token ceiling cut the turn', turn: { stopReason: 'length' }, expected: 'resumable' },
+  { label: 'stop — the turn ended cleanly', turn: { stopReason: 'stop' }, expected: 'awaiting-operator' },
+  { label: 'aborted — the operator cancelled the turn', turn: { stopReason: 'aborted' }, expected: 'awaiting-operator' },
+  { label: 'toolUse — a tool call is not proof of a stall', turn: { stopReason: 'toolUse' }, expected: 'unknown' },
+  // Absent evidence: no last turn at all, or a turn with no recorded reason.
+  { label: 'absent evidence (null)', turn: null, expected: 'unknown' },
+  { label: 'absent evidence (undefined)', turn: undefined, expected: 'unknown' },
+  { label: 'a turn with no recorded stop reason', turn: {}, expected: 'unknown' },
+  // Blank, unknown-token, mixed-case and whitespace-padded values.
+  { label: 'an empty stop reason', turn: { stopReason: '' }, expected: 'unknown' },
+  { label: 'a whitespace-only stop reason', turn: { stopReason: '   ' }, expected: 'unknown' },
+  { label: 'an unrecognised token', turn: { stopReason: 'bogus' }, expected: 'unknown' },
+  { label: 'an unrecognised token sharing a prefix', turn: { stopReason: 'errorx' }, expected: 'unknown' },
+  { label: 'a mixed-case clean end', turn: { stopReason: 'STOP' }, expected: 'awaiting-operator' },
+  { label: 'a mixed-case cancellation', turn: { stopReason: 'Aborted' }, expected: 'awaiting-operator' },
+  { label: 'a whitespace-padded cut-short turn', turn: { stopReason: ' error ' }, expected: 'resumable' },
+  { label: 'a padded mixed-case token ceiling', turn: { stopReason: '  LENGTH\t' }, expected: 'resumable' },
+];
+
+/** The three verdicts the exported union must contain — no more, no fewer. */
+const TURN_VERDICTS = ['resumable', 'awaiting-operator', 'unknown'] as const;
+
+type TurnVerdict = (typeof TURN_VERDICTS)[number];
+
+/** `true` only when `A` and `B` are exactly the same type. */
+type Exactly<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+/**
+ * AC2's compile-level guarantee: this assignment stops compiling if the
+ * exported `StalledTurnVerdict` union gains or loses a member, so the table
+ * and the assertion below can never drift from the production type.
+ */
+const TURN_VERDICT_UNION_IS_EXACTLY_THREE: Exactly<StalledTurnVerdict, TurnVerdict> = true;
+
+describe('stalledTurnVerdict — exhaustive stop-reason table (WL-0MXKVE9HP009FA2U)', () => {
+  it.each(TURN_VERDICT_ROWS)('$label', ({ turn, expected }) => {
+    expect(stalledTurnVerdict(turn)).toBe(expected);
+  });
+
+  it('covers every documented stop reason', () => {
+    const covered = new Set(
+      TURN_VERDICT_ROWS.map((row) => row.turn?.stopReason).filter(
+        (stopReason): stopReason is string => typeof stopReason === 'string',
+      ),
+    );
+    for (const stopReason of DOCUMENTED_STOP_REASONS) {
+      expect(covered).toContain(stopReason);
+    }
+  });
+
+  it('asserts exactly three verdicts exist', () => {
+    expect(TURN_VERDICT_UNION_IS_EXACTLY_THREE).toBe(true);
+    expect(TURN_VERDICTS).toHaveLength(3);
+    const observed = [...new Set(TURN_VERDICT_ROWS.map((row) => stalledTurnVerdict(row.turn)))];
+    expect(observed.sort()).toEqual([...TURN_VERDICTS].sort());
+  });
+});
+
 describe('stalledTurnVerdict / lastTurnFromEntries (WL-0MXKTZHWN003SW8X)', () => {
-  it('treats only a CUT-SHORT turn as resumable evidence', () => {
-    expect(stalledTurnVerdict({ stopReason: 'error' })).toBe('resumable');
-    expect(stalledTurnVerdict({ stopReason: 'length' })).toBe('resumable');
-    // pi records `error`/`length` verbatim; casing/whitespace is normalised.
-    expect(stalledTurnVerdict({ stopReason: ' ERROR ' })).toBe('resumable');
-  });
-
-  it('a cleanly-ended or cancelled turn is the operator\'s, never resumable', () => {
-    expect(stalledTurnVerdict({ stopReason: 'stop' })).toBe('awaiting-operator');
-    expect(stalledTurnVerdict({ stopReason: 'aborted' })).toBe('awaiting-operator');
-  });
-
-  it('is conservative for absent, blank, ambiguous and unfamiliar evidence', () => {
-    expect(stalledTurnVerdict(null)).toBe('unknown');
-    expect(stalledTurnVerdict(undefined)).toBe('unknown');
-    expect(stalledTurnVerdict({})).toBe('unknown');
-    expect(stalledTurnVerdict({ stopReason: '   ' })).toBe('unknown');
-    // A tool call may simply have executed; it is not proof of a stall.
-    expect(stalledTurnVerdict({ stopReason: 'toolUse' })).toBe('unknown');
-    expect(stalledTurnVerdict({ stopReason: 'some-future-value' })).toBe('unknown');
-  });
 
   it('reads the MOST RECENT recorded stop reason, skipping entries without one', () => {
     expect(lastTurnFromEntries([])).toBeNull();
