@@ -601,7 +601,8 @@ reading the prefix rename (WL-0MVGKH1770008MNU).
 The CLI-agnostic validators under `src/doctor/` (`status-stage-check.ts`,
 `dependency-check.ts`, `file-paths-check.ts`, `hook-upgrade.ts`,
 `hooks-installed-check.ts`, `foreign-items-check.ts`, `audit-gaps-check.ts`,
-`parent-check.ts`, `podcast-scripts-check.ts`, `prefix-check.ts`,
+`acceptance-criteria-check.ts`, `parent-check.ts`, `podcast-scripts-check.ts`,
+`prefix-check.ts`,
 `audit-fingerprint-skew-check.ts`, `hybrid-rows-check.ts`, `fix.ts`) are a **different**
 family: they are pure, `PluginContext`-free logic consumed as-is by the command
 modules.
@@ -620,6 +621,7 @@ modules.
 | `src/commands/doctor/foreign-items.ts` | `doctor foreign-items`: report foreign-prefix items and, with `--apply`, hard-delete them (optionally rewriting the remote worklog ref). |
 | `src/commands/doctor/prefix.ts` | `doctor prefix`: preview (default) or apply a project ID-prefix rename together with its revertible rename map. |
 | `src/commands/doctor/audit-gaps.ts` | `doctor audit-gaps`: read-only report of `completed`/`in_review` items with no audit record. |
+| `src/commands/doctor/acceptance-criteria.ts` | `doctor acceptance-criteria`: read-only report of items already at or past `in_review` with no acceptance-criteria rows, marking each as back-fillable from its description prose. Detection and ordering live in `src/doctor/acceptance-criteria-check.ts`. |
 | `src/commands/doctor/dangling-parents.ts` | `doctor dangling-parents`: detect and (with a fix flag) detach parent references to non-existent items. |
 | `src/commands/doctor/priority.ts` | `doctor priority`: detect non-canonical priorities and (`--apply`) map the mappable ones. |
 | `src/commands/doctor/file-paths.ts` | `doctor file-paths`: check intake-stage items for `**Key Files:**` sections and add placeholders. |

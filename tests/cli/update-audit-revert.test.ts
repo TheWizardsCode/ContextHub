@@ -21,6 +21,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 describe('auto-revert on not-ready-to-close audit verdict', () => {
   let tempState: { tempDir: string; originalCwd: string };
@@ -37,7 +38,7 @@ describe('auto-revert on not-ready-to-close audit verdict', () => {
 
   async function createItem(flags = '', title = 'Item'): Promise<string> {
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "${title}" ${flags}`
+      `tsx ${cliPath} --json create -t "${title}" --description "${IN_REVIEW_AC_SECTION}" ${flags}`
     );
     return JSON.parse(stdout).workItem.id;
   }

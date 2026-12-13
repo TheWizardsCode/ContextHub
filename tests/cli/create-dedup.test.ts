@@ -11,6 +11,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import {
   cliPath,
   execAsync,
@@ -92,7 +93,7 @@ describe('wl create dedup guard', () => {
   // AC5: Non-terminal (completed) item → normal create proceeds, new item returned
   it('AC5: does not reuse terminal (completed) items', async () => {
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "Done Title" --status completed --stage in_review`
+      `tsx ${cliPath} --json create -t "Done Title" --status completed --stage in_review --description "${IN_REVIEW_AC_SECTION}"`
     );
     const first = JSON.parse(stdout);
     const second = await createJson('Done Title');

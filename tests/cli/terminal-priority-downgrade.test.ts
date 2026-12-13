@@ -20,6 +20,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 async function runJson(args: string): Promise<any> {
   const { stdout } = await execAsync(`tsx ${cliPath} --json ${args}`);
@@ -50,7 +51,7 @@ describe('terminal priority auto-downgrade', () => {
   async function createItem(flags: string): Promise<string> {
     seq += 1;
     const result = await runJson(
-      `create -t "Terminal item ${seq}" --allow-duplicate ${flags}`
+      `create -t "Terminal item ${seq}" --allow-duplicate --description "${IN_REVIEW_AC_SECTION}" ${flags}`
     );
     return result.workItem.id;
   }

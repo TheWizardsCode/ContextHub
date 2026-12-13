@@ -20,6 +20,7 @@
 
 import { it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { runInProcess } from './cli-inproc.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
 import { getPackageVersion } from './cli-helpers.js';
 import * as childProcess from 'child_process';
@@ -115,7 +116,7 @@ afterEach(() => {
 async function createItem(title?: string, extraArgs: string = ''): Promise<any> {
   const uniqueTitle = title ?? `item-${++titleCounter}-${Date.now()}`;
   const result = await runInProcess(
-    `node src/cli.ts --json create -t "${uniqueTitle}"${extraArgs ? ' ' + extraArgs : ''}`,
+    `node src/cli.ts --json create -t "${uniqueTitle}" --description "${IN_REVIEW_AC_SECTION}"${extraArgs ? ' ' + extraArgs : ''}`,
     15000
   );
   return JSON.parse(result.stdout);

@@ -14,6 +14,13 @@ import {
   evaluateClaimStartOn,
   buildStartOnOverrideComment,
 } from '../claim-start-on.js';
+import {
+  ACCEPTANCE_CRITERIA_REQUIRED,
+  IN_REVIEW_STAGE,
+  backfillCriteriaFromProse,
+  buildAcceptanceCriteriaBackfillComment,
+  evaluateInReviewAcceptanceCriteriaGuard,
+} from '../acceptance-criteria-guard.js';
 import { promises as fs } from 'fs';
 import { humanFormatWorkItem, resolveFormat, extractFilePaths } from './helpers.js';
 import { canValidateStatusStage, validateStatusStageCompatibility, validateStatusStageInput } from './status-stage-validation.js';
@@ -603,6 +610,77 @@ export default function register(ctx: PluginContext): void {
                 reason: claimEvaluation.overrideReason ?? '',
                 startOn: claimEvaluation.startOn,
               };
+            }
+          }
+        }
+
+        // In-review acceptance-criteria guard (WL-0MX9I8TPS00127GV): a
+        // transition into `in_review` must leave the item with at least one
+        // addressable acceptance-criteria row, because the audit system reads
+        // the `acceptance_criteria` table — an item without rows cannot be
+        // audited ("No acceptance criteria defined") and becomes a stale
+        // release candidate. Every workflow stage advance funnels through this
+        // command (the CLI, `StatusLifecycle.update_status` and
+        // `skill/shared/tree_coverage._advance_stage` all shell into `wl
+        // update`), so the guard lives here rather than in each skill and no
+        // caller can bypass it.
+        //
+        // When the item has no rows but its description carries an extractable
+        // `## Acceptance Criteria` section, the rows are back-filled and the
+        // transition proceeds — keeping the pipeline moving for the common
+        // case. Only an item with neither rows nor parseable prose is refused,
+        // and the refusal is recorded as a comment naming the remedy (AC2). A
+        // repeat `--stage in_review` on an item already in review is not a
+        // transition and is never blocked (those legacy items are reported by
+        // `wl doctor acceptance-criteria` instead).
+        if (updates.stage === IN_REVIEW_STAGE) {
+          const guardItem = db.get(normalizedId);
+          if (guardItem && guardItem.stage !== IN_REVIEW_STAGE) {
+            const acDecision = evaluateInReviewAcceptanceCriteriaGuard({
+              itemId: normalizedId,
+              targetStage: updates.stage,
+              currentStage: guardItem.stage,
+              // A same-invocation description edit is what the transition
+              // would leave in place, so its criteria are the ones to use.
+              description: updates.description ?? guardItem.description,
+              existingCriteriaCount: db.getAcceptanceCriteria(normalizedId).length,
+            });
+            if (acDecision.blocked) {
+              // Best-effort: the refusal must not depend on the comment write,
+              // but the requirement has to be visible on the item.
+              try {
+                db.createComment({
+                  workItemId: normalizedId,
+                  author: 'wl',
+                  comment: acDecision.message,
+                  references: [],
+                });
+              } catch {
+                /* ignore */
+              }
+              results.push({
+                id: normalizedId,
+                success: false,
+                error: ACCEPTANCE_CRITERIA_REQUIRED,
+                reason: ACCEPTANCE_CRITERIA_REQUIRED,
+                message: acDecision.message,
+              });
+              continue;
+            }
+            if (acDecision.backfill.length > 0) {
+              const created = backfillCriteriaFromProse(db, normalizedId, acDecision.backfill);
+              if (created > 0) {
+                try {
+                  db.createComment({
+                    workItemId: normalizedId,
+                    author: 'wl',
+                    comment: buildAcceptanceCriteriaBackfillComment(created),
+                    references: [],
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
             }
           }
         }

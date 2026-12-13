@@ -38,6 +38,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 /** Phase-1 merge-gate evidence with a positive ancestor verification. */
 const DELIVERED_MERGE_GATE = [
@@ -76,7 +77,7 @@ describe('audit lifecycle delivered-evidence gate', () => {
 
   async function createItem(flags = '', title = 'Item'): Promise<string> {
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "${title}" ${flags}`,
+      `tsx ${cliPath} --json create -t "${title}" --description "${IN_REVIEW_AC_SECTION}" ${flags}`,
     );
     return JSON.parse(stdout).workItem.id;
   }

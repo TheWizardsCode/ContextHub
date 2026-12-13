@@ -17,6 +17,7 @@ import {
   writeInitSemaphore,
 } from './cli-helpers.js';
 import { exportToJsonl, importFromJsonl } from '../../src/jsonl.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
 
 async function runJson(args: string): Promise<any> {
@@ -38,7 +39,7 @@ describe('audit-waive / audit-unwaive', () => {
   });
 
   async function createInReviewItem(title: string): Promise<string> {
-    const created = await runJson(`create -t "${title}"`);
+    const created = await runJson(`create -t "${title}" --description "${IN_REVIEW_AC_SECTION}"`);
     const id = created.workItem.id;
     await runJson(`update ${id} --status completed --stage in_review`);
     return id;

@@ -17,6 +17,7 @@ import {
   writeInitSemaphore,
 } from './cli-helpers.js';
 import { runInProcess } from './cli-inproc.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 async function runJson(args: string): Promise<any> {
   const { stdout } = await execAsync(`tsx ${cliPath} --json ${args}`);
@@ -47,7 +48,7 @@ describe('close audit-gap guard', () => {
   });
 
   async function createItem(title: string, inReview = true): Promise<string> {
-    const created = await runJson(`create -t "${title}"`);
+    const created = await runJson(`create -t "${title}" --description "${IN_REVIEW_AC_SECTION}"`);
     const id = created.workItem.id;
     if (inReview) await runJson(`update ${id} --status completed --stage in_review`);
     return id;
@@ -100,9 +101,9 @@ describe('close audit-gap guard', () => {
   });
 
   it('does not flag a child covered by a fresh-audited direct parent', async () => {
-    const parent = await runJson(`create -t "Audited parent"`);
+    const parent = await runJson(`create -t "Audited parent" --description "${IN_REVIEW_AC_SECTION}"`);
     const parentId = parent.workItem.id;
-    const child = await runJson(`create -t "Covered child" --parent ${parentId}`);
+    const child = await runJson(`create -t "Covered child" --parent ${parentId} --description "${IN_REVIEW_AC_SECTION}"`);
     const childId = child.workItem.id;
     await runJson(`update ${parentId} --status completed --stage in_review`);
     await setFreshAudit(parentId);
@@ -113,9 +114,9 @@ describe('close audit-gap guard', () => {
   });
 
   it('flags a child whose direct parent has no fresh audit', async () => {
-    const parent = await runJson(`create -t "Unaudited parent"`);
+    const parent = await runJson(`create -t "Unaudited parent" --description "${IN_REVIEW_AC_SECTION}"`);
     const parentId = parent.workItem.id;
-    const child = await runJson(`create -t "Uncovered child" --parent ${parentId}`);
+    const child = await runJson(`create -t "Uncovered child" --parent ${parentId} --description "${IN_REVIEW_AC_SECTION}"`);
     const childId = child.workItem.id;
     await runJson(`update ${parentId} --status completed --stage in_review`);
     await runJson(`update ${childId} --status completed --stage in_review`);

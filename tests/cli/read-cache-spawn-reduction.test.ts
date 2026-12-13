@@ -22,6 +22,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import * as path from 'path';
 import { writeConfig, writeInitSemaphore } from './cli-helpers.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
@@ -67,7 +68,7 @@ describe('read-cache spawn reduction (6-pane simulation)', () => {
       const seed: Array<[string, string[]]> = [
         ['Critical Open', ['--priority', 'critical']],
         ['High Open', ['--priority', 'high']],
-        ['Completed Review', ['--priority', 'medium', '--status', 'completed', '--stage', 'in_review']],
+        ['Completed Review', ['--priority', 'medium', '--status', 'completed', '--stage', 'in_review', '--description', IN_REVIEW_AC_SECTION]],
         ['Blocked Item', ['--priority', 'low', '--status', 'blocked']],
         ['In Progress', ['--priority', 'high', '--status', 'in-progress']],
       ];

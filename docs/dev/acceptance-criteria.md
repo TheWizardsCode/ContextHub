@@ -350,6 +350,44 @@ Until landing 3 runs the strip migration:
   a store that has not run the back-fill still renders its criteria.
 - **AC status is advisory** — see the status vocabulary above.
 
+## The in-review guard
+
+The audit reads the `acceptance_criteria` table, so an item at `in_review` with
+no rows cannot be audited: every audit returns "No acceptance criteria defined"
+and the item becomes a stale release candidate (WL-0MX9I8TPS00127GV). The guard
+therefore checks every **transition** into `in_review`:
+
+| target stage | already `in_review` | AC rows | extractable prose | outcome |
+|---|---|---|---|---|
+| not `in_review` | — | — | — | proceed (guard does not apply) |
+| `in_review` | yes | — | — | proceed (not a transition) |
+| `in_review` | no | ≥ 1 | — | proceed |
+| `in_review` | no | 0 | ≥ 1 | proceed, back-fill rows from prose |
+| `in_review` | no | 0 | 0 | **refused** with an actionable comment |
+
+Every workflow stage advance funnels through `wl update --stage …` (the CLI,
+`StatusLifecycle.update_status` and the skills' `_advance_stage` all shell into
+it), and `wl create --stage in_review` is the other entry point, so the rule
+lives at those two write sites (`src/acceptance-criteria-guard.ts`) rather than
+in each skill. Transport paths that write already-decided state directly to the
+database (`wl sync`, `wl import`, the GitHub import merge) are not guarded —
+they carry verdicts, not new transitions — and items that predate the guard are
+reported read-only by `wl doctor acceptance-criteria`.
+
+- **Rows exist** → the transition proceeds unchanged.
+- **No rows, description carries a parseable `## Acceptance Criteria` section** →
+  the rows are back-filled in document order (status `unmet`) and the transition
+  proceeds; a comment records the back-fill.
+- **Neither** → the transition is refused with the machine-readable error
+  `acceptance-criteria-required`, the item keeps its lifecycle, and a comment
+  names the requirement and both remedies (`wl ac add <id> "<criterion>"`, or
+  add the section and retry).
+
+Repeating `--stage in_review` on an item that is already there is not a
+transition and is never blocked (a repeat write must not deadlock legacy items).
+A create-time audit (`wl create --stage in_review --audit-text …`) hashes the
+back-filled rows, so it reads fresh rather than stale.
+
 ## Cross-repo blocker contract
 
 The parent epic `WL-0MWXBHODR002ZLJG` must not reach `in_review` before

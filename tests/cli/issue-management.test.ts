@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -213,7 +214,7 @@ describe('CLI Issue Management Tests', () => {
 
     it('should update multiple fields', async () => {
       const { stdout: created } = await execAsync(
-        `tsx ${cliPath} --json create -t "Update base" -s in-progress --stage "in_progress"`
+        `tsx ${cliPath} --json create -t "Update base" -s in-progress --stage "in_progress" -d "${IN_REVIEW_AC_SECTION}"`
       );
       const itemId = JSON.parse(created).workItem.id;
 
@@ -551,7 +552,7 @@ describe('CLI Issue Management Tests', () => {
 
     it('should unblock dependents when a blocking item is closed', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker"`);
+      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerId = JSON.parse(blockerStdout).workItem.id;
 
@@ -566,7 +567,7 @@ describe('CLI Issue Management Tests', () => {
 
     it('should unblock dependents when a blocking item is deleted', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker"`);
+      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerId = JSON.parse(blockerStdout).workItem.id;
 
@@ -581,7 +582,7 @@ describe('CLI Issue Management Tests', () => {
 
     it('should re-block dependents when a closed blocker is reopened', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker"`);
+      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerId = JSON.parse(blockerStdout).workItem.id;
 
@@ -597,8 +598,8 @@ describe('CLI Issue Management Tests', () => {
 
     it('should keep dependent blocked when only one of multiple blockers is closed', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA"`);
-      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB"`);
+      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA" --description "${IN_REVIEW_AC_SECTION}"`);
+      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerAId = JSON.parse(blockerAStdout).workItem.id;
       const blockerBId = JSON.parse(blockerBStdout).workItem.id;
@@ -615,8 +616,8 @@ describe('CLI Issue Management Tests', () => {
 
     it('should unblock dependent when all blockers are closed', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA"`);
-      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB"`);
+      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA" --description "${IN_REVIEW_AC_SECTION}"`);
+      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerAId = JSON.parse(blockerAStdout).workItem.id;
       const blockerBId = JSON.parse(blockerBStdout).workItem.id;
@@ -675,7 +676,7 @@ describe('CLI Issue Management Tests', () => {
 
     it('should close with reason and still unblock dependents', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker"`);
+      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerId = JSON.parse(blockerStdout).workItem.id;
 
@@ -801,7 +802,7 @@ describe('CLI Issue Management Tests', () => {
 
     it('should unblock dependent when sole blocker moves to in_review stage via update', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker"`);
+      const { stdout: blockerStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocker" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerId = JSON.parse(blockerStdout).workItem.id;
 
@@ -816,8 +817,8 @@ describe('CLI Issue Management Tests', () => {
 
     it('should keep dependent blocked when only one of multiple blockers moves to in_review', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA"`);
-      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB"`);
+      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA" --description "${IN_REVIEW_AC_SECTION}"`);
+      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerAId = JSON.parse(blockerAStdout).workItem.id;
       const blockerBId = JSON.parse(blockerBStdout).workItem.id;
@@ -832,8 +833,8 @@ describe('CLI Issue Management Tests', () => {
 
     it('should unblock dependent when all blockers move to in_review', async () => {
       const { stdout: blockedStdout } = await execAsync(`tsx ${cliPath} --json create -t "Blocked"`);
-      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA"`);
-      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB"`);
+      const { stdout: blockerAStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerA" --description "${IN_REVIEW_AC_SECTION}"`);
+      const { stdout: blockerBStdout } = await execAsync(`tsx ${cliPath} --json create -t "BlockerB" --description "${IN_REVIEW_AC_SECTION}"`);
       const blockedId = JSON.parse(blockedStdout).workItem.id;
       const blockerAId = JSON.parse(blockerAStdout).workItem.id;
       const blockerBId = JSON.parse(blockerBStdout).workItem.id;

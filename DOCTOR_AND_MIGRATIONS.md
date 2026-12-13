@@ -17,6 +17,8 @@ This document describes the `wl doctor` command and the migration policy for Wor
 - **Stale deleted items** — the `prune` subcommand removes soft-deleted items older than a configurable threshold.
 - **Orphaned children** — a `parent.missing-endpoint` finding for every live item whose `parentId` no longer resolves to a live row — including a **soft-deleted** parent (R3b) — summarised by lost-parent id (see [Orphan retention and remediation](#orphan-retention-and-remediation)).
 - **Audit gaps** — the `audit-gaps` subcommand reports `completed`/`in_review` items with no audit record (read-only).
+- **Acceptance-criteria gaps** — the `acceptance-criteria` subcommand reports items at or past `in_review` with no acceptance-criteria rows (read-only).
+- **Acceptance criteria at review** — as of WL-0MX9I8TPS00127GV, a transition into `in_review` is refused when the item has no acceptance-criteria rows and its description carries no parseable `## Acceptance Criteria` section; see `docs/dev/acceptance-criteria.md`.
 
 ## Running `wl doctor`
 
@@ -459,6 +461,32 @@ wl audit-unwaive WL-ABC123   # remove the waiver
 ```
 
 The waiver is stored durably in the nullable `workitems.auditWaiver` JSON column (`{ reason, author, waivedAt }`), surfaced by `wl show --json`, and round-trips through JSONL sync. A waived item is excluded from the `audit-gaps` flagged set and produces no closure warning. Absence of a waiver is fail-safe: it never suppresses a flag. This is the only schema addition made by WL-0MUBVH9FV0027COG, applied through `wl doctor upgrade` (migration `20260928-add-audit-waiver`).
+
+### Reporting acceptance-criteria gaps (`wl doctor acceptance-criteria`)
+
+An item at the `in_review` stage that has no acceptance-criteria rows cannot be
+audited (the audit reads `wl ac show`, not the description prose), so it becomes
+a stale release candidate. The in-review guard
+(`docs/dev/acceptance-criteria.md`) prevents *new* occurrences by refusing the
+transition; this **read-only** report surfaces the items that got there first
+(WL-0MX9I8TPS00127GV AC4):
+
+```bash
+# Items at or past in_review with no acceptance-criteria rows (read-only)
+wl doctor acceptance-criteria
+
+# Machine-readable report
+wl doctor acceptance-criteria --json
+```
+
+Each row shows the stage (`in_review` first, then `done`/legacy `completed`),
+the root/child relationship, the item's age, and `proseCriteriaCount` — how many
+criteria the description's `## Acceptance Criteria` section would yield. A
+description with extractable prose is marked `backfillable`: re-running the
+`in_review` transition back-fills the rows, while `wl ac add <id> "<criterion>"`
+adds one directly. The JSON payload exposes `items`, `ids`, `missingCount`,
+`backfillableCount` and `totalScanned`. There is no `--apply`: triage is an
+explicit `wl ac add` (or a re-advance) per item.
 
 ## Backups
 

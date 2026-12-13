@@ -16,6 +16,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -74,7 +75,7 @@ function setupProject(): Setup {
 
 /** Create a work item via the CLI and return its id. */
 function createItem(local: string, title: string): string {
-  const res = runCli(local, '--json', 'create', '-t', title);
+  const res = runCli(local, '--json', 'create', '-t', title, '--description', IN_REVIEW_AC_SECTION);
   if (res.status !== 0) {
     throw new Error(`wl create failed: ${res.stderr}\n${res.stdout}`);
   }

@@ -7,7 +7,7 @@
  * definition and delegates every action to a single-concern module under
  * `src/commands/doctor/` — `notices.ts` (shared pending-upgrade/read-cache
  * helpers), `upgrade`, `stage-sync`, `prune`, `cache`, `foreign-items`,
- * `prefix`, `audit-gaps`, `dangling-parents`, `priority`, `file-paths`,
+ * `prefix`, `audit-gaps`, `acceptance-criteria`, `dangling-parents`, `priority`, `file-paths`,
  * `migrate`, `repair` and `validate` (the root action: findings aggregation,
  * `--fix` and notices). Each module registers itself and is passed a narrow typed context;
  * none imports back from this registrar.
@@ -16,6 +16,7 @@
 import type { PluginContext } from '../plugin-types.js';
 import { registerCacheCommand } from './doctor/cache.js';
 import { registerAuditGapsCommand } from './doctor/audit-gaps.js';
+import { registerAcceptanceCriteriaCommand } from './doctor/acceptance-criteria.js';
 import { registerPrefixCommand } from './doctor/prefix.js';
 import { registerDanglingParentsCommand } from './doctor/dangling-parents.js';
 import { registerPriorityCommand } from './doctor/priority.js';
@@ -50,6 +51,8 @@ export default function register(ctx: PluginContext): void {
   registerPrefixCommand(doctor, { output, utils, dataPath: ctx.dataPath });
 
   registerAuditGapsCommand(doctor, { output, utils });
+
+  registerAcceptanceCriteriaCommand(doctor, { output, utils });
 
   registerDanglingParentsCommand(doctor, { output, utils, dataPath: ctx.dataPath });
 
