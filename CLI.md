@@ -81,6 +81,25 @@ runtime uses, so a linked worktree without its own `dist/` (which resolves the
 main checkout's build) never trips it. Details:
 [`docs/dev/wl-shared-dist-diagnostic.md`](docs/dev/wl-shared-dist-diagnostic.md).
 
+**Stale build and the global `wl` link.** `dist/` is gitignored, so a source
+edit or `git pull` does not change the installed CLI until it is rebuilt, and
+`wl --version` cannot reveal the gap (the version string is baked into the same
+build). `wl --version` therefore warns on **stderr** when `dist/cli.js` predates
+a non-generated file under `src/` — stdout stays the bare version, so `--json`
+parsers are unaffected — and `WL_IGNORE_STALE_BUILD=1` silences that warning
+without making the build fresh. Rebuild and relink `/usr/local/bin/wl` with one
+idempotent command:
+
+```sh
+npm run install:wl     # rebuild + verify + relink + verify
+npm run check:wl       # verify only (no build, no writes)
+```
+
+The one place covering the link chain, the freshness guard and troubleshooting
+is [`docs/dev/wl-rebuild-and-relink.md`](docs/dev/wl-rebuild-and-relink.md);
+the guard's cost and import-budget ratchet are in
+[`docs/dev/wl-startup-import-budget.md`](docs/dev/wl-startup-import-budget.md#stale-build-warning-on---version-wl-0mxih5khf003qtfg).
+
 ### Spawn instrumentation and CPU-seconds per refresh cycle
 
 When `WL_SPAWN_COUNT_FILE=<path>` is set, every `wl` process appends one line

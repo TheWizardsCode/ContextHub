@@ -149,6 +149,11 @@ this checkout (208 `src/` entries, warm cache): **~2.5–3.2 ms per call**, abou
 judge. Contracts are pinned by `tests/unit/stale-build-guard.test.ts` and
 `tests/cli/stale-build-version.test.ts`.
 
+The rebuild + relink half — `npm run install:wl` / `npm run check:wl`, the
+`/usr/local/bin/wl` link chain, and why a silenced warning never counts as a
+fresh build — is documented in
+[`wl-rebuild-and-relink.md`](wl-rebuild-and-relink.md).
+
 ## Regression policy (host-load tolerant)
 
 Shared hosts (a Raspberry Pi, the herdr server) inflate wall-clock time under
