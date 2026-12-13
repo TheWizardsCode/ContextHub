@@ -196,6 +196,78 @@ comments / 50,968,183 bytes).
 - The remote is a complete full snapshot again, so the "8 items / 4 comments"
   remote symptom is not reproduced.
 
+## Real-store verification after remediation (WL-0MXIGVSUB0062B5B, 2026-12-13)
+
+Final acceptance evidence for parent WL-0MXI997X4001SL06 AC5, taken on the live
+SorraAgents store with a binary rebuilt from the worktree's HEAD `58e20ffed`
+(which contains the WL-0MXIGVFSP008BCDF positive-verdict logging and the
+WL-0MXIGVMQQ007LCVT shrink guard).
+
+### Build
+
+`npx tsc -p tsconfig.json` from the worktree, no `src/` changes: the resulting
+`dist/commands/sync.js` is 62,803 bytes and contains both the `Delta-tip
+lineage` logging (4 occurrences) and the `Shrink guard` refusal path.
+
+### Consecutive syncs in this session (delta mode)
+
+Run with `node <worktree>/dist/cli.js sync --worklog-dir …/SorraAgents/.worklog`:
+
+```text
+12:28:36Z–12:28:44Z  Local state: 5353 items / 21232 comments
+  Remote state: 2 work items, 1 comments   Remote sync kind: delta
+  Delta-tip lineage confirmed: … descends from the last synced ref 7a3454297… — no divergence
+  Sync phase timings: pull=3095.6ms persist-items=1488.5ms persist-comments=2551.3ms export=0ms push=0ms
+12:30:14Z–12:30:21Z  Local state: 5353 items / 21232 comments
+  Remote state: 2 work items, 1 comments   Remote sync kind: delta
+  Delta-tip lineage confirmed: … descends from the last synced ref af712ef2… — no divergence
+  Sync phase timings: pull=2760.4ms persist-items=1275.6ms persist-comments=2512.2ms export=0ms push=0ms
+12:36:29Z–12:36:42Z  Local state: 5353 items / 21234 comments
+  Remote state: 0 work items, 0 comments   Remote sync kind: delta
+  Delta-tip lineage confirmed: … descends from the last synced ref c536fe06e… — no divergence
+  Sync phase timings: pull=3146.9ms persist-items=1111.3ms persist-comments=2100.2ms export=726.7ms push=4920.9ms
+  published 1b4c0a11a (24,073-byte delta)
+```
+
+No `Divergence detected` line in any cycle. The first two took the §5.4
+zero-change fast path (`export=0ms`/`push=0ms`) because nothing was dirty; the
+third exported and pushed a ~24 KB delta. A concurrent session's sync at
+12:34Z also published a delta, so the store kept cycling as deltas while this
+verification ran.
+
+### Two consecutive syncs that did upload a delta (after the 04:49Z rebuild)
+
+The consecutive cycles immediately preceding those two each published a small
+delta tip, both logging the positive lineage verdict:
+
+| Sync (UTC) | Tip committed | Tip bytes | Phase timings |
+|---|---|---|---|
+| 10:21:59–10:22:13 | `7a3454297` (parent `025554d0b`) | 24,002 | export=743.2ms push=5193.5ms |
+| 12:02:07–12:02:25 | `af712ef27` (parent `7a3454297`) | 23,047 | export=1405.9ms push=5168.1ms |
+
+The push phase is network-bound (~5 s), not a 50 MB snapshot rebuild.
+
+### Re-anchor plus chain replay matches the local store exactly
+
+Walking the remote `refs/worklog/data` history:
+
+| Commit | Kind | Bytes | Items | Comments |
+|---|---|---|---|---|
+| `2c15bbf12` (2026-12-12T23:44:37Z) | `full` | 50,968,180 | 5351 | 21210 |
+| `e433b2d77` (23:46:30Z) | `delta` | 32,802 | — | — |
+| `025554d0b` (2026-12-13T01:24:31Z) | `delta` | 353,805 | — | — |
+| `7a3454297` (10:22:10Z) | `delta` | 24,002 | — | — |
+| `af712ef27` (12:02:22Z) | `delta` | 23,047 | — | — |
+| `c536fe06e` (12:34:19Z) | `delta` | 936 | — | — |
+| `1b4c0a11a` (12:36:39Z) | `delta` | 24,073 | — | — |
+
+Replaying that chain with the production `replayRemoteDeltaChain()` (rebuilt
+`dist/sync/remote.js`) against the tracking ref returns **5353 work items /
+21,234 comments** — identical to the local SQLite store read in the same
+breath. The remote is a complete, converged store, not a near-empty
+8-item/4-comment snapshot, and no cycle after the re-anchor re-published a full
+snapshot.
+
 ## Conclusions
 
 - **Current source is fixed:** a rebuilt `wl` does not force a full snapshot on
@@ -210,3 +282,9 @@ comments / 50,968,183 bytes).
   re-synced cleanly (see the re-verification above, WL-0MXIH78DG004DAX6);
   keeping the rebuild/relink procedure explicit is the remaining follow-up
   (WL-0MXIH6IE0007NN60).
+- **Post-remediation acceptance (WL-0MXIGVSUB0062B5B):** on the live store
+  consecutive syncs ran in delta mode with the positive lineage verdict logged
+  and no divergence (one of them uploaded a ~24 KB delta), the two consecutive
+  syncs before that each uploaded a ~23–24 KB delta, and replaying the remote
+  chain (one complete 50.9 MB full snapshot plus deltas) reconstructs exactly
+  the 5353-item / 21,234-comment local store.
