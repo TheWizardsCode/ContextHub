@@ -402,6 +402,11 @@ the limit; the push semaphore takes its value from there rather than reading
 the config field or the environment variable itself. Local and `file://`
 remotes are never limited (there is no uplink to contend for).
 
+For the semaphore's lock location, the deferral contract and troubleshooting
+persistent deferrals, see
+[Push Serialisation (Per-Host Semaphore)](DATA_SYNCING.md#push-serialisation-per-host-semaphore)
+in DATA_SYNCING.md (documentation: WL-0MXII08DM008COOR).
+
 ## Cross-repo project discovery (`projectsRoot`)
 
 `projectsRoot` tells `wl` which directory holds the sibling project checkouts it
