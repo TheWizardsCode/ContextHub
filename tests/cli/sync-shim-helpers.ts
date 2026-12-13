@@ -15,6 +15,14 @@
  *   - For a **push**-parked sync, the push is the last network phase (after
  *     the local persist/export), so whether the store mutation lock is still
  *     held at that instant tells the suite which lock layout is running.
+ *
+ * Optional invocation logging (WL-0MXIH998S006B6LF): when `GIT_SHIM_LOG` is
+ * set (see {@link parkShimEnv}), every shim invocation appends
+ * `<tag>|start|<argv>` before running real git and `<tag>|end|<argv>` after.
+ * The tag comes from `GIT_SHIM_TAG`, so a test can attribute invocations to
+ * one of two concurrently spawned syncs and prove ordering from the file
+ * itself (never from wall-clock timing). Logging is off unless requested, so
+ * existing suites keep the transparent `exec` path unchanged.
  */
 
 import { execFileSync } from 'child_process';
@@ -43,6 +51,16 @@ export interface ParkShimOptions {
   maxWaitTenths?: number;
 }
 
+/** One shim invocation, as appended to the optional `GIT_SHIM_LOG`. */
+export interface ShimInvocation {
+  /** `GIT_SHIM_TAG` of the process that invoked the shim ('' when unset). */
+  tag: string;
+  /** `start` before real git runs, `end` after it completes. */
+  event: 'start' | 'end';
+  /** The full argument list the shim received (space-joined). */
+  argv: string;
+}
+
 /** Resolve the real git binary (the CLI suite's PATH may carry a mock shim). */
 export function findRealGit(): string {
   return execFileSync('which', ['git'], {
@@ -63,6 +81,12 @@ export function buildParkShim(options: ParkShimOptions): string {
   const maxWaitTenths = options.maxWaitTenths ?? 600;
   const shim = [
     '#!/bin/sh',
+    // Optional invocation log: append before and after the real git call so a
+    // suite can prove *ordering* between two concurrent processes from the
+    // file alone. `exec` is kept on the unlogged path for transparency.
+    'if [ -n "$GIT_SHIM_LOG" ]; then',
+    '  printf \'%s|start|%s\\n\' "${GIT_SHIM_TAG:-}" "$*" >> "$GIT_SHIM_LOG"',
+    'fi',
     // Match the parked subcommand in any argument position: `git fetch` is
     // argv[1], but `git -C <dir> push ...` carries the subcommand later.
     'park=0',
@@ -76,6 +100,12 @@ export function buildParkShim(options: ParkShimOptions): string {
     '    sleep 0.1',
     '    n=$((n + 1))',
     '  done',
+    'fi',
+    'if [ -n "$GIT_SHIM_LOG" ]; then',
+    '  "$GIT_SHIM_REAL" "$@"',
+    '  status=$?',
+    '  printf \'%s|end|%s\\n\' "${GIT_SHIM_TAG:-}" "$*" >> "$GIT_SHIM_LOG"',
+    '  exit $status',
     'fi',
     'exec "$GIT_SHIM_REAL" "$@"',
     '',
@@ -95,13 +125,39 @@ export function parkShimEnv(
   marker: string,
   release: string,
   realGit: string,
+  invocationLog?: { log: string; tag: string },
 ): Record<string, string> {
   const base = fixtureGitEnv();
-  return {
+  const env: Record<string, string> = {
     ...base,
     PATH: `${shimDir}${path.delimiter}${base.PATH}`,
     GIT_SHIM_MARKER: marker,
     GIT_SHIM_RELEASE: release,
     GIT_SHIM_REAL: realGit,
   };
+  if (invocationLog) {
+    env.GIT_SHIM_LOG = invocationLog.log;
+    env.GIT_SHIM_TAG = invocationLog.tag;
+  }
+  return env;
+}
+
+/**
+ * Read the optional invocation log written by a shim built with
+ * `GIT_SHIM_LOG`; returns an empty list when no process has invoked git yet.
+ */
+export function readShimInvocations(logPath: string): ShimInvocation[] {
+  if (!fs.existsSync(logPath)) return [];
+  return fs.readFileSync(logPath, 'utf8')
+    .split('\n')
+    .filter(line => line !== '')
+    .map(line => {
+      const [tag = '', event = '', ...argv] = line.split('|');
+      return { tag, event: event as ShimInvocation['event'], argv: argv.join('|') };
+    });
+}
+
+/** True when an invocation ran the `push` subcommand (any argument position). */
+export function isPushInvocation(invocation: Pick<ShimInvocation, 'argv'>): boolean {
+  return invocation.argv.split(/\s+/).includes('push');
 }
