@@ -54,7 +54,7 @@ describe('deferred push safety', () => {
     await cleanupPushHarness(harness, running);
   });
 
-  it.fails('a deferred push keeps its JSONL and publishes on the next sync', async () => {
+  it('a deferred push keeps its JSONL and publishes on the next sync', async () => {
     const storeA = addPushStore(harness, 'A', HOST);
     const storeB = addPushStore(harness, 'B', HOST);
     await createStoreItem(harness, storeA, 'Item A');

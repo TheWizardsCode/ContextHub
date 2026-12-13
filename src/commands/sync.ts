@@ -20,7 +20,7 @@ import { mergeAuditResults } from '../sync.js';
 import { mergeAcceptanceCriteria } from '../sync/merge-collateral.js';
 import { isOwnProjectItemId } from '../sync/prefix-filter.js';
 import { createSyncPhaseTimer, formatSyncPhaseTimings } from '../sync-phase-timings.js';
-import { loadConfig, getDefaultPrefix } from '../config.js';
+import { loadConfig, getDefaultPrefix, resolveSyncMaxConcurrentPushes } from '../config.js';
 import { applyClaimHold, resolveClaimHoldTtlHours, type ClaimHoldDecision } from '../claim-hold.js';
 import { readCurrentClaimRows } from '../claim-hold-read.js';
 import { detectSecondStore, isInsideWorktreeRoot } from '../worklog-paths.js';
@@ -39,6 +39,12 @@ import {
   type PushHeartbeat,
 } from '../sync/push-progress.js';
 import { invalidateCacheForWrite } from '../read-cache-cli.js';
+import {
+  acquirePushSlot,
+  formatPushSlotHolder,
+  resolveRemoteHostKey,
+  type PushSlot,
+} from '../sync/push-semaphore.js';
 import {
   SHRINK_GUARD_MIN_REMOTE_RECORDS,
   SHRINK_GUARD_RATIO,
@@ -838,94 +844,126 @@ export async function performSync(
           console.log(`\n⚠  ${bypassLine}`);
         }
       }
-      // Push-phase progress (WL-0MXI991F8009E53E). Two operator-facing rules:
-      //  1. A silent sync (`wl delete` auto-syncs with `silent: true`) still
-      //     names the network phase — silence is for chatter, never for the
-      //     fact that a multi-megabyte upload is running. Silent and `--json`
-      //     runs get the line on stderr, so a `--json` payload stays valid
-      //     JSON on stdout (AC1/AC4/AC5).
-      //  2. While the push is in flight, a 10 s elapsed-time heartbeat ticks on
-      //     stderr when the operator is attached to a TTY, so a slow upload is
-      //     distinguishable from a wedged one (AC2).
-      const announcement = pushPhaseAnnouncement({ silent: isSilent, isJsonMode });
-      if (announcement.stream === 'stdout') {
-        console.log(`\n${announcement.line}`);
+      // Host-scoped push semaphore (WL-0MXIHZJ6T003L3I3): at most
+      // `syncMaxConcurrentPushes` (default 1) pushes may run against one remote
+      // host at a time, across every store on this machine (the slot locks
+      // live in the shared cache dir, not in a per-store `.worklog/locks`).
+      // Acquisition is the existing skip-if-locked fast path, so it never
+      // waits or queues; a busy semaphore means this run **defers** its push:
+      // the JSONL and the export watermarks stay put so the next sync
+      // publishes the same data, and a deferral is never an error.
+      const pushHost = await resolveRemoteHostKey(gitTarget.remote);
+      const pushSlot: PushSlot | null =
+        pushHost === null ? null : acquirePushSlot(pushHost, resolveSyncMaxConcurrentPushes(loadConfig()));
+
+      if (pushHost !== null && pushSlot !== null && !pushSlot.acquired) {
+        // Every slot was busy: record the deferral before skipping the push so
+        // nothing below (watermark advance, delta metadata, JSONL delete) runs.
+        const holderText = formatPushSlotHolder(pushSlot.holder);
+        const reason = `push deferred: another sync is publishing to ${pushHost} (${holderText})`;
+        result.pushDeferred = {
+          reason,
+          host: pushHost,
+          holder: pushSlot.holder,
+          lockPath: pushSlot.lockPath,
+        };
+        logLine(`${reason}; keeping the local JSONL and leaving export watermarks unmoved for the next sync`);
+        if (!isJsonMode && !isSilent) {
+          console.log(`\nPush deferred: another sync is publishing to ${pushHost} (${holderText})`);
+          console.log('Local JSONL file retained (ephemeral pattern - file will be deleted on next successful push)');
+        }
       } else {
-        console.error(`\n${announcement.line}`);
-      }
-      // The elapsed-time heartbeat and git's transfer meter are TTY-only and
-      // never emitted under `--json` (AC2). `isTTY` is undefined when stderr is
-      // captured, which is exactly when the meter would be noise.
-      const showOperatorProgress = !isJsonMode && process.stderr.isTTY === true;
-      const heartbeat: PushHeartbeat | null = showOperatorProgress
-        ? startPushHeartbeat()
-        : null;
-      // AC3: surface git's own transfer meter when the operator has a TTY;
-      // the heartbeat alone is sufficient when it cannot be shown.
-      const showTransferProgress = showOperatorProgress;
-
-      try {
-        await phaseTimer.measureAsync('push', () =>
-          gitPushDataFileToBranch(jsonlPath, 'Sync work items and comments', gitTarget, {
-            allowSentinelAuthor: options.allowSentinelAuthor,
-            allowedAuthors: options.allowedAuthors,
-          }, { enabled: showTransferProgress })
-        );
-        if (!isJsonMode && !isSilent) {
-          console.log('Changes pushed successfully');
-        }
-
-        // AC5: advance the per-type watermarks ONLY after a successful push.
-        // (exportForSync never auto-advances; a failed push must not advance
-        // the baseline past data that was never published.)
-        const now = new Date().toISOString();
-        db.markLastExportTimestamps({
-          workitems: now,
-          comments: now,
-          edges: now,
-          audit_results: now,
-        });
-
-        // §5.3 cadence tracking: each delta accumulates count + JSONL bytes;
-        // a full snapshot resets the counters.
-        let pushedBytes = 0;
-        try {
-          pushedBytes = fs.statSync(jsonlPath).size;
-        } catch {
-          /* best-effort; keep 0 */
-        }
-        if (syncMode === 'delta') {
-          db.setDeltaSyncMetadata(
-            deltaMeta.deltaSyncCount + 1,
-            deltaMeta.deltaBytes + pushedBytes
-          );
+        // Push-phase progress (WL-0MXI991F8009E53E). Two operator-facing rules:
+        //  1. A silent sync (`wl delete` auto-syncs with `silent: true`) still
+        //     names the network phase — silence is for chatter, never for the
+        //     fact that a multi-megabyte upload is running. Silent and `--json`
+        //     runs get the line on stderr, so a `--json` payload stays valid
+        //     JSON on stdout (AC1/AC4/AC5).
+        //  2. While the push is in flight, a 10 s elapsed-time heartbeat ticks on
+        //     stderr when the operator is attached to a TTY, so a slow upload is
+        //     distinguishable from a wedged one (AC2).
+        const announcement = pushPhaseAnnouncement({ silent: isSilent, isJsonMode });
+        if (announcement.stream === 'stdout') {
+          console.log(`\n${announcement.line}`);
         } else {
-          db.setDeltaSyncMetadata(0, 0);
+          console.error(`\n${announcement.line}`);
         }
+        // The elapsed-time heartbeat and git's transfer meter are TTY-only and
+        // never emitted under `--json` (AC2). `isTTY` is undefined when stderr is
+        // captured, which is exactly when the meter would be noise.
+        const showOperatorProgress = !isJsonMode && process.stderr.isTTY === true;
+        const heartbeat: PushHeartbeat | null = showOperatorProgress
+          ? startPushHeartbeat()
+          : null;
+        // AC3: surface git's own transfer meter when the operator has a TTY;
+        // the heartbeat alone is sufficient when it cannot be shown.
+        const showTransferProgress = showOperatorProgress;
 
-        // Delete local JSONL file after successful push (ephemeral pattern)
-        // Only delete if push succeeded - keep for retry on failure
-        db.deleteLocalJsonl();
-        
-        if (!isJsonMode && !isSilent) {
-          console.log('Local JSONL file cleaned up (ephemeral pattern)');
-        }
-      } catch (pushError) {
-        // Push failed - keep JSONL for retry, but report the error. Name the
-        // phase even in the silent flow: the thrown error carries the exact
-        // command (e.g. `GitTimeoutError`), so an operator/agent can tell which
-        // phase stopped and why (WL-0MXI991F8009E53E).
-        if (!isJsonMode) {
-          if (isSilent) {
-            const message = pushError instanceof Error ? pushError.message : String(pushError);
-            console.error(`\nPush phase failed: ${message}`);
-          } else {
-            console.log('\nPush failed - local JSONL file retained for retry');
+        try {
+          await phaseTimer.measureAsync('push', () =>
+            gitPushDataFileToBranch(jsonlPath, 'Sync work items and comments', gitTarget, {
+              allowSentinelAuthor: options.allowSentinelAuthor,
+              allowedAuthors: options.allowedAuthors,
+            }, { enabled: showTransferProgress })
+          );
+          if (!isJsonMode && !isSilent) {
+            console.log('Changes pushed successfully');
           }
+
+          // AC5: advance the per-type watermarks ONLY after a successful push.
+          // (exportForSync never auto-advances; a failed push must not advance
+          // the baseline past data that was never published.)
+          const now = new Date().toISOString();
+          db.markLastExportTimestamps({
+            workitems: now,
+            comments: now,
+            edges: now,
+            audit_results: now,
+          });
+
+          // §5.3 cadence tracking: each delta accumulates count + JSONL bytes;
+          // a full snapshot resets the counters.
+          let pushedBytes = 0;
+          try {
+            pushedBytes = fs.statSync(jsonlPath).size;
+          } catch {
+            /* best-effort; keep 0 */
+          }
+          if (syncMode === 'delta') {
+            db.setDeltaSyncMetadata(
+              deltaMeta.deltaSyncCount + 1,
+              deltaMeta.deltaBytes + pushedBytes
+            );
+          } else {
+            db.setDeltaSyncMetadata(0, 0);
+          }
+
+          // Delete local JSONL file after successful push (ephemeral pattern)
+          // Only delete if push succeeded - keep for retry on failure
+          db.deleteLocalJsonl();
+          
+          if (!isJsonMode && !isSilent) {
+            console.log('Local JSONL file cleaned up (ephemeral pattern)');
+          }
+        } catch (pushError) {
+          // Push failed - keep JSONL for retry, but report the error. Name the
+          // phase even in the silent flow: the thrown error carries the exact
+          // command (e.g. `GitTimeoutError`), so an operator/agent can tell which
+          // phase stopped and why (WL-0MXI991F8009E53E).
+          if (!isJsonMode) {
+            if (isSilent) {
+              const message = pushError instanceof Error ? pushError.message : String(pushError);
+              console.error(`\nPush phase failed: ${message}`);
+            } else {
+              console.log('\nPush failed - local JSONL file retained for retry');
+            }
+          }
+          throw pushError;
+        } finally {
+          heartbeat?.stop();
+          // Release the host slot on every outcome (success, failure, throw).
+          pushSlot?.release();
         }
-        throw pushError;
-      } finally {
-        heartbeat?.stop();
       }
     }
   } else {

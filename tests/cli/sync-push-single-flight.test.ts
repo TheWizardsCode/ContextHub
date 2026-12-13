@@ -77,7 +77,7 @@ describe('per-remote-host push single-flight', () => {
     await cleanupPushHarness(harness, running);
   });
 
-  it.fails('N=1: a second same-host push defers instead of overlapping a slow push', async () => {
+  it('N=1: a second same-host push defers instead of overlapping a slow push', async () => {
     const storeA = addPushStore(harness, 'A', HOST_A);
     const storeB = addPushStore(harness, 'B', HOST_A);
     await createStoreItem(harness, storeA, 'Item A');
@@ -120,7 +120,7 @@ describe('per-remote-host push single-flight', () => {
     expect(log).toContain(String(aRun.child.pid));
   });
 
-  it.fails('the semaphore is host-scoped: a held push defers its own host only', async () => {
+  it('the semaphore is host-scoped: a held push defers its own host only', async () => {
     const held = addPushStore(harness, 'HX', HOST_A);
     const sameHost = addPushStore(harness, 'HY', HOST_A);
     const otherHost = addPushStore(harness, 'HZ', HOST_B);
@@ -156,7 +156,7 @@ describe('per-remote-host push single-flight', () => {
     expect(overlappingPushWindows(events)).toEqual([]);
   });
 
-  it.fails('syncMaxConcurrentPushes=2 allows two same-host pushes and defers the third', async () => {
+  it('syncMaxConcurrentPushes=2 allows two same-host pushes and defers the third', async () => {
     const config = { syncMaxConcurrentPushes: 2 };
     const first = addPushStore(harness, 'L1', HOST_A, { config });
     const second = addPushStore(harness, 'L2', HOST_A, { config });
