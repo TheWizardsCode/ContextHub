@@ -23,13 +23,14 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
-import { spawn, spawnSync, execFileSync, type ChildProcess } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { writeConfig, writeInitSemaphore } from './cli-helpers.js';
 import { cliInvocation } from './cli-bundle.js';
 import { fixtureGitEnv } from './git-helpers.js';
+import { buildParkShim, findRealGit, parkShimEnv } from './sync-shim-helpers.js';
 
 const __dirname = path.dirname(new URL(import.meta.url).pathname);
 // The pre-compiled CLI bundle (cli-bundle.ts) runs the same `src/cli.ts`
@@ -153,25 +154,8 @@ function setupProject(): Setup {
   const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-git-shim-'));
   const marker = path.join(shimDir, 'fetch-started');
   const release = path.join(shimDir, 'fetch-release');
-  const realGit = execFileSync('which', ['git'], {
-    encoding: 'utf-8',
-    env: fixtureGitEnv(),
-  }).trim();
-  const shim = [
-    '#!/bin/sh',
-    'if [ "$1" = "fetch" ]; then',
-    '  : > "$GIT_SHIM_MARKER"',
-    '  n=0',
-    '  while [ ! -f "$GIT_SHIM_RELEASE" ] && [ "$n" -lt 600 ]; do',
-    '    sleep 0.1',
-    '    n=$((n + 1))',
-    '  done',
-    'fi',
-    'exec "$GIT_SHIM_REAL" "$@"',
-    '',
-  ].join('\n');
-  const shimPath = path.join(shimDir, 'git');
-  fs.writeFileSync(shimPath, shim, { mode: 0o755 });
+  const realGit = findRealGit();
+  buildParkShim({ shimDir, park: 'fetch', marker, release, realGit });
 
   // Fake `gh` CLI: returns a single GitHub issue whose body carries a Worklog
   // marker for $WL_TEST_ID, so `wl github import` updates that existing item
@@ -193,13 +177,7 @@ fi
 
 /** Environment for a spawned sync: the git shim is first on PATH. */
 function shimEnv(s: Setup): Record<string, string> {
-  return {
-    ...fixtureGitEnv(),
-    PATH: `${s.shimDir}${path.delimiter}${fixtureGitEnv().PATH}`,
-    GIT_SHIM_MARKER: s.marker,
-    GIT_SHIM_RELEASE: s.release,
-    GIT_SHIM_REAL: s.realGit,
-  };
+  return parkShimEnv(s.shimDir, s.marker, s.release, s.realGit);
 }
 
 /** Create a work item via the CLI and return its id. */
