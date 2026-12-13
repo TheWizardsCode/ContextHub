@@ -16,7 +16,9 @@
  *
  * ## The contract this file establishes (tests first)
  *
- * 1. `dependencies.ts` exports `getChildReadiness(ctx, parentId, edgeCache?)`
+ * 1. `child-readiness.ts` exports `getChildReadiness(ctx, parentId, edgeCache?)`
+ *    (its own module because the extraction guards cap `dependencies.ts` and
+ *    `next-pipeline.ts` at 700 lines each)
  *    returning
  *    `{ childIds, startableChildIds, holdingChildren: [{ id, status, blockers }] }`
  *    where `childIds` are the parent's non-closed direct children,
@@ -33,14 +35,16 @@
  *
  * ## RED -> GREEN chain
  *
- * These fixtures land **RED-pinned** with `it.fails(...)` — the established
- * test-first pattern in this repository (`tests/regression-silent-unblock.ts`
- * test, `tests/api-needs-producer-review-filter.test.ts`): on today's code the
- * pinned assertion fails, so the pin passes and the configured suite stays
+ * The readiness/exclusion fixtures landed **RED-pinned** with `it.fails(...)`
+ * — the established test-first pattern in this repository
+ * (`tests/regression-silent-unblock.ts` test,
+ * `tests/api-needs-producer-review-filter.test.ts`): before the gate the
+ * pinned assertion failed, so the pin passed and the configured suite stayed
  * green.
- *   - the gate child (WL-0MXHSMW1T0094AQ7) turns the readiness/exclusion pins
- *     green and flips them to plain `it(...)`;
- *   - the evidence child (WL-0MXHSMWIH000MNG7) owns the `child_readiness` pin.
+ *   - the gate child (WL-0MXHSMW1T0094AQ7) turned those pins green and flipped
+ *     them to plain `it(...)`;
+ *   - the evidence child (WL-0MXHSMWIH000MNG7) still owns the remaining
+ *     `it.fails(...)` pin: the `child_readiness` key on the selection result.
  * The always-green harness controls at the bottom keep a broken fixture (or a
  * vacuous spy) from hiding behind a pin.
  *
@@ -65,7 +69,7 @@ import {
   type WorklogDatabaseContext,
 } from '../packages/shared/src/database/context.js';
 import { filterCandidates } from '../packages/shared/src/database/next-pipeline.js';
-import * as dependenciesModule from '../packages/shared/src/database/dependencies.js';
+import * as childReadinessModule from '../packages/shared/src/database/child-readiness.js';
 import {
   createTempDir,
   cleanupTempDir,
@@ -124,11 +128,11 @@ function readinessFor(
   parentId: string,
   edgeCache?: EdgeCache,
 ): ChildReadiness {
-  const helper = (dependenciesModule as unknown as Record<string, unknown>)
+  const helper = (childReadinessModule as unknown as Record<string, unknown>)
     .getChildReadiness;
   if (typeof helper !== 'function') {
     throw new Error(
-      'dependencies.ts does not export getChildReadiness() yet — this pin ' +
+      'child-readiness.ts does not export getChildReadiness() yet — this pin ' +
         'belongs to the gate child WL-0MXHSMW1T0094AQ7',
     );
   }
@@ -271,7 +275,7 @@ describe('wl next — epic child readiness', () => {
 
   // ── RED pins: the derived hold (gate child WL-0MXHSMW1T0094AQ7) ─────
 
-  it.fails(
+  it(
     'excludes an epic whose every child has an active dependency blocker',
     () => {
       const epic = makeEpic(db, 'All children blocked epic');
@@ -295,7 +299,7 @@ describe('wl next — epic child readiness', () => {
     },
   );
 
-  it.fails(
+  it(
     'reports the held child ids and the dependency edges holding each child',
     () => {
       const epic = makeEpic(db, 'Held epic');
@@ -320,7 +324,7 @@ describe('wl next — epic child readiness', () => {
     },
   );
 
-  it.fails(
+  it(
     'holds the epic when a child is blocked by an unresolved foreign target (fail closed)',
     () => {
       const epic = makeEpic(db, 'Foreign-held epic');
@@ -345,7 +349,7 @@ describe('wl next — epic child readiness', () => {
     },
   );
 
-  it.fails(
+  it(
     'names the startable child as startable and lists only the held child',
     () => {
       const epic = makeEpic(db, 'Mixed epic');
@@ -365,7 +369,7 @@ describe('wl next — epic child readiness', () => {
     },
   );
 
-  it.fails(
+  it(
     'reports no non-closed children for an epic whose children are all completed or deleted',
     () => {
       const epic = makeEpic(db, 'Finished epic');
@@ -384,7 +388,7 @@ describe('wl next — epic child readiness', () => {
     },
   );
 
-  it.fails(
+  it(
     'reads children and edges through the shared EdgeCache, not per-child store reads',
     () => {
       const epic = makeEpic(db, 'Batched epic');

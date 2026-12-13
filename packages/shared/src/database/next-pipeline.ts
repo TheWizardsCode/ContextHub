@@ -58,6 +58,9 @@ import { handleCriticalEscalation } from './critical-escalation.js';
 // never selected while `wl update` rejects it. `work-items.ts` imports only
 // context/types/status-stage-rules, so this sibling import is acyclic.
 import { isSoftDeleted } from './work-items.js';
+// Stage-8 candidate gate (own blockers + derived child readiness), kept in its
+// own module so this slice stays inside the 700-line extraction target.
+import { filterBlockedCandidates } from './child-readiness.js';
 /**
  * Consolidated filter pipeline for wl next candidate selection.
  *
@@ -190,15 +193,14 @@ export function filterCandidates(
   // Snapshot for critical-path escalation (before dep-blocker removal)
   const criticalPool = pool;
 
-  // 8. Remove dependency-blocked items unless opted in
+  // 8. Remove dependency-blocked items unless opted in. `filterBlockedCandidates`
+  //    covers the item's own outbound edges (foreign-aware) and the derived
+  //    child hold: an epic whose non-closed children are all held is not
+  //    offered, because no session could advance it
+  //    (WL-0MXHSMW1T0094AQ7).
   let candidates = pool;
   if (!includeBlocked) {
-    const ec = options.edgeCache;
-    // `hasActiveBlockers` is foreign-aware: an edge whose target lives in
-    // another project's store is resolved there (and fails safe when the store
-    // is unavailable), so a foreign blocker excludes the dependent exactly
-    // like a same-project blocker (AC3, D3).
-    candidates = pool.filter(item => !hasActiveBlockers(ctx, item.id, ec));
+    candidates = filterBlockedCandidates(ctx, pool, options.edgeCache);
     hooks.debug(`${debugPrefix} filter: after dep-blocked=${candidates.length}`);
   }
 

@@ -1130,6 +1130,8 @@ Leaf items (items without children, or whose children are all completed) continu
 
 Items whose parent (or ancestor) has status `in-progress` are **not** returned — the entire in-progress subtree is skipped from `wl next` recommendations. This includes critical-priority children.
 
+**An epic's readiness is derived from its children.** An item that has non-closed children but no *startable* child — every child dependency-blocked, or inside an in-progress subtree — is not returned, even though the epic's own `status` stays `open` and it owns no blocking edge. A child blocked by an unresolved cross-project target holds its epic too (fail closed). The hold is a **read-time derivation**: no status, stage or dependency edge is written, so unblocking one child makes the very next read offer the epic again. Pass `--include-blocked` to inspect such an epic anyway; the same gate applies to `wl worklist` and batch mode, and leaves leaves (and items whose children are all closed) untouched.
+
 In blocker-surfacing and critical-escalation paths, child blockers are never returned directly: a child blocker whose parent is a selectable actionable root is surfaced as that parent instead, and a child blocker whose parent is not selectable is hidden entirely (returning null with a clear reason when no other work is available).
 
 In batch mode (`-n <count>`), children of returned parents are also excluded from subsequent results, ensuring the batch never contains items from the same subtree.
