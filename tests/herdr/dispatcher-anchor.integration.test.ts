@@ -300,7 +300,11 @@ exit 0
     expect(target).toBeNull();
 
     const anchor = await getDispatcherAnchor(intTmp, deps);
-    expect(anchor).toEqual({ paneId: 'wD:p1', workspaceId: 'wD' });
+    expect(anchor).toEqual({
+      paneId: 'wD:p1',
+      workspaceId: 'wD',
+      initialTerminalPaneId: 'wD:p1',
+    });
   });
 
   it('AC3: malformed machine pane list fails closed (null, no wrong placement)', async () => {

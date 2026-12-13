@@ -101,9 +101,13 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
       isPaneAlive: vi.fn(async () => true),
     };
     const got = await getDispatcherAnchor(tmpDir, deps);
-    expect(got).toEqual({ paneId: 'wD:p1', workspaceId: 'wD' });
+    expect(got).toEqual({ paneId: 'wD:p1', workspaceId: 'wD', initialTerminalPaneId: 'wD:p1' });
     expect(deps.createWorkspace).toHaveBeenCalledWith(DISPATCHER_WORKSPACE_LABEL);
-    expect(readPersisted()).toEqual({ paneId: 'wD:p1', workspaceId: 'wD' });
+    expect(readPersisted()).toEqual({
+      paneId: 'wD:p1',
+      workspaceId: 'wD',
+      initialTerminalPaneId: 'wD:p1',
+    });
   });
 
   it('AC1 persistence + AC5 no-op when valid: second call returns persisted without creating', async () => {
@@ -125,8 +129,12 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
       isPaneAlive: vi.fn(async () => false),
     };
     const got = await getDispatcherAnchor(tmpDir, deps);
-    expect(got).toEqual({ paneId: 'wD2:p1', workspaceId: 'wD2' });
-    expect(readPersisted()).toEqual({ paneId: 'wD2:p1', workspaceId: 'wD2' });
+    expect(got).toEqual({ paneId: 'wD2:p1', workspaceId: 'wD2', initialTerminalPaneId: 'wD2:p1' });
+    expect(readPersisted()).toEqual({
+      paneId: 'wD2:p1',
+      workspaceId: 'wD2',
+      initialTerminalPaneId: 'wD2:p1',
+    });
   });
 
   it('AC3 concurrent safety: second caller sees persisted value when lock is held', async () => {
@@ -184,7 +192,7 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
       movePaneToNewTab,
     };
     const got = await getDispatcherAnchor(tmpDir, deps);
-    expect(got).toEqual({ paneId: 'wD:p1', workspaceId: 'wD' });
+    expect(got).toEqual({ paneId: 'wD:p1', workspaceId: 'wD', initialTerminalPaneId: 'wD:p1' });
     expect(DISPATCHER_ROOT_TAB_LABEL).toBe('Downtime');
     expect(movePaneToNewTab).toHaveBeenCalledTimes(1);
     expect(movePaneToNewTab).toHaveBeenCalledWith('wD:p1', DISPATCHER_ROOT_TAB_LABEL);
@@ -199,7 +207,7 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
       movePaneToNewTab,
     };
     const got = await getDispatcherAnchor(tmpDir, deps);
-    expect(got).toEqual({ paneId: 'wD2:p1', workspaceId: 'wD2' });
+    expect(got).toEqual({ paneId: 'wD2:p1', workspaceId: 'wD2', initialTerminalPaneId: 'wD2:p1' });
     expect(movePaneToNewTab).toHaveBeenCalledWith('wD2:p1', DISPATCHER_ROOT_TAB_LABEL);
   });
 
@@ -210,8 +218,12 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
       movePaneToNewTab: vi.fn(async () => false),
     };
     const got = await getDispatcherAnchor(tmpDir, deps);
-    expect(got).toEqual({ paneId: 'wD:p1', workspaceId: 'wD' });
-    expect(readPersisted()).toEqual({ paneId: 'wD:p1', workspaceId: 'wD' });
+    expect(got).toEqual({ paneId: 'wD:p1', workspaceId: 'wD', initialTerminalPaneId: 'wD:p1' });
+    expect(readPersisted()).toEqual({
+      paneId: 'wD:p1',
+      workspaceId: 'wD',
+      initialTerminalPaneId: 'wD:p1',
+    });
   });
 });
 
@@ -224,9 +236,8 @@ describe('getDispatcherAnchor ACs (C0 fallback, retained)', () => {
 // (WL-0MXHFEBNT007UPFW). Provisioning therefore records the id it received from
 // `createWorkspace` alongside the anchor as `initialTerminalPaneId`.
 //
-// Committed RED (`it.fails`) — the repo's documented TDD pattern — because the
-// field does not exist on the pre-change tree; the implementation child flips
-// each `it.fails(` to `it(`. NOTE for that child: the additive field also makes
+// Committed RED (`it.fails`) and flipped to plain `it(` by the implementation
+// child (WL-0MXHFEBNT007UPFW). The additive field also made
 // the *exact-shape* assertions above (`expect(got).toEqual({ paneId, workspaceId })`
 // in "AC2 idempotent provisioning", "AC4 closed-pane auto-reprovision", the
 // root-pane-adoption specs and the dormant-adoption specs) need the new key
@@ -238,7 +249,7 @@ describe('Dispatcher initial-terminal capture (WL-0MXHFE77X003GJX7 AC1)', () => 
   const capture = (anchor: unknown): string | undefined =>
     (anchor as { initialTerminalPaneId?: string } | null)?.initialTerminalPaneId;
 
-  it.fails(
+  it(
     '[red] AC1: fresh provisioning records the auto-provisioned root pane id',
     async () => {
       const deps: DispatcherAnchorDeps = {
@@ -256,7 +267,7 @@ describe('Dispatcher initial-terminal capture (WL-0MXHFE77X003GJX7 AC1)', () => 
     },
   );
 
-  it.fails(
+  it(
     '[red] AC1: the captured id survives the readAnchor round-trip (next dispatch sees it)',
     async () => {
       const createWorkspace = vi.fn(async () => ({ workspaceId: 'wD', paneId: 'wD:p1' }));
@@ -279,7 +290,7 @@ describe('Dispatcher initial-terminal capture (WL-0MXHFE77X003GJX7 AC1)', () => 
     },
   );
 
-  it.fails(
+  it(
     '[red] AC1: a stale-pane re-provision captures the REPLACEMENT root pane id',
     async () => {
       writePersisted({ paneId: 'wD:OLD', workspaceId: 'wD' });
@@ -1640,14 +1651,22 @@ describe('regression fixtures: stale anchors (WL-0MWH50EN4007C6YH)', () => {
 
     // The winner completes fully (provision → persist → release) while the
     // racer is still parked on its initial stale-pane check.
-    expect(await first).toEqual({ paneId: 'wB:p1', workspaceId: 'wB' });
+    expect(await first).toEqual({ paneId: 'wB:p1', workspaceId: 'wB', initialTerminalPaneId: 'wB:p1' });
     expect(createWorkspace).toHaveBeenCalledTimes(1);
-    expect(readPersisted()).toEqual({ paneId: 'wB:p1', workspaceId: 'wB' });
+    expect(readPersisted()).toEqual({
+      paneId: 'wB:p1',
+      workspaceId: 'wB',
+      initialTerminalPaneId: 'wB:p1',
+    });
 
     // Release the racer: its lock attempt now succeeds and the in-lock
     // double-check adopts the persisted anchor WITHOUT a second create.
     releaseSlowCheck();
-    expect(await second).toEqual({ paneId: 'wB:p1', workspaceId: 'wB' });
+    expect(await second).toEqual({
+      paneId: 'wB:p1',
+      workspaceId: 'wB',
+      initialTerminalPaneId: 'wB:p1',
+    });
     expect(createWorkspace).toHaveBeenCalledTimes(1);
   });
 });
@@ -1686,7 +1705,11 @@ describe('stale workspace recovery — validate on read and re-provision (WL-0MW
     expect(createWorkspace).toHaveBeenCalledTimes(1);
     expect(createWorkspace).toHaveBeenCalledWith(DISPATCHER_WORKSPACE_LABEL);
     // Both anchor files are rewritten with the recovered ids (AC5 first half).
-    expect(readPersisted()).toEqual({ paneId: 'wB:p1', workspaceId: 'wB' });
+    expect(readPersisted()).toEqual({
+      paneId: 'wB:p1',
+      workspaceId: 'wB',
+      initialTerminalPaneId: 'wB:p1',
+    });
     expect(readTabAnchorsPersisted()).toEqual({
       workspaceId: 'wB',
       byPrefix: { WL: { tabId: 'wB:tWL', paneId: 'wB:tWL:p1' } },
@@ -1808,7 +1831,11 @@ describe('stale workspace recovery — validate on read and re-provision (WL-0MW
 
     const first = await getDispatcherTabAnchor('/repo', deps, 'WL');
     expect(first).toEqual({ workspaceId: 'wB', tabId: 'wB:tWL', paneId: 'wB:tWL:p1' });
-    expect(readPersisted()).toEqual({ paneId: 'wB:p1', workspaceId: 'wB' });
+    expect(readPersisted()).toEqual({
+      paneId: 'wB:p1',
+      workspaceId: 'wB',
+      initialTerminalPaneId: 'wB:p1',
+    });
     expect(readTabAnchorsPersisted()).toEqual({
       workspaceId: 'wB',
       byPrefix: { WL: { tabId: 'wB:tWL', paneId: 'wB:tWL:p1' } },
@@ -1925,7 +1952,11 @@ describe('dormant Dispatcher workspace adoption (WL-0MWHD0V41007ESWR)', () => {
     expect(got).toEqual({ workspaceId: 'w6C', tabId: 'w6C:tWL', paneId: 'w6C:tWL:p1' });
     // The adopted workspace's persisted anchor is a freshly created LIVE
     // `Downtime` root tab (the husk's own panes may all be dead).
-    expect(readPersisted()).toEqual({ paneId: 'w6C:tDowntime:p1', workspaceId: 'w6C' });
+    expect(readPersisted()).toEqual({
+      paneId: 'w6C:tDowntime:p1',
+      workspaceId: 'w6C',
+      initialTerminalPaneId: 'w6C:tDowntime:p1',
+    });
     expect(readTabAnchorsPersisted()).toEqual({
       workspaceId: 'w6C',
       byPrefix: { WL: { tabId: 'w6C:tWL', paneId: 'w6C:tWL:p1' } },
@@ -1948,7 +1979,11 @@ describe('dormant Dispatcher workspace adoption (WL-0MWHD0V41007ESWR)', () => {
     // w6C is lower but live — never disturbed; w6H is adopted.
     expect(createWorkspace).not.toHaveBeenCalled();
     expect(got).toEqual({ workspaceId: 'w6H', tabId: 'w6H:tWL', paneId: 'w6H:tWL:p1' });
-    expect(readPersisted()).toEqual({ paneId: 'w6H:tDowntime:p1', workspaceId: 'w6H' });
+    expect(readPersisted()).toEqual({
+      paneId: 'w6H:tDowntime:p1',
+      workspaceId: 'w6H',
+      initialTerminalPaneId: 'w6H:tDowntime:p1',
+    });
   });
 
   it('AC2: an unreadable pane probe excludes its candidate (and the next dormant one is adopted)', async () => {
@@ -2066,9 +2101,17 @@ describe('dormant Dispatcher workspace adoption (WL-0MWHD0V41007ESWR)', () => {
 
     const got = await getDispatcherAnchor('/repo', deps);
 
-    expect(got).toEqual({ paneId: 'w6C:tDowntime:p1', workspaceId: 'w6C' });
+    expect(got).toEqual({
+      paneId: 'w6C:tDowntime:p1',
+      workspaceId: 'w6C',
+      initialTerminalPaneId: 'w6C:tDowntime:p1',
+    });
     expect(createWorkspace).not.toHaveBeenCalled();
-    expect(readPersisted()).toEqual({ paneId: 'w6C:tDowntime:p1', workspaceId: 'w6C' });
+    expect(readPersisted()).toEqual({
+      paneId: 'w6C:tDowntime:p1',
+      workspaceId: 'w6C',
+      initialTerminalPaneId: 'w6C:tDowntime:p1',
+    });
   });
 
   it('AC2: an absent adoption seam keeps the pre-adoption fresh provisioning (legacy/test callers)', async () => {

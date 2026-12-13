@@ -52,7 +52,17 @@ export function readAnchor(dir: string): DispatcherAnchor | null {
     const paneId = o.paneId ?? o.pane_id;
     const workspaceId = o.workspaceId ?? o.workspace_id;
     if (typeof paneId !== 'string' || !paneId || typeof workspaceId !== 'string' || !workspaceId) return null;
-    return { paneId, workspaceId };
+    // Additive initial-terminal capture (WL-0MXHFEBNT007UPFW): preserved on the
+    // round-trip so a later dispatch sees the pending removal, and ABSENT for
+    // pre-change files (so their shape is unchanged).
+    const initialTerminalPaneId = o.initialTerminalPaneId ?? o.initial_terminal_pane_id;
+    return {
+      paneId,
+      workspaceId,
+      ...(typeof initialTerminalPaneId === 'string' && initialTerminalPaneId !== ''
+        ? { initialTerminalPaneId }
+        : {}),
+    };
   } catch {
     return null;
   }

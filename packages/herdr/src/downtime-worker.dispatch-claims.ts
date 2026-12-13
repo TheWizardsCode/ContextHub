@@ -47,6 +47,8 @@ import {
   closePlaceholderRootPaneBestEffort,
   placementAttribution,
   resolveDispatchPlacement,
+  retireDispatcherInitialTerminalBestEffort,
+  runningDowntimePaneIdsBestEffort,
 } from './downtime-worker.dispatch-placement.js';
 import type {
   DowntimeDispatchDeps,
@@ -881,10 +883,7 @@ export async function dispatchScheduledPrompt(
   // leave the deployment default in place (or honour an explicit operator
   // setting).
   const resolvedLocalPreference = resolveDispatchLocalPreferenceDecision(
-    undefined,
-    opts.localPreference,
-    opts.localPreferenceMode,
-    BACKGROUND_LOCAL_PREFERENCE,
+    undefined, opts.localPreference, opts.localPreferenceMode, BACKGROUND_LOCAL_PREFERENCE,
   );
 
   // Dispatcher anchor (C0 WL-0MTR01EU7005SYZG): scheduled-prompt panes are
@@ -893,9 +892,8 @@ export async function dispatchScheduledPrompt(
   // dispatch this cycle" without consuming the scheduled entry (it stays
   // due for the next idle slot). Absent dep (legacy/test callers) → no
   // anchor, legacy current-pane behavior.
-  let anchorId: string | undefined;
+  let anchor: DispatcherAnchor | null = null;
   if (typeof deps.getDispatcherAnchor === 'function') {
-    let anchor: DispatcherAnchor | null = null;
     try {
       anchor = await deps.getDispatcherAnchor(opts.cwd);
     } catch {
@@ -904,8 +902,8 @@ export async function dispatchScheduledPrompt(
     if (anchor === null) {
       return { dispatched: false, reason: 'anchor-unavailable' };
     }
-    anchorId = anchor.paneId;
   }
+  const anchorId = anchor?.paneId;
 
   // 1. Persist lastTriggeredAt (atomic tmp+rename). A failure aborts BEFORE
   // the log marker or the spawn — an unrecorded dispatch never runs and the
@@ -948,6 +946,8 @@ export async function dispatchScheduledPrompt(
   }
 
   // 3. Spawn the pane running the prompt text, named `Downtime <entryId>`.
+  // Snapshot the live dispatch panes so the success path can name the new pane.
+  const panesBeforeSpawn = await runningDowntimePaneIdsBestEffort(deps, opts.cwd);
   const spawn = await deps.spawnAgentPane(prompt.prompt, {
     model: opts.model,
     cwd: opts.cwd,
@@ -964,9 +964,7 @@ export async function dispatchScheduledPrompt(
     // WL-0MVNUIW77000VYAX: an explicit operator setting still wins; otherwise
     // the resolved deployment default is forwarded.
     localPreference:
-      resolvedLocalPreference?.preference ??
-      opts.localPreference ??
-      BACKGROUND_LOCAL_PREFERENCE,
+      resolvedLocalPreference?.preference ?? opts.localPreference ?? BACKGROUND_LOCAL_PREFERENCE,
   });
   if (!spawn.ok) {
     // Failure trace (WL-0MSLWJ3I70031Z8U AC2 pattern): the audit log
@@ -995,6 +993,8 @@ export async function dispatchScheduledPrompt(
       exitCode: spawn.exitCode,
     };
   }
-
+  // Repoint the Dispatcher anchor, then retire the workspace's initial terminal.
+  await retireDispatcherInitialTerminalBestEffort(
+    deps, opts.cwd, anchor, panesBeforeSpawn, spawn.paneId);
   return { dispatched: true, kind: 'scheduled' };
 }

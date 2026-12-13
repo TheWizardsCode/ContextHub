@@ -206,12 +206,11 @@ describe('dispatchClaimedTier — fail-open contract unchanged (WL-0MXARIE8T009A
 //
 // ## Red-first discipline
 //
-// Target specs are committed under vitest `it.fails(...)` (the repo's documented
-// TDD pattern — see `coordination-registered-root-sweep.test.ts`), so the suite
-// is green while the behaviour is red; the implementation child flips each
-// `it.fails(` to `it(`. Specs that already hold on the pre-change tree (the
-// fail-safe halves that only become load-bearing once removal exists) stay plain
-// `it(...)` and are labelled as guards.
+// The target specs were committed under vitest `it.fails(...)` (the repo's
+// documented TDD pattern — see `coordination-registered-root-sweep.test.ts`) and
+// flipped to plain `it(` by the implementation child (WL-0MXHFEBNT007UPFW).
+// Specs that already held on the pre-change tree (the fail-safe halves that only
+// become load-bearing once removal exists) stay labelled as guards.
 
 const SCHEDULED_PROMPT: ScheduledPrompt = {
   id: '/skill:refactor',
@@ -331,15 +330,15 @@ function scheduledDispatch(deps: ReturnType<typeof makeDeps>) {
 // ── AC1/AC2: the success path removes the initial terminal ────────────
 
 describe('scheduled dispatch — removes the Dispatcher initial terminal (WL-0MXHFE77X003GJX7)', () => {
-  it.fails(
-    '[red] AC1: exactly one close of the captured root-pane id on the success path',
+  it(
+    'AC1: exactly one close of the captured root-pane id on the success path',
     async () => {
       const { topology, deps } = makeHarness();
 
       const outcome = await scheduledDispatch(deps);
 
-      // Target behaviour first, so the red witness fails on the behaviour under
-      // test rather than on a downstream undefined.
+      // Behaviour first, so a regression fails on the removal rather than on a
+      // downstream undefined.
       expect(deps.closePane).toHaveBeenCalledTimes(1);
       const rootPaneId = createdRootPane(topology);
       expect(deps.closePane).toHaveBeenCalledWith(rootPaneId, '/repo');
@@ -348,8 +347,8 @@ describe('scheduled dispatch — removes the Dispatcher initial terminal (WL-0MX
     },
   );
 
-  it.fails(
-    '[red] AC2: repoints the persisted anchor to the spawned pane before/instead of leaving it on the root pane',
+  it(
+    'AC2: repoints the persisted anchor to the spawned pane before/instead of leaving it on the root pane',
     async () => {
       const { topology, deps } = makeHarness();
 
@@ -367,13 +366,13 @@ describe('scheduled dispatch — removes the Dispatcher initial terminal (WL-0MX
     },
   );
 
-  it.fails(
-    '[red] AC2/AC4: a second dispatch after removal reuses the workspace and closes nothing again',
+  it(
+    'AC2/AC4: a second dispatch after removal reuses the workspace and closes nothing again',
     async () => {
       const { topology, deps } = makeHarness();
 
       await scheduledDispatch(deps);
-      // Red witness: the first dispatch must already have removed + cleared.
+      // The first dispatch must already have removed + cleared the capture.
       expect(deps.closePane).toHaveBeenCalledTimes(1);
       expect(readPersistedAnchor()?.initialTerminalPaneId).toBeUndefined();
 
@@ -410,17 +409,17 @@ describe('scheduled dispatch — initial-terminal removal fail-safes (WL-0MXHFE7
 
   // Both close-failure modes (throwing CLI, `false` verdict) are the SAME
   // contract: the removal is attempted and its failure is absorbed. A loop is
-  // used rather than `it.each` so each body can stay a red-first `it.fails`.
+  // used rather than `it.each` so each mode keeps its own title and body.
   for (const closeFailure of ['throws', 'reports-false'] as const) {
-    it.fails(
-      `[red] AC3: a close that ${closeFailure} leaves the initial terminal in place and the outcome unchanged`,
+    it(
+      `AC3: a close that ${closeFailure} leaves the initial terminal in place and the outcome unchanged`,
       async () => {
         const { topology, deps } = makeHarness({ closeFailure });
 
         const outcome = await scheduledDispatch(deps);
 
-        // Red witness: the removal is ATTEMPTED exactly once (today it is never
-        // attempted, so the assertion fails and the spec is a genuine red).
+        // The removal is ATTEMPTED exactly once (before the change it was never
+        // attempted at all).
         expect(deps.closePane).toHaveBeenCalledTimes(1);
         // …and its failure is tolerated: terminal still there, outcome unchanged.
         expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
@@ -525,5 +524,58 @@ describe('scheduled dispatch — removal is idempotent and confined (WL-0MXHFE77
       workspaceId: created.workspaceId,
     });
     expect(topology.calls.createWorkspace).toHaveLength(1);
+  });
+});
+
+// ── AC1/AC2: the production spawn seam cannot name the pane ───────────
+//
+// `send-to-pi.sh` is fire-and-forget and is passed no `--pane-id-file` (a
+// pinned arg contract, `pane-argv.ts`), so the real `spawnAgentPane` resolves
+// `{ ok: true }` with no pane id. The success path then names the pane it
+// created by diffing the live dispatch panes taken BEFORE the spawn against the
+// set read afterwards — the same reading comparison the removal's liveness gate
+// uses, so ambiguity leaves the anchor untouched rather than guessing.
+
+describe('scheduled dispatch — initial-terminal removal without a spawn-supplied pane id (WL-0MXHFEBNT007UPFW)', () => {
+  it('AC1/AC2: the pane created by the spawn is resolved from the running-pane diff', async () => {
+    const { topology, deps } = makeHarness();
+    // Production shape: the spawn reports success and nothing else.
+    deps.spawnAgentPane = vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
+      topology.spawnSiblingPane(spawnOpts.anchorId ?? '', SCHEDULED_PANE_NAME);
+      return { ok: true as const };
+    });
+
+    const outcome = await scheduledDispatch(deps);
+
+    const created = topology.calls.createWorkspace[0];
+    const spawnedPaneId = topology.downtimePanes()[0]?.paneId;
+    expect(spawnedPaneId).toBeDefined();
+    // The anchor is repointed at the pane the diff named (and the capture is
+    // cleared), so the removal can never wedge a later dispatch.
+    expect(readPersistedAnchor()).toEqual({
+      paneId: spawnedPaneId,
+      workspaceId: created.workspaceId,
+    });
+    expect(deps.closePane).toHaveBeenCalledTimes(1);
+    expect(deps.closePane).toHaveBeenCalledWith(created.paneId, '/repo');
+    expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
+  });
+
+  it('AC3: an unresolvable spawned pane leaves the anchor and the terminal untouched', async () => {
+    const { topology, deps } = makeHarness();
+    // No pane id AND no new downtime pane appears (the liveness read cannot
+    // name a candidate) — nothing may be repointed or closed.
+    deps.spawnAgentPane = vi.fn(async () => ({ ok: true as const }));
+
+    const outcome = await scheduledDispatch(deps);
+
+    const created = topology.calls.createWorkspace[0];
+    expect(readPersistedAnchor()).toEqual({
+      paneId: created.paneId,
+      workspaceId: created.workspaceId,
+      initialTerminalPaneId: created.paneId,
+    });
+    expect(deps.closePane).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
   });
 });

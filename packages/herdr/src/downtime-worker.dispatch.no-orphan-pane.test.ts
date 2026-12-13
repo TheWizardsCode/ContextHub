@@ -424,8 +424,8 @@ describe('no orphaned placeholder pane — cleanup fail-safety (WL-0MW5JE0SZ0057
 // The consumer-facing half of the initial-terminal removal: after a scheduled
 // dispatch succeeds, a tab read of the `Dispatcher` workspace must show the live
 // Pi session pane and NO empty terminal tab left over from provisioning.
-// Committed RED (`it.fails`) — the repo's documented TDD pattern — and flipped
-// to plain `it(` by the implementation child (WL-0MXHFEBNT007UPFW).
+// Committed RED (`it.fails`) and flipped to plain `it(` by the implementation
+// child (WL-0MXHFEBNT007UPFW).
 //
 // Driven through the real `getDispatcherAnchor` (provisioning + persistence) over
 // the fake herdr topology, so the tab state asserted is the consequence of the
@@ -459,7 +459,7 @@ describe('no empty Dispatcher terminal tab after a scheduled dispatch (WL-0MXHFE
     }
   });
 
-  it.fails('[red] AC1: no empty terminal tab remains beside the live Pi session pane', async () => {
+  it('AC1: no empty terminal tab remains beside the live Pi session pane', async () => {
     const topology = new FakeDispatcherWorkspaceTopology();
     const deps = makeDeps({
       getDispatcherAnchor: (cwd: string) => getDispatcherAnchor(cwd, topology.anchorDeps()),

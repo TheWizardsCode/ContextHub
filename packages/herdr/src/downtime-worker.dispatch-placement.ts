@@ -10,7 +10,7 @@
  *
  * Extracted from `downtime-worker.dispatch-claims.ts` (WL-0MW5JE0SZ0057K30) so
  * that module stays inside the split-guard line ceiling; the extraction is
- * behaviour-preserving. The module answers two questions only:
+ * behaviour-preserving. The module answers three questions only:
  *
  *  - **Where?** `resolveDispatchPlacement` walks the documented precedence and
  *    either yields the anchor (a tab root pane or the persisted Dispatcher
@@ -20,6 +20,11 @@
  *    tab's empty root pane once a dispatch pane exists — or once the dispatch
  *    needed it and then aborted (marker-write failure, spawn failure) — using
  *    a fail-safe liveness gate so a reused tab's live anchor is never closed.
+ *  - **Is the `Dispatcher` workspace's initial terminal still there?** A
+ *    scheduled-prompt dispatch repoints the persisted anchor at its spawned
+ *    pane and then retires the workspace's auto-provisioned root pane
+ *    (`retireDispatcherInitialTerminalBestEffort`, WL-0MXHFEBNT007UPFW), behind
+ *    the same fail-safe liveness gate.
  *
  * Layering: imports the anchor contract/types and `countRunningDowntimePanes`
  * from concrete siblings; never the `downtime-worker.js` barrel (which would
@@ -32,6 +37,8 @@ import type {
   ItemTabAnchor,
   ProjectWorkspaceTarget,
 } from './dispatcher-anchor.js';
+import { readAnchor, writeAnchor } from './dispatcher-anchor.persistence.js';
+import { getMachineCoordinationDir } from './machine-coordination.js';
 import type { DowntimeDispatchDeps } from './downtime-worker.dispatch-contract.js';
 import { countRunningDowntimePanes } from './downtime-worker.pane.js';
 
@@ -365,6 +372,129 @@ export function placementAttribution(
 }
 
 /**
+ * The live machine-wide downtime pane ids, or `null` when liveness cannot be
+ * confirmed (WL-0MXHFEBNT007UPFW). The SINGLE liveness extraction shared by the
+ * placeholder cleanup and the initial-terminal removal, so both obey the same
+ * positive-confirmation rule:
+ *
+ *  - `running.paneIds` (the running DOWNTIME pane ids) is authoritative —
+ *    NEVER the machine-wide `records` set (which contains the anchor itself);
+ *  - a `records`-only payload is filtered through `countRunningDowntimePanes`;
+ *  - a failed, unwired or empty-shaped read is `null` — liveness UNKNOWN, never
+ *    "no live panes".
+ */
+async function liveDowntimePaneIds(
+  deps: DowntimeDispatchDeps,
+  cwd: string,
+): Promise<readonly string[] | null> {
+  if (typeof deps.getRunningDowntimePanes !== 'function') return null;
+  try {
+    const running = await deps.getRunningDowntimePanes(cwd);
+    if (!running.ok) return null;
+    if (Array.isArray(running.paneIds)) return running.paneIds;
+    return running.records !== undefined ? countRunningDowntimePanes(running.records) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Snapshot the live downtime pane ids immediately BEFORE a dispatch spawns its
+ * pane (WL-0MXHFEBNT007UPFW). Best-effort: any failure resolves `[]`, and the
+ * success path then treats the spawned pane as unnameable rather than guessing.
+ *
+ * A snapshot + diff is the only available signal because the downtime spawn is
+ * fire-and-forget (`send-to-pi.sh` is passed no `--pane-id-file`, a pinned arg
+ * contract) — see {@link retireDispatcherInitialTerminalBestEffort}.
+ */
+export async function runningDowntimePaneIdsBestEffort(
+  deps: DowntimeDispatchDeps,
+  cwd: string,
+): Promise<readonly string[]> {
+  return (await liveDowntimePaneIds(deps, cwd)) ?? [];
+}
+
+/**
+ * Repoint the persisted `Dispatcher` anchor at a scheduled dispatch's spawned
+ * pane, then remove the workspace's initial terminal (WL-0MXHFEBNT007UPFW).
+ *
+ * `herdr workspace create` always auto-provisions a bash root pane; provisioning
+ * adopts it into the `Downtime` tab and records it as the anchor's
+ * `initialTerminalPaneId`. Once the Pi session pane exists that root pane is a
+ * useless empty terminal beside the live work, so this:
+ *
+ *  1. **Resolves the spawned pane** — the spawn result's `paneId` when the seam
+ *     supplies one, else the single live dispatch pane absent from
+ *     `panesBeforeSpawn` (the pre-spawn snapshot).
+ *  2. **Repoints FIRST** — atomically rewrites the anchor to
+ *     `{ paneId: <spawned>, workspaceId }` (dropping `initialTerminalPaneId`), so
+ *     a removed root pane can never make the next dispatch re-provision a fresh
+ *     workspace (the WL-0MWH50EN4007C6YH wedge) and a later dispatch performs no
+ *     second close.
+ *  3. **Closes the captured root pane ONCE**, gated on the same
+ *     positive-confirmation rule as {@link closePlaceholderRootPaneBestEffort}:
+ *     never a pane the running-dispatch read reports live, and never a close at
+ *     all when that read is unavailable.
+ *
+ * Fail-open and confined: an absent anchor / pending terminal, an unresolved
+ * spawned pane, an unwritable anchor or a throwing close is a non-event — the
+ * initial terminal stays and the dispatch outcome is unchanged. The pane the
+ * anchor now points at is never closed.
+ */
+export async function retireDispatcherInitialTerminalBestEffort(
+  deps: DowntimeDispatchDeps,
+  cwd: string,
+  anchor: DispatcherAnchor | null,
+  panesBeforeSpawn: readonly string[],
+  spawnedPaneId: string | undefined,
+): Promise<void> {
+  if (typeof deps.closePane !== 'function') return;
+  const capturedPaneId = anchor?.initialTerminalPaneId;
+  // Nothing is pending: no anchor resolved by this dispatch, or a previous
+  // dispatch already retired and cleared the capture (idempotence — never a
+  // second close).
+  if (anchor === null || capturedPaneId === undefined) return;
+  const dir = getMachineCoordinationDir();
+  if (dir === null) return;
+  try {
+    // Only act on the capture THIS dispatch resolved: a racing dispatch that
+    // already repointed (and cleared) the anchor must not be overwritten.
+    const persisted = readAnchor(dir);
+    if (persisted?.initialTerminalPaneId !== capturedPaneId) return;
+    const liveIds = await liveDowntimePaneIds(deps, cwd);
+    const paneId = resolveSpawnedPaneId(spawnedPaneId, liveIds, panesBeforeSpawn);
+    // Never repoint at the captured pane itself (nothing would be retired), and
+    // never remove the pane the anchor is left pointing at.
+    if (paneId === undefined || paneId === capturedPaneId) return;
+    if (!writeAnchor(dir, { paneId, workspaceId: persisted.workspaceId })) return;
+    // Positive confirmation ONLY: an unreadable liveness read leaves the
+    // initial terminal in place (a live agent pane is never closed).
+    if (liveIds === null || liveIds.includes(capturedPaneId)) return;
+    await deps.closePane(capturedPaneId, cwd);
+  } catch {
+    // fail-open: removal never blocks or changes the dispatch outcome
+  }
+}
+
+/**
+ * Name the pane a spawn created: the seam's explicit `paneId`, else the single
+ * live dispatch pane that was not already running before the spawn. Ambiguous
+ * (0 or >1 new pane) or unreadable liveness resolves `undefined` — the caller
+ * then leaves the anchor untouched rather than guessing.
+ */
+function resolveSpawnedPaneId(
+  spawnedPaneId: string | undefined,
+  liveIds: readonly string[] | null,
+  panesBeforeSpawn: readonly string[],
+): string | undefined {
+  if (spawnedPaneId !== undefined && spawnedPaneId !== '') return spawnedPaneId;
+  if (liveIds === null) return undefined;
+  const before = new Set(panesBeforeSpawn);
+  const added = liveIds.filter((paneId) => !before.has(paneId));
+  return added.length === 1 ? added[0] : undefined;
+}
+
+/**
  * Close a dispatch's placeholder tab-root pane, fail-safely and best-effort
  * (WL-0MU2EOHK900425VU, extended to the pre-spawn abort paths by
  * WL-0MW5JE0SZ0057K30).
@@ -374,12 +504,9 @@ export function placementAttribution(
  * exists (or the dispatch is abandoned) the tab must not keep the blank pane.
  *
  * Fail-safe: the anchor is closed ONLY when liveness POSITIVELY confirms it is
- * not a live downtime pane. The check uses the running DOWNTIME pane ids
- * (`paneIds`) — NEVER the machine-wide pane set (`records` contains the anchor
- * itself and would suppress every close); a `records`-only payload is filtered
- * through `countRunningDowntimePanes`. When liveness cannot be confirmed
- * (query failed/absent) the anchor is left open so a live agent pane is never
- * closed.
+ * not a live downtime pane (see {@link liveDowntimePaneIds}). When liveness
+ * cannot be confirmed (query failed/absent) the anchor is left open so a live
+ * agent pane is never closed.
  *
  * Fail-open: an absent `closePane` seam, a throwing liveness query or a
  * throwing close is a non-event — cleanup never blocks or changes the dispatch
@@ -393,19 +520,8 @@ export async function closePlaceholderRootPaneBestEffort(
   if (!opts.anchorIsTabRoot || anchorId === undefined) return;
   if (typeof deps.closePane !== 'function') return;
   try {
-    let confirmedRootPane = false;
-    if (typeof deps.getRunningDowntimePanes === 'function') {
-      const running = await deps.getRunningDowntimePanes(opts.cwd);
-      if (running.ok) {
-        const liveIds = Array.isArray(running.paneIds)
-          ? running.paneIds
-          : running.records !== undefined
-            ? countRunningDowntimePanes(running.records)
-            : null;
-        if (liveIds !== null) confirmedRootPane = !liveIds.includes(anchorId);
-      }
-    }
-    if (confirmedRootPane) {
+    const liveIds = await liveDowntimePaneIds(deps, opts.cwd);
+    if (liveIds !== null && !liveIds.includes(anchorId)) {
       await deps.closePane(anchorId, opts.cwd);
     }
   } catch {
