@@ -9,7 +9,11 @@ import { WorklogConfig, LlmConfig } from './types.js';
 import * as readline from 'readline';
 import { resolveWorklogDir } from './worklog-paths.js';
 import { theme } from './theme.js';
-import { DEFAULT_SYNC_FETCH_TIMEOUT_MS, DEFAULT_SYNC_PUSH_TIMEOUT_MS } from './sync-defaults.js';
+import {
+  DEFAULT_SYNC_FETCH_TIMEOUT_MS,
+  DEFAULT_SYNC_MAX_CONCURRENT_PUSHES,
+  DEFAULT_SYNC_PUSH_TIMEOUT_MS,
+} from './sync-defaults.js';
 
 const CONFIG_DIR = '.worklog';
 const CONFIG_FILE = 'config.yaml';
@@ -346,6 +350,13 @@ function parseValidatedConfig(files: ConfigFileContents): WorklogConfig | null {
     return null;
   }
 
+  // Validate syncMaxConcurrentPushes (WL-0MXIHZX930067DV6): positive integer.
+  const syncMaxConcurrentPushesError = validateSyncMaxConcurrentPushes(config);
+  if (syncMaxConcurrentPushesError) {
+    console.error(syncMaxConcurrentPushesError);
+    return null;
+  }
+
   const statusStageError = validateStatusStageConfig(config);
   if (statusStageError) {
     console.error(statusStageError);
@@ -545,6 +556,19 @@ function parsePositiveNumber(value: string | undefined): number | undefined {
   if (value === undefined || value === '') return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Parse a positive integer env var, returning undefined otherwise.
+ *
+ * Stricter than {@link parsePositiveNumber}: a count such as
+ * `WL_SYNC_MAX_CONCURRENT_PUSHES=1.5` is a typo, not a limit, so it is ignored
+ * rather than truncated or rounded.
+ */
+function parsePositiveInteger(value: string | undefined): number | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function validateStatusStageConfig(config: WorklogConfig): string | null {
@@ -765,6 +789,48 @@ export function resolveSyncPushTimeoutMs(config?: WorklogConfig | null): number 
   const fromEnv = parsePositiveNumber(process.env.WL_SYNC_PUSH_TIMEOUT_MS);
   if (fromEnv !== undefined) return fromEnv;
   return DEFAULT_SYNC_PUSH_TIMEOUT_MS;
+}
+
+/**
+ * Validate the optional `syncMaxConcurrentPushes` config value.
+ *
+ * Returns an error message when the value is present but not a positive
+ * integer, or `null` when it is absent or valid. A concurrency limit of `0`,
+ * a negative number, a fraction, `NaN` or a string must never be silently
+ * accepted: `0` would read as "no push ever" and a fraction as "unbounded"
+ * fan-out, which is exactly the 2026-12-10 RCA failure mode.
+ */
+export function validateSyncMaxConcurrentPushes(config: WorklogConfig): string | null {
+  const value = (config as { syncMaxConcurrentPushes?: unknown }).syncMaxConcurrentPushes;
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    return 'Invalid config: syncMaxConcurrentPushes must be a positive integer (1 or greater) — the number of pushes allowed to one remote host at a time';
+  }
+  return null;
+}
+
+/**
+ * Resolve the maximum number of concurrent sync pushes to one remote host.
+ *
+ * Priority mirrors {@link resolveSyncFetchTimeoutMs}: (1) the validated
+ * `syncMaxConcurrentPushes` config field, (2) the
+ * `WL_SYNC_MAX_CONCURRENT_PUSHES` environment variable, (3) the built-in
+ * default {@link DEFAULT_SYNC_MAX_CONCURRENT_PUSHES} (1). Invalid env values
+ * (non-numeric, zero, negative, fractional) are ignored so a typo cannot
+ * disable the limit. The config value is re-checked defensively because
+ * callers may pass a config from `loadConfigRelaxed()`, which skips
+ * validation. This resolver is the single source of the limit — the push
+ * semaphore must not read the config field or env var itself.
+ */
+export function resolveSyncMaxConcurrentPushes(config?: WorklogConfig | null): number {
+  const fromConfig = (config as { syncMaxConcurrentPushes?: unknown } | null | undefined)
+    ?.syncMaxConcurrentPushes;
+  if (typeof fromConfig === 'number' && Number.isInteger(fromConfig) && fromConfig > 0) {
+    return fromConfig;
+  }
+  const fromEnv = parsePositiveInteger(process.env.WL_SYNC_MAX_CONCURRENT_PUSHES);
+  if (fromEnv !== undefined) return fromEnv;
+  return DEFAULT_SYNC_MAX_CONCURRENT_PUSHES;
 }
 
 /**

@@ -30,3 +30,14 @@ export const DEFAULT_SYNC_FETCH_TIMEOUT_MS = 300_000;
  * `WL_SYNC_PUSH_TIMEOUT_MS` (WL-0MXI98ZQY000D5VK).
  */
 export const DEFAULT_SYNC_PUSH_TIMEOUT_MS = 1_200_000;
+
+/**
+ * Default number of concurrent sync pushes allowed to one remote host.
+ *
+ * 1 keeps pushes single-flight per host: two stores pushing to the same host
+ * at once saturate a home uplink and were the trigger of the 2026-12-10 RCA
+ * (WL-0MXI99AT7009BWO3). An operator on a shared/fat uplink can raise it via
+ * the `syncMaxConcurrentPushes` config field or
+ * `WL_SYNC_MAX_CONCURRENT_PUSHES` (WL-0MXIHZX930067DV6).
+ */
+export const DEFAULT_SYNC_MAX_CONCURRENT_PUSHES = 1;

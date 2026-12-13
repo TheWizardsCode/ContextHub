@@ -402,6 +402,17 @@ export interface WorklogConfig {
    */
   syncFetchTimeoutMs?: number;
   /**
+   * Maximum number of concurrent `wl sync` pushes to the same remote host
+   * (WL-0MXIHZX930067DV6). Default 1: pushes to one host are single-flight and
+   * a sync that finds the semaphore busy defers its push instead of queueing.
+   * Operators on shared uplinks can raise it. Must be a positive integer;
+   * `0`, negatives, non-integers, `NaN` and non-numbers are rejected at load.
+   *
+   * Resolution: this config value > `WL_SYNC_MAX_CONCURRENT_PUSHES` env var >
+   * default 1.
+   */
+  syncMaxConcurrentPushes?: number;
+  /**
    * Allow `wl sync` to merge commits authored by a different identity than
    * the store's configured `user.email` (identity gate WL-0MSOYWWS4009HTCB).
    * Default false — the sync refuses foreign-author commits. The CLI flag

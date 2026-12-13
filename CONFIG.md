@@ -370,6 +370,38 @@ that, while an indefinite stall is still cut short. A push that does hit the
 bound is not lost — the local JSONL is retained and the next successful push
 publishes it. Operators on very slow links can raise the ceiling.
 
+## Push concurrency limit (`syncMaxConcurrentPushes`)
+
+`wl sync` publishes the worklog ref to the remote host. Several stores syncing
+at once used to push to the same host simultaneously, saturating a home uplink
+and starving every other upload (the 2026-12-10 RCA). Pushes to one remote host
+are therefore single-flight by default: a sync that finds the host's push
+semaphore busy **defers** its push — it exits 0, keeps its local JSONL and
+export watermarks, and the next sync publishes the same records. Nothing is
+lost; only the timing moves.
+
+Operators on a shared or fat uplink can raise the limit:
+
+```yaml
+# .worklog/config.yaml
+# Concurrent pushes allowed to one remote host. Default: 1 (single-flight).
+syncMaxConcurrentPushes: 2
+```
+
+Resolution order is config > environment > default:
+
+1. `syncMaxConcurrentPushes` in `.worklog/config.yaml` (a positive integer;
+   `0`, negatives, fractions, `NaN` and strings are rejected at load time).
+2. `WL_SYNC_MAX_CONCURRENT_PUSHES` environment variable (invalid values —
+   zero, negative, fractional or non-numeric — are ignored so a typo cannot
+   disable the limit).
+3. Default **1**, declared in `src/sync-defaults.ts`.
+
+`resolveSyncMaxConcurrentPushes()` in `src/config.ts` is the single source of
+the limit; the push semaphore takes its value from there rather than reading
+the config field or the environment variable itself. Local and `file://`
+remotes are never limited (there is no uplink to contend for).
+
 ## Cross-repo project discovery (`projectsRoot`)
 
 `projectsRoot` tells `wl` which directory holds the sibling project checkouts it
