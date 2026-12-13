@@ -92,6 +92,22 @@ export function getLockPathForJsonl(jsonlPath: string): string {
 }
 
 /**
+ * Derive the publishing lock file path for a given JSONL data file path.
+ *
+ * Part of the two-lock model (WL-0MXI995OE0058FIY): the publishing lock
+ * serialises the network/publish phases (fetch/pull, export, push) between
+ * syncs without ever contending against ordinary mutations. The path is
+ * distinct from `getLockPathForJsonl` so the mutation lock stays on its
+ * legacy path — an in-flight or legacy `wl` process still contends
+ * correctly on it.
+ *
+ * Example: `/path/to/.worklog/worklog-data.jsonl` → `/path/to/.worklog/worklog-data.jsonl.publish.lock`
+ */
+export function getLockPathForPublish(jsonlPath: string): string {
+  return `${jsonlPath}.publish.lock`;
+}
+
+/**
  * Check whether a process with the given PID is still running.
  * Uses `process.kill(pid, 0)` which sends signal 0 (no-op) — it
  * throws ESRCH if the process does not exist, and EPERM if we
