@@ -95,7 +95,11 @@ function help(args: string[]): string {
   return result.stdout;
 }
 
-describe('cross-repo dependency help text', () => {
+// Each `it` below spawns the pre-compiled CLI bundle up to four times
+// (`runCliProcess`); idle cost is ~1.1–1.6 s per spawn but balloons to ~11 s
+// under host contention, so the block carries a generous describe-level
+// timeout instead of relying on the 30 s default (see WL-0MXMJ41E60084RP5).
+describe('cross-repo dependency help text', { timeout: 300_000 }, () => {
   it('`wl dep --help` states that foreign cross-project ids are supported', () => {
     const text = help(['dep']);
     expect(text).toMatch(/foreign cross-project ids/i);
