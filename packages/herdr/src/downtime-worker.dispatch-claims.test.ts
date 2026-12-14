@@ -525,6 +525,68 @@ describe('scheduled dispatch — removal is idempotent and confined (WL-0MXHFE77
     });
     expect(topology.calls.createWorkspace).toHaveLength(1);
   });
+
+  it('[guard] AC4c: a pre-existing Dispatcher workspace whose root pane is its only anchor survives the removal', async () => {
+    // The workspace was left behind by a PREVIOUS herdr session: one tab whose
+    // root pane is its only pane (seeded through the purpose-built helper, so
+    // this dispatch does NOT provision it). The persisted anchor still points at
+    // that root pane and still carries it as the captured initial terminal.
+    //
+    // What this pins beyond AC1: the workspace under removal was not created by
+    // this dispatch, so a removal that emptied it would destroy an anchor the
+    // machine still needs (herdr closes a workspace whose last pane closes —
+    // probe 3). Confinement to the captured ROOT pane is what keeps the
+    // pre-existing workspace alive.
+    const topology = new FakeDispatcherWorkspaceTopology();
+    const seeded = topology.seedExistingDispatcherWorkspace(DISPATCHER_WORKSPACE_LABEL);
+    fs.writeFileSync(
+      path.join(coordinationDir, DISPATCHER_ANCHOR_FILE),
+      JSON.stringify({
+        paneId: seeded.rootPaneId,
+        workspaceId: seeded.workspaceId,
+        initialTerminalPaneId: seeded.rootPaneId,
+      }),
+      'utf-8',
+    );
+
+    const closePane = vi.fn(async (paneId: string) => topology.closePane(paneId));
+    const deps = makeDeps({
+      getDispatcherAnchor: (cwd: string) => getDispatcherAnchor(cwd, topology.anchorDeps()),
+      getRunningDowntimePanes: vi.fn(async () => topology.runningPanesResult()),
+      closePane,
+      spawnAgentPane: vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
+        const paneId = topology.spawnSiblingPane(spawnOpts.anchorId ?? '', SCHEDULED_PANE_NAME);
+        return { ok: true as const, paneId };
+      }),
+    });
+
+    const outcome = await scheduledDispatch(deps);
+
+    expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
+    // AC4c confinement: the only pane closed is the captured ROOT pane. No live
+    // agent pane is ever closed.
+    const livePaneId = topology.downtimePanes()[0]?.paneId;
+    expect(livePaneId).toBeDefined();
+    expect(deps.closePane).toHaveBeenCalledTimes(1);
+    expect(deps.closePane).toHaveBeenCalledWith(seeded.rootPaneId, '/repo');
+    expect(deps.closePane).not.toHaveBeenCalledWith(livePaneId, expect.anything());
+    // The pre-existing workspace survives with its live pane and no empty tab —
+    // the workspace was adopted, never emptied.
+    expect(topology.hasWorkspace(seeded.workspaceId)).toBe(true);
+    expect(await topology.isPaneAlive(livePaneId as string)).toBe(true);
+    const tabs = topology.tabsOf(seeded.workspaceId);
+    expect(tabs.length).toBeGreaterThan(0);
+    for (const tab of tabs) {
+      expect(topology.paneIdsOfTab(seeded.workspaceId, tab.tabId).length).toBeGreaterThan(0);
+    }
+    // A pre-existing workspace is reused, never re-provisioned.
+    expect(topology.calls.createWorkspace).toHaveLength(0);
+    // The anchor is repointed at the live pane; the capture is cleared.
+    expect(readPersistedAnchor()).toEqual({
+      paneId: livePaneId,
+      workspaceId: seeded.workspaceId,
+    });
+  });
 });
 
 // ── AC1/AC2: the production spawn seam cannot name the pane ───────────
