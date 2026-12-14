@@ -413,7 +413,12 @@ describe('wl next — epic child readiness', () => {
         .toEqual(held.map((child) => child.id));
 
       const childIds = held.map((child) => child.id);
+      const blockerIds = held
+        .map((child) => edgeCache.outbound.get(child.id)?.[0]?.toId)
+        .filter((id): id is string => typeof id === 'string');
       const childrenReads = vi.spyOn(edgeCache.childrenByParent, 'get');
+      const outboundReads = vi.spyOn(edgeCache.outbound, 'get');
+      const cachedItemReads = vi.spyOn(edgeCache.itemsById, 'get');
       const itemReads = vi.spyOn(ctx.store, 'getWorkItem');
       const edgeReads = vi.spyOn(ctx.store, 'getDependencyEdgesFrom');
 
@@ -423,6 +428,19 @@ describe('wl next — epic child readiness', () => {
       expect(
         childrenReads.mock.calls.some(([parentId]) => parentId === epic.id),
       ).toBe(true);
+      // …and each child's edge targets from the SAME batched `outbound` map
+      // (WL-0MXHSMXF8006QFDL AC4) — never a per-child `wl`/store edge read.
+      expect(
+        [...new Set(outboundReads.mock.calls.map(([fromId]) => fromId))]
+          .filter((fromId) => childIds.includes(fromId))
+          .sort(),
+      ).toEqual([...childIds].sort());
+      // The blocker rows themselves come from the cache too.
+      expect(
+        cachedItemReads.mock.calls
+          .map(([itemId]) => itemId)
+          .filter((itemId) => blockerIds.includes(itemId)),
+      ).toEqual(expect.arrayContaining(blockerIds));
       // …and never per child through the store (no N+1).
       expect(
         itemReads.mock.calls

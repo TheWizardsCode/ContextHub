@@ -252,20 +252,27 @@ What that means for this dispatcher:
 - **Stage-filtered tier lookups need no dispatcher change.** `getNextItem` runs
   `wl next --stage <stage> -n 10 --json` without `--include-blocked`, so a held
   epic is simply absent from the plan / intake / risk-effort candidate list.
-- **The Herdr list head still shows it.** The head is the selection list
-  (`dispatcher == Herdr list head`), whose browse feed is `wl next …
-  --include-blocked` by the display invariant below (*display includes blocked
-  items*). A child-held epic therefore remains a ranked head item; the
-  dispatch-side exclusion for that path is not part of the `wl next` change and
-  is owned by the end-to-end verification (WL-0MXHSMXF8006QFDL), which either
-  proves the head never offers one or adds the guard.
+- **The Herdr list head still SHOWS it; the dispatcher now refuses it.**
+  The head is the selection list (`dispatcher == Herdr list head`), whose browse
+  feed reads `wl worklist` / `wl next … --include-blocked` under the display
+  invariant below (*display includes blocked items*). A child-held epic
+  therefore remains a ranked head item — deliberately, so the operator can
+  still see parked work — carrying its `child_readiness` evidence. The
+  dispatch classifier (`classifyItemForDispatchDetail`) refuses that item with
+  the `children-held` gate, so no dispatch or offer ever targets it
+  (WL-0MXHSMXF8006QFDL, `child-readiness-hold.ts`). The hold clears by itself:
+  the CLI stops attaching the evidence the moment one child becomes startable,
+  so the epic is dispatchable again on the very next read. When a head holds
+  nothing but held epics the tick reports the neutral `child-readiness-hold`
+  reason — never `no-candidate`, which would arm the empty-backlog cooldown.
 - **The held-epic evidence rides the selection payload.** `wl next --json`
   carries `child_readiness` on a single held result (`{ id, holding_children:
   [{ id, status, blockers }] }`) and `held_items` on a batch read (`wl next -n
   N --json`) naming every open held epic with its holding children and their
-  dependency-edge targets. A run report that cites the selection payload names
-  the hold instead of a bare absence; neither key is part of the dispatcher's
-  decision-log fields today.
+  dependency-edge targets. The dispatcher carries the per-item view onto the
+  head item (the browse entry's key, beside `workItem`) and gates on it; the
+  keys themselves are not copied into the decision-log fields. A run report
+  that cites the selection payload names the hold instead of a bare absence.
 
 ### Per-bucket nominees from one head read (parent WL-0MWDDHQON0015T3P AC2/AC3)
 

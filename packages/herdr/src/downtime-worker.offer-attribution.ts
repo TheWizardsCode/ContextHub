@@ -66,6 +66,11 @@ export type DispatchGateToken =
   | 'audit-recency'
   /** `plan_complete` with an effort above the implement cap. */
   | 'effort-cap'
+  /**
+   * The item carries the CLI's derived child-readiness hold
+   * (WL-0MXHSMXF8006QFDL): every non-closed child is itself held.
+   */
+  | 'children-held'
   /** A fresh dispatched marker still excludes the item (already dispatched). */
   | 'dispatched-marker'
   /** The per-item/per-kind dispatch-attempt budget is exhausted. */
@@ -151,7 +156,8 @@ export type ClassifyGateToken =
   | 'not-dispatchable'
   | 'audit-fresh'
   | 'audit-recency'
-  | 'effort-cap';
+  | 'effort-cap'
+  | 'children-held';
 
 /**
  * Stable machine-readable token naming WHY an offer computation produced

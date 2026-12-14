@@ -41,6 +41,7 @@ import {
   auditItemEligible,
   auditPinAdmits,
   classifyItemForDispatch,
+  classifyItemForDispatchDetail,
   evaluateCriticalFirstGuard,
   flagBudgetExhausted,
   isAttemptBudgetExhausted,
@@ -274,6 +275,14 @@ export async function dispatchFromHerdrList(
   flags: { auditInFlight: boolean; auditCheckFailed: boolean;
     auditCheckError?: string; freshnessSkip: boolean; reviewHeld: boolean;
     cooldownHeld: boolean; budgetExhausted: boolean; cpuHeld: boolean;
+    /**
+     * At least one candidate was skipped SOLELY by the derived
+     * child-readiness hold (WL-0MXHSMXF8006QFDL): the caller reports the
+     * neutral `child-readiness-hold` reason instead of `no-candidate` when
+     * nothing else dispatches, so a parked-but-not-empty backlog never arms
+     * the empty-backlog cooldown.
+     */
+    childrenHeld: boolean;
     auditHostSaturated: boolean; hostBudgetReason?: string;
     hostBudget?: { live: number; max: number }; hostBudgetDetail?: string;
     /**
@@ -462,9 +471,19 @@ export async function dispatchFromHerdrList(
       // filtered out of the list-head candidate set at every tier.
       startOn: item.startOn,
       createdAt: item.createdAt,
+      // Derived child-readiness hold (WL-0MXHSMXF8006QFDL): the head is the
+      // display feed and still lists a held epic, so the classification must
+      // see the CLI evidence to refuse it.
+      childReadiness: item.childReadiness,
     };
-    const k = classifyItemForDispatch(info, now);
-    if (k === null) continue;
+    const classification = classifyItemForDispatchDetail(info, now);
+    if (classification.kind === null) {
+      // Record the neutral hold so an all-held window reports it rather than
+      // `no-candidate` (see the flag's doc above).
+      if (classification.gate === 'children-held') flags.childrenHeld = true;
+      continue;
+    }
+    const k = classification.kind;
     // Dependency-frontier guard (F2) on the normal scan: the critical-first
     // scan above owns the REDIRECT to the nearest blocker, so a
     // dependency-blocked critical item is skipped here (never dispatched at

@@ -5,9 +5,11 @@
  * `WlError`/`WorkItem` data shapes, the in-process SQLite read types, the
  * worklist-bundle and critical-child substitution shapes, the dependency
  * metadata refs and the claim result. Leaf module: type-only and free of
- * repository imports (only the external `ParentAuditState` type is imported),
- * which is what keeps it — and every module importing it — out of the recorded
- * import cycles (parent AC4). Moved verbatim out of `fetcher.ts` (parent
+ * VALUE imports (only type imports, of the external `ParentAuditState` shape
+ * and the neutral, import-free `child-readiness-hold` carrier leaf), which is
+ * what keeps it — and every module importing it — out of the recorded import
+ * cycles (parent AC4; child-readiness evidence WL-0MXHSMXF8006QFDL). Moved
+ * verbatim out of `fetcher.ts` (parent
  * WL-0MVGKH47T007GKN1; extraction WL-0MW08VTPK006U01L); `AgentState` moved
  * here from `agent-tracker.ts` because `WorkItem` carries it and this leaf must
  * import nothing (the agent tracker re-exports it unchanged). No behaviour
@@ -15,6 +17,9 @@
  */
 
 import type { ParentAuditState } from '@worklog/shared/icons';
+// The derived child-readiness evidence carrier (WL-0MXHSMXF8006QFDL): a
+// neutral leaf module, so the fetcher family keeps its type-only layering.
+import type { ChildReadinessCarrier } from './child-readiness-hold.js';
 
 // ── Types ─────────────────────────────────────────────────────────────
 
@@ -38,7 +43,7 @@ export interface WlError {
   error?: string;
 }
 
-export interface WorkItem {
+export interface WorkItem extends ChildReadinessCarrier {
   id: string;
   title: string;
   status: string;
