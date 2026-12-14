@@ -65,7 +65,9 @@ import {
 } from './downtime-worker.constants.js';
 import {
   createAuditAvailabilityClient,
+  type AuditAvailability,
   type AuditAvailabilityFetcher,
+  type AuditAvailabilityOutcome,
 } from './downtime-worker.audit-availability.js';
 import {
   AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS,
@@ -91,6 +93,7 @@ import {
 import {
   createDowntimeWorker,
   createDowntimePoller,
+  dispatchDowntimeWork,
   dispatchFromCoordination,
   type DowntimeItemInfo,
   type DowntimeWorkerDeps,
@@ -126,6 +129,9 @@ import {
   runAuditLeaseRenewPass,
   type AuditLeaseRenewEpisode,
 } from './downtime-worker.audit-lease-renew.js';
+import { finishedSessionPaneIds } from './host-dispatch-budget.finished-sessions.js';
+import { liveBudgetPaneIdsFromRecords } from './host-dispatch-budget.live-panes.js';
+import { runReaper, type PaneStatus, type ReaperDeps } from './pane-close-reaper.js';
 
 // ── The shipped lease contract, as the stub models it ────────────────
 
@@ -1305,6 +1311,352 @@ describe('renewal sweep (F3 AC1/AC3–AC6)', () => {
     expect(stub.renews).toHaveLength(1);
     // The episode state is pruned with its entry (no leak, no stale renewal).
     expect(episodes.size).toBe(0);
+  });
+});
+
+// ── TERMINAL PATHS (F5 WL-0MXMH6LZG0060SFY) ───────────────────────────
+//
+// Parent AC3: every way an audit ENDS must give the budget back promptly, and
+// the renewal sweep must stop BEFORE the release so a later pass cannot
+// resurrect a lease for an audit nobody is running.
+//
+// Each row below re-creates the same world — a lease the proxy granted at
+// admission, a live audit pane, one renewal — then performs ONE terminal event
+// through its REAL production seam and asserts:
+//
+//   - no further renew is issued for that session (the sweep re-reads the
+//     trusted live-pane projection every pass, so nothing survives the pane);
+//   - the lease is released immediately, or expires within one TTL when the
+//     ending path cannot release (a crashed process has no code to run);
+//   - the proxy reports the budget AVAILABLE again afterwards.
+//
+// The rows drive `dispatchDowntimeWork` (claim-pipeline rollback), `runReaper`
+// (the only active pane-close path) and the lease client against the
+// shipped-contract proxy stub. Only the "process is gone" row skips a release,
+// because a crash by definition runs no code — that is exactly what it pins.
+
+const TERMINAL_ITEM = 'WL-TERMINAL';
+const TERMINAL_PANE = 'w1:p-terminal';
+const TERMINAL_LABEL = `Downtime triggered audit Terminal - ${TERMINAL_ITEM}`;
+
+interface TerminalHarness {
+  dir: string;
+  clock: FakeClock;
+  stub: ProxyStub;
+  leaseClient: ReturnType<typeof createAuditLeaseClient>;
+  /** The proxy's OWN availability verdict at the clock's instant. */
+  availability(): Promise<AuditAvailabilityOutcome>;
+  /** Renew exchanges the proxy stub has answered so far. */
+  renewCount(): number;
+  /** One renewal sweep pass against a trusted projection. */
+  pass(
+    now: number,
+    livePaneIds: readonly string[],
+    episodes?: Map<string, AuditLeaseRenewEpisode>,
+  ): ReturnType<typeof runAuditLeaseRenewPass>;
+}
+
+describe('terminal paths stop renewal then release the lease (F5 WL-0MXMH6LZG0060SFY)', () => {
+  const interval = DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resetAuditLeaseRenewEpisodes();
+    tempDirs.cleanup();
+  });
+
+  function createTerminalHarness(): TerminalHarness {
+    const dir = tempDirs.make('wl-audit-terminal-');
+    const clock = createClock(WINDOW_START);
+    const stub = createProxyStub(clock);
+    const leaseClient = createAuditLeaseClient(PROXY_URL, stub.fetcher);
+    const availabilityClient = createAuditAvailabilityClient(
+      PROXY_URL,
+      stub.fetcher as unknown as AuditAvailabilityFetcher,
+    );
+    return {
+      dir,
+      clock,
+      stub,
+      leaseClient,
+      availability: () => availabilityClient(),
+      renewCount: () => stub.requests.filter((request) => request.verb === 'renew').length,
+      // A FRESH episode map per call: liveness is re-derived from the pane
+      // projection every pass, so nothing here depends on remembered state.
+      pass: (now, livePaneIds, episodes = new Map()) =>
+        runAuditLeaseRenewPass(
+          { auditLeaseClient: leaseClient },
+          { now, dir, livePaneIds: new Set(livePaneIds), episodes },
+        ),
+    };
+  }
+
+  /** The proxy's availability figure, asserting the read itself succeeded. */
+  async function availabilityOf(h: TerminalHarness): Promise<AuditAvailability> {
+    const read = await h.availability();
+    if (read.status !== 'ok') throw new Error(`availability read failed: ${read.status}`);
+    return read.availability;
+  }
+
+  /** The world every row starts from: a held lease, a live pane, one renewal. */
+  async function arrange(h: TerminalHarness): Promise<{ renewedAt: number }> {
+    expect((await h.leaseClient.acquire(auditLeaseSessionId(TERMINAL_ITEM))).status).toBe('ok');
+    seedAuditEntry(h.dir, TERMINAL_ITEM, WINDOW_START, TERMINAL_PANE);
+    const renewedAt = WINDOW_START + interval;
+    h.clock.set(renewedAt);
+    // The pane is live and the lease is due, so the sweep renews it: this is
+    // the pre-terminal state the bug's five-audit symptom produced.
+    expect(await h.pass(renewedAt, [TERMINAL_PANE])).toMatchObject({ examined: 1, renewed: 1 });
+    expect(h.renewCount()).toBe(1);
+    expect(await availabilityOf(h)).toMatchObject({ live: 1, available: false });
+    return { renewedAt };
+  }
+
+  /** The active pane-close path: `runReaper` with its own release seam. */
+  async function closePaneWithReaper(h: TerminalHarness): Promise<ReaperDeps> {
+    const pane: PaneStatus = {
+      id: TERMINAL_PANE,
+      kind: 'audit',
+      itemId: TERMINAL_ITEM,
+      title: TERMINAL_LABEL,
+      lastAssistantText: 'Audit complete.\n\n</end_session>',
+      agentProcessAlive: false,
+      idleMs: 120_000,
+      needsProducerReview: false,
+      isInvokingPane: false,
+      childProcessCount: 0,
+    };
+    const deps: ReaperDeps = {
+      listPanes: vi.fn().mockResolvedValue([pane]),
+      closePane: vi.fn().mockResolvedValue({ success: true }),
+      terminateProcessGroup: vi.fn().mockResolvedValue({ terminated: true }),
+      // Wired exactly as `index.ts` wires it: the pane-close release is the
+      // session-id-derived DELETE, so no state is threaded.
+      releaseAuditLease: vi.fn(async () => {
+        await h.leaseClient.release(auditLeaseSessionId(TERMINAL_ITEM));
+      }),
+    };
+    const results = await runReaper(deps, { idleThresholdMs: 30 * 60 * 1000 });
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ success: true });
+    expect(results[0].decision.close).toBe(true);
+    expect(deps.releaseAuditLease).toHaveBeenCalledTimes(1);
+    return deps;
+  }
+
+  /** The claim pipeline's abort path: `dispatchDowntimeWork` + a failed spawn. */
+  async function abortDispatchWithClaimRollback(h: TerminalHarness): Promise<DowntimeWorkerDeps> {
+    const deps = makeDeps({
+      getNextAuditCandidate: vi.fn().mockResolvedValue({
+        ok: true,
+        candidate: { id: TERMINAL_ITEM, title: 'Audit terminal', stage: 'audit' },
+      }),
+      // The REAL admission mapping, wired as `index.ts` wires it: the
+      // availability read is the pre-check and the acquire is the decision.
+      admitHostDispatch: vi.fn(
+        async (input: { itemId: string; kind: string; cwd: string }) =>
+          admitHostDispatch(
+            {
+              kind: input.kind === 'audit' ? 'audit' : 'implement',
+              itemId: input.itemId,
+              instanceId: 'instance-terminal',
+              root: input.cwd,
+            },
+            {
+              dir: h.dir,
+              livePanes: [{ paneId: TERMINAL_PANE, title: TERMINAL_LABEL }],
+              env: {},
+              auditAvailability: { status: 'ok', availability: { cap: 1, live: 0, available: true } },
+              // The same item-derived session the arrange step holds: an
+              // idempotent re-acquire, exactly like a real dispatch.
+              auditLease: await h.leaseClient.acquire(auditLeaseSessionId(input.itemId)),
+            },
+          ),
+      ),
+      // The abort path's release seam (index.ts shape).
+      releaseAuditLease: vi.fn(async (itemId: string) => {
+        await h.leaseClient.release(auditLeaseSessionId(itemId));
+      }),
+      // The spawn fails, so the dispatch aborts AFTER the lease was held.
+      spawnAgentPane: vi.fn().mockResolvedValue({ ok: false, error: 'boom', exitCode: 1 } as never),
+    });
+    const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: h.dir });
+    expect(outcome).toMatchObject({ dispatched: false, reason: 'spawn-failed' });
+    expect(deps.releaseAuditLease).toHaveBeenCalledTimes(1);
+    return deps;
+  }
+
+  const rows: ReadonlyArray<{
+    name: string;
+    /** How the lease ends: released by the path, or spent within one TTL. */
+    leaseEnds: 'released' | 'expires';
+    /** The trusted live-pane projection the NEXT pass observes. */
+    liveAfter: readonly string[];
+    /** Acquire exchanges expected: the arrange hold, plus the row's own. */
+    acquires: number;
+    /** Perform the terminal event through its real production seam. */
+    terminal: (h: TerminalHarness, renewedAt: number) => Promise<void>;
+  }> = [
+    {
+      name: 'audit completes: the pane exits, so the sweep stops renewing and the lease expires within one TTL',
+      leaseEnds: 'expires',
+      liveAfter: [],
+      acquires: 1,
+      // Nothing to run: a completed pane simply leaves the trusted projection
+      // the reaper's own pane read feeds (`sweepClosedPanes` closes it).
+      terminal: async () => undefined,
+    },
+    {
+      name: 'claim-pipeline abort: the rollback releases the lease before the next pass',
+      leaseEnds: 'released',
+      liveAfter: [],
+      // The pipeline's admission re-acquires the item's own session.
+      acquires: 2,
+      terminal: async (h) => {
+        await abortDispatchWithClaimRollback(h);
+      },
+    },
+    {
+      name: 'pane close: the reaper releases the lease in the same tick',
+      leaseEnds: 'released',
+      liveAfter: [],
+      acquires: 1,
+      terminal: async (h) => {
+        await closePaneWithReaper(h);
+      },
+    },
+    {
+      name: 'process crash: the restarted pass issues no renewal at all',
+      leaseEnds: 'expires',
+      liveAfter: [],
+      acquires: 1,
+      terminal: async (h, renewedAt) => {
+        // The crash ran no code: the ledger entry and the proxy lease survive,
+        // and NOTHING persisted a timer/daemon (the pass is a stateless
+        // sweep). A restarted process re-reads the stale entry with a FRESH
+        // episode map and an empty projection — and renews nothing (AC4).
+        const restarted = await h.pass(renewedAt + 60_000, [], new Map());
+        expect(restarted).toMatchObject({ examined: 1, renewed: 0, skipped: 1 });
+        expect(h.renewCount()).toBe(1);
+        const read = readBudget({ dir: h.dir, now: renewedAt + 60_000 });
+        expect(read.ok && read.ledger.entries.map((entry) => entry.itemId)).toEqual([
+          TERMINAL_ITEM,
+        ]);
+      },
+    },
+  ];
+
+  for (const row of rows) {
+    it(row.name, async () => {
+      const h = createTerminalHarness();
+      const { renewedAt } = await arrange(h);
+
+      await row.terminal(h, renewedAt);
+
+      // AC2 ordering: the renewal pass issued in the SAME tick (unchanged
+      // clock) cannot re-renew the ended session, and neither can the next.
+      const sameTick = await h.pass(renewedAt, row.liveAfter);
+      expect(sameTick).toMatchObject({ renewed: 0 });
+      const nextTick = await h.pass(renewedAt + interval, row.liveAfter);
+      expect(nextTick).toMatchObject({ renewed: 0 });
+      expect(h.renewCount()).toBe(1);
+
+      const releases = h.stub.requests.filter((request) => request.verb === 'release');
+      if (row.leaseEnds === 'released') {
+        // Released: the budget is free at once — never held for the TTL.
+        expect(releases.map((request) => request.sessionId)).toEqual([
+          auditLeaseSessionId(TERMINAL_ITEM),
+        ]);
+        expect(await availabilityOf(h)).toMatchObject({ live: 0, available: true });
+      } else {
+        // No release path ran: the proxy reclaims the session one TTL after
+        // its LAST renewal — the outer bound the renewal sweep tightened.
+        expect(releases).toEqual([]);
+        h.clock.set(renewedAt + PROXY_LEASE_TTL_MS + 1);
+        expect(await availabilityOf(h)).toMatchObject({ live: 0, available: true });
+      }
+      // Either way the lease is gone and the sweep never released or
+      // re-acquired behind the terminal path.
+      expect(h.stub.liveSessionIds()).toEqual([]);
+      // The sweep never invents a session: only the arrange hold (plus, for
+      // the claim-abort row, the pipeline's own admission) ever acquired.
+      expect(h.stub.requests.filter((request) => request.verb === 'acquire')).toHaveLength(
+        row.acquires,
+      );
+    });
+  }
+
+  it('AC2: a pane close in the same tick stops renewal before the release, with the ledger entry still present', async () => {
+    const h = createTerminalHarness();
+    expect((await h.leaseClient.acquire(auditLeaseSessionId(TERMINAL_ITEM))).status).toBe('ok');
+    seedAuditEntry(h.dir, TERMINAL_ITEM, WINDOW_START, TERMINAL_PANE);
+    const dueAt = WINDOW_START + interval;
+    h.clock.set(dueAt);
+
+    // The counterfactual that makes the assertions below non-vacuous: with the
+    // pane LIVE at this exact clock instant, the pass renews.
+    expect(await h.pass(dueAt, [TERMINAL_PANE])).toMatchObject({ renewed: 1 });
+    expect(h.renewCount()).toBe(1);
+
+    // The reaper closes the pane (releasing the proxy lease). The host-budget
+    // release is deliberately NOT wired: the ledger entry survives, so the only
+    // thing that can stop the renewal is the trusted pane projection — which
+    // is the ordering this AC pins.
+    await closePaneWithReaper(h);
+    const read = readBudget({ dir: h.dir, now: dueAt });
+    expect(read.ok && read.ledger.entries.map((entry) => entry.itemId)).toEqual([TERMINAL_ITEM]);
+
+    // Two further passes at the UNCHANGED clock issue no renew call at all.
+    const first = await h.pass(dueAt, []);
+    const second = await h.pass(dueAt, []);
+    expect(first).toMatchObject({ examined: 1, renewed: 0, skipped: 1 });
+    expect(second).toMatchObject({ examined: 1, renewed: 0, skipped: 1 });
+    expect(h.renewCount()).toBe(1);
+    // The sweep's only verb is renew: the release stayed where it is (the
+    // reaper's seam), never reordered into or duplicated by the renewal pass.
+    expect(h.stub.requests.filter((request) => request.verb === 'release')).toHaveLength(1);
+  });
+
+  it('AC5: an abandoned claim is not renewed indefinitely — the trusted live-pane projection wins over the ledger', async () => {
+    const h = createTerminalHarness();
+    expect((await h.leaseClient.acquire(auditLeaseSessionId(TERMINAL_ITEM))).status).toBe('ok');
+
+    // The ledger entry looks perfectly healthy: its heartbeat was refreshed a
+    // minute ago (an abandoned dispatch left it behind) and the pane is live.
+    seedAuditEntry(h.dir, TERMINAL_ITEM, WINDOW_START + interval, TERMINAL_PANE);
+    const liveRecord = {
+      paneId: TERMINAL_PANE,
+      label: TERMINAL_LABEL,
+      agent: 'pi',
+      agentStatus: 'working',
+    };
+    // The SAME projection rule the sweep applies — and the one
+    // `sweepClosedPanes` reads: non-terminal status, marker-finished excluded.
+    const projectionOf = (record: typeof liveRecord): ReadonlySet<string> =>
+      liveBudgetPaneIdsFromRecords([record], finishedSessionPaneIds([record], () => ''));
+    expect([...projectionOf(liveRecord)]).toEqual([TERMINAL_PANE]);
+
+    const t1 = WINDOW_START + 2 * interval;
+    h.clock.set(t1);
+    expect(await h.pass(t1, [...projectionOf(liveRecord)])).toMatchObject({ renewed: 1 });
+    expect(h.renewCount()).toBe(1);
+
+    // The reaper closes the pane: the SAME pane read now reports it exited, so
+    // the projection — not the ledger — stops the renewal on the next pass.
+    const closedRecord = { ...liveRecord, agentStatus: 'exited' };
+    expect([...projectionOf(closedRecord)]).toEqual([]);
+    const read = readBudget({ dir: h.dir, now: t1 + interval });
+    expect(read.ok && read.ledger.entries.map((entry) => entry.itemId)).toEqual([TERMINAL_ITEM]);
+    expect(await h.pass(t1 + interval, [...projectionOf(closedRecord)])).toMatchObject({
+      examined: 1,
+      renewed: 0,
+      skipped: 1,
+    });
+    expect(h.renewCount()).toBe(1);
   });
 });
 

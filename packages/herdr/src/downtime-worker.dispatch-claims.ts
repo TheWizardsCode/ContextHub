@@ -122,7 +122,7 @@ async function releaseHostBudgetForFailure(
   }
   // Proxy audit lease (WL-0MWFJH3NW006F5GN AC3): idempotent and best-effort
   // — the session id is re-derived from the item id (`auditLeaseSessionId`),
-  // so nothing threads, and a leaked lease is bounded by the proxy's expiry.
+  // so nothing threads; a leak is NOT bounded by the proxy expiry (WL-0MXMH6LZG0060SFY — the renewal sweep keeps a live audit's lease fresh, so it ends when the sweep stops with the pane; reaper + bounded self-heal are the real backstops).
   if (leaseHeld && typeof deps.releaseAuditLease === 'function') {
     try {
       await deps.releaseAuditLease(itemId, cwd, { reason });

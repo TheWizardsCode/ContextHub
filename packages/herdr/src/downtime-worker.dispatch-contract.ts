@@ -292,8 +292,10 @@ export interface DowntimeDispatchDeps {
    * a released audit never holds the shared GPU past its own run. The session
    * id is derived from the item id (`auditLeaseSessionId(itemId)`), so no
    * state is threaded. Must be idempotent and never throw — an unheld session
-   * is a successful no-op and a leaked lease is bounded by the proxy's own
-   * expiry (the availability read reports `reclaimed`). OPTIONAL — absent for
+   * is a successful no-op. A leaked lease is not bounded by the proxy's own
+   * expiry as a matter of course (WL-0MXMH6LZG0060SFY): the renewal sweep
+   * keeps a LIVE audit's lease fresh, so a leak ends when the sweep stops with
+   * the pane (one TTL after the last renewal). OPTIONAL — absent for
    * legacy/test callers means the release is skipped (the dispatch outcome is
    * never changed by a release failure).
    */

@@ -83,8 +83,9 @@ export interface ReaperDeps {
    * the audit tier gets its slot back. Idempotent and best-effort: the
    * caller wraps it fail-open, so a release failure never changes the close
    * outcome and the proxy's own lease expiry remains the backstop. Absent →
-   * legacy callers skip the release entirely (the leak is bounded by the
-   * lease TTL).
+   * legacy callers skip the release entirely (the renewal sweep stops with the
+   * pane, so the proxy reclaims the lease one TTL after that — never while the
+   * audit is still running, WL-0MXMH6LZG0060SFY).
    */
   releaseAuditLease?(pane: PaneStatus): Promise<void>;
   /**
