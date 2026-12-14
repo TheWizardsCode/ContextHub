@@ -864,6 +864,51 @@ function childReuseOracle(dir: string, childId: string, audit: unknown): ChildRe
   return JSON.parse(output) as ChildReuseOracle;
 }
 
+/**
+ * Run only the runner's `_get_child_audit_verdict` against the store in *dir*.
+ *
+ * `childReuseOracle` additionally derives the schema-2 and schema-3 digests
+ * (four more `wl` reads). A stale/ready transition needs only the verdict, so
+ * the row-backed test uses this light probe between content edits to stay
+ * inside its timeout budget on a loaded host.
+ */
+function childAuditVerdict(
+  dir: string,
+  childId: string,
+): [boolean | null, string, string | null] {
+  const fixtureFile = path.join(dir, 'child-verdict.json');
+  fs.writeFileSync(
+    fixtureFile,
+    JSON.stringify({ child_id: childId, worklog_dir: path.join(dir, '.worklog') }),
+  );
+
+  const script = path.join(dir, 'child-verdict.py');
+  fs.writeFileSync(
+    script,
+    [
+      'import json, subprocess, sys',
+      'sys.path.insert(0, sys.argv[2])',
+      'import audit_runner as ar',
+      'fixture = json.loads(open(sys.argv[1], encoding="utf-8").read())',
+      'cli_argv = json.loads(sys.argv[3])',
+      'def runner(cmd, **kwargs):',
+      '    argv = list(cmd)',
+      '    if argv and argv[0] == "wl":',
+      '        argv = cli_argv + argv[1:]',
+      '    return subprocess.run(argv, check=False, text=True, capture_output=True, **kwargs)',
+      'print(json.dumps(list(ar._get_child_audit_verdict(',
+      '    runner, fixture["child_id"], worklog_dir=fixture["worklog_dir"]))))',
+    ].join('\n'),
+  );
+
+  const output = execFileSync(
+    'python3',
+    [script, fixtureFile, AUDIT_SCRIPTS as string, JSON.stringify(cliInvocation())],
+    { encoding: 'utf8' },
+  ).trim();
+  return JSON.parse(output) as [boolean | null, string, string | null];
+}
+
 describe('session-persisted child reuse honours the recorded schema (WL-0MXLZN6E1000Z8UE)', () => {
   let state: { tempDir: string; originalCwd: string };
 
@@ -932,6 +977,176 @@ describe('session-persisted child reuse honours the recorded schema (WL-0MXLZN6E
       expect(oracle.withoutSchema?.[0]).toBe(2);
       expect(oracle.currentSchema2).not.toBe(shown.audit.fingerprint);
     },
+  );
+});
+
+/**
+ * Row-backed acceptance criteria reuse honours the recorded schema
+ * (WL-0MXM1OTIZ001KXKJ).
+ *
+ * The sibling block above proves the marker only for a **description-only**
+ * child, where the runner's prose fallback and `wl`'s resolver happen to agree
+ * on the same four rows. The field failure this block pins was on a child whose
+ * criteria live in the `acceptance_criteria` **table**: `wl audit-set` stored a
+ * schema-3 digest over the table rows, the runner (guessing schema 2 when no
+ * marker was declared) re-derived the description-only digest, and the child
+ * was reported `stale` forever, so the parent audit never converged.
+ *
+ * Provenance (AC3 — the Phonon case): child `PH-0MX0BO5AF003II30`'s stored
+ * digest was
+ * `aa68931cf5424f856035b712e28512323ffb69d9209b9eff25e1f7b20e41c711` — the
+ * schema-3 (table-row) derivation — while the schema-2 (description-only)
+ * derivation was
+ * `af84f5ad7f7cffcce5bb09c5be63b79ae4f668e0a788514e46ae928a13d7510e`.
+ * Those two quantities can never be equal, which is precisely the false-stale
+ * verdict this test makes impossible to reintroduce silently.
+ *
+ * The test drives the runner's own functions against a real `wl` store, so a
+ * divergence between `resolveFingerprintAcceptanceCriteria` (writer) and
+ * `_fingerprint_ac_rows` (reader) fails the digest equality assertion.
+ */
+
+const ROW_BACKED_TITLE = 'Row-backed AC reuse fixture';
+
+/**
+ * No `## Acceptance Criteria` prose at all: the persisted table rows are the
+ * only AC source, so the prose fallback cannot mask a reader/writer drift.
+ */
+const ROW_BACKED_DESCRIPTION = [
+  '# Row-backed AC reuse fixture',
+  '',
+  'This item keeps its acceptance criteria only in the `acceptance_criteria` table.',
+  '',
+  '## Key Files',
+  '',
+  '- `src/audit-fingerprint.ts`',
+].join('\n');
+
+/** The table rows persisted before the audit is written. */
+const ROW_BACKED_CRITERIA = [
+  'The first table-backed criterion is met.',
+  'The second table-backed criterion is met.',
+  'The third table-backed criterion is met.',
+];
+
+describe('row-backed acceptance criteria reuse honours the recorded schema (WL-0MXM1OTIZ001KXKJ)', () => {
+  let state: { tempDir: string; originalCwd: string };
+
+  beforeEach(() => {
+    state = enterTempDir();
+    writeConfig(state.tempDir, 'Row-backed AC reuse schema', 'TEST');
+    writeInitSemaphore(state.tempDir);
+  });
+
+  afterEach(() => {
+    leaveTempDir(state);
+  });
+
+  /** Write *description* to a file and apply it to *itemId*. */
+  async function setDescription(itemId: string, description: string): Promise<void> {
+    const file = path.join(state.tempDir, `description-${Date.now()}-${Math.random()}.md`);
+    fs.writeFileSync(file, description);
+    await execAsync(`tsx ${cliPath} --json update ${itemId} --description-file ${file}`);
+  }
+
+  it.skipIf(OUTCOME.kind !== 'ok')(
+    'stores schema 3 over the AC rows and reuses it until those rows change (AC1/AC2)',
+    async () => {
+      const descriptionFile = path.join(state.tempDir, 'child-description.md');
+      fs.writeFileSync(descriptionFile, ROW_BACKED_DESCRIPTION);
+      const created = JSON.parse(
+        (
+          await execAsync(
+            `tsx ${cliPath} --json create -t "${ROW_BACKED_TITLE}" --description-file ${descriptionFile}`,
+          )
+        ).stdout,
+      ) as { workItem: { id: string } };
+      const childId = created.workItem.id;
+
+      // The premise: the criteria are persisted table rows, not prose.
+      for (const criterion of ROW_BACKED_CRITERIA) {
+        await execAsync(`tsx ${cliPath} --json ac add ${childId} "${criterion}"`);
+      }
+      const acTable = JSON.parse(
+        (await execAsync(`tsx ${cliPath} --json ac show ${childId}`)).stdout,
+      ) as { count: number; criteria: Array<{ id: string; text: string }> };
+      expect(acTable.count, 'the fixture must have table rows').toBe(ROW_BACKED_CRITERIA.length);
+      expect(acTable.criteria.map(row => row.text)).toEqual(ROW_BACKED_CRITERIA);
+
+      // A session-persisted report: no embedded `Audit content fingerprint:`
+      // line, so the runner must read the digest from the audit record.
+      const reportFile = path.join(state.tempDir, 'child-audit.md');
+      fs.writeFileSync(
+        reportFile,
+        'Ready to close: Yes\n\nAll table-backed criteria on the child are acceptable.\n',
+      );
+      await execAsync(
+        `tsx ${cliPath} --json audit-set ${childId} --ready-to-close yes --audit-file ${reportFile}`,
+      );
+
+      const shown = JSON.parse(
+        (await execAsync(`tsx ${cliPath} --json audit-show ${childId}`)).stdout,
+      ) as {
+        audit: {
+          fingerprint: string | null;
+          fingerprintSchema: number | null;
+          auditedAt: string;
+          rawOutput: string | null;
+        };
+      };
+      expect(shown.audit.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      // AC1: the marker names the formula that produced the digest.
+      expect(shown.audit.fingerprintSchema).toBe(3);
+      // AC2: the report body carries no embedded versioned marker; the digest
+      // comes from the audit record only.
+      expect(shown.audit.rawOutput ?? '').not.toMatch(/Audit content fingerprint \(v/);
+
+      const oracle = childReuseOracle(state.tempDir, childId, shown.audit);
+
+      // The runner's schema-3 derivation (its own table-first AC read) is
+      // byte-identical to the digest `wl` stored from its resolver payload.
+      expect(oracle.currentSchema3).toMatch(/^[0-9a-f]{64}$/);
+      expect(oracle.currentSchema3).toBe(shown.audit.fingerprint);
+      expect(oracle.resolved).toEqual([3, shown.audit.fingerprint]);
+
+      // The unchanged, row-backed child is reused, not re-screened.
+      expect(oracle.verdict[0]).toBe(true);
+      expect(oracle.verdict[1]).toBe('ready');
+      expect(oracle.verdict[2]).toBe(shown.audit.auditedAt);
+
+      // A description-only derivation cannot equal the row-backed digest, so
+      // guessing schema 2 is what turned this child `stale` in the field.
+      expect(oracle.currentSchema2).not.toBe(shown.audit.fingerprint);
+
+      // ── The gate never blanket-trusts a stored audit: content changes go
+      // `stale`, and restoring the content goes `ready` again.
+      await setDescription(childId, `${ROW_BACKED_DESCRIPTION}\n\nA later description edit.\n`);
+      const afterDescriptionChange = childAuditVerdict(state.tempDir, childId);
+      expect(afterDescriptionChange[0]).toBe(null);
+      expect(afterDescriptionChange[1]).toBe('stale');
+      expect(afterDescriptionChange[2]).toBe(shown.audit.auditedAt);
+
+      await setDescription(childId, ROW_BACKED_DESCRIPTION);
+      const afterRestore = childAuditVerdict(state.tempDir, childId);
+      expect(afterRestore[0]).toBe(true);
+      expect(afterRestore[1]).toBe('ready');
+
+      // Re-wording a single AC row must invalidate the stored audit too, and
+      // must move the schema-3 digest itself (proof the rows are hashed).
+      const firstRow = acTable.criteria[0];
+      await execAsync(
+        `tsx ${cliPath} --json ac update ${firstRow.id} --text "${ROW_BACKED_CRITERIA[0]} (reworded)"`,
+      );
+      const afterAcRowChange = childReuseOracle(state.tempDir, childId, shown.audit);
+      expect(afterAcRowChange.verdict[0]).toBe(null);
+      expect(afterAcRowChange.verdict[1]).toBe('stale');
+      expect(afterAcRowChange.verdict[2]).toBe(shown.audit.auditedAt);
+      expect(afterAcRowChange.currentSchema3).not.toBe(shown.audit.fingerprint);
+    },
+    // This test spawns ~10 CLI processes and three Python oracles; the default
+    // 30 s budget is exceeded under the full suite's six-worker load (the
+    // failure it produced was a timeout, not a verdict change).
+    180_000,
   );
 });
 

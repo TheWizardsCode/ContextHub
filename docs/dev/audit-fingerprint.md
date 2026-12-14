@@ -187,13 +187,22 @@ it beside the digest in `audit_results.fingerprint_schema` and exposes it as
   `_resolve_stored_content_fingerprint`) re-derives the digest under the
   declared schema, so a session-persisted report with no embedded fingerprint
   line (`wl audit-set --audit-file`) is reused instead of defaulting to schema
-  2 and reading the unchanged item as stale.
+  2 and reading the unchanged item as stale. Schema 3 covers **both** AC
+  sources: an item whose criteria are persisted `acceptance_criteria` table
+  rows hashes those rows, and only a row-less item falls back to the
+  description prose, so the marker names a formula that is correct for either.
+  `tests/unit/audit-fingerprint-parity.test.ts` pins the reuse-and-stale
+  contract for a table-row-backed item as well as a description-only one
+  (`WL-0MXM1OTIZ001KXKJ`); without that coverage a change to either side of the
+  row source could silently restore the false-stale verdict.
 - An **explicit** `--fingerprint` / `--audit-fingerprint` value, or an embedded
   `Audit content fingerprint:` line, has no schema provenance: the schema is
   left unset, so the consumer fails safe to a re-audit rather than trusting a
   guess.
 - A legacy row's schema is unset (`NULL`) until it is re-audited. The row stays
-  valid and fails safe. The `20261213-add-audit-fingerprint-schema` migration
+  valid and fails safe: a record written *before* the marker existed is
+  indistinguishable from an explicit digest, so the consumer re-audits rather
+  than guessing a formula. The `20261213-add-audit-fingerprint-schema` migration
   adds the nullable column to older stores, and the additive store repair does
   the same on open (sentinel `audit_fingerprint_schema_added`), so the two
   paths converge and the migration cannot stay pending after a normal open.
