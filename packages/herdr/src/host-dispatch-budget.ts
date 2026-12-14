@@ -966,6 +966,69 @@ export function reduceAuditDisplayCounts(
 }
 
 /**
+ * The audit tier's LOCAL-EVIDENCE count — pane-aware
+ * (WL-0MXMH6G3N008JNCU, parent WL-0MXM21EC800532WG AC5).
+ *
+ * The proxy/local divergence evidence used to count the audit tier with the
+ * freshness-only rule ({@link reduceFreshCounts}), so a multi-hour audit whose
+ * heartbeat was written once at dispatch silently dropped out of
+ * `local.live` after the 2 h stale window — the log then claimed
+ * `local {live: 0}` while four audit panes were alive (the state that started
+ * the 2026-12-13 report).
+ *
+ * The rule, given a TRUSTED live pane list:
+ *
+ *  - CONFIRMED entry (non-empty `paneId`): the PANE decides, not the
+ *    heartbeat. A live pane counts the audit however old its heartbeat is (a
+ *    live pane is conclusive evidence the audit is still in flight, and the
+ *    audit-lease renewal pass refreshes the heartbeat of a live audit
+ *    independently — WL-0MXMH5WB10025E19); a pane ABSENT from the trusted list
+ *    means the audit is dead and is not counted, so closing the pane drops the
+ *    figure back to zero rather than holding a slot for the rest of the
+ *    staleness window.
+ *  - UNCONFIRMED entry (no `paneId` — the reserve→spawn window): falls back to
+ *    freshness, exactly as {@link reduceFreshCounts} does, so a just-reserved
+ *    audit is never invisible to the evidence.
+ *
+ * The ledger partition is the SHARED {@link reduceLedgerCounts} reduction, so
+ * the 2 h stale window still bounds every entry with no live pane: a stale and
+ * pane-less (or dead-pane) entry is reaped from the partition and never
+ * counted.
+ *
+ * `livePanes` of `undefined` means pane liveness is UNKNOWN (a failed
+ * `herdr pane list`, WL-0MW9VQX5T001GCUP): the figure falls back to the
+ * freshness rule — the same tri-state contract `readHostBudgetStatus` obeys —
+ * so a broken pane read can neither invent a live audit nor report a false
+ * zero.
+ *
+ * Pure and non-mutating (evidence only, like
+ * {@link reduceAuditDisplayCounts}): a divergence read must never reap or
+ * rewrite the ledger.
+ */
+export function countAuditLocalEvidence(
+  entries: readonly HostBudgetEntry[],
+  livePanes: readonly HostBudgetLivePane[] | undefined,
+  now: number,
+  staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+): number {
+  if (livePanes === undefined) {
+    return reduceFreshCounts(entries, now, staleWindowMs).counts.audit;
+  }
+  const livePaneIds = livePaneIdSet(livePanes);
+  const reduction = reduceLedgerCounts(entries, livePaneIds, now, staleWindowMs);
+  let live = 0;
+  for (const entry of reduction.retained) {
+    if (entry.kind !== 'audit') continue;
+    const confirmed =
+      typeof entry.paneId === 'string' && entry.paneId.length > 0;
+    // Unconfirmed entries only survive the reduction while fresh, so
+    // freshness alone decides them; a confirmed entry is decided by its pane.
+    if (!confirmed || livePaneIds.has(entry.paneId as string)) live += 1;
+  }
+  return live;
+}
+
+/**
  * Reduce a ledger by dropping CONFIRMED entries whose pane has closed
  * (WL-0MW5KC8J300942EA).
  *

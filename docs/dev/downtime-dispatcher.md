@@ -3065,14 +3065,30 @@ availability without it.
 **Divergence log (AC2).** The local `dispatch-budget.json` ledger keeps
 recording the audit entry, but it is **observability only** for admission. When
 the proxy and the local ledger disagree about audit capacity (the proxy admits
-while the local fresh audit count is at/over `maxAudit`, or the proxy refuses
-while the local count is below it) ONE decision entry with reason
+while the local audit count is at/over `maxAudit`, or the proxy refuses while
+the local count is below it) ONE decision entry with reason
 `audit-budget-divergence` is written, carrying both sides' evidence
-(`{ proxy: { live, cap, available }, local: { live, maxAudit } }`). An agreeing
-state emits nothing (no log noise), and the entry never changes the admission
-answer — the proxy always wins. The pre-check logs the "proxy refuses / local
-not at cap" half (admission never runs, because the tier is skipped before
-selection), and admission logs the "proxy admits / local at cap" half.
+(`{ proxy: { live, cap, available }, local: { live, maxAudit, source } }`). An
+agreeing state emits nothing (no log noise), and the entry never changes the
+admission answer — the proxy always wins. The pre-check logs the "proxy
+refuses / local not at cap" half (admission never runs, because the tier is
+skipped before selection), and admission logs the "proxy admits / local at
+cap" half.
+
+**Pane-aware local evidence (WL-0MXMH6G3N008JNCU).** The local `live` figure is
+counted by PANE liveness when a trusted machine-wide pane list is available:
+such a list is threaded into the pre-check from the SAME
+`hostBudgetLivePanes(...)` projection admission counts against (one pane-list
+read per pre-check evaluation, lazily — the admitting tick pays none). A
+confirmed audit entry whose pane is live counts however old its heartbeat is,
+so a multi-hour audit is never reported as `live: 0`; a confirmed entry whose
+pane is gone does not count; an entry in the reserve→spawn window (no pane id
+yet) counts while fresh, and the 2 h stale window still releases everything
+with no live pane. When the pane list is UNKNOWN (a failed `herdr pane list`),
+the read falls back to the freshness-only rule — its tri-state contract, never
+"no panes". `local.source` (`pane-aware` | `freshness`) records which rule
+produced the figure, so the entry is self-describing for a reader that already
+parses `proxy`/`local`; it is additive and optional.
 
 **Leaked-slot evidence (WL-0MX1V0KT00086GWB, parent AC1).** A proxy that keeps
 reporting `live > 0` while the local ledger holds `0` fresh audits may be

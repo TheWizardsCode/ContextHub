@@ -110,6 +110,7 @@ import {
 import {
   admitHostDispatch,
   decideAuditAvailability,
+  readAuditLocalEvidence,
 } from './host-dispatch-budget.admission.js';
 import {
   HOST_BUDGET_STALE_WINDOW_MS,
@@ -901,19 +902,35 @@ describe('audit lease renewal reason tokens (F2 AC5)', () => {
   });
 });
 
-describe('pane-aware live-audit evidence skeleton (F4 WL-0MXMH6G3N008JNCU)', () => {
-  it.skip('TODO(WL-0MXMH6G3N008JNCU): the divergence evidence counts a long-running audit whose pane is live', async () => {
-    const mod = (await import('./host-dispatch-budget.admission.js')) as unknown as {
-      readAuditLocalEvidence?: (opts: Record<string, unknown>) => { live: number } | null;
-    };
-    expect(mod.readAuditLocalEvidence).toBeTypeOf('function');
-    const evidence = mod.readAuditLocalEvidence!({
-      dir: tempDirs.make('wl-audit-pane-aware-'),
-      now: WINDOW_START,
-      freshWindowMs: PROXY_LEASE_TTL_MS,
-      livePaneIds: [PANE_A],
+describe('pane-aware live-audit evidence (F4 WL-0MXMH6G3N008JNCU)', () => {
+  // The 2026-12-13 report: the divergence log claimed `local {live: 0}` while
+  // audit panes were alive for hours. A multi-hour audit's heartbeat is written
+  // once at dispatch, so the freshness rule drops it after 2 h — the pane is
+  // the only conclusive liveness signal.
+  it('counts a multi-hour audit whose pane is live, and drops it once the pane closes (parent AC5)', () => {
+    const dir = tempDirs.make('wl-audit-pane-aware-');
+    // Seeded five hours before the observation: well past the 2 h stale window.
+    seedLiveAuditLedger(dir, WINDOW_START - 5 * 60 * 60 * 1000, 'instance-a');
+
+    // Pane-aware: the live pane is conclusive, so the audit still counts.
+    expect(
+      readAuditLocalEvidence({ dir, now: WINDOW_START, livePanes: [AUDIT_PANE_A] }),
+    ).toMatchObject({ live: 1, maxAudit: 1, source: 'pane-aware' });
+
+    // UNKNOWN pane read (a failed `herdr pane list`) falls back to freshness —
+    // the same tri-state contract `readHostBudgetStatus` obeys — and records
+    // which rule produced the figure.
+    expect(readAuditLocalEvidence({ dir, now: WINDOW_START })).toMatchObject({
+      live: 0,
+      maxAudit: 1,
+      source: 'freshness',
     });
-    expect(evidence?.live).toBe(1);
+
+    // Pane closed: the audit is dead, so the figure returns to zero rather than
+    // holding the slot for the rest of the staleness window.
+    expect(
+      readAuditLocalEvidence({ dir, now: WINDOW_START, livePanes: [] }),
+    ).toMatchObject({ live: 0, maxAudit: 1, source: 'pane-aware' });
   });
 });
 

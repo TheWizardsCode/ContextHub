@@ -878,6 +878,18 @@ export function createDowntimeDeps(
         // every return (WL-0MWJE9IEH001R3P1): the dispatch attempt threads it
         // into admission so ONE read answers the whole attempt.
         let proxyAvailability: AuditAvailabilityOutcome | undefined;
+        // ONE pane-list subprocess per `getActiveAudit` call
+        // (WL-0MXMH6G3N008JNCU AC6): the divergence evidence and the legacy
+        // repair read the SAME `hostBudgetLivePanes(...)` projection the
+        // dispatch-admission path counts against, memoised here so neither can
+        // pay for a second `herdr pane list`. It is still read LAZILY — the
+        // admitting pre-check (which runs once per audit candidate) never
+        // touches it; only the refusing/repair paths do.
+        let livePaneRead: HostBudgetLivePanesResult | undefined;
+        const readLivePanes = async (): Promise<HostBudgetLivePanesResult> => {
+          livePaneRead ??= await hostBudgetLivePanes(runningPanesResolver, cwd);
+          return livePaneRead;
+        };
         if (isLegacyAuditBudgetEnabled()) {
           const coordinationDir = getMachineCoordinationDir();
           if (coordinationDir !== null) {
@@ -890,7 +902,7 @@ export function createDowntimeDeps(
               // Repair only when the pane read SUCCEEDED; a failed read is
               // UNKNOWN and must not rewrite the corrupt ledger from nothing
               // (WL-0MW9VQX5T001GCUP AC1c — the audit repair half).
-              const livePanes = await hostBudgetLivePanes(runningPanesResolver, cwd);
+              const livePanes = await readLivePanes();
               state = readAuditBudgetState({
                 dir: coordinationDir,
                 root: cwd,
@@ -931,7 +943,17 @@ export function createDowntimeDeps(
           // no ledger read for evidence it cannot use.
           const availability =
             outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined;
-          const localEvidence = decision.active ? readAuditLocalEvidence() : null;
+          // AC6: the SAME pane projection admission counts against, read
+          // LAZILY — only the refusing path needs local evidence, so the
+          // admitting pre-check (once per audit candidate) pays nothing. An
+          // UNKNOWN read (a failed pane list) passes NO projection, which
+          // degrades the evidence to the freshness rule — never to "no
+          // panes".
+          const paneRead = decision.active ? await readLivePanes() : undefined;
+          const localEvidence =
+            paneRead === undefined
+              ? null
+              : readAuditLocalEvidence(paneRead.ok ? { livePanes: paneRead.panes } : {});
           const coordinationDir = getMachineCoordinationDir();
           const leak = observeAuditLeak(
             coordinationDir,

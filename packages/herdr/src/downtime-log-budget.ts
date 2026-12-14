@@ -204,10 +204,26 @@ export interface AuditBudgetProxyEvidence {
 
 /** The local ledger's side of a divergence: the observability-only view. */
 export interface AuditBudgetLocalEvidence {
-  /** Fresh (non-stale) audit entries the local ledger holds. */
+  /** Live audit entries the local ledger holds (see `source` for the rule). */
   live: number;
   /** The local `budget.json` `maxAudit` cap. */
   maxAudit: number;
+  /**
+   * Which counting rule produced `live` (WL-0MXMH6G3N008JNCU) — the evidence
+   * is self-describing, so an operator reading the log knows whether the figure
+   * came from a pane-aware read or from the fallback freshness rule.
+   *
+   *  - `pane-aware` — a TRUSTED live-pane projection was supplied and a
+   *    confirmed audit entry was counted by pane liveness, so a multi-hour
+   *    audit with a live pane is not reported as `live: 0`;
+   *  - `freshness` — no pane projection was available (a failed `herdr pane
+   *    list` is UNKNOWN, never "no panes", WL-0MW9VQX5T001GCUP) and the 2 h
+   *    freshness rule produced the figure.
+   *
+   * Optional and additive: evidence a caller constructs itself (or that was
+   * written before this field existed) keeps the exact pre-existing shape.
+   */
+  source?: 'pane-aware' | 'freshness';
 }
 
 /**
