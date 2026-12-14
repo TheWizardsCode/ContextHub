@@ -11,8 +11,15 @@ claim with a status flip (`wl update <id> --status in_progress --assignee
 <agent>`); the herdr **audit tier** claims **status-neutrally** — assignee CAS
 only (`--assignee <agent> --if-status completed --if-stage in_review
 --if-assignee ""`), so it stays `completed`/`in_review`. Only a non-empty
-assignee other than the dispatcher's own `dispatcher` claim is a hold (that
-claim is an agent claim, released at session end). The producer sentinel is
+assignee other than a member of the dispatcher claim family is a hold. The
+dispatcher claims each auto-dispatched item with the skill it started —
+`Audit (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`, `Risk-effort (D)`
+(`(D)` records *who set the claim*; a running session's own bare-name claim
+replaces the marker), while the legacy `dispatcher` value is still read but no
+longer written. Every member of that family is an agent claim, **released on
+every terminal outcome** (`StatusLifecycle` exit, `release_session_claim`,
+`signal_release`) and reaped by `reap_stale_claims` when orphaned — never a
+scheduling hold, never a producer hold. The producer sentinel is
 `wl update <id> --assignee Map`; `--assignee ""` releases any claim. An all-held dispatch window is surfaced **read-only** in the worklist
 (header count + banner; never clears a hold, never changes dispatch —
 WL-0MVR8FN1D002SCIR). See

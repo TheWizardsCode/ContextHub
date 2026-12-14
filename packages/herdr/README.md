@@ -190,11 +190,19 @@ The plugin pane will then be available via the Herdr plugin system.
    when the update completes, mirroring `c q` quick create. The leader key is `o`
    (owner), keeping `a` reserved for audit. **Hold semantics:** a non-empty assignee is
    a scheduling hold — `producer` is the persistent hold, `agent` is a session claim,
-   and an empty assignee is dispatchable.
+   and an empty assignee is dispatchable. A downtime dispatcher claim (`Audit
+   (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`, `Risk-effort (D)`, or the
+   legacy `dispatcher`) is an agent claim, **not** a hold: the item stays
+   dispatchable and is never reported as held (see [Assignee scheduling-hold
+   surface](#assignee-scheduling-hold-surface)).
 
-   A dispatcher chord (`o d`) is **deferred**: the dispatcher identity's non-hold
-   semantics are not yet established (WL-0MW51OB1Y0073TLG), so no dispatcher chord
-   ships.
+   A dispatcher chord (`o d`) is **deferred**: the dispatcher claim family
+   (`Audit (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`, `Risk-effort (D)`)
+   is written only by the downtime dispatcher, and `(D)` records *who set the
+   claim* — a hand-pressed chord writing a family value would forge an
+   auto-dispatch claim, so no dispatcher chord ships; `o p` / `o a` / `o n`
+   cover the hold semantics (`isDispatcherAssignee`, WL-0MW51OB1Y0073TLG /
+   WL-0MXL32NYG009SOTL).
 
 11. Quit:
    - Press `q` to close the worklist pane
@@ -2665,10 +2673,13 @@ consumers keep their child-inclusive semantics.
 `assignee` doubles as the **scheduling hold**: a non-empty assignee means the
 item is deliberately parked and is never auto-dispatched at any tier
 (the producer sentinel is `wl update <id> --assignee Map`; clear it with
-`--assignee ""`). The one exception is the downtime dispatcher's own
-`dispatcher` claim (`DISPATCHER_ASSIGNEE`): it is an agent claim — released at
-session end, reaped when orphaned — so it never parks an item and is never
-named by the hold surface below (WL-0MW51OB1Y0073TLG; see
+`--assignee ""`). The one exception is the downtime dispatcher's claim
+family — `Audit (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`,
+`Risk-effort (D)` (`dispatcherClaimAssignees`), plus the legacy `dispatcher`
+(`DISPATCHER_ASSIGNEE`) still carried by in-flight items: each is an agent
+claim — released at session end, reaped when orphaned — so it never parks an
+item and is never named by the hold surface below (one predicate,
+`isDispatcherAssignee`; WL-0MW51OB1Y0073TLG / WL-0MXL32NYG009SOTL; see
 [downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#dispatcher-claim-identity-wl-0mw51ob1y0073tlg)).
 The refusal used to be completely silent, so a root whose
 entire dispatch window was parked looked exactly like an empty or broken

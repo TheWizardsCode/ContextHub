@@ -434,7 +434,7 @@ of truth in two places):
 |---|---|---|---|
 | 1 | `producer-review` | `needsProducerReview` is set (the only persistent hold) | `classifyItemForDispatchDetail` → `producer-review` |
 | 2 | `dispatch-marker` | a fresh `plan`/`intake` success marker exists at the item's CURRENT stage | `dispatchedItemMarkers` + `markerStillExcludes` (`stage-guard`) |
-| 3 | `assignee-hold` | a non-empty assignee holds it (the producer sentinel included; the dispatcher's own claim is not a hold) | `classifyItemForDispatchDetail` → `assignee-hold` |
+| 3 | `assignee-hold` | a non-empty assignee holds it (the producer sentinel included; no member of the dispatcher claim family — `Audit (D)` … `Risk-effort (D)` or the legacy `dispatcher` — is a hold) | `classifyItemForDispatchDetail` → `assignee-hold` → `isAssigneeHeld` / `isDispatcherAssignee` |
 | 4 | `dependency` | a dependency edge points at a non-terminal blocker (an unresolvable blocker counts as unmet) | `wl` dependency edges |
 | 5 | `startOn` | the effective start instant (`startOn ?? createdAt`) is still in the future | `classifyItemForDispatchDetail` → `startOnNotReached` |
 | 6 | `other-gated` | the classifier refuses for a reason with no dedicated bucket (e.g. an `in-progress` claim at a prep stage) | any other classifier gate |
@@ -3520,8 +3520,10 @@ wl update <id> --assignee <agent> --if-status completed --if-stage in_review --i
   (`--assignee "" --if-assignee <agent>`), so the item can never be stranded
   off the review queue.
 - Assignee-based scheduling hold: `classifyItemForDispatch` and every tier's
-  `select*` helper exclude items with a non-empty assignee **other than the
-  dispatcher's own `dispatcher` claim** (see [Dispatcher claim
+  `select*` helper exclude items with a non-empty assignee **other than a
+  member of the dispatcher claim family** — `Audit (D)`, `Implement (D)`,
+  `Plan (D)`, `Intake (D)`, `Risk-effort (D)` or the legacy `dispatcher` (see
+  [Dispatcher claim
   identity](#dispatcher-claim-identity-wl-0mw51ob1y0073tlg)), and the parse
   helpers (`parseShowItemOutput`, `parseAuditCandidatesOutput`,
   `parseNextCandidatesOutput`, `parseImplementCandidatesOutput`,
@@ -3534,14 +3536,42 @@ keeps the legacy status restore guarded by `--if-status in_progress`.
 
 ### Dispatcher claim identity (WL-0MW51OB1Y0073TLG)
 
-The downtime dispatcher claims every item it auto-dispatches — at every tier
-(audit, implement, plan, intake, risk-effort) — with its own identity,
-**`dispatcher`** (`DISPATCHER_ASSIGNEE`), never with the producer sentinel
-`Map` (`AGENT_ASSIGNEE`). Both constants are defined once in
-`packages/herdr/src/assignee-identities.ts`; the interactive agent-command
-claim (`claimItemForAgentCommand`) keeps claiming `Map`.
+*(Claim family: WL-0MXL32NYG009SOTL.)* The downtime dispatcher claims every item
+it auto-dispatches — at every tier (audit, implement, plan, intake,
+risk-effort) — with **the skill it started**, never with the producer sentinel
+`Map` (`AGENT_ASSIGNEE`):
 
-Why the two must differ:
+| Dispatched tier (`DowntimeSkillKind`) | Claim written |
+|---|---|
+| `audit` | `Audit (D)` |
+| `implement` | `Implement (D)` |
+| `plan` | `Plan (D)` |
+| `intake` | `Intake (D)` |
+| `risk-effort` | `Risk-effort (D)` |
+| *(legacy only — read, never written)* | `dispatcher` |
+
+The values are quoted verbatim from `dispatcherClaimAssignees` (written by
+`dispatcherClaimFor(kind)`), which is the **source of truth**: the whole family
+is defined once in `packages/herdr/src/assignee-identities.ts` alongside
+`AGENT_ASSIGNEE`, the legacy `DISPATCHER_ASSIGNEE`, and the one predicate
+`isDispatcherAssignee`. The Python side mirrors that predicate as
+`is_dispatcher_assignee` (`skill/shared/claim_release.py`); no surface may
+re-derive the family or compare against a claim literal. The interactive
+agent-command claim (`claimItemForAgentCommand`) keeps claiming `Map`.
+
+**`(D)` records *who set the claim* — the dispatcher.** A skill claims itself
+with its bare skill name once its session starts (`intake.py start --assignee
+Intake`, …), which deliberately replaces `Intake (D)` with `Intake`: by then
+the claim is the session's, not the dispatcher's, so the marker is **not**
+re-applied mid-flight.
+
+**The legacy `dispatcher` value is still read but no longer written.**
+`DISPATCHER_ASSIGNEE` stays a member of the family because items already
+carrying it are in flight in live databases — release, reap and rollback keep
+treating it as a dispatcher claim until it ages out — but it is **deprecated
+for new writes** and no code path may stamp it again.
+
+Why the family and `Map` must differ:
 
 - `Map` is the producer's **scheduling hold**: sessions preserve it at exit,
   `wl next` skips it, and the shared Python release predicate
@@ -3549,14 +3579,21 @@ Why the two must differ:
   it. A dispatcher claim parked on `Map` is therefore indistinguishable from a
   deliberate producer hold, so an auto-dispatched item whose session ends
   without completing it is stranded forever (observed on WL-0MVR8GDJ3008WY3Y).
-- `dispatcher` is an **agent claim**: it means "an agent is on it". It is
-  released on every terminal outcome, the TTL stale-claim reaper
-  (`reap_stale_claims`) reaps it when the session dies, and it is **not** a
-  scheduling hold.
+- Every member of the family — `Audit (D)`, `Implement (D)`, `Plan (D)`,
+  `Intake (D)`, `Risk-effort (D)` and the legacy `dispatcher` — is an **agent
+  claim**: it means "an agent is on it". It is released on every terminal
+  outcome, the TTL stale-claim reaper (`reap_stale_claims`) reaps it when the
+  session dies, and it is **not** a scheduling hold.
+
+`isDispatcherAssignee` is the single hold predicate over the whole family: trim
+the ends, collapse internal whitespace runs to one space (so a hand-typed
+`implement (d)` still matches), case-insensitive, then exact membership.
+`dispatch-window-hold.ts` and `producer-interview-snapshot.ts` route their hold
+reads through it rather than re-deriving "non-empty assignee = hold".
 
 Consequences (each covered by a test):
 
-| Surface | Behaviour for a `dispatcher` claim |
+| Surface | Behaviour for a dispatcher claim (`Audit (D)` … `Risk-effort (D)`, legacy `dispatcher`) |
 |---|---|
 | `isAssigneeHeld` (`downtime-worker.selection.ts`) | `false` — the item stays a dispatch candidate |
 | `classifyItemForDispatch` (`downtime-worker.gates.ts`) | no `assignee-hold` gate |
@@ -3683,8 +3720,10 @@ tier's `select*` helper exclude it, and the audit claim's `--if-assignee ""`
 CAS fails stale on it. Assigning an item therefore *pauses its automatic
 scheduling*, with no magic DB flag involved.
 
-The one non-empty assignee that is **not** a hold is the downtime dispatcher's
-own claim, `dispatcher` (see below).
+The one non-empty assignee family that is **not** a hold is the downtime
+dispatcher's own claim family — `Audit (D)`, `Implement (D)`, `Plan (D)`,
+`Intake (D)`, `Risk-effort (D)`, plus the legacy `dispatcher` still carried by
+in-flight items (see below).
 
 The per-item **producer pause switch** is assigning the item to the
 producer's wl identity. The reserved sentinel is `AGENT_ASSIGNEE` (`'Map'`,
@@ -3765,7 +3804,8 @@ sufficient on its own:
 
 1. `soft-deleted` — a non-empty `deletedBy` excludes the item;
 2. `producer-review` — `needsProducerReview === true` (the only persistent hold);
-3. `assignee-hold` — any non-empty `assignee` (the scheduling hold);
+3. `assignee-hold` — any non-empty `assignee` (the scheduling hold), except a
+   member of the dispatcher claim family (`isAssigneeHeld`);
 4. `startOnNotReached` — effective `startOn` still in the future;
 5. the tier classification (`audit`, `implement`, `plan`, `intake`, or
    `not-dispatchable`).
