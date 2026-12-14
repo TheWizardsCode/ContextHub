@@ -613,6 +613,22 @@ dispatches; the other herdr instances coordinate instead of polling:
   fail-safely (a reused tab's live pane and unknown liveness are left open),
   so a dispatch that never runs a command leaves no pane behind. Scheduled
   prompts (no work-item id) keep the `Dispatcher` anchor.
+  **`Dispatcher` workspace lifecycle (WL-0MXHFEBNT007UPFW):** `herdr
+  workspace create` auto-provisions a root pane with the workspace; provisioning
+  adopts it into a `Downtime` tab and captures it on the persisted anchor as
+  `initialTerminalPaneId`. Once a scheduled dispatch's Pi session pane exists
+  that empty initial terminal is removed — the worker **repoints the anchor at
+  the spawned pane FIRST** (so the next dispatch reuses the same workspace
+  instead of provisioning a fresh one, and a later dispatch performs no second
+  close), **then closes the captured pane once**, gated on
+  **positive-confirmation** liveness: never a pane the running-dispatch read
+  reports live, and never a close when that read is unavailable. Removal is
+  **fail-open** — an absent capture, an unresolved spawned pane, an unwritable
+  anchor or a failed close leaves the terminal in place and never changes the
+  dispatch outcome — and **confined** to the scheduled-dispatch success path:
+  pre-spawn aborts leave the terminal, and project/item tabs keep their own
+  placeholder root-pane cleanup above. See [the lifecycle
+  detail](../../docs/dev/downtime-dispatcher.md#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw).
   See
   [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#pane-placement-project-workspace-first-dispatcher-fallback-wl-0mur5fuwd00024xn).
 - **Stalled-work scan and resume (WL-0MUYMBSA90092QV2)** — before selecting a

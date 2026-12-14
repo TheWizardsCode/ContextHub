@@ -123,7 +123,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.dispatch-filter.ts` | The Herdr list-head FILTER pipeline (sequential safety filters; critical-first selector) | `selectCriticalFirstCandidates` |
 | `downtime-worker.dispatch-cpu-gate.ts` | Host-CPU dispatch gate (host-utilisation seam) | `CPU_SATURATED_REASON` |
 | `downtime-worker.dispatch-claims.ts` | The claim → reservation → admission → placement → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
-| `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor) and the fail-safe placeholder root-pane cleanup | *(internal to the dispatch entry)* |
+| `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor), the fail-safe placeholder root-pane cleanup, and the `Dispatcher` workspace's initial-terminal retirement on the scheduled-dispatch success path (repoint-then-close) | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
 | `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s, proxy-published sizing) | `createLocalReserver`, `parseLocalReservationResponse`, `buildLocalReservationRequest`, `estimateReservationTokens` |
@@ -4349,8 +4349,11 @@ WL-0MW5JE0SZ0057K30):
    (query failed/absent) the anchor is left open (fail-safe) so a running
    agent pane is never closed. On a later dispatch for the same item the
    surviving dispatch pane is the anchor and is correctly spared. The
-   retained `Dispatcher` fallback anchor is deliberately exempt: closing it
-   would trigger the stale-detection re-provision loop.
+   retained `Dispatcher` fallback anchor is deliberately exempt from THIS
+   tab-root cleanup (`anchorIsTabRoot = false`): closing it would trigger the
+   stale-detection re-provision loop. Its own initial terminal is retired by
+   the separate repoint-then-close path described under
+   [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw).
 
 When the workspace resolves but the item-ID tab cannot be provisioned, the
 dispatch fails closed with `anchor-unavailable` — it never places the pane in
@@ -4396,8 +4399,12 @@ The cleanup is **fail-safe** and **fail-open**:
 - a failed liveness query or a throwing `closePane` is swallowed: cleanup never
   changes the dispatch outcome, never throws, and never turns a neutral refusal
   into a strike;
-- the retained single `Dispatcher` anchor is deliberately exempt (`anchorIsTabRoot
-  = false`): closing it would trigger the stale-detection re-provision loop.
+- the retained single `Dispatcher` anchor is deliberately exempt from the
+  tab-root cleanup (`anchorIsTabRoot = false`): closing it would trigger the
+  stale-detection re-provision loop. The scheduled-dispatch success path
+  retires only the workspace's captured *initial terminal*, after repointing
+  the anchor (see
+  [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw)).
 
 Because placement now happens on an already-claimed item, an
 `anchor-unavailable` failure rolls the claim back to its pre-claim
@@ -4479,8 +4486,11 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
   <id> --label <prefix> --no-focus` and returns the new `tab_id` +
   `root_pane.pane_id`. Consulted only when no project workspace resolves. Its
   initial root pane is cleaned up after the first dispatch by the same
-  fail-safe rule as the project item tab (step 4); the fallback
-  `getDispatcherAnchor` pane is never closed.
+  fail-safe rule as the project item tab (step 4). The fallback anchor is not
+  a tab root, so it is not closed by that cleanup; a scheduled dispatch
+  instead retires the fallback workspace's captured *initial terminal* after
+  repointing the anchor at its spawned pane (see
+  [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw)).
 - **Fallback anchor:** `getDispatcherAnchor(cwd, deps)` provisions one
   `Dispatcher` workspace + persisted anchor pane in the machine coordination
   dir (`~/.herdr/downtime/downtime-dispatch-anchor.json`, atomic tmp+rename,
@@ -4489,15 +4499,81 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
   project workspace nor the per-prefix resolver yields an anchor. The
   freshly-provisioned root pane is adopted into a `Downtime` tab (`herdr pane
   move <id> --new-tab --tab-label Downtime --no-focus`, best-effort) so the
-  workspace never shows a blank pane (WL-0MU2EOHK900425VU). `isPaneAlive`
-  (`herdr pane get <id>`) detects a closed anchor and re-provisions. Before
-  provisioning, the shared recovery path prefers adopting an existing dormant
-  `Dispatcher` workspace (see *Dispatcher workspace adoption and backlog
-  cleanup*) so a restart stops adding a husk.
+  workspace never shows a blank pane (WL-0MU2EOHK900425VU). The provisioned
+  (or, when adopting a dormant workspace, freshly tab-created) root pane is
+  captured on the anchor as `initialTerminalPaneId`, so the scheduled-dispatch
+  success path can retire it without guessing a tab label
+  (WL-0MXHFEBNT007UPFW; see
+  [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw)).
+  `isPaneAlive` (`herdr pane get <id>`) detects a closed anchor and
+  re-provisions. Before provisioning, the shared recovery path prefers
+  adopting an existing dormant `Dispatcher` workspace (see *Dispatcher
+  workspace adoption and backlog cleanup*) so a restart stops adding a husk.
 - **Wiring:** `createDowntimeDeps` wires `defaultProjectWorkspaceResolver` /
   `defaultItemTabAnchorResolver` (primary), `defaultDispatcherTabAnchorResolver`
   (per-prefix fallback), and `defaultDispatcherAnchorResolver` (final fallback
   + scheduled prompts).
+
+#### `Dispatcher` workspace lifecycle (WL-0MXHFEBNT007UPFW)
+
+`herdr workspace create` always auto-provisions a root pane with the
+workspace. Provisioning adopts that root pane into the `Downtime` tab and
+records it on the persisted anchor as the optional `initialTerminalPaneId`
+(`{ paneId, workspaceId, initialTerminalPaneId? }` in
+`~/.herdr/downtime/downtime-dispatch-anchor.json`). A dormant-workspace
+adoption captures the same way, using the freshly created `Downtime` tab's
+root pane. A pre-change anchor file has no capture and is left alone.
+
+**Success path — repoint FIRST, then close.** A scheduled-prompt dispatch
+(no work-item id) is the only path that uses the fallback anchor. Once its Pi
+session pane exists, the worker:
+
+1. **Resolves the spawned pane** — the spawn result's `paneId` when the seam
+   supplies one, else the single live downtime pane absent from the snapshot
+   taken immediately before the spawn (`runningDowntimePaneIdsBestEffort`). A
+   failed liveness read, or an ambiguous diff (0 or >1 new panes), resolves
+   nothing and the lifecycle stops there.
+2. **Repoints the anchor first** — atomically rewrites the anchor to
+   `{ paneId: <spawned>, workspaceId }`, dropping `initialTerminalPaneId`.
+   Repointing first is the ordering invariant: a removed root pane can never
+   make the next dispatch re-provision a fresh `Dispatcher` workspace (the
+   WL-0MWH50EN4007C6YH wedge), and the dropped field means a later dispatch
+   performs no second close.
+3. **Closes the captured initial terminal once** — behind the same
+   **positive-confirmation** liveness rule as the tab-root cleanup: the close
+   is issued only when the running-downtime-pane read succeeds AND does not
+   contain the captured pane. When that read is unavailable (failed/absent)
+   the terminal is left in place — a live agent pane is never closed. The pane
+   the anchor now points at is never closed.
+
+**Confinement.** The dispatch acts only on the capture it resolved: before
+writing it re-reads the persisted anchor and returns when
+`initialTerminalPaneId` no longer equals the captured value, so a racing
+dispatch that already repointed (and cleared) the anchor is never
+overwritten.
+
+**Fail-open.** An absent anchor, a terminal a previous dispatch already
+retired, an unresolved spawned pane, an unwritable anchor or a throwing close
+is a **non-event**: the terminal simply stays and the dispatch outcome is
+unchanged (no refusal, no strike, no extra log entry).
+
+**Scope.** Removal happens on the scheduled-dispatch **success path only**.
+The pre-spawn abort paths (marker-write failure, spawn failure) leave the
+initial terminal in place. Project-workspace item-ID tabs and per-prefix
+`Dispatcher` tabs are untouched — their placeholder root panes follow the
+tab-root cleanup above (`anchorIsTabRoot = true`), not this path.
+
+**Anchor lifecycle invariants** (fallback anchor file):
+
+- After a successful scheduled dispatch the persisted anchor names a **live**
+  pane: the adopted initial root before retirement, the spawned Pi session
+  pane after it.
+- `initialTerminalPaneId` is **set on provisioning/adoption** and dropped by
+  the first successful retirement; a re-provision (dead anchor) captures the
+  next workspace's root pane afresh.
+- The anchor's **`paneId` remains the aliveness test** (`isPaneAlive`); the
+  capture never becomes one, so retiring the initial terminal cannot make the
+  workspace look dead.
 
 #### Troubleshooting: pane landed in the wrong tab/workspace
 
@@ -7555,7 +7631,7 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
 | `packages/herdr/shared/send-to-pi.sh` | `--anchor <paneId>` \u2192 `herdr pane split --pane <anchor>` (no `pane current` in anchor mode); forwards `--cwd`/`--model`/`AUDIT_PHASE2_PARALLELISM` and injects `HERDR_REQUEST_PRIORITY` from `--request-priority` |
 | `packages/herdr/shared/grid.py` | Grid rebalance around anchor pane |
-| `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId }` (machine dir; AC4 fallback + scheduled prompts only) |
+| `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId, initialTerminalPaneId? }` (machine dir; AC4 fallback + scheduled prompts only). The optional capture names the workspace's initial terminal and is dropped once the scheduled-dispatch success path retires it (WL-0MXHFEBNT007UPFW) |
 | ~~`~/.herdr/downtime/downtime-dispatch-tab-anchors.json`~~ | **Retired** (per-prefix map). Item tabs are discovered via `herdr tab list`; a leftover file is no longer read. |
 | `~/.herdr/downtime/downtime-leader.lock` | Leader lock file (machine dir, `O_CREAT\|O_EXCL`) |
 | `~/.herdr/downtime/downtime-leader-lease.json` | Leader lease (5-min TTL, machine dir) |
@@ -8341,6 +8417,11 @@ local-slot-seconds column needs the per-host dispatch logs (and eventually
   item-ID-tab placement for worklist dispatch (both channels) and its
   fail-safe placeholder root-pane cleanup* (documented in *Interactive
   dispatch pane placement* above)
+- Work item: **WL-0MXHFEBNT007UPFW** *Repoint Dispatcher anchor and remove
+  initial terminal* (parent WL-0MXBWWW9K007ROBM) — the scheduled-dispatch
+  success path repoints the fallback anchor at its spawned pane, then retires
+  the workspace's captured initial terminal (documented in *`Dispatcher`
+  workspace lifecycle* above)
 - Work item: **WL-0MW5JE0SZ0057K30** *Dispatcher opening a pane but not
   executing a command* — late placement (after host-budget admission) and
   placeholder root-pane cleanup on every pre-spawn abort (documented in *No
