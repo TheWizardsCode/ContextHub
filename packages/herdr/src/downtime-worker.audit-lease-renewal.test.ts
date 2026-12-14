@@ -24,17 +24,17 @@
  * RED / GREEN DISCIPLINE (F1 AC2, AC6)
  * ─────────────────────────────────────────────────────────────────────────
  *
- * The main spec is committed as `it.fails` because NOTHING renews the lease
- * on today's tree. Expected on the pre-fix tree: at simulated hour 2 the
- * project-A lease has expired (acquired at hour 0, TTL one hour, last live at
- * exactly hour 1), so availability reports `available: 1`, the project-B
- * acquire succeeds and the candidate is ADMITTED — contradicting the
- * assertion that it is refused `audit-budget-saturated`. The failure is a
- * BEHAVIOUR failure, never a missing module or a setup error.
+ * This spec was committed as `it.fails` by F1 because NOTHING renewed the
+ * lease on the pre-fix tree: at simulated hour 2 the project-A lease had
+ * expired (acquired at hour 0, TTL one hour, last live at exactly hour 1), so
+ * availability reported `available: 1`, the project-B acquire succeeded and
+ * the candidate was ADMITTED — contradicting the assertion that it is refused
+ * `audit-budget-saturated`. The failure was a BEHAVIOUR failure, never a
+ * missing module or a setup error.
  *
- * Feature F3 (WL-0MXMH5WB10025E19) wires a cadence-bounded renewal sweep into
- * `runPaneMaintenance`, so `worker.tick()` renews the live pane's lease every
- * simulated hour; the spec then passes and F3 flips `it.fails` → `it`
+ * Feature F3 (WL-0MXMH5WB10025E19) wired a cadence-bounded renewal sweep into
+ * `runPaneMaintenance`, so `worker.tick()` renews the live pane's lease before
+ * each hourly expiry; the spec is now GREEN and F3 flipped `it.fails` → `it`
  * (unchanged body, per the repo's documented TDD pattern).
  *
  * The proxy stub models the SHIPPED contract (F1 AC4):
@@ -75,7 +75,9 @@ import {
   classifyAuditLeaseRenewFailure,
   createAuditLeaseClient,
   decideAuditLeaseRenewal,
+  type AuditLeaseAcquireOutcome,
   type AuditLeaseFetcher,
+  type AuditLeaseRenewOutcome,
 } from './downtime-worker.audit-lease.js';
 import {
   AUDIT_LEASE_LAPSE_OBSERVED_REASON,
@@ -109,7 +111,20 @@ import {
   admitHostDispatch,
   decideAuditAvailability,
 } from './host-dispatch-budget.admission.js';
-import { reserve, type HostBudgetLivePane } from './host-dispatch-budget.js';
+import {
+  HOST_BUDGET_STALE_WINDOW_MS,
+  readBudget,
+  reap,
+  reduceLedgerCounts,
+  release,
+  reserve,
+  type HostBudgetLivePane,
+} from './host-dispatch-budget.js';
+import {
+  resetAuditLeaseRenewEpisodes,
+  runAuditLeaseRenewPass,
+  type AuditLeaseRenewEpisode,
+} from './downtime-worker.audit-lease-renew.js';
 
 // ── The shipped lease contract, as the stub models it ────────────────
 
@@ -446,7 +461,7 @@ describe('audit lease renewal across TTLs (WL-0MXM21EC800532WG AC2)', () => {
     expect(stub.liveSessionIds()).toEqual([]);
   });
 
-  it.fails(
+  it(
     'refuses the project-B audit while the project-A audit pane stays live past two lease TTLs',
     async () => {
       const leaseClient = createAuditLeaseClient(PROXY_URL, stub.fetcher);
@@ -899,6 +914,380 @@ describe('pane-aware live-audit evidence skeleton (F4 WL-0MXMH6G3N008JNCU)', () 
       livePaneIds: [PANE_A],
     });
     expect(evidence?.live).toBe(1);
+  });
+});
+
+// ── The renewal SWEEP (F3 WL-0MXMH5WB10025E19 AC1/AC3–AC6) ─────────────
+//
+// The regression spec above proves the wiring end to end (a worker tick renews
+// a live pane's lease through the pane-maintenance cadence). The specs below
+// pin the sweep's own contract: what it does per ledger entry, what it records
+// when the proxy refuses, and what it must NEVER do (release, close a pane,
+// change a dispatch outcome). The pass is driven directly with an injected
+// ledger dir, pane projection, episode map and evidence sink, so each AC is
+// observable without a worker tick.
+
+const RENEW_ITEM = 'WL-AUDIT-RENEW';
+const RENEW_ITEM_B = 'WL-AUDIT-RENEW-B';
+const RENEW_ITEM_C = 'WL-AUDIT-RENEW-C';
+const RENEW_PANE = 'w1:p-renew';
+
+/** A recording lease client: every verb is captured, renew/acquire succeed. */
+interface LeaseStub {
+  client: NonNullable<DowntimeWorkerDeps['auditLeaseClient']>;
+  renews: string[];
+  acquires: string[];
+  releases: string[];
+}
+
+function makeLeaseStub(
+  handlers: {
+    renew?: (sessionId: string) => AuditLeaseRenewOutcome;
+    acquire?: (sessionId: string) => AuditLeaseAcquireOutcome;
+  } = {},
+): LeaseStub {
+  const renews: string[] = [];
+  const acquires: string[] = [];
+  const releases: string[] = [];
+  return {
+    renews,
+    acquires,
+    releases,
+    client: {
+      acquire: async (sessionId: string) => {
+        acquires.push(sessionId);
+        return handlers.acquire?.(sessionId) ?? { status: 'ok' as const, lease: { sessionId } };
+      },
+      renew: async (sessionId: string) => {
+        renews.push(sessionId);
+        return handlers.renew?.(sessionId) ?? { status: 'ok' as const, lease: { sessionId } };
+      },
+      release: async (sessionId: string) => {
+        releases.push(sessionId);
+        return { status: 'ok' as const };
+      },
+    },
+  };
+}
+
+/** Seed one live AUDIT ledger entry (heartbeat at `at`). */
+function seedAuditEntry(
+  dir: string,
+  itemId: string,
+  at: number,
+  paneId = RENEW_PANE,
+): void {
+  const seeded = reserve(
+    { kind: 'audit', itemId, instanceId: 'instance-renew', root: PROJECT_A, paneId },
+    { dir, now: at, env: {} },
+  );
+  if (!seeded.ok) throw new Error(`audit ledger seed failed: ${seeded.reason}`);
+}
+
+/** Run one pass and collect its lifecycle evidence. */
+async function runRenewPass(
+  stub: LeaseStub,
+  input: {
+    now: number;
+    dir: string;
+    livePaneIds?: readonly string[];
+    episodes?: Map<string, AuditLeaseRenewEpisode>;
+    renewBound?: number;
+  },
+): Promise<{
+  result: Awaited<ReturnType<typeof runAuditLeaseRenewPass>>;
+  events: AuditLeaseLifecycleLogEvent[];
+}> {
+  const events: AuditLeaseLifecycleLogEvent[] = [];
+  const result = await runAuditLeaseRenewPass(
+    { auditLeaseClient: stub.client },
+    {
+      now: input.now,
+      dir: input.dir,
+      livePaneIds: new Set(input.livePaneIds ?? [RENEW_PANE]),
+      ...(input.episodes !== undefined ? { episodes: input.episodes } : {}),
+      emit: (event) => events.push(event),
+      ...(input.renewBound !== undefined ? { renewBound: input.renewBound } : {}),
+    },
+  );
+  return { result, events };
+}
+
+describe('renewal sweep (F3 AC1/AC3–AC6)', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = tempDirs.make('wl-audit-lease-renew-');
+  });
+
+  // The default episode map (the two-argument call) is exercised by the AC6
+  // spec; every other spec injects its own map for isolation.
+  afterEach(() => {
+    resetAuditLeaseRenewEpisodes();
+  });
+
+  it('renews only once due, logs audit-lease-renewed and keeps the ledger entry fresh past the 2 h stale window (AC1/AC4)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    const stub = makeLeaseStub();
+    const episodes = new Map<string, AuditLeaseRenewEpisode>();
+
+    // Nine minutes in: nothing is due yet, so nothing is renewed.
+    const early = await runRenewPass(stub, {
+      now: WINDOW_START + 9 * 60_000,
+      dir,
+      episodes,
+    });
+    expect(early.result).toMatchObject({ examined: 1, renewed: 0, skipped: 1 });
+    expect(stub.renews).toEqual([]);
+    expect(early.events).toEqual([]);
+
+    // Ten minutes in: the entry (heartbeated at the dispatch) is due.
+    const renewedAt = WINDOW_START + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+    const due = await runRenewPass(stub, { now: renewedAt, dir, episodes });
+    expect(due.result).toMatchObject({ examined: 1, renewed: 1, skipped: 0 });
+    expect(stub.renews).toEqual([auditLeaseSessionId(RENEW_ITEM)]);
+    // One `audit-lease-renewed` entry per successful renewal, carrying the
+    // next-due instant and the episode renewal count (AC4).
+    expect(due.events).toEqual([
+      {
+        event: 'renewed',
+        reason: AUDIT_LEASE_RENEWED_REASON,
+        itemId: RENEW_ITEM,
+        paneId: RENEW_PANE,
+        nextDueAt: renewedAt + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+        renewCount: 1,
+      },
+    ]);
+    // Never a release: renewal is the only verb the sweep issues (AC3/AC6).
+    expect(stub.releases).toEqual([]);
+
+    // Two hours and a minute after the window opened: the heartbeat refresh
+    // keeps the entry inside the 2 h stale window…
+    const afterWindow = WINDOW_START + HOST_BUDGET_STALE_WINDOW_MS + 60_000;
+    const read = readBudget({ dir, now: afterWindow });
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    const renewedEntry = read.ledger.entries.find((entry) => entry.itemId === RENEW_ITEM);
+    expect(renewedEntry).toBeDefined();
+    if (renewedEntry === undefined) return;
+    expect(renewedEntry.heartbeatAt).toBe(new Date(renewedAt).toISOString());
+
+    // …which is what makes a live multi-hour audit still COUNT: the audit
+    // freshness rule requires a fresh heartbeat even when its pane is live, so
+    // the same entry with its ORIGINAL heartbeat would drop out of the local
+    // evidence (and be reaped). This is the AC4 counterfactual.
+    const livePaneIds = new Set([RENEW_PANE]);
+    expect(reduceLedgerCounts([renewedEntry], livePaneIds, afterWindow).counts.audit).toBe(1);
+    const unrefreshed = { ...renewedEntry, heartbeatAt: new Date(WINDOW_START).toISOString() };
+    expect(reduceLedgerCounts([unrefreshed], livePaneIds, afterWindow).counts.audit).toBe(0);
+
+    // The 2 h stale reap therefore cannot drop the renewed entry.
+    const swept = reap(undefined, { dir, now: afterWindow });
+    expect(swept).toMatchObject({ ok: true, reaped: 0 });
+    const afterReap = readBudget({ dir, now: afterWindow });
+    expect(afterReap.ok && afterReap.ledger.entries.map((entry) => entry.itemId)).toEqual([
+      RENEW_ITEM,
+    ]);
+  });
+
+  it('records every failed renew as audit-lease-renew-failed evidence and leaves the audits running (AC3)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    seedAuditEntry(dir, RENEW_ITEM_B, WINDOW_START);
+    seedAuditEntry(dir, RENEW_ITEM_C, WINDOW_START);
+    const arms: Record<string, AuditLeaseRenewOutcome> = {
+      [auditLeaseSessionId(RENEW_ITEM)]: { status: 'unreachable', reason: 'timeout' },
+      [auditLeaseSessionId(RENEW_ITEM_B)]: { status: 'unreachable', reason: 'network' },
+      [auditLeaseSessionId(RENEW_ITEM_C)]: { status: 'unreachable', reason: 'http-500' },
+    };
+    const stub = makeLeaseStub({ renew: (sessionId) => arms[sessionId]! });
+
+    const { result, events } = await runRenewPass(stub, {
+      now: WINDOW_START + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+      dir,
+      episodes: new Map(),
+    });
+
+    expect(result).toMatchObject({ examined: 3, renewed: 0, failed: 3, lapsed: 0 });
+    // The failure arm rides along as `detail`, never collapsed into a release.
+    expect(events).toEqual([
+      { event: 'renew-failed', reason: AUDIT_LEASE_RENEW_FAILED_REASON, itemId: RENEW_ITEM, paneId: RENEW_PANE, detail: 'timeout' },
+      { event: 'renew-failed', reason: AUDIT_LEASE_RENEW_FAILED_REASON, itemId: RENEW_ITEM_B, paneId: RENEW_PANE, detail: 'unreachable' },
+      { event: 'renew-failed', reason: AUDIT_LEASE_RENEW_FAILED_REASON, itemId: RENEW_ITEM_C, paneId: RENEW_PANE, detail: 'http-500' },
+    ]);
+    // No release, no pane action, no re-acquisition: the audits keep running.
+    expect(stub.releases).toEqual([]);
+    expect(stub.acquires).toEqual([]);
+    const read = readBudget({ dir });
+    expect(read.ok && read.ledger.entries.filter((entry) => entry.kind === 'audit')).toHaveLength(3);
+  });
+
+  it('observes a 404 as a lapse and re-acquires on the next pass instead of assuming the lease is held (AC3)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    let firstRenew = true;
+    const stub = makeLeaseStub({
+      renew: (sessionId) => {
+        if (firstRenew) {
+          firstRenew = false;
+          return { status: 'not-found', reason: 'http-404' };
+        }
+        return { status: 'ok', lease: { sessionId } };
+      },
+    });
+    const episodes = new Map<string, AuditLeaseRenewEpisode>();
+    const t1 = WINDOW_START + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+
+    const lapsed = await runRenewPass(stub, { now: t1, dir, episodes });
+    expect(lapsed.result).toMatchObject({ failed: 1, lapsed: 1, renewed: 0 });
+    // The lapse is explainable from the decision log alone (parent AC6).
+    expect(lapsed.events).toEqual([
+      { event: 'renew-failed', reason: AUDIT_LEASE_RENEW_FAILED_REASON, itemId: RENEW_ITEM, paneId: RENEW_PANE, detail: 'http-404' },
+      { event: 'lapse-observed', reason: AUDIT_LEASE_LAPSE_OBSERVED_REASON, itemId: RENEW_ITEM, paneId: RENEW_PANE, observedAt: t1 },
+    ]);
+    expect(stub.releases).toEqual([]); // a lapse is evidence, never a release
+    expect(episodes.get(RENEW_ITEM)?.leaseLost).toBe(true);
+
+    // The next pass re-acquires the item-derived session.
+    const t2 = t1 + 60_000;
+    const recovered = await runRenewPass(stub, { now: t2, dir, episodes });
+    expect(stub.acquires).toEqual([auditLeaseSessionId(RENEW_ITEM)]);
+    expect(recovered.result).toMatchObject({ reacquired: 1, failed: 0 });
+    expect(recovered.events.map((event) => event.reason)).toEqual([AUDIT_LEASE_RENEWED_REASON]);
+    expect(episodes.get(RENEW_ITEM)?.leaseLost).toBe(false);
+
+    // …and resumes the ordinary cadence: due one interval after the recovery.
+    const resumed = await runRenewPass(stub, {
+      now: t2 + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+      dir,
+      episodes,
+    });
+    expect(resumed.result).toMatchObject({ renewed: 1, reacquired: 0 });
+    expect(stub.acquires).toHaveLength(1);
+    expect(stub.renews).toHaveLength(2);
+  });
+
+  it('keeps a lost lease lost when re-acquisition is refused, retrying on a later pass (AC3)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    const stub = makeLeaseStub({
+      renew: () => ({ status: 'not-found', reason: 'http-404' }),
+      acquire: () => ({
+        status: 'saturated',
+        reason: 'audit-budget-saturated',
+        retryAfterS: 30,
+      }),
+    });
+    const episodes = new Map<string, AuditLeaseRenewEpisode>();
+    const t1 = WINDOW_START + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+
+    await runRenewPass(stub, { now: t1, dir, episodes });
+    const refused = await runRenewPass(stub, { now: t1 + 60_000, dir, episodes });
+    expect(refused.result).toMatchObject({ reacquired: 0, failed: 1 });
+    expect(episodes.get(RENEW_ITEM)?.leaseLost).toBe(true);
+    // The audit keeps running: no release, no pane action, the entry survives.
+    expect(stub.releases).toEqual([]);
+    const read = readBudget({ dir });
+    expect(read.ok && read.ledger.entries).toHaveLength(1);
+
+    // One bounded attempt per pass — a later pass retries, never a loop.
+    await runRenewPass(stub, { now: t1 + 2 * 60_000, dir, episodes });
+    expect(stub.acquires).toHaveLength(2);
+  });
+
+  it('escalates once per episode past the renewal bound and keeps renewing (AC5)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    const stub = makeLeaseStub();
+    const episodes = new Map<string, AuditLeaseRenewEpisode>();
+    const interval = DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+
+    // 0 renewals < bound 1 ⇒ renew #1.
+    const first = await runRenewPass(stub, { now: WINDOW_START + interval, dir, episodes, renewBound: 1 });
+    expect(first.result).toMatchObject({ renewed: 1, bounded: 0 });
+
+    // 1 renewal >= bound ⇒ bounded evidence ONCE, and the lease is STILL renewed.
+    const second = await runRenewPass(stub, { now: WINDOW_START + 2 * interval, dir, episodes, renewBound: 1 });
+    expect(second.result).toMatchObject({ renewed: 1, bounded: 1 });
+    expect(second.events).toEqual([
+      {
+        event: 'renewal-bounded',
+        reason: AUDIT_LEASE_RENEWAL_BOUNDED_REASON,
+        itemId: RENEW_ITEM,
+        paneId: RENEW_PANE,
+        renewCount: 1,
+        renewBound: 1,
+      },
+      {
+        event: 'renewed',
+        reason: AUDIT_LEASE_RENEWED_REASON,
+        itemId: RENEW_ITEM,
+        paneId: RENEW_PANE,
+        nextDueAt: WINDOW_START + 3 * interval,
+        renewCount: 2,
+      },
+    ]);
+
+    // Still past the bound ⇒ no second bounded evidence, still renewing.
+    const third = await runRenewPass(stub, { now: WINDOW_START + 3 * interval, dir, episodes, renewBound: 1 });
+    expect(third.result).toMatchObject({ renewed: 1, bounded: 0 });
+    expect(third.events.map((event) => event.event)).toEqual(['renewed']);
+    // A wedged-but-alive pane is never punished with a release.
+    expect(stub.releases).toEqual([]);
+    expect(stub.renews).toHaveLength(3);
+  });
+
+  it('stops renewing once the pane closes, without touching the lease itself (AC6)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    const stub = makeLeaseStub();
+    const interval = DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+
+    // No injected episode map here: the pass's own default state is used, so
+    // the two-argument call is covered too.
+    await runRenewPass(stub, { now: WINDOW_START + interval, dir });
+    expect(stub.renews).toHaveLength(1);
+
+    // The pane is closed: two further passes issue no renewal for that item.
+    const closed = await runRenewPass(stub, {
+      now: WINDOW_START + 2 * interval,
+      dir,
+      livePaneIds: [],
+    });
+    const stillClosed = await runRenewPass(stub, {
+      now: WINDOW_START + 3 * interval,
+      dir,
+      livePaneIds: [],
+    });
+    expect(closed.result).toMatchObject({ renewed: 0, skipped: 1 });
+    expect(stillClosed.result).toMatchObject({ renewed: 0, skipped: 1 });
+    expect(stub.renews).toHaveLength(1);
+    // The release path is the only caller that ends a lease; the sweep never
+    // releases and never re-acquires behind it.
+    expect(stub.releases).toEqual([]);
+    expect(stub.acquires).toEqual([]);
+  });
+
+  it('stops renewing an audit whose release path already removed its ledger entry (AC6)', async () => {
+    seedAuditEntry(dir, RENEW_ITEM, WINDOW_START);
+    const stub = makeLeaseStub();
+    const episodes = new Map<string, AuditLeaseRenewEpisode>();
+    await runRenewPass(stub, {
+      now: WINDOW_START + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+      dir,
+      episodes,
+    });
+    expect(stub.renews).toHaveLength(1);
+    expect(episodes.size).toBe(1);
+
+    // The claim-pipeline/pane-close release removes the entry.
+    expect(
+      release({ itemId: RENEW_ITEM, kind: 'audit', paneId: RENEW_PANE }, { dir }).ok,
+    ).toBe(true);
+    const after = await runRenewPass(stub, {
+      now: WINDOW_START + 2 * DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+      dir,
+      episodes,
+    });
+    expect(after.result).toMatchObject({ examined: 0, renewed: 0 });
+    expect(stub.renews).toHaveLength(1);
+    // The episode state is pruned with its entry (no leak, no stale renewal).
+    expect(episodes.size).toBe(0);
   });
 });
 

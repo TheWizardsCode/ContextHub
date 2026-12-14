@@ -464,7 +464,13 @@ export type HostBudgetFailureReason =
   | 'lock-contention'
   | 'io-error'
   | 'invalid-input'
-  | 'identity-mismatch';
+  | 'identity-mismatch'
+  /**
+   * The ledger holds no entry matching the requested identity
+   * (WL-0MXMH5WB10025E19 heartbeat refresh) — a terminal dispatch already
+   * released it.
+   */
+  | 'not-found';
 
 /** Shared failure arm. `unknown` distinguishes "cannot tell" from "no ledger". */
 export interface HostBudgetFailure {
@@ -481,6 +487,11 @@ export type BudgetReadout =
 
 /** Result of {@link reserve}. */
 export type ReserveResult = { ok: true; entry: HostBudgetEntry } | HostBudgetFailure;
+
+/** Result of {@link refreshHostBudgetHeartbeat}. */
+export type HeartbeatRefreshResult =
+  | { ok: true; entry: HostBudgetEntry }
+  | HostBudgetFailure;
 
 /** Result of {@link release}. */
 export type ReleaseResult =
@@ -1213,6 +1224,7 @@ const DEFAULT_AUDIT_REASON: Readonly<Record<BudgetAuditOp, string>> = {
   reap: 'reap-stale',
   sweep: 'sweep-closed-pane',
   repair: 'repair-from-live-panes',
+  heartbeat: 'lease-renewed',
 };
 
 /** Entries of `kind` (or the whole document for `all`) — the trail's evidence. */
@@ -1366,6 +1378,74 @@ export function reserve(
         instanceId: input.instanceId,
         liveBefore: auditCountOf(ledger.entries, input.kind),
         liveAfter: auditCountOf(next.entries, input.kind),
+      },
+    ]);
+    return { ok: true as const, entry };
+  });
+}
+
+/**
+ * Refresh ONE entry's `heartbeatAt` in place (WL-0MXMH5WB10025E19).
+ *
+ * The audit-lease renewal pass uses this narrow writer instead of
+ * {@link reserve}: a re-reserve would mint/allocate identity fields and
+ * (through `op: 'reserve'`) look like a fresh dispatch, while this refresh
+ * only proves the entry is still alive. Every other field — `startedAt`,
+ * `attemptId`, `instanceId`, `root`, `override` — is preserved byte-for-byte,
+ * so the 2 h stale reap (`HOST_BUDGET_STALE_WINDOW_MS`) can never drop a
+ * genuinely live multi-hour audit from the ledger.
+ *
+ * Identity: `itemId` + `kind`, refined by `paneId` when the caller supplies
+ * one, so a heartbeat can never refresh a DIFFERENT pane's entry for the same
+ * item. Outcomes:
+ *
+ *  - a matching entry ⇒ rewritten with a fresh `heartbeatAt`, and one
+ *    `heartbeat` audit-trail line (`liveBefore === liveAfter`: membership is
+ *    unchanged);
+ *  - no matching entry ⇒ `not-found` (the dispatch already reached a terminal
+ *    path and released it);
+ *  - an unusable input ⇒ `invalid-input`; an unresolvable dir, a corrupt
+ *    ledger, lock contention or an I/O failure surface their usual arm.
+ *
+ * Never throws; a caller may invoke it on every renewal pass.
+ */
+export function refreshHostBudgetHeartbeat(
+  itemId: string,
+  kind: HostBudgetKind,
+  paneId: string | undefined,
+  opts: HostBudgetOptions = {},
+): HeartbeatRefreshResult {
+  if (itemId.length === 0 || !isHostBudgetKind(kind)) {
+    return { ok: false, unknown: false, reason: 'invalid-input' };
+  }
+  const dir = resolveBudgetDir(opts);
+  if (dir === null) return noDir();
+  const nowIso = new Date(opts.now ?? Date.now()).toISOString();
+  return withLedgerLock(dir, (ledger) => {
+    const found = ledger.entries.find(
+      (candidate) =>
+        candidate.itemId === itemId
+        && candidate.kind === kind
+        && (paneId === undefined || candidate.paneId === paneId),
+    );
+    if (found === undefined) {
+      return { ok: false as const, unknown: false, reason: 'not-found' as const };
+    }
+    const entry: HostBudgetEntry = { ...found, heartbeatAt: nowIso };
+    const next: HostBudgetLedger = {
+      version: DISPATCH_BUDGET_VERSION,
+      entries: ledger.entries.map((candidate) => (candidate === found ? entry : candidate)),
+    };
+    if (!writeBudgetAt(dir, next)) return ioError();
+    emitBudgetAudit(dir, opts, [
+      {
+        op: 'heartbeat',
+        kind: entry.kind,
+        itemId: entry.itemId,
+        ...(entry.paneId !== undefined ? { paneId: entry.paneId } : {}),
+        instanceId: entry.instanceId,
+        liveBefore: auditCountOf(ledger.entries, entry.kind),
+        liveAfter: auditCountOf(next.entries, entry.kind),
       },
     ]);
     return { ok: true as const, entry };

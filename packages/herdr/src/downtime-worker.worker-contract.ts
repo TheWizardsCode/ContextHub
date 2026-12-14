@@ -853,6 +853,7 @@ export interface DowntimeWorkerConfig {
      * pass 0 to run the monitor on every tick.
      */
     paneLifecycleIntervalMs?: number;
+    auditLeaseRenewIntervalMs?: number; // WL-0MXMH5WB10025E19 AC1: renewal sweep cadence, default 10 min (floored 60 s), inside the 1 h proxy TTL.
     /**
      * Pane-close reaper scheduling (WL-0MUJL1NAH0042GOS). Optional — when
      * absent the reaper does not run. `enabled` gates the pass, `intervalMs`

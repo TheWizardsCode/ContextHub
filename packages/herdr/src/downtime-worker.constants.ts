@@ -468,6 +468,8 @@ export interface DecisionEntryFields extends CapacityEvidence {
    * changing the terminal reason or the per-offer attribution.
    */
   auditBudgetClarity?: AuditBudgetClarityEvidence;
+  /** Audit-lease renewal evidence (WL-0MXMH5WB10025E19 AC3–AC5) on the four lease-lifecycle observations; absent on every other entry. */
+  itemId?: string; paneId?: string; nextDueAt?: number; renewCount?: number; renewBound?: number; observedAt?: number;
 }
 export function capacityEvidence(
   status: LlamaStatus,

@@ -230,6 +230,28 @@ export const DEFAULT_AUDIT_LEASE_RENEWAL_BOUND = 144;
 // ── Renewal decision (WL-0MXMH5P790053EKZ AC1–AC4) ────────────────────
 
 /**
+ * The renewal state of ONE audit EPISODE (one ledger entry's lifetime) —
+ * WL-0MXMH5WB10025E19 AC3/AC5.
+ *
+ * The decision helper is pure; this is the small amount of state its caller
+ * (`downtime-worker.audit-lease-renew.ts`) must remember across passes: the
+ * episode renewal count (bounded evidence) and a lost-lease marker so a `404`
+ * lapse re-acquires on the next pass instead of assuming the lease is held.
+ * Everything else is re-derived from the ledger entry and the live-pane
+ * projection each pass, so a closed pane needs no bookkeeping.
+ */
+export interface AuditLeaseRenewEpisode {
+  /** Renewals (including re-acquisitions) performed in this episode. */
+  renewCount: number;
+  /** When this episode last held a lease (epoch ms). */
+  lastRenewAt?: number;
+  /** A renew answered `404`: the lease is LOST; the next pass re-acquires. */
+  leaseLost: boolean;
+  /** The `audit-lease-renewal-bounded` evidence was already emitted (AC5). */
+  boundedEmitted: boolean;
+}
+
+/**
  * The policy inputs of one renewal decision. Everything the decision needs is
  * handed in — there is no clock read, no ledger read and no proxy call, so the
  * caller owns both the projection and the `now` the sweep observed.
