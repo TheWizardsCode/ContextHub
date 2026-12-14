@@ -113,8 +113,9 @@ results (by `auditedAt`).
 
 **No-baseline rule:** when the table has no watermark (first sync), every
 record is dirty → full export. The watermark is advanced only after a
-successful export/push, under the existing file lock, so a concurrent sync
-can never advance the baseline past data that was never published.
+successful export/push, under a short mutation-lock window inside the
+publishing lock, so a concurrent sync can never advance the baseline past
+data that was never published.
 
 **API surface** (`WorklogDatabase`): `getLastExportTimestamps()`, `markLastExportTimestamps(ts)`, and `exportForSync({ since })` which filters each record type by its watermark.
 
@@ -372,28 +373,46 @@ the records changed since the last full snapshot — not unbounded history.
 
 The incremental path runs entirely inside the existing sync flow, so it
 inherits unchanged:
-- the file lock (`withFileLock`, `getLockPathForJsonl`) — held by `wl sync`
-  for its whole fetch → merge → write-back → push, and acquired by **every**
-  DB-writing command around its read-modify-write via
-  `withStoreMutationLock` (`src/mutation-lock.ts`). The locked commands are:
-  `wl update`; `wl comment add`, `wl comment update`, `wl comment delete`;
-  `wl audit-set`; `wl close`; `wl delete` (including its reentrant
-  auto-sync); `wl dep add` and `wl dep rm`; `wl create`; `wl reviewed`;
-  `wl interview` (per persisted answer/flag update); `wl audit-waive` and
-  `wl audit-unwaive`; `wl re-sort`; the writing `wl doctor` subcommands
-  (`stage-sync`, `prune`, `foreign-items --apply`, `dangling-parents`,
-  `priority`, `file-paths`, `migrate`, the main `--fix` path, and `upgrade`
-  migrations); `wl github import`; and the whole-store commands `wl import`,
-  `wl github push`, `wl init` and `wl migrate`. Because a mutation and a sync
-  contend on the same lock, a sync can never overwrite a mutation that
-  landed after its local read (no lost update); see
-  `tests/cli/sync-vs-mutation.test.ts`.
-- the single-flight guard and `--if-idle` skip semantics (WL-0MSAB7ZUC004SK7E),
+- the store's two-lock model (`src/mutation-lock.ts`; contract detail in that
+  module header). `wl sync` does **not** serialise its whole run behind a
+  single lock:
+  - the **publishing lock** (`<store>.jsonl.publish.lock`,
+    `withStorePublishLock`) is held for the network phases — fetch/pull →
+    export → push — and by the other JSONL-transport writers, `wl export`,
+    `wl github push` and `wl doctor foreign-items --push` (their
+    watermark/delete write-back runs under a nested mutation lock);
+  - the **mutation lock** (`<store>.jsonl.lock`, `withStoreMutationLock`) is
+    taken only for the short local windows — the snapshot → merge → persist
+    window (which re-reads its inputs after the fetch, so a mutation that
+    landed during the network phase is merged, not clobbered: no lost
+    update) and the post-push watermark write-back. Those write
+    windows are always entered with the publishing lock held — the permitted
+    **publishing before mutation, never the reverse** order. The mutation
+    lock is still acquired by **every** DB-writing command around its
+    read-modify-write. Those commands
+    are: `wl update`; `wl comment add`, `wl comment update`,
+    `wl comment delete`; `wl audit-set`; `wl close`; `wl delete` (its
+    auto-sync runs after the mutation window closes); `wl dep add` and
+    `wl dep rm`; `wl create`; `wl reviewed`; `wl interview` (per persisted
+    answer/flag update); `wl audit-waive` and `wl audit-unwaive`;
+    `wl re-sort`; the writing `wl doctor` subcommands (`stage-sync`,
+    `prune`, `foreign-items --apply`, `dangling-parents`, `priority`,
+    `file-paths`, `migrate`, the main `--fix` path, and `upgrade`
+    migrations); `wl github import`; and the whole-store commands `wl import`
+    (it destroys and replaces the DB, so it must not run inside a sync's
+    persist window), `wl init` and `wl migrate`; see
+    `tests/cli/sync-vs-mutation.test.ts`.
+- the single-flight guard and `--if-idle` / `skipIfLocked` skip semantics
+  (WL-0MSAB7ZUC004SK7E) — the guard follows the **publishing** lock (a
+  concurrent sync publishing to this store), never the mutation lock an
+  ordinary command holds; `wl unlock` inspects and removes both lock files,
 - the ephemeral JSONL pattern (SQLite → JSONL → push → delete).
 
 The `last_export_timestamps` table is written only after a **successful** push,
-under the same lock, so concurrent syncs cannot advance the baseline past data
-that was never published. **(AC: no regression to concurrency protections)**
+under a short mutation-lock window inside the publishing lock (the permitted
+publishing → mutation order), so concurrent syncs cannot advance the baseline
+past data that was never published. **(AC: no regression to concurrency
+protections)**
 
 ## 10. Performance expectations
 

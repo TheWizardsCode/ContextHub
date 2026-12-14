@@ -68,15 +68,15 @@ Auto-sync is off by default to avoid unexpected git operations during local edit
 
 ### Auto-Sync Concurrency Guard (`wl sync --if-idle`)
 
-Interactive UIs (Herdr worklist panes) run background auto-syncs on a timer. Multiple panes can fire syncs at the same time; without a guard they queue up waiting for the file lock, which can produce a self-sustaining "lock storm" of stuck `wl sync` processes (60+ observed).
+Interactive UIs (Herdr worklist panes) run background auto-syncs on a timer. Multiple panes can fire syncs at the same time; without a guard they queue up waiting for the store's **publishing lock** (`<store>.jsonl.publish.lock`), which can produce a self-sustaining "lock storm" of stuck `wl sync` processes (60+ observed).
 
 To prevent this, auto-sync spawners pass `wl sync --if-idle`:
 
-- If the worklog file lock is **free**, the sync runs normally.
-- If the lock is **held by another sync**, `wl sync --if-idle` exits immediately with `skipped: true` (exit 0) instead of waiting up to the 30s lock timeout — so spawners skip instead of piling up.
+- If the store's publishing lock is **free**, the sync runs normally.
+- If the publishing lock is **held by another sync**, `wl sync --if-idle` exits immediately with `skipped: true` (exit 0) instead of waiting up to the 30s lock timeout — so spawners skip instead of piling up. The guard deliberately follows the publishing lock (the syncs it serialises), never the mutation lock an ordinary command holds.
 - Stale/age-expired locks are still cleaned up before the busy check, so a dead process's lock cannot wedge sync forever.
 
-Manual `wl sync` (without `--if-idle`) keeps the original behavior: it waits for the lock (with exponential backoff) and runs to completion.
+Manual `wl sync` (without `--if-idle`) keeps the original behavior: it waits for the publishing lock (with exponential backoff) and runs to completion.
 
 ### Push Serialisation (Per-Host Semaphore)
 
