@@ -8,11 +8,138 @@ this file is the accumulative report, kept as a dated historical record.
 | Section | Child slice |
 |---|---|
 | Window, method and cache configuration | WL-0MXNNWBTB008YXY0 (this section) |
-| Effective idle gate and per-tier free-slot budget | WL-0MXNNWCMR0065QHG (pending) |
+| Effective idle gate and per-tier free-slot budget | WL-0MXNNWCMR0065QHG (this section) |
 | Hazard table and volume | WL-0MXNNWE9C005QDZO (pending) |
 | Collision cost under the current cache | WL-0MXNNWF2A003EFAB (pending) |
 | Free-slot block analysis and single-slot assessment | WL-0MXNNWFVD007OJAM (pending) |
 | Recommendation and follow-ups | WL-0MXNNWGP1005CFLF (pending) |
+
+## Effective idle gate and per-tier free-slot budget
+
+Verified on 2026-12-14 against ContextHub `dev` `HEAD` (`e483e359f`) and the
+live operator config / live proxy status on this box. The constants' line
+numbers are identical at the running plugin source commit
+`1e005042bd2e3a690c5b2710866679220b48a355` (`WL-0MXKTZHWN003SW8X`) that wrote
+the decision-log entries quoted below; the two consumer sites sit three lines
+earlier there (`downtime-worker.orchestrator-tick.ts:519`,
+`downtime-worker.pane.ts:261`) — the 22-line diff between the two commits is
+an unrelated pane-id / audit-lease-renew addition, no idle-gate or free-slot
+constant changed.
+
+### Effective idle gate (this box): 60 s, no operator override
+
+| Component | Effective value | Citation |
+|---|---|---|
+| Continuous idle threshold | **60 s** | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 60_000` at `packages/herdr/src/downtime-worker.constants.ts:148`; floor 1 s (`DOWNTIME_IDLE_THRESHOLD_FLOOR_MS = 1_000` at `:124`), clamped by `clampDowntimeIdleThresholdMs` at `packages/herdr/src/downtime-worker.clamps.ts:71` |
+| Operator override | **absent** | `~/.config/herdr/worklog-plugin.json` has no `downtimeIdleThresholdMs` key → the shipped default applies |
+| Dispatch poll interval | **10 s** | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000` at `downtime-worker.constants.ts:125`; floor `DOWNTIME_POLL_INTERVAL_FLOOR_MS = 10_000` at `:122`, clamped by `clampDowntimePollInterval` at `downtime-worker.clamps.ts:62` |
+| Idle age source | proxy-authoritative `local_idle_seconds` | `reportedIdleSeconds` at `downtime-worker.constants.ts:993`, imported at `downtime-worker.orchestrator-tick.ts:37`, called at `:611` (rationale comment `:597-610`) |
+| Proxy status refresh | **30 s** | `refreshIntervalMs: 30000` at `packages/herdr/src/settings.ts:330`; recorded in `docs/dev/downtime-dispatcher.md:7731` |
+
+`docs/dev/downtime-dispatcher.md` § *Timing defaults (canonical)* (lines
+7708–7748) already states these defaults; every row was checked against the
+source and matches (the canonical docs also keep the superseded spec's "30 s
+proxy poll + 4 min continuous idle threshold" at line 7710).
+
+### Per-tier free-slot budget at the live `N = 2` pool
+
+`resolveRequiredFreeSlots(configured, totalSlots)` (`downtime-worker.constants.ts:187`)
+returns `0` when `configured <= 0` or `total_slots <= 1`, otherwise
+`min(round(configured), floor(total_slots) − DOWNTIME_SPARE_CAPACITY_SLOTS)`
+with `DOWNTIME_SPARE_CAPACITY_SLOTS = 1` at `:155` and
+`DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS = 2` at **`:174`** (the parent brief's
+`:166` is a doc-comment bullet — `N=3 → 2 of 3` — not the literal). The helper
+is consumed once per tick at `downtime-worker.orchestrator-tick.ts:522` and
+referenced in the gate rationale at `downtime-worker.gates.ts:321` (a comment,
+not a call).
+
+| Tier | Tick gate (resolved) | Per-tier minimum | Effective requirement at `total_slots = 2` |
+|---|---|---|---|
+| implement / plan / intake / scheduled | 1 | — | **1 of 2 free** |
+| audit — parent / unknown scope | 1 | `DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2` (`:206`) | **2 of 2 free** (both slots — the Phase 2 child needs the second slot: `AUDIT_PHASE2_PARALLELISM: '1'` at `downtime-worker.pane.ts:271`) |
+| audit — positively classified leaf | 1 | `DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS = 1` (`:219`) | 1 of 2 free **only** when the relaxed leaf band is opted in: `DEFAULT_DOWNTIME_LEAF_AUDIT_IMMEDIATE = false` at `:228`, so by default the leaf minimum is unreachable in the 1-of-2 band |
+
+**Operator override.** `~/.config/herdr/worklog-plugin.json` sets
+`downtimeRequiredFreeSlots: 1` and `downtimeLocalPreference: "local-preferred"`.
+`resolveRequiredFreeSlots(1, 2) = min(1, 2 − 1) = 1` — the same as the shipped
+default resolution `resolveRequiredFreeSlots(2, 2) = min(2, 2 − 1) = 1`, so on
+this `N = 2` pool the override is **inert**; it would change the outcome only at
+`N >= 3` (`configured = 1` → 1 of 3 instead of the default 2 of 3).
+
+### Premise correction
+
+The parent brief's premise — "the dispatcher waits **2 minutes** and for
+**both slots** to be free" — is wrong on both numbers today:
+
+1. **Idle wait:** 60 s, not 2 minutes (`DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS =
+   60_000`, `:148`), with no operator override on this box.
+2. **Free slots:** at the shipped and live `N = 2` pool every tier's tick gate
+   resolves to **1 of 2 free**, including with the operator's
+   `downtimeRequiredFreeSlots: 1`. Only the **audit parent / unknown-scope**
+   tier additionally requires both slots free
+   (`DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2`, `:206`). "Both slots free" therefore
+   holds for parent audits, not for the dispatcher as a whole.
+
+### Live decision-log evidence
+
+`.worklog/downtime-coordination.log*` (~1.6 MB, written by plugin source commit
+`1e005042bd2e3a690c5b2710866679220b48a355`, host `rgardler-ai-laptop`):
+
+- **The resolved tick gate is 1 of 2 in every logged tick.** 1,124
+  `kind: "decision"` entries carry `requiredFreeSlots`, and **all 1,124 carry
+  `requiredFreeSlots: 1` with `totalSlots: 2`**; all 1,384 entries carrying
+  `totalSlots` show `2`. Example — `.worklog/downtime-coordination.log.3:500`
+  (`2026-12-14T06:14:55.548Z`):
+
+  ```json
+  {"at": "2026-12-14T06:14:55.548Z", "kind": "decision", "operation": "no-dispatch",
+   "reason": "idle-age-qualified", "freeSlots": 2, "requiredFreeSlots": 1,
+   "totalSlots": 2, "thresholdMetCount": 2, "localIdleSeconds": 373.423,
+   "hostName": "rgardler-ai-laptop", "statusSchemaVersion": 11,
+   "sourceCommit": "1e005042bd2e3a690c5b2710866679220b48a355"}
+  ```
+
+- **The audit parent floor in action.** 190 `audit-tier-budget-skipped` entries
+  (`skippedTier: "audit"`, `effectiveFreeSlots: 1`, `totalSlots: 2`) record the
+  audit tier held out of a 1-of-2 free window. Example —
+  `.worklog/downtime-coordination.log.3:464` (`2026-12-14T06:08:40.902Z`):
+
+  ```json
+  {"at": "2026-12-14T06:08:40.902Z", "kind": "decision", "operation": "no-dispatch",
+   "reason": "audit-tier-budget-skipped", "skippedTier": "audit",
+   "freeSlots": 1, "effectiveFreeSlots": 1, "totalSlots": 2,
+   "contentionDepth": 0, "ownerPresent": true, "runningPanes": 7,
+   "hostName": "rgardler-ai-laptop",
+   "sourceCommit": "1e005042bd2e3a690c5b2710866679220b48a355"}
+  ```
+
+  (These 190 entries carry `effectiveFreeSlots`, not `requiredFreeSlots`: the
+  brief's example entry shape differed slightly from the real record.)
+
+- **Live proxy status** at `2026-12-14T22:31:49Z`
+  (`GET http://192.168.0.199:8000/llama/local/status`): `total_slots: 2`,
+  `available_slots: 1`, `local_max_concurrent_prefills: 1`,
+  `status_schema_version: 11`, slots `[(0, generating, decode), (1, idle_leased)]`
+  — the same 1-of-2 geometry.
+
+### Wall-clock delay from a slot becoming free to dispatch
+
+Composed worst case: **threshold + poll granularity + proxy status refresh =
+60 s + 10 s + 30 s = 100 s** (best case ≈ 60 s with poll and refresh aligned).
+
+| Term | Value | Citation |
+|---|---|---|
+| Idle threshold | 60 s | `downtime-worker.constants.ts:148` |
+| Dispatch poll granularity | 10 s | `downtime-worker.constants.ts:125` |
+| Proxy status refresh | 30 s | `settings.ts:330`, `docs/dev/downtime-dispatcher.md:7731` |
+
+Empirical check on the decision log: over the 71 `idle-age-pending` →
+`idle-age-qualified` transitions where the pending tick reported a fresh idle
+age (< 20 s), the qualifying tick's `localIdleSeconds` was **60.1–75.1 s,
+median 64.8 s** — the gate fires ~5 s past the 60 s threshold (median) and
+never more than ~15 s past. Observed tick spacing is ~15 s median (10 s poll
+plus tick work), and the client can additionally read a snapshot up to 30 s
+stale, which is what the 100 s composed bound covers.
 
 ## Window, method and cache configuration
 
