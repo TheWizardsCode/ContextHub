@@ -3600,7 +3600,13 @@ describe('own-backlog fallback — leader selection contract (WL-0MUZPBQQ3001DAM
       expect(outcome.kind).toBe('implement');
       expect(outcome.candidate?.id).toBe('WL-BACKLOG-1');
       // Dispatched against the leader's OWN root (claim + spawn cwd).
-      expect(deps.claimItem).toHaveBeenCalledWith('WL-BACKLOG-1', expect.anything(), '/leader-root');
+      expect(deps.claimItem).toHaveBeenCalledWith(
+        'WL-BACKLOG-1',
+        expect.anything(),
+        '/leader-root',
+        undefined,
+        'implement',
+      );
       expect(deps.spawnAgentPane).toHaveBeenCalledWith(
         expect.stringContaining('/skill:implement WL-BACKLOG-1'),
         expect.objectContaining({ cwd: '/leader-root' }),
@@ -6076,7 +6082,13 @@ describe('sequential filter chain on the v2 offer path (parent AC4)', () => {
     );
     // 9. CAS claim — the surviving offer is claimed against ITS OWN root
     //    (the cross-root claim invariant, WL-0MTQ14W7L003II5A).
-    expect(deps.claimItem).toHaveBeenCalledWith(expect.anything(), expect.anything(), '/roots/a');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      '/roots/a',
+      undefined,
+      'implement',
+    );
   });
 
   it('attempt-budget limb: a budget-exhausted offer is rejected with the neutral token (per-offer attribution) and the entry\u2019s other offer dispatches', async () => {

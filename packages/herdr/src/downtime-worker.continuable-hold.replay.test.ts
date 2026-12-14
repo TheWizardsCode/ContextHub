@@ -142,6 +142,8 @@ describe('cross-tick starve replay — dispatchFromHerdrList (AC1/AC2)', () => {
         'WL-PLAN',
         { status: 'open', stage: 'intake_complete' },
         '/repo',
+        undefined,
+        'plan',
       );
       expect(deps.recordDispatch).toHaveBeenCalledWith(
         expect.objectContaining({ itemId: 'WL-PLAN', kind: 'plan', selectionPath: 'normal-scan' }),
@@ -206,6 +208,8 @@ describe('cross-tick starve replay — dispatchFromHerdrList (AC1/AC2)', () => {
       'WL-CRIT-PLAN',
       { status: 'open', stage: 'intake_complete' },
       '/repo',
+      undefined,
+      'plan',
     );
     expect(deps.recordDispatch).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -242,7 +246,13 @@ describe('cross-tick starve replay — dispatchFromOwnHead fallback (AC1/AC2)', 
       expect(outcome.kind).toBe('plan');
       expect(outcome.candidate?.id).toBe('WL-PLAN');
     }
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-PLAN', expect.anything(), '/leader-root');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-PLAN',
+      expect.anything(),
+      '/leader-root',
+      undefined,
+      'plan',
+    );
     expect(deps.recordDispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         itemId: 'WL-PLAN',
@@ -286,7 +296,13 @@ describe('cross-tick starve replay — registered-root sweep (AC1/AC2)', () => {
       expect(outcome.kind).toBe('plan');
       expect(outcome.candidate?.id).toBe('WL-PLAN-B');
     }
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-PLAN-B', expect.anything(), secondRoot);
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-PLAN-B',
+      expect.anything(),
+      secondRoot,
+      undefined,
+      'plan',
+    );
     expect(deps.recordDispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         itemId: 'WL-PLAN-B',

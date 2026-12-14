@@ -291,12 +291,12 @@ export async function dispatchClaimedTier(
   const claimExpected: DowntimeClaimExpected = retiredStage
     ? { status: claimStatus, stage: candidate.stage }
     : { ...expected, status: claimStatus };
-  // Keep the normal-path arity unchanged (3 args) so existing callers /
-  // assertions see the historical shape; only the retired-stage recovery
-  // passes the migration stage.
+  // The claim's assignee is the skill-derived dispatcher claim for this tier
+  // (`Implement (D)`, …), so the worklist shows WHICH skill is running
+  // (WL-0MXL32NYG009SOTL); the retired-stage recovery also migrates the stage.
   const claim = retiredStage
-    ? await deps.claimItem(candidate.id, claimExpected, opts.cwd, expected.stage)
-    : await deps.claimItem(candidate.id, claimExpected, opts.cwd);
+    ? await deps.claimItem(candidate.id, claimExpected, opts.cwd, expected.stage, kind)
+    : await deps.claimItem(candidate.id, claimExpected, opts.cwd, undefined, kind);
   if (!claim.ok) {
     return claim.reason === 'stale'
       ? { dispatched: false, reason: 'claim-failed' }

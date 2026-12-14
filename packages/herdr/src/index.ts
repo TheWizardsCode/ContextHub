@@ -171,6 +171,7 @@ import {
   type DowntimeNextResult,
   type DowntimeClaimExpected,
   type DowntimeClaimResult,
+  type DowntimeSkillKind,
   type DowntimeSpawn,
   type DowntimeSpawnResult,
   type ScheduledPrompt,
@@ -329,12 +330,14 @@ export {
 // `DISPATCHER_ASSIGNEE` and `fetchCriticalBlockers` stay OUT of the consumed
 // public surface. The two claim identities are deliberately distinct
 // (WL-0MW55V82X009JYRV): interactive agent commands claim `Map`
-// (AGENT_ASSIGNEE, the producer sentinel), the downtime dispatcher claims
-// `dispatcher` (DISPATCHER_ASSIGNEE, a releasable claim).
+// (AGENT_ASSIGNEE, the producer sentinel), the downtime dispatcher claims a
+// skill-derived `* (D)` member of the claim family (DISPATCHER_ASSIGNEE is
+// the legacy member, still readable; WL-0MXL32NYG009SOTL).
 
 import {
   DISPATCHER_ASSIGNEE,
   claimItemForAgentCommand,
+  dispatcherClaimFor,
   fetchCriticalBlockers,
   resolveInteractiveDispatchPriority,
 } from './index.claim.js';
@@ -1280,6 +1283,7 @@ export function createDowntimeDeps(
       expected: DowntimeClaimExpected,
       cwd?: string,
       migrateStage?: string,
+      kind?: DowntimeSkillKind,
     ): Promise<DowntimeClaimResult> {
       // CAS claim (RCA WL-0MSRBFFLN005W3VT design point 1): the transition
       // only applies while the item is still in the state the tier selected
@@ -1303,7 +1307,13 @@ export function createDowntimeDeps(
       // Retired-stage migration (WL-0MTYL7DX9000MZOH): `migrateStage`
       // advances a retired `in_progress`-stage item to the tier's target
       // stage atomically with the claim (see claimWorkItem).
-      const result = await claimWorkItem(itemId, assignee, expected, cwd, migrateStage);
+      //
+      // Skill-derived claim (WL-0MXL32NYG009SOTL): the dispatcher names the
+      // skill it started (`Implement (D)`, `Audit (D)`, …) instead of the
+      // opaque legacy literal, so the worklist shows WHAT is running. A caller
+      // with no tier (tests, scheduled prompts) keeps the legacy `assignee`.
+      const claimAssignee = kind === undefined ? assignee : dispatcherClaimFor(kind);
+      const result = await claimWorkItem(itemId, claimAssignee, expected, cwd, migrateStage);
       if (result.success) return { ok: true };
       sinkFromDeps(this)(
         singleLineDiagnostic(

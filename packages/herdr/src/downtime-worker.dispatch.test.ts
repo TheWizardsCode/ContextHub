@@ -77,7 +77,13 @@ describe('dispatch selection', () => {
     // The claim carries the expected state the tier selected the item in
     // (RCA WL-0MSRBFFLN005W3VT design point 1 — compare-and-swap).
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args (status/stage guard)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-ABC', { status: 'open', stage: 'intake_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-ABC',
+      { status: 'open', stage: 'intake_complete' },
+      '/repo',
+      undefined,
+      'plan',
+    );
     const claimOrder = (deps.claimItem as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
     const spawnOrder = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
     expect(claimOrder).toBeLessThan(spawnOrder);
@@ -100,7 +106,13 @@ describe('dispatch selection', () => {
     expect(outcome.kind).toBe('intake');
     expect(outcome.candidate?.id).toBe('WL-DEF');
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args (status/stage guard)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-DEF', { status: 'open', stage: 'idea' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-DEF',
+      { status: 'open', stage: 'idea' },
+      '/repo',
+      undefined,
+      'intake',
+    );
     // Observable contract: deps.spawnAgentPane boundary call — sole observable channel for the pane-spawn side effect
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:intake WL-DEF'),
@@ -159,7 +171,13 @@ describe('dispatch selection', () => {
     // Observable contract: Nth tier-ordering assertion — outcome.kind alone cannot prove the query sequence; retained per ordering rule
     expect(deps.getNextItem).toHaveBeenNthCalledWith(2, 'idea', '/repo');
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args (status/stage guard)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-IDE', { status: 'open', stage: 'idea' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-IDE',
+      { status: 'open', stage: 'idea' },
+      '/repo',
+      undefined,
+      'intake',
+    );
     // Observable contract: deps.spawnAgentPane boundary call — sole observable channel for the pane-spawn side effect
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:intake WL-IDE'),

@@ -66,6 +66,7 @@ import {
   type ProducerReviewProvenanceItem,
 } from './downtime-worker.producer-review-provenance.js';
 import { PREP_SUPPLY_STAGES } from './downtime-worker.prep-supply.js';
+import { isDispatcherAssignee } from './assignee-identities.js';
 import { parseDepListBlockersOutput } from './downtime-worker.parsers.js';
 import { buildWlArgsForRoot, getExecFileAsync } from './fetcher.args.js';
 
@@ -399,8 +400,13 @@ export function interviewQuestionFor(
  * PROVE clearing cannot cause a dispatch are included, and they are never
  * relaxed — a spurious hold would wrongly move a `manual`/`ambiguous` row out
  * of the interview, so each predicate mirrors the dispatcher exactly:
- * an outbound `depends-on` edge to a non-terminal blocker, a non-`dispatcher`
- * assignee, or a future `startOn`.
+ * an outbound `depends-on` edge to a non-terminal blocker, a non-empty assignee
+ * that is NOT a dispatcher claim, or a future `startOn`.
+ *
+ * The assignee test is the shared family predicate `isDispatcherAssignee`
+ * (WL-0MXL32NYG009SOTL AC2): the dispatcher now claims `Implement (D)`,
+ * `Audit (D)`, … so comparing against the legacy literal alone would turn its
+ * own claim into a spurious hold.
  */
 export function deriveProducerInterviewHolds(
   item: ProducerReviewProvenanceItem,
@@ -412,11 +418,8 @@ export function deriveProducerInterviewHolds(
     (blocker) => !TERMINAL_DEPENDENCY_STATUSES.has(blocker.status ?? ''),
   );
   if (dependencyHeld) holds.push('dependency');
-  if (
-    typeof item.assignee === 'string' &&
-    item.assignee.length > 0 &&
-    item.assignee !== 'dispatcher'
-  ) {
+  const assignee = typeof item.assignee === 'string' ? item.assignee.trim() : '';
+  if (assignee.length > 0 && !isDispatcherAssignee(assignee)) {
     holds.push('assignee-hold');
   }
   if (typeof item.startOn === 'string' && item.startOn.length > 0) {

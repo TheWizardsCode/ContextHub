@@ -1,11 +1,9 @@
 /**
  * packages/herdr/src/downtime-worker.dispatch-contract.ts — the dispatch
- * pipeline's contract: the dependency boundary it uses and the event/outcome
- * types it produces.
+ * pipeline's contract: its dependency boundary and event/outcome types.
  *
- * Single responsibility: describe a downtime dispatch — the event recorded for
- * it, the outcome reported for it, the reservation evidence carried on it —
- * and the external seams the dispatch pipeline calls.
+ * Single responsibility: describe a downtime dispatch — its event, outcome and
+ * reservation evidence — and the external seams the dispatch pipeline calls.
  *
  * Parent: WL-0MVF3F9A7000HKP7 (decompose the `downtime-worker.ts` god class).
  * Moved verbatim out of `downtime-worker.ts` by WL-0MVLII0NO007JJBA (extract
@@ -14,15 +12,11 @@
  *
  * ## Why the deps boundary is a structural slice, not `DowntimeWorkerDeps`
  *
- * `DowntimeWorkerDeps` stays in the barrel until the final 'thin barrel'
- * child, and it references types from modules that import the barrel back
- * (`stalled-work.ts`, `long-running-panes.ts`). Importing the barrel — even as
- * `import type` — joins the split guard's frozen cycle baseline, which the
- * guard rejects. So the pipeline declares the structural subset it actually
- * touches, exactly as `downtime-worker.pane.ts` and
- * `downtime-worker.gates.ts` already do: every member below is the same
- * optional method `DowntimeWorkerDeps` declares, so callers keep passing the
- * full deps object unchanged. Keep the two in sync when a seam changes.
+ * `DowntimeWorkerDeps` stays in the barrel and references types from modules
+ * that import the barrel back (`stalled-work.ts`, `long-running-panes.ts`), so
+ * importing it — even as `import type` — joins the split guard's frozen cycle
+ * baseline, which the guard rejects. The pipeline therefore declares the
+ * structural subset it touches; keep the two in sync when a seam changes.
  */
 
 import type { HostCpuReading, HostCpuSource } from './host-cpu.js';
@@ -117,6 +111,7 @@ import type {
   DowntimeClaimExpected,
   DowntimeClaimResult,
   DowntimeDispatchKind,
+  DowntimeSkillKind,
   DowntimeHerdrListResult,
   DowntimeNextResult,
   DowntimeStage,
@@ -180,12 +175,16 @@ export interface DowntimeDispatchDeps {
   readCodeFreezeStatus(cwd: string): 'frozen' | 'not-frozen' | 'ambiguous';
   /** Host-CPU reading for the CPU gate (see `DowntimeWorkerDeps`). */
   readHostCpu?(): HostCpuReading;
-  /** CAS claim (see `DowntimeWorkerDeps.claimItem`). */
+  /**
+   * CAS claim (see `DowntimeWorkerDeps.claimItem`); `kind` selects the
+   * skill-derived dispatcher claim (WL-0MXL32NYG009SOTL).
+   */
   claimItem(
     itemId: string,
     expected: DowntimeClaimExpected,
     cwd?: string,
     migrateStage?: string,
+    kind?: DowntimeSkillKind,
   ): Promise<DowntimeClaimResult>;
   /** Pane spawn with placement/anchor overrides (see `DowntimeWorkerDeps`). */
   spawnAgentPane(

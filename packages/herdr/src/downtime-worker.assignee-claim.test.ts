@@ -39,6 +39,9 @@ import { join } from 'node:path';
 import { WorklogDatabase } from '@worklog/shared';
 import { claimWorkItem, rollbackClaimWorkItem, setExecFileAsync, resetExecFileAsync } from './fetcher.js';
 import { selectAuditCandidate, type AuditCandidate } from './downtime-worker.js';
+import { DISPATCHER_ASSIGNEE } from './assignee-identities.js';
+import { createDowntimeDeps } from './index.js';
+import type { DowntimeSkillKind } from './downtime-worker.types.js';
 
 // ── Test seam: a minimal wl-command interpreter over a real shared DB ──
 //
@@ -265,5 +268,108 @@ describe('status-neutral audit-tier claim (WL-0MV85WARS000THEC)', () => {
 
     const selected = selectAuditCandidate([held, due], now);
     expect(selected?.id).toBe('WL-FREE');
+  });
+});
+
+// ── Dispatcher claim family (WL-0MXL32NYG009SOTL AC1/AC3/AC4) ──────────
+//
+// The dispatcher no longer writes the opaque literal `dispatcher`: each tier
+// claims with the skill it dispatched — `Implement (D)`, `Audit (D)`, … — so
+// the worklist shows WHAT is running. These specs pin the write through the
+// production `createDowntimeDeps` implementation (real argument construction,
+// stubbed CLI seam) for all five tiers, and pin the audit tier's
+// status-neutrality for the new values.
+
+describe('dispatcher claim family: the claim write (WL-0MXL32NYG009SOTL)', () => {
+  const CASES: ReadonlyArray<[DowntimeSkillKind, string, { status: string; stage: string }]> = [
+    ['audit', 'Audit (D)', { status: 'completed', stage: 'in_review' }],
+    ['implement', 'Implement (D)', { status: 'open', stage: 'plan_complete' }],
+    ['plan', 'Plan (D)', { status: 'open', stage: 'intake_complete' }],
+    ['intake', 'Intake (D)', { status: 'open', stage: 'idea' }],
+    ['risk-effort', 'Risk-effort (D)', { status: 'open', stage: 'plan_complete' }],
+  ];
+
+  beforeEach(() => {
+    resetExecFileAsync();
+  });
+
+  afterEach(() => {
+    resetExecFileAsync();
+  });
+
+  function recordClaims(): string[][] {
+    const recorded: string[][] = [];
+    setExecFileAsync((async (_b: string, args: string[]) => {
+      recorded.push(args);
+      return { stdout: '{"success":true}' };
+    }) as any);
+    return recorded;
+  }
+
+  it('writes each tier’s skill-derived `* (D)` claim', async () => {
+    const recorded = recordClaims();
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+
+    for (const [kind, claim, expected] of CASES) {
+      const result = await deps.claimItem('WL-CLAIM', expected, '/repo', undefined, kind);
+      expect(result, kind).toEqual({ ok: true });
+      const args = recorded[recorded.length - 1];
+      expect(args[args.indexOf('--assignee') + 1], kind).toBe(claim);
+    }
+    // Every tier wrote a claim; none wrote the retired literal.
+    expect(recorded.map((args) => args[args.indexOf('--assignee') + 1])).not.toContain(
+      DISPATCHER_ASSIGNEE,
+    );
+  });
+
+  it('keeps the audit tier status-neutral for its family claim', async () => {
+    const recorded = recordClaims();
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+
+    await deps.claimItem(
+      'WL-AUD',
+      { status: 'completed', stage: 'in_review' },
+      '/repo',
+      undefined,
+      'audit',
+    );
+
+    const args = recorded[0];
+    expect(args[args.indexOf('--assignee') + 1]).toBe('Audit (D)');
+    // Assignee CAS only: an audited item never enters the in_progress hybrid.
+    expect(args).not.toContain('--status');
+    expect(args).not.toContain('--stage');
+    expect(args[args.indexOf('--if-status') + 1]).toBe('completed');
+    expect(args[args.indexOf('--if-stage') + 1]).toBe('in_review');
+    expect(args[args.indexOf('--if-assignee') + 1]).toBe('');
+  });
+
+  it('keeps the retired-stage migrate argument intact for a family claim', async () => {
+    const recorded = recordClaims();
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+
+    await deps.claimItem(
+      'WL-STUCK',
+      { status: 'open', stage: 'in_progress' },
+      '/repo',
+      'plan_complete',
+      'implement',
+    );
+
+    const args = recorded[0];
+    expect(args[args.indexOf('--assignee') + 1]).toBe('Implement (D)');
+    // CAS guard = the item's ACTUAL stage; --stage migrates it atomically.
+    expect(args[args.indexOf('--if-stage') + 1]).toBe('in_progress');
+    expect(args[args.indexOf('--stage') + 1]).toBe('plan_complete');
+  });
+
+  it('falls back to the legacy assignee for callers that pass no kind', async () => {
+    const recorded = recordClaims();
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+
+    await deps.claimItem('WL-LEGACY', { status: 'open', stage: 'idea' }, '/repo');
+
+    const args = recorded[0];
+    expect(args[args.indexOf('--assignee') + 1]).toBe(DISPATCHER_ASSIGNEE);
   });
 });

@@ -6,15 +6,13 @@
  * Single responsibility: define the external seams a caller wires into
  * `createDowntimeWorker` and the object it returns.
  *
- * Extracted from `downtime-worker.ts` by WL-0MVLII2080074S5L (extract the
- * downtime-worker orchestrator modules). The orchestrator modules consume
- * these types, and `DowntimeWorkerDeps` cannot stay in the barrel —
- * split-family modules may not import the barrel at runtime (split-guard
- * gate, SA baseline) — so the contract moved verbatim into its own module
- * and the barrel re-exports it. The pure-data types module
- * (`downtime-worker.types.ts`) stays the lowest layer and stays ≤ 1,000
- * lines; `DowntimeWorkerDeps` (with its in-baseline type references) does
- * not fit there, hence this separate module. No behaviour change.
+ * Extracted from `downtime-worker.ts` by WL-0MVLII2080074S5L. The
+ * orchestrator modules consume these types, and `DowntimeWorkerDeps` cannot
+ * stay in the barrel — split-family modules may not import it at runtime
+ * (split-guard gate, SA baseline) — so the contract moved verbatim into its
+ * own module and the barrel re-exports it; the pure-data types module stays
+ * the lowest layer (≤ 1,000 lines), so the deps boundary lives here. No
+ * behaviour change.
  *
  * Parent: WL-0MVF3F9A7000HKP7 (decompose the `downtime-worker.ts` god class).
  */
@@ -57,6 +55,7 @@ import type {
   DowntimeClaimExpected,
   DowntimeClaimResult,
   DowntimeDispatchKind,
+  DowntimeSkillKind,
   DowntimeHerdrListResult,
   DowntimeItemResult,
   DowntimeNextResult,
@@ -271,27 +270,27 @@ export interface DowntimeWorkerDeps {
   readHostCpu?(): HostCpuReading;
   /**
    * Claim the item (CAS: `wl update <id> --status in_progress --if-status
-   * <expected.status> [--if-stage <expected.stage>]`) BEFORE anything else.
-   * Exactly one concurrent pane wins; a loser resolves `{ok:false,
-   * reason:'stale'}` and the dispatcher aborts (no pane, no marker, no
-   * success record). A `{ok:false, reason:'error'}` is a wl CLI failure
-   * (a strike, never silently discarded — WL-0MSLWJ310000ND0X absorbed).
+   * <expected.status> [--if-stage <expected.stage>]`) BEFORE anything else:
+   * one concurrent pane wins; a loser resolves `{ok:false, reason:'stale'}`
+   * and the dispatcher aborts (no pane, no marker, no success record), while
+   * `reason:'error'` is a wl CLI failure (a strike, never silently discarded).
    *
-   * `cwd` (optional, WL-0MTQ14W7L003II5A) is the worklog root the item
-   * lives in — the coordination leader claims offers in the offering
-   * instance's OWN root, which may differ from the leader pane's module
-   * override. Absent/undefined → legacy behavior (module override / cwd).
+   * `cwd` (optional, WL-0MTQ14W7L003II5A) is the worklog root the item lives
+   * in — the leader claims offers in the offering instance's OWN root, which
+   * may differ from the leader pane's module override (absent → module/cwd).
    *
-   * `migrateStage` (optional, WL-0MTYL7DX9000MZOH) advances the stored
-   * stage to a valid value in the same atomic claim — used to recover an
-   * item stuck on the retired `in_progress` stage, whose actual stage can
-   * be used as the CAS guard but can never equal the tier's target stage.
+   * `migrateStage` (optional, WL-0MTYL7DX9000MZOH) advances a retired
+   * `in_progress` stage atomically with the claim (actual stage as CAS guard).
+   *
+   * `kind` (optional, WL-0MXL32NYG009SOTL) writes the skill-derived claim for
+   * the dispatched tier (`Implement (D)`, …); absent → the legacy `assignee`.
    */
   claimItem(
     itemId: string,
     expected: DowntimeClaimExpected,
     cwd?: string,
     migrateStage?: string,
+    kind?: DowntimeSkillKind,
   ): Promise<DowntimeClaimResult>;
   /**
    * Open a visible pi agent pane running the prompt (via send-to-pi.sh).

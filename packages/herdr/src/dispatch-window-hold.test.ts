@@ -218,6 +218,42 @@ describe('summariseDispatchWindowHold — the dispatcher claim is not a hold (WL
     expect(summary.gatedCount).toBe(0);
     expect(summary.heldAssignees).toEqual(['Map']);
   });
+
+  // WL-0MXL32NYG009SOTL AC2: the family predicate (`* (D)` claims plus the
+  // legacy `dispatcher`) is the ONE hold decision — the inline
+  // "non-empty assignee" derivation this surface used to run would classify a
+  // skill-named claim as a hold and warn the operator about an all-held
+  // window that is not held at all.
+  it('counts a window of skill-named family claims as dispatchable, never as held', () => {
+    const summary = summariseDispatchWindowHold(
+      [
+        held('A', 'Implement (D)'),
+        held('B', 'Audit (D)'),
+        held('C', 'Risk-effort (D)'),
+        held('D', ' dispatcher '),
+      ],
+      { windowSize: 4 },
+    );
+
+    expect(summary.dispatchableCount).toBe(4);
+    expect(summary.heldCount).toBe(0);
+    expect(summary.heldAssignees).toEqual([]);
+    expect(summary.allHeld).toBe(false);
+    expect(assigneeHoldBannerText(summary)).toBeNull();
+    expect(assigneeHoldStatusText(summary)).toBeNull();
+  });
+
+  it('still names a genuine producer hold beside family claims', () => {
+    const summary = summariseDispatchWindowHold(
+      [held('A', 'Implement (D)'), held('B', 'Map')],
+      { windowSize: 2 },
+    );
+
+    expect(summary.dispatchableCount).toBe(1);
+    expect(summary.heldCount).toBe(1);
+    expect(summary.heldAssignees).toEqual(['Map']);
+    expect(summary.wouldDispatchIfReleased).toBe(1);
+  });
 });
 
 describe('summariseDispatchWindowHold — strictly read-only (AC4)', () => {

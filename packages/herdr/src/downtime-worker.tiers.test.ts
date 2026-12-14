@@ -76,7 +76,13 @@ describe('dispatch implement tier', () => {
     // Observable contract: getNextImplementCandidate boundary dep — sole channel proving the implement-tier query contract
     expect(deps.getNextImplementCandidate).toHaveBeenCalledWith('/repo');
     // Observable contract: claimItem boundary CAS call
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-IMP', { status: 'open', stage: 'plan_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-IMP',
+      { status: 'open', stage: 'plan_complete' },
+      '/repo',
+      undefined,
+      'implement',
+    );
     // Observable contract: spawnAgentPane boundary call
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:implement WL-IMP'),
@@ -230,7 +236,13 @@ describe('dispatch code-freeze gate', () => {
     expect(outcome.dispatched).toBe(true);
     expect(outcome.kind).toBe('plan');
     // Observable contract: claimItem boundary CAS call
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-PLAN', { status: 'open', stage: 'intake_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-PLAN',
+      { status: 'open', stage: 'intake_complete' },
+      '/repo',
+      undefined,
+      'plan',
+    );
     // Observable contract: spawnAgentPane boundary call
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:plan WL-PLAN'),

@@ -73,13 +73,15 @@ export function isSoftDeleted(
  * helper excludes it up front at every selection path. Blank/absent values
  * mean the item is free to claim.
  *
- * The downtime dispatcher's `dispatcher` claim is NOT a hold
- * (WL-0MW51OB1Y0073TLG): it means an agent is on the item right now, so the
- * item must stay dispatchable once that claim is released and must never be
- * counted in an all-held window. Only the producer sentinel (`Map`) and other
- * agent/producer identities are scheduling holds. The identity is defined once
- * in `assignee-identities.ts` (`isDispatcherAssignee`) so a typo cannot turn
- * the claim back into a hold.
+ * The downtime dispatcher's claim is NOT a hold (WL-0MW51OB1Y0073TLG): it
+ * means an agent is on the item right now, so the item must stay dispatchable
+ * once that claim is released and must never be counted in an all-held window.
+ * The claim is a FAMILY (WL-0MXL32NYG009SOTL): the skill-derived
+ * `Audit (D)` / `Implement (D)` / `Plan (D)` / `Intake (D)` /
+ * `Risk-effort (D)` values plus the legacy `dispatcher`. Only the producer
+ * sentinel (`Map`) and other agent/producer identities are scheduling holds.
+ * The family is defined once in `assignee-identities.ts`
+ * (`isDispatcherAssignee`) so a typo cannot turn the claim back into a hold.
  */
 export function isAssigneeHeld(
   item: { assignee?: string | null } | null | undefined,
@@ -102,9 +104,10 @@ export function isAssigneeHeld(
 
 /** Distinct non-empty assignees of the given items, sorted, deduplicated.
  *
- * Only scheduling holds are reported (`isAssigneeHeld`): the downtime
- * dispatcher's `dispatcher` claim is an agent claim, never a hold, so an
- * all-held window never names it (WL-0MW51OB1Y0073TLG).
+ * Only scheduling holds are reported (`isAssigneeHeld`): a downtime dispatcher
+ * claim (`Implement (D)`, `Audit (D)`, …, legacy `dispatcher`) is an agent
+ * claim, never a hold, so an all-held window never names one
+ * (WL-0MW51OB1Y0073TLG / WL-0MXL32NYG009SOTL).
  */
 export function heldAssigneesOf(
   items: ReadonlyArray<{ assignee?: string | null }>,
@@ -122,9 +125,9 @@ export function heldAssigneesOf(
  * can name them (`Map`, …) without re-deriving the buckets.
  *
  * An empty window is NOT "fully held" — that is `empty-window`. Neither is a
- * window whose only non-empty assignees are the downtime dispatcher's
- * `dispatcher` claims: those are agent claims, not holds
- * (WL-0MW51OB1Y0073TLG).
+ * window whose only non-empty assignees are downtime dispatcher claims: the
+ * whole `* (D)` claim family (plus the legacy `dispatcher`) is an agent claim,
+ * not a hold (WL-0MW51OB1Y0073TLG / WL-0MXL32NYG009SOTL).
  */
 export function classifyWindowHold(
   items: ReadonlyArray<{ assignee?: string | null }>,
