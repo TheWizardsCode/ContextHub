@@ -115,6 +115,8 @@ const MAIN_WINDOW_JSON = JSON.stringify({
     // an agent claim and never a scheduling hold.
     { ...BASE_ITEM, id: 'WL-PREP-OFFERABLE', stage: 'intake_complete' },
     { ...BASE_ITEM, id: 'WL-PREP-IDEA-OFFERABLE', stage: 'idea' },
+    // Legacy `dispatcher` claim (WL-0MXL32ULQ005QW0T AC3): an in-flight item
+    // written before the rename must stay an agent claim, never a hold.
     { ...BASE_ITEM, id: 'WL-PREP-DISPATCHER-CLAIM', stage: 'idea', assignee: 'dispatcher' },
     // Refusals, one per bucket.
     { ...BASE_ITEM, id: 'WL-PREP-PRODUCER-REVIEW', stage: 'idea', needsProducerReview: true },

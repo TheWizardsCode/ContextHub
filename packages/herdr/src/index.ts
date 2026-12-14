@@ -2182,14 +2182,16 @@ export async function main(): Promise<void> {
   // change applies on restart, exactly like the poller). Fail-open by
   // construction: an older proxy answers 404 → the client resolves null and
   // dispatch behaves exactly as before.
-  // Dispatcher claim identity (WL-0MW55V82X009JYRV): the downtime dispatcher
-  // is an AGENT working the item, so it claims as `dispatcher` — a releasable
-  // claim, released on every terminal outcome and never treated as a
-  // scheduling hold. It must NOT use `AGENT_ASSIGNEE` (`Map`), the producer
-  // sentinel: a `Map` claim is preserved at session exit and skipped by the
-  // stale-claim reaper, which strands auto-dispatched items forever
-  // (WL-0MW51OB1Y0073TLG). Interactive agent commands keep claiming `Map`
-  // via `claimItemForAgentCommand`.
+  // Dispatcher claim identity (WL-0MW55V82X009JYRV, family WL-0MXL32NYG009SOTL):
+  // the downtime dispatcher is an AGENT working the item, so it claims with the
+  // skill it started — `Implement (D)`, `Audit (D)`, … (`dispatcherClaimFor`) —
+  // a releasable claim, released on every terminal outcome and never treated
+  // as a scheduling hold. The legacy `dispatcher` literal below is only the
+  // fallback for a caller with no tier (kept readable for in-flight items). It
+  // must NOT use `AGENT_ASSIGNEE` (`Map`), the producer sentinel: a `Map` claim
+  // is preserved at session exit and skipped by the stale-claim reaper, which
+  // strands auto-dispatched items forever (WL-0MW51OB1Y0073TLG). Interactive
+  // agent commands keep claiming `Map` via `claimItemForAgentCommand`.
   const downtimeDeps = createDowntimeDeps(SEND_TO_PI_SCRIPT, DISPATCHER_ASSIGNEE);
   // TUI-owned diagnostic sink (parent WL-0MX7YMCBH002L1LQ child 3): main() is
   // the interactive worklist entry (herdr launches `src/start.ts` → main() →

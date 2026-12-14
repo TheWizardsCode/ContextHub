@@ -2071,7 +2071,9 @@ describe('runCoordinationCheckIn empty-offer attribution (WL-0MVR8FKMU009XTED)',
     // hold: a window refused for another reason stays all-window-items-gated.
     const root = mkdtempSync(join(tmpdir(), 'herdr-attrib-dispatcher-'));
     try {
-      const deps = makeCoordinationDeps({
+      // Legacy `dispatcher` claims (WL-0MXL32ULQ005QW0T AC3): items written
+    // before the rename must still read as agent claims, never holds.
+    const deps = makeCoordinationDeps({
         getHerdrListHead: vi.fn().mockResolvedValue({
           ok: true,
           items: [

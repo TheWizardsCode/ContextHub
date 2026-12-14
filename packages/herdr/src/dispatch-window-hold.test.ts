@@ -190,7 +190,11 @@ describe('assigneeHoldBannerText / assigneeHoldStatusText — copy (AC1/AC2)', (
 });
 
 describe('summariseDispatchWindowHold — the dispatcher claim is not a hold (WL-0MW51OB1Y0073TLG)', () => {
-  /** A dispatchable item carrying the downtime dispatcher's own claim. */
+  /**
+   * A dispatchable item carrying the LEGACY downtime dispatcher claim
+   * (`dispatcher`, WL-0MXL32ULQ005QW0T AC3): in-flight items written before
+   * the rename must still read as an agent claim, never a hold.
+   */
   const claimedByDispatcher = (id: string): DowntimeItemInfo => held(id, 'dispatcher');
 
   it('counts a window of dispatcher claims as dispatchable, never as held', () => {

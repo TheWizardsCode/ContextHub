@@ -48,8 +48,9 @@ export type DispatchGateToken =
   /** `needsProducerReview` is set. */
   | 'producer-review'
   /**
-   * A scheduling hold: a non-empty `assignee` that is not the downtime
-   * dispatcher's own `dispatcher` claim (producer sentinel `Map` …).
+   * A scheduling hold: a non-empty `assignee` that is not a downtime
+   * dispatcher claim — the `* (D)` family or the legacy `dispatcher` value
+   * (producer sentinel `Map` …).
    */
   | 'assignee-hold'
   /** Status/stage shape is not dispatchable at any tier. */
