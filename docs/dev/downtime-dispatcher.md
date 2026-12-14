@@ -154,6 +154,8 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s, proxy-published sizing) | `createLocalReserver`, `parseLocalReservationResponse`, `buildLocalReservationRequest`, `estimateReservationTokens` |
 | `downtime-worker.audit-availability.contract.ts` | The proxy audit-availability read's WIRE types + fail-closed parser (shipped path + numeric `0`/`1` verdict, sibling proxy item `LP-0MW95FYMH006XYNK`) | `parseAuditAvailabilityResponse`, `AuditAvailability`, `AUDIT_BUDGET_SATURATED_REASON`, `AUDIT_BUDGET_UNKNOWN_REASON` |
 | `downtime-worker.audit-availability.ts` | The fail-closed audit-availability `GET` client — one bounded call, one typed outcome; consumed by the audit pre-check and admission (WL-0MWAMSDNW000SL0E) | `createAuditAvailabilityClient` |
+| `downtime-worker.audit-lease.ts` | The audit-lease wire client (`acquire`/`renew`/`release`), item-derived session id, pure renewal decision helper and failure classifier (WL-0MWFJH3NW006F5GN, WL-0MXMH5P790053EKZ) | `createAuditLeaseClient`, `auditLeaseSessionId`, `decideAuditLeaseRenewal`, `classifyAuditLeaseRenewFailure`, `DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS`, `AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS`, `DEFAULT_AUDIT_LEASE_RENEWAL_BOUND` |
+| `downtime-worker.audit-lease-renew.ts` | The audit-lease renewal SWEEP (WL-0MXMH5WB10025E19, parent WL-0MXM21EC800532WG): reads the host-budget ledger's `kind: "audit"` entries, re-derives the trusted live-pane projection every pass, renews or re-acquires via the lease client and emits lifecycle evidence — never releases a lease | `runAuditLeaseRenewPass`, `maybeRunAuditLeaseRenewPass`, `resetAuditLeaseRenewEpisodes`, `AuditLeaseRenewPassInput`, `AuditLeaseRenewPassResult` |
 | `downtime-worker.stalled-resume.ts` | Prefer resuming a stalled pane in place over opening a new one | `resumeStalledWorkIfAble` |
 | `downtime-worker.coordination.ts` | The coordination OFFER computation (the single most-important offer + the per-bucket nominees of the same window) | `computeMostImportantItem`, `coordinationTierRank`, `toCoordinationCandidate` |
 | `downtime-worker.coordination-leader.ts` | Leader-side coordination dispatch (per-offer iteration), own-head fallback, check-in | `dispatchFromCoordination`, `runCoordinationCheckIn` |
@@ -3075,20 +3077,24 @@ refuses / local not at cap" half (admission never runs, because the tier is
 skipped before selection), and admission logs the "proxy admits / local at
 cap" half.
 
-**Pane-aware local evidence (WL-0MXMH6G3N008JNCU).** The local `live` figure is
-counted by PANE liveness when a trusted machine-wide pane list is available:
-such a list is threaded into the pre-check from the SAME
-`hostBudgetLivePanes(...)` projection admission counts against (one pane-list
-read per pre-check evaluation, lazily — the admitting tick pays none). A
-confirmed audit entry whose pane is live counts however old its heartbeat is,
-so a multi-hour audit is never reported as `live: 0`; a confirmed entry whose
-pane is gone does not count; an entry in the reserve→spawn window (no pane id
-yet) counts while fresh, and the 2 h stale window still releases everything
-with no live pane. When the pane list is UNKNOWN (a failed `herdr pane list`),
-the read falls back to the freshness-only rule — its tri-state contract, never
-"no panes". `local.source` (`pane-aware` | `freshness`) records which rule
-produced the figure, so the entry is self-describing for a reader that already
-parses `proxy`/`local`; it is additive and optional.
+**Pane-aware local evidence (WL-0MXMH6G3N008JNCU, WL-0MXMH6RVU003YZY6 AC5).**
+The local `live` figure is counted by PANE liveness when a trusted
+machine-wide pane list is available: such a list is threaded into the
+pre-check from the SAME `hostBudgetLivePanes(...)` projection admission counts
+against (one pane-list read per pre-check evaluation, lazily — the admitting
+tick pays none). A confirmed audit entry whose pane is live counts however old
+its heartbeat is, so a multi-hour audit is never reported as `live: 0` (and
+each successful lease renewal also refreshes `heartbeatAt`, so the 2 h stale
+reap cannot drop it from the ledger); a confirmed entry whose pane is gone does
+not count; an entry in the reserve→spawn window (no pane id yet) counts while
+fresh, and the 2 h stale window still releases everything with no live pane.
+When the pane list is UNKNOWN (a failed `herdr pane list`), the read falls back
+to the freshness-only rule — its tri-state contract, never "no panes"; the
+admission-path leak detector deliberately keeps that `freshness` rule too.
+`local.source` is the provenance field (`pane-aware` | `freshness`) recording
+which rule produced the figure, so the `audit-budget-divergence` entry is
+self-describing for a reader that already parses `proxy`/`local`; it is
+additive and optional.
 
 **Leaked-slot evidence (WL-0MX1V0KT00086GWB, parent AC1).** A proxy that keeps
 reporting `live > 0` while the local ledger holds `0` fresh audits may be
@@ -3242,8 +3248,12 @@ reason as `retryAfterS`, exactly like the admission arm.
 **Release discipline — every terminal path releases.** An audit admitted with
 a held lease releases it at every terminal outcome, and the release is
 idempotent and best-effort (an unwired client, an unheld session or a throwing
-release is a non-event; a leaked lease is bounded by the proxy's own expiry,
-which the next availability read reports as `reclaimed`):
+release is a non-event). While the audit runs, the pane sweep renews its lease
+for the audit's whole lifetime (below), so the 1 h proxy TTL no longer bounds
+a live audit: expiry bounds only a crashed/aborted dispatch whose release
+could not run (one TTL after the last renewal). The real backstops for an
+unreleased lease are the pane-close reaper's release, the tick reconciliation
+pass, and the bounded leak self-heal/escalation (WL-0MXMH6LZG0060SFY):
 
 - **dispatch abort paths** — claim rollback, host-budget refusal, local
   reservation refusal, marker-write failure and spawn failure
@@ -3268,6 +3278,73 @@ which the next availability read reports as `reclaimed`):
   terminal outcome, `audit` records `requires-attention` (the reaper must not
   invent an audit verdict), and an idle-threshold reap is an abandonment.
 
+**Lease lifetime — renewal by the pane sweep (WL-0MXMH5WB10025E19,
+WL-0MXMH6LZG0060SFY, docs WL-0MXMH6RVU003YZY6; parent WL-0MXM21EC800532WG
+AC8).** The lease lifecycle is acquire-on-admission, renew-for-the-lifetime,
+release-on-terminal-path. A dispatched audit acquires its lease at admission
+(session id `herdr-audit-<itemId>`) and holds it for the audit's WHOLE
+lifetime, not the proxy's 1 h TTL. Every dispatcher tick's `runPaneMaintenance`
+calls `maybeRunAuditLeaseRenewPass` (fire-and-forget, cadence-gated, never on
+the pre-dispatch await path): `runAuditLeaseRenewPass` re-reads the
+host-budget ledger's `kind: "audit"` entries and the trusted live-pane
+projection (an UNKNOWN pane read skips the pass rather than renewing against
+an untrusted projection), decides per entry with `decideAuditLeaseRenewal`,
+renews `herdr-audit-<itemId>` through
+`POST /llama/local/audit/lease/renew`, and refreshes the ledger entry's
+`heartbeatAt` so the 2 h stale reap cannot drop a live multi-hour audit.
+Renewal stops when the pane stops being live: liveness is re-derived every
+pass, so a closed/finished pane is `pane-not-live` and its lease is left to
+the terminal release path (the sweep never releases it either). A ledger
+entry removed by a release path is never renewed again.
+
+**Cadence.** The default cadence is ten minutes
+(`DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS = 10 * 60_000`), floored at 60 s
+(`AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS = 60_000`) so a misconfigured interval
+can never hammer the proxy; no operator knob ships — see `CONFIG.md` (the
+internal `auditLeaseRenewIntervalMs` config field is wiring, not a setting or
+env var). At the shipped 1 h proxy TTL the default is six renewals per hour
+per live audit, negligible against the audit's own model traffic; the 1 h
+proxy TTL is no longer a dispatch cadence because a live audit's lease is kept
+fresh for as long as its pane is live. The served-`expiresAt` rule overrides
+the fixed cadence when the proxy served an expiry and TTL: renewal is due in
+the last third of the served TTL (`leaseExpiresAt - ttl / 3`) and the next
+check is predicted two thirds of the TTL out; a served expiry without a TTL is
+due at expiry, and an entry with neither expiry nor renewal history is
+`no-lease` (nothing to renew). `DEFAULT_AUDIT_LEASE_RENEWAL_BOUND = 144`
+renewals per audit episode (24 h at the default ten-minute cadence) is the
+episode ceiling: crossing it emits `audit-lease-renewal-bounded` once
+(evidence only) and renewal continues — a wedged-but-alive pane stays
+operator-visible while its lease is still never released.
+
+**Failure modes.** A failed renew is evidence, never a release, never a pane
+action and never a dispatch-outcome change: renewal never releases a lease and
+a failed renew never stops a running audit. The pass emits
+`audit-lease-renew-failed` with the classified `detail`; `unreachable` and
+`timeout` (or another `http-<status>`) simply retry on a later due pass,
+`bad-body` (`unparsable`) likewise, and a `404` (`not-found`) is a lost lease
+— `audit-lease-lapse-observed` is emitted and the next pass re-acquires the
+same item-derived session (the proxy still arbitrates: a refused re-acquire
+leaves the state lost and retries one attempt per later pass).
+
+| Renew outcome | Evidence `detail` | Action |
+|---|---|---|
+| `ok` (200) | — | lease extended, heartbeat refreshed, `audit-lease-renewed` emitted (`nextDueAt`, `renewCount`) |
+| `unreachable` / network | `unreachable` | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| `unreachable` / timeout | `timeout` | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| other `http-<status>` | `http-<status>` verbatim | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| `unparsable` | `bad-body` | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| `not-found` (404) — lost lease | `http-404` | `audit-lease-renew-failed` + `audit-lease-lapse-observed`; next pass re-acquires `herdr-audit-<itemId>` (proxy arbitrates; refusal retries on a later pass) |
+| renewal count crosses the bound | — | `audit-lease-renewal-bounded` once per episode; keeps renewing |
+| any outcome | — | never releases a lease, closes a pane or changes a dispatch outcome |
+
+**Evidence tokens.** The four audit-lease lifecycle tokens sit beside
+`audit-budget-divergence` in the gate table above: `audit-lease-renewed`
+proves the dispatcher kept an already-held lease alive; `audit-lease-renew-failed`
+proves a renew attempt failed (with `detail` `unreachable` / `timeout` /
+`http-404` / `bad-body`); `audit-lease-renewal-bounded` proves one episode
+exceeded its renewal bound (escalation, not release); `audit-lease-lapse-observed`
+proves the lease is lost (a `404`), so the next pass re-acquires.
+
 **Coordination capability gate (parent AC4).** A modern check-in advertises
 `capabilities: ["audit-lease"]` (see *Shared coordination file* above); the
 leader refuses an **audit** offer from a peer that does not advertise it
@@ -3288,7 +3365,9 @@ refusal (offer kept, no strike, unchanged implement/prep offers, the
 rule; `downtime-worker.audit-precheck-cooldown.test.ts` pins the derived
 cooldown; `pane-close-reaper.test.ts` drives the reaper (not
 `recordPaneClose`) and asserts the rolling-log record it writes matches the
-monitor's field set.
+monitor's field set; `downtime-worker.audit-lease-renewal.test.ts` pins the
+renewal lifetime (renews across TTLs, stops with the pane, re-acquires after a
+`404`, bounded escalation, and the failure-mode evidence).
 
 ### Host-budget relief while a pane waits for a model (WL-0MWTAD9NV000IVK5)
 
@@ -5369,6 +5448,10 @@ entered and the next idle tick re-checks (as with `audit-budget-saturated`).
 | audit (one-release legacy path, `HERDR_AUDIT_LOCAL_BUDGET=1`) | fresh entries (no live-pane requirement) **<** `maxAudit` / `audit` cap | admit + reserve (pre-proxy behaviour) | `audit-budget-legacy` (warning entry, once per tick) | — |
 | audit (legacy path) | at cap at ANY `audit` cap (including the `1` default and `0`) | skip that candidate and keep scanning | `host-budget-audit` | `budget-audit` |
 | audit (either path) | the proxy verdict and the local (observability-only) ledger disagree about capacity | decision unchanged — the proxy wins; ONE evidence entry with both sides' figures | `audit-budget-divergence` | — |
+| audit (lease renewal) | a live audit's proxy lease was renewed this pass | decision unchanged (evidence only) | `audit-lease-renewed` (kept an already-held lease alive — `itemId`, `paneId`, `nextDueAt`, `renewCount`) | — |
+| audit (lease renewal) | a renew attempt failed (any failure arm) | decision unchanged; the audit keeps running | `audit-lease-renew-failed` (a renew attempt failed — `itemId`, `paneId`, `detail`: `unreachable` / `timeout` / `http-<status>` / `bad-body`) | — |
+| audit (lease renewal) | one audit episode exceeded its renewal bound | no release — keeps renewing; escalation evidence once per episode | `audit-lease-renewal-bounded` (exceeded its renewal bound — `itemId`, `paneId`, `renewCount`, `renewBound`) | — |
+| audit (lease renewal) | a renew answered `404` | next pass re-acquires the same item-derived session (proxy arbitrates); the lease is not released | `audit-lease-lapse-observed` (the lease is lost — `itemId`, `paneId`, `observedAt`) | — |
 | audit (proxy path, confirmed leak past the grace window) | the proxy keeps serving a lease the local ledger shows finished after the `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` window | decision unchanged — refuse; ONE bounded self-heal releases the SAME still-served stale lease via the shared `DELETE` verb (or escalates, fail closed) | `audit-budget-leak-healed` / `audit-budget-leak-escalated` (once per episode) | — |
 | any capped kind | ledger exists but cannot be read as a valid document (corrupt/unreadable bytes) | **fail closed** — skip that candidate and keep scanning; the ledger stays **byte-identical**, because an admission read never repairs it (WL-0MWFJD8ZO000J1R8; recovery is the explicit operator repair below) | `host-budget-corrupt` | `budget-unknown` |
 | any capped kind | the reservation lock or an I/O read fails — the ledger's state is unknown rather than corrupt | **fail closed** — skip that candidate and keep scanning | `host-budget-unknown` | `budget-unknown` |
@@ -5899,7 +5982,7 @@ disagree:
 
 | Surface | What it shows | Source |
 |---|---|---|
-| Decision log (`.worklog/downtime-coordination.log`) | the refusal token (`host-budget-<kind>` for every capped kind — `host-budget-implement`, `audit-budget-saturated` / `audit-budget-unknown` for the proxy-derived audit tier, `host-budget-audit` / `host-budget-unknown` under `HERDR_AUDIT_LOCAL_BUDGET=1`, `host-budget-corrupt` for an unreadable ledger document, and `host-budget-plan` / `host-budget-intake` / `host-budget-risk-effort` when those kinds are capped) plus a `budget` evidence figure (`live`/`max` for the kind) and, on a fail-closed audit read, the failing exchange as `detail` (`http-404` / `timeout` / `network` / `bad-body` / `seam-absent`) — the decision entry names the broken proxy contract without reading code (WL-0MWDDHVF2004PTYX AC3); plus the `audit-budget-divergence` / `audit-budget-legacy` evidence entries; plus `budgetRelief` evidence (`kind`, `baseCap`, `effectiveCap`, `blockedPaneIds`, `reason`, `until`) on any admission or refusal that touched a model-blocked pane (WL-0MWTAD9NV000IVK5 AC9) | `downtime-log.ts` + `downtime-log-budget.ts` vocabulary, written by the tick |
+| Decision log (`.worklog/downtime-coordination.log`) | the refusal token (`host-budget-<kind>` for every capped kind — `host-budget-implement`, `audit-budget-saturated` / `audit-budget-unknown` for the proxy-derived audit tier, `host-budget-audit` / `host-budget-unknown` under `HERDR_AUDIT_LOCAL_BUDGET=1`, `host-budget-corrupt` for an unreadable ledger document, and `host-budget-plan` / `host-budget-intake` / `host-budget-risk-effort` when those kinds are capped) plus a `budget` evidence figure (`live`/`max` for the kind) and, on a fail-closed audit read, the failing exchange as `detail` (`http-404` / `timeout` / `network` / `bad-body` / `seam-absent`) — the decision entry names the broken proxy contract without reading code (WL-0MWDDHVF2004PTYX AC3); plus the `audit-budget-divergence` / `audit-budget-legacy` evidence entries and the audit-lease lifecycle evidence tokens (`audit-lease-renewed`, `audit-lease-renew-failed`, `audit-lease-renewal-bounded`, `audit-lease-lapse-observed`); plus `budgetRelief` evidence (`kind`, `baseCap`, `effectiveCap`, `blockedPaneIds`, `reason`, `until`) on any admission or refusal that touched a model-blocked pane (WL-0MWTAD9NV000IVK5 AC9) | `downtime-log.ts` + `downtime-log-budget.ts` vocabulary, written by the tick |
 | Herdr header token | `budget-<kind>` per capped kind (`budget-implement`, `budget-audit`, `budget-plan`, `budget-intake`, `budget-risk-effort`) plus `budget-unknown`, from the shared `decisionHeaderToken` mapping, so the header says *why* the tick stopped — consistent with `contention` / `slot-owner` / `saturated` | `downtime-worker.constants.ts` |
 | stderr skip line | `[worklog-plugin] Downtime <kind> tier skipped: <reason> (live=n, max=m)` (`kind` is `budget` for `audit-budget-unknown` / `host-budget-unknown`); an uncapped kind can never produce this line | `hostBudgetSkipLine` (`host-budget-status.ts`) |
 | Worklist header counter | read-only `[budget: implement n/max · audit n/max]`, extended with one segment per further configured kind (`[budget: implement 1/2 · audit 0/1 · plan 0/3]`, canonical `HOST_BUDGET_KINDS` order); rendered from already-available state, it never spawns `wl`, never mutates and never changes a dispatch decision, lists **no segment for an uncapped kind**, and renders nothing when the budget is unavailable (no chrome in the common case). While a model-blocked pane raises a kind's cap (WL-0MWTAD9NV000IVK5 AC9) the segment shows the **effective** cap with the `budget-relief` token — `[budget: implement 1/4 (budget-relief) · audit 0/1]` — so a doubled cap cannot be mistaken for a configured one | `readHostBudgetStatus` (`host-budget-status.ts`) |

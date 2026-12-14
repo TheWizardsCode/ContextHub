@@ -1936,15 +1936,18 @@ export function createDowntimeDeps(
     // best-effort: an unwired client, an unheld session or a throwing release
     // is a non-event.
     //
-    // Corrected assumption (WL-0MXMH5WB10025E19): a leaked lease is NO LONGER
-    // 'bounded by the proxy's own expiry' as a matter of course — the pane
-    // sweep renews a live audit's lease for as long as its pane is up
+    // Corrected assumption (WL-0MXMH5WB10025E19, documented by
+    // WL-0MXMH6RVU003YZY6): a leaked lease is NO LONGER 'bounded by the
+    // proxy's own expiry' as a matter of course — the pane sweep renews a live
+    // audit's lease for as long as its pane is up
     // (`downtime-worker.audit-lease-renew.ts`), precisely so a multi-hour audit
     // keeps the proxy's `cap`. Expiry therefore bounds only a crashed/aborted
     // dispatch whose release could not run (the proxy reclaims it one TTL
     // after the last renewal); this terminal path is the only call that ends a
     // healthy audit's lease, and the renewal sweep is the only call that
-    // extends it.
+    // extends it. The real backstops for an unreleased lease are the
+    // pane-close reaper's release, the tick reconciliation pass and the
+    // bounded leak self-heal/escalation (WL-0MXMH6LZG0060SFY).
     async releaseAuditLease(this: DowntimeWorkerDeps, itemId: string, cwd: string, release): Promise<void> {
       if (this.auditLeaseClient === undefined) return;
       try {

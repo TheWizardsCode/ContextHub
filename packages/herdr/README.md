@@ -754,8 +754,12 @@ dispatches; the other herdr instances coordinate instead of polling:
     pane-closure reaper, which is the only ACTIVE close path and performs the
     host-budget release, the lease release and the rolling-log pane-close
     record in one block (the disabled dispatch monitor never runs). Releases
-    are idempotent and best-effort; a leaked lease is bounded by the proxy's
-    own expiry. See
+    are idempotent and best-effort. While the audit's pane is live the pane
+    sweep renews its lease for the audit's whole lifetime
+    (`downtime-worker.audit-lease-renew.ts`), so the shipped 1 h proxy TTL is
+    no longer a dispatch cadence; expiry bounds only an unreleased
+    crashed/aborted lease, and the pane-close reaper, tick reconciliation and
+    bounded leak self-heal/escalation are the backstops. See
     [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-lease-acquisition-and-release-discipline).
   - **A finished session frees its slot without closing its pane
     (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI).** The

@@ -255,9 +255,9 @@ out-of-scope note.
 
 Audit admission is **proxy-derived** and therefore **cross-machine**: the proxy
 owns the audit budget and the live audit-lease registry, and herdr queries
-`GET {proxyUrl}/llama/local/audit/status` for the verdict. This is what stops
-two ContextHub hosts from each believing they are under their own cap while
-contending for the one local `llama-server` GPU.
+`GET {proxyUrl}/llama/local/audit/availability` for the verdict. This is what
+stops two ContextHub hosts from each believing they are under their own cap
+while contending for the one local `llama-server` GPU.
 
 - The URL is `downtimeProxyUrl` in `~/.config/herdr/worklog-plugin.json`
   (default `http://192.168.0.199:8000`) — the same URL the status poller and
@@ -280,6 +280,18 @@ contending for the one local `llama-server` GPU.
   refuse an audit. **To raise the audit cap, change the proxy's audit-budget
   configuration** (sibling llm item `LP-0MW95FYMH006XYNK`) — raising
   `maxAudit` has no effect on default audit admission.
+- **Lease lifetime and renewal cadence (WL-0MXMH5WB10025E19,
+  WL-0MXM21EC800532WG):** a dispatched audit's proxy lease is acquired on
+  admission and renewed by the pane sweep for as long as its pane is live, so
+  the shipped 1 h proxy TTL is no longer a dispatch cadence (it bounds only an
+  unreleased crashed/aborted lease). The renewal cadence is a
+  **constant, not a configuration knob**: default 10 minutes, floored at 60 s,
+  overridden by the
+  proxy's served `expiresAt` last-third rule, with a 144-renewal episode bound
+  that escalates as evidence (`audit-lease-renewal-bounded`) without releasing
+  anything. The internal `auditLeaseRenewIntervalMs` config field exists only
+  for tests/wiring and is not read from `worklog-plugin.json`, `budget.json` or
+  an environment variable; no operator setting or CONFIG knob ships.
 - **Fallback for one release:** `HERDR_AUDIT_LOCAL_BUDGET=1` restores the
   pre-proxy `maxAudit` + local-ledger decision (with the `host-budget-audit` /
   `host-budget-unknown` tokens and an `audit-budget-legacy` warning entry).
