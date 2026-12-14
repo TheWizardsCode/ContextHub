@@ -46,6 +46,13 @@ export type DispatcherDiagnosticSink = (message: string) => void;
 
 - **Message contract:** the sink receives the diagnostic **body only** — no
   `[worklog-plugin] ` prefix and no trailing newline. The default sink adds both.
+- **One bounded line:** a body which may carry arbitrary tool output is passed
+  through `singleLineDiagnostic()` (`downtime-worker.diagnostic-sink.ts`) first
+  — whitespace runs (including the embedded newlines of a raw `wl` JSON error)
+  collapse to one space and the body is capped at 500 characters
+  (`…[truncated]` marks a shortened body, the marker counting toward the cap).
+  A multi-line `wl` error therefore can never break the sink's
+  one-body-per-line contract, the log's line structure, or the rendered frame.
 - **Default sink:** `defaultDispatcherDiagnosticLog` writes
   `[worklog-plugin] <message>\n` to `process.stderr` (byte-identical to the
   historical direct writes), so standalone/CLI callers are unchanged.
@@ -60,13 +67,31 @@ The sites routed through the seam live in the six dispatch modules
 `.dispatch-claims.ts`, `.budget-reconcile.ts`, `.route-outcome.ts`, `.pane.ts`);
 no `process.stderr.write` remains in them.
 
+The **tick-driven** sites inside the interactive dispatcher dependency factory
+(`index.ts` `createDowntimeDeps`) are routed too, and no `process.stderr.write`
+remains in that factory's object literal (WL-0MXLS9FW3006IFMN):
+
+| Site | Diagnostic body | Sink resolution |
+|---|---|---|
+| `claimItem` | `Downtime claim failed for <item>: <wl error> [(another pane won the claim race — dispatch aborted)]` | `sinkFromDeps(this)` |
+| `runPaneCloseReaper` | the pass's warnings (`onWarn`) and `Pane-close reaper: <error>` | `sinkFromDeps(this)` |
+| `getDueScheduledPrompt` | the `loadScheduledPrompts(cwd, log)` logger (`scheduled-prompts: …`) | `sinkFromDeps(this)` |
+
+Interactive, user-initiated feedback sites (`index.claim.ts`,
+`index.background.ts`, `index.ts` `notify` / host-budget-gate /
+background-dispatch notices, `worklist.ts` `[herdr] …` errors) and the
+CLI/standalone entrypoints keep their own stderr behaviour — they never share a
+pty with the rendered worklist frame.
+
 ### TUI-owned sink → bounded durable log
 
 `index.ts main()` (the interactive path only) injects a TUI-owned sink built by
 `createBoundedLogSink(<cwd>/.worklog/downtime-console.log)`:
 
 - Diagnostics are **appended** to `.worklog/downtime-console.log` in the same
-  `[worklog-plugin] …\n` form, **not** to the pane's pty.
+  `[worklog-plugin] …\n` form — one line per diagnostic (a body that arrived
+  multi-line is collapsed by `singleLineDiagnostic()` and capped at 500
+  characters) — **not** to the pane's pty.
 - The file is **bounded**: past a 512 KiB soft cap it is rotated in place to its
   most recent ~half, so it can never grow without bound.
 - **Fail-closed:** any filesystem error is swallowed — a broken log never crashes

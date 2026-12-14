@@ -193,6 +193,8 @@ import {
 import { createRoundRobinRegistry, type RoundRobinRegistry } from './downtime-round-robin.js';
 import {
   createBoundedLogSink,
+  singleLineDiagnostic,
+  sinkFromDeps,
   type DispatcherDiagnosticSink,
 } from './downtime-worker.diagnostic-sink.js';
 import type { AuditCandidateScopeResult } from './downtime-worker.gates.js';
@@ -1257,7 +1259,11 @@ export function createDowntimeDeps(
     // scheduled dispatch and the existing tiers are unaffected; `wl init` is
     // the provisioning path (AC2).
     async getDueScheduledPrompt(cwd: string): Promise<ScheduledPrompt | null> {
-      const { entries } = loadScheduledPrompts(cwd);
+      // The loader's logger is a dispatcher diagnostic
+      // (WL-0MXLS9FW3006IFMN AC1): route it through the bound sink so an
+      // unreadable/malformed config never writes to the interactive pane's
+      // pty. Absent sink ⇒ the loader's own stderr default (byte-identical).
+      const { entries } = loadScheduledPrompts(cwd, sinkFromDeps(this));
       return getFirstDuePrompt(entries);
     },
     // Scheduled-prompts persist (WL-0MSS1Q5ER007QDKX): atomic tmp+rename
@@ -1282,7 +1288,12 @@ export function createDowntimeDeps(
       // (no pane, no marker, no success record) and is never silently
       // discarded (WL-0MSLWJ310000ND0X absorbed): the outcome reason
       // ('claim-failed' / 'wl-error') is the durable observable, and the
-      // failure detail is written to stderr like claimItemForAgentCommand.
+      // failure detail goes to the dispatcher DIAGNOSTIC SINK
+      // (WL-0MXLS9FW3006IFMN AC1) — in the interactive TUI that is the bounded
+      // `downtime-console.log`, so a `wl` error blob can never corrupt the
+      // rendered worklist frame; standalone/CLI keeps the stderr default. The
+      // body is collapsed to one bounded line (AC3) because a raw
+      // pretty-printed JSON error would otherwise span lines.
       //
       // Cross-root (WL-0MTQ14W7L003II5A): `cwd` is the offer's worklog root
       // — the coordination leader claims offers in the offering instance's
@@ -1294,10 +1305,12 @@ export function createDowntimeDeps(
       // stage atomically with the claim (see claimWorkItem).
       const result = await claimWorkItem(itemId, assignee, expected, cwd, migrateStage);
       if (result.success) return { ok: true };
-      process.stderr.write(
-        `[worklog-plugin] Downtime claim failed for ${itemId}: ` +
-          `${result.error ?? 'unknown error'}` +
-          `${result.stale ? ' (another pane won the claim race — dispatch aborted)' : ''}\n`,
+      sinkFromDeps(this)(
+        singleLineDiagnostic(
+          `Downtime claim failed for ${itemId}: ` +
+            `${result.error ?? 'unknown error'}` +
+            `${result.stale ? ' (another pane won the claim race — dispatch aborted)' : ''}`,
+        ),
       );
       return result.stale
         ? { ok: false, reason: 'stale', error: result.error }
@@ -1725,6 +1738,11 @@ export function createDowntimeDeps(
         },
         {
           ledgerPath: opts.ledgerPath ?? join(cwd, '.worklog', 'pane-close-ledger.jsonl'),
+          // Diagnostics route through the dispatcher sink
+          // (WL-0MXLS9FW3006IFMN AC1): both the pass's own warnings and the
+          // error line below are tick-driven diagnostics, so neither may land
+          // on the interactive pane's pty. Absent sink ⇒ stderr default.
+          onWarn: (message) => sinkFromDeps(this)(singleLineDiagnostic(message)),
           // Idempotency across runs (WL-0MWJ7QYX0001KAQX AC1): the reaper
           // itself now writes the rolling-log pane-close record, so this read
           // of the SAME single record is a real cross-run guard (it also
@@ -1734,7 +1752,7 @@ export function createDowntimeDeps(
         },
       );
       if (result.error) {
-        process.stderr.write(`[worklog-plugin] Pane-close reaper: ${result.error}\n`);
+        sinkFromDeps(this)(singleLineDiagnostic(`Pane-close reaper: ${result.error}`));
       }
     },
     async rollbackClaim(

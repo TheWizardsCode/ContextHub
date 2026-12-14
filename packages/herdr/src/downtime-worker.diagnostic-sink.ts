@@ -59,6 +59,47 @@ export function sinkFromDeps(deps: object): DispatcherDiagnosticSink {
 export const DEFAULT_DIAGNOSTIC_LOG_MAX_BYTES = 512 * 1024;
 
 /**
+ * Default cap for one collapsed diagnostic body (500 characters).
+ *
+ * A sink receives ONE body per line, so an unbounded body (a pretty-printed
+ * `wl` JSON error is the motivating case, WL-0MXLS9FW3006IFMN) would both
+ * dwarf the log line and — with embedded newlines — break its line structure.
+ */
+export const DEFAULT_DIAGNOSTIC_BODY_MAX_LENGTH = 500;
+
+/** Marker appended to a body that was shortened to the cap. */
+const TRUNCATION_MARKER = '…[truncated]';
+
+/**
+ * Collapse a diagnostic body to a SINGLE bounded line
+ * (WL-0MXLS9FW3006IFMN AC3).
+ *
+ * Whitespace runs (including embedded newlines from a raw `wl` error payload)
+ * collapse to one space, leading/trailing whitespace is trimmed, and the result
+ * is capped at `maxLength` characters (`…[truncated]` marks a shortened body, the
+ * marker counting toward the cap) so the sink's one-body-per-line contract can
+ * never be broken by the body itself.
+ *
+ * Never throws: a body that is not reducible (empty, all whitespace) yields
+ * `''`.
+ */
+export function singleLineDiagnostic(
+  body: string,
+  maxLength: number = DEFAULT_DIAGNOSTIC_BODY_MAX_LENGTH,
+): string {
+  let collapsed: string;
+  try {
+    collapsed = body.replace(/\s+/g, ' ').trim();
+  } catch {
+    return '';
+  }
+  if (maxLength <= 0) return '';
+  if (collapsed.length <= maxLength) return collapsed;
+  if (maxLength <= TRUNCATION_MARKER.length) return collapsed.slice(0, maxLength);
+  return collapsed.slice(0, maxLength - TRUNCATION_MARKER.length) + TRUNCATION_MARKER;
+}
+
+/**
  * Bounded durable-log sink for the interactive TUI path
  * (WL-0MX9J8OPX003Y0NK, parent WL-0MX7YMCBH002L1LQ child 3).
  *
