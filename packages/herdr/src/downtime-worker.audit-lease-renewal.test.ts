@@ -68,10 +68,24 @@ import {
   type AuditAvailabilityFetcher,
 } from './downtime-worker.audit-availability.js';
 import {
+  AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS,
+  DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+  DEFAULT_AUDIT_LEASE_RENEWAL_BOUND,
   auditLeaseSessionId,
+  classifyAuditLeaseRenewFailure,
   createAuditLeaseClient,
+  decideAuditLeaseRenewal,
   type AuditLeaseFetcher,
 } from './downtime-worker.audit-lease.js';
+import {
+  AUDIT_LEASE_LAPSE_OBSERVED_REASON,
+  AUDIT_LEASE_LIFECYCLE_REASONS,
+  AUDIT_LEASE_RENEW_FAILED_REASON,
+  AUDIT_LEASE_RENEWAL_BOUNDED_REASON,
+  AUDIT_LEASE_RENEWED_REASON,
+  isAuditLeaseLifecycleReason,
+  type AuditLeaseLifecycleLogEvent,
+} from './downtime-log-budget.js';
 import {
   createDowntimeWorker,
   createDowntimePoller,
@@ -580,100 +594,295 @@ describe('audit lease renewal across TTLs (WL-0MXM21EC800532WG AC2)', () => {
   );
 });
 
-// ── Skeletons owned by the implementation items (F1 AC5) ──────────────
+// ── Outcomes owned by the implementation items (F1 AC5) ───────────────
 //
-// Each body is a real skeleton (assertions included) but is SKIPPED with an
-// explicit TODO naming the item that implements it. That item removes its
-// `it.skip` (and keeps the body) as it lands, so the contract is written
-// down here once, test-first.
+// F2 (renewal decision + reason tokens) has LANDED: its contracts are asserted
+// below. The remaining F4 skeleton is still SKIPPED with an explicit TODO
+// naming the item that implements it; that item removes its `it.skip` and keeps
+// the body.
 
-describe('renewal-decision skeletons (F2 WL-0MXMH5P790053EKZ)', () => {
-  /** The not-yet-existing helper, loaded dynamically so this file compiles today. */
-  type RenewalModule = {
-    decideAuditLeaseRenewal?: (input: unknown) => unknown;
-    classifyAuditLeaseRenewFailure?: (outcome: unknown) => unknown;
+// ── Renewal decision (F2 WL-0MXMH5P790053EKZ) ─────────────────────────
+//
+// `decideAuditLeaseRenewal` is the PURE policy half of the audit-lease module:
+// it takes the clock, the lease numbers and the caller's trusted live-pane
+// projection, and answers `renew` / `skip` / `escalate`. No I/O, no throw, and
+// no arm that can release a genuinely-held lease.
+
+describe('renewal decision (F2 AC1–AC4)', () => {
+  /** The canonical input: a live pane, a fresh 1 h lease, 50 min in. */
+  const base = {
+    itemId: ITEM_A,
+    paneId: PANE_A,
+    severity: 'high',
+    now: WINDOW_START + 50 * 60_000,
+    lastRenewAt: WINDOW_START,
+    leaseExpiresAt: WINDOW_START + PROXY_LEASE_TTL_MS,
+    renewCount: 0,
+    ttlMs: PROXY_LEASE_TTL_MS,
+    livePaneIds: new Set([PANE_A]),
   };
 
-  it.skip('TODO(WL-0MXMH5P790053EKZ): renews a live, due audit under the TTL margin', async () => {
-    const mod = (await import('./downtime-worker.audit-lease.js')) as unknown as RenewalModule;
-    expect(mod.decideAuditLeaseRenewal).toBeTypeOf('function');
-    const decision = mod.decideAuditLeaseRenewal!({
+  it('renews a live, due audit under the TTL margin (AC1/AC2)', () => {
+    const decision = decideAuditLeaseRenewal(base);
+    expect(decision).toMatchObject({
+      action: 'renew',
+      sessionId: auditLeaseSessionId(ITEM_A),
       itemId: ITEM_A,
       paneId: PANE_A,
-      now: WINDOW_START + 50 * 60_000,
-      lastRenewAt: WINDOW_START,
-      leaseExpiresAt: WINDOW_START + 60 * 60_000,
-      renewCount: 0,
-      ttlMs: PROXY_LEASE_TTL_MS,
-      livePaneIds: new Set([PANE_A]),
+      severity: 'high',
     });
-    expect(decision).toMatchObject({ action: 'renew', sessionId: auditLeaseSessionId(ITEM_A) });
+    // A renewal now buys a fresh TTL; the next sweep is due two thirds in.
+    expect(decision).toMatchObject({ nextDueAt: base.now + (2 * PROXY_LEASE_TTL_MS) / 3 });
   });
 
-  it.skip('TODO(WL-0MXMH5P790053EKZ): skips pane-not-live / not-due / no-lease without renewing', async () => {
-    const mod = (await import('./downtime-worker.audit-lease.js')) as unknown as RenewalModule;
-    expect(mod.decideAuditLeaseRenewal).toBeTypeOf('function');
-    const base = {
-      itemId: ITEM_A,
-      paneId: PANE_A,
-      now: WINDOW_START + 50 * 60_000,
-      lastRenewAt: WINDOW_START,
-      leaseExpiresAt: WINDOW_START + 60 * 60_000,
-      renewCount: 0,
-      ttlMs: PROXY_LEASE_TTL_MS,
-    };
+  it('is due exactly at the last-third margin, and not a millisecond before (AC2)', () => {
+    // dueAt = expiresAt - ttl/3 = acquired + 40 min.
+    const dueAt = WINDOW_START + 40 * 60_000;
     expect(
-      mod.decideAuditLeaseRenewal!({ ...base, livePaneIds: new Set<string>() }),
-    ).toMatchObject({ action: 'skip', reason: 'pane-not-live' });
+      decideAuditLeaseRenewal({ ...base, now: dueAt - 1 }),
+    ).toMatchObject({ action: 'skip', reason: 'not-due', nextDueAt: dueAt });
+    expect(decideAuditLeaseRenewal({ ...base, now: dueAt })).toMatchObject({
+      action: 'renew',
+      nextDueAt: dueAt + (2 * PROXY_LEASE_TTL_MS) / 3,
+    });
+  });
+
+  it('falls back to the 10 min cadence when no expiry is served (AC2)', () => {
+    const noExpiry = { ...base, leaseExpiresAt: undefined };
+    expect(decideAuditLeaseRenewal({ ...noExpiry, now: WINDOW_START + 9 * 60_000 })).toMatchObject({
+      action: 'skip',
+      reason: 'not-due',
+      nextDueAt: WINDOW_START + DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+    });
+    expect(decideAuditLeaseRenewal({ ...noExpiry, now: WINDOW_START + 10 * 60_000 })).toMatchObject({
+      action: 'renew',
+      sessionId: auditLeaseSessionId(ITEM_A),
+      nextDueAt: WINDOW_START + 20 * 60_000,
+    });
+  });
+
+  it('floors the caller-supplied interval at 60 s (AC2)', () => {
+    const noExpiry = { ...base, leaseExpiresAt: undefined, intervalMs: 1 };
     expect(
-      mod.decideAuditLeaseRenewal!({
-        ...base,
-        now: WINDOW_START + 5 * 60_000,
-        leaseExpiresAt: WINDOW_START + 60 * 60_000,
-        lastRenewAt: WINDOW_START,
-        livePaneIds: new Set([PANE_A]),
-      }),
+      decideAuditLeaseRenewal({ ...noExpiry, now: WINDOW_START + AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS - 1 }),
     ).toMatchObject({ action: 'skip', reason: 'not-due' });
     expect(
-      mod.decideAuditLeaseRenewal!({
-        ...base,
-        livePaneIds: new Set([PANE_A]),
-        leaseExpiresAt: undefined,
-        lastRenewAt: undefined,
-      }),
+      decideAuditLeaseRenewal({ ...noExpiry, now: WINDOW_START + AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS }),
+    ).toMatchObject({ action: 'renew' });
+  });
+
+  it('renews a served expiry that carries no TTL at the expiry instant (AC2)', () => {
+    const noTtl = { ...base, ttlMs: undefined, lastRenewAt: undefined };
+    expect(
+      decideAuditLeaseRenewal({ ...noTtl, now: WINDOW_START + PROXY_LEASE_TTL_MS - 1 }),
+    ).toMatchObject({ action: 'skip', reason: 'not-due' });
+    expect(
+      decideAuditLeaseRenewal({ ...noTtl, now: WINDOW_START + PROXY_LEASE_TTL_MS }),
+    ).toMatchObject({ action: 'renew' });
+  });
+
+  it('skips pane-not-live for an empty, absent, non-collection or mismatched projection (AC3)', () => {
+    const live: Array<ReadonlySet<string> | readonly string[] | null> = [
+      new Set<string>(),
+      new Set(['w1:p-other']),
+      [],
+      null,
+      // A projection the caller could not read is indistinguishable from none.
+      undefined as unknown as Set<string>,
+      'w1:p-audit-a' as unknown as Set<string>,
+    ];
+    for (const livePaneIds of live) {
+      expect(decideAuditLeaseRenewal({ ...base, livePaneIds })).toMatchObject({
+        action: 'skip',
+        reason: 'pane-not-live',
+      });
+    }
+    // An UNKNOWN pane projection (no pane id at all) also fails closed.
+    expect(decideAuditLeaseRenewal({ ...base, paneId: undefined })).toMatchObject({
+      action: 'skip',
+      reason: 'pane-not-live',
+    });
+  });
+
+  it('accepts the trusted projection as an array of pane ids (AC3)', () => {
+    expect(decideAuditLeaseRenewal({ ...base, livePaneIds: [PANE_A] })).toMatchObject({
+      action: 'renew',
+    });
+  });
+
+  it('skips no-lease when neither an expiry nor a renewal history exists (AC1/AC2)', () => {
+    expect(
+      decideAuditLeaseRenewal({ ...base, leaseExpiresAt: undefined, lastRenewAt: undefined }),
     ).toMatchObject({ action: 'skip', reason: 'no-lease' });
   });
 
-  it.skip('TODO(WL-0MXMH5P790053EKZ): escalates a genuine pane past the renewal bound (never releases)', async () => {
-    const mod = (await import('./downtime-worker.audit-lease.js')) as unknown as RenewalModule;
-    expect(mod.decideAuditLeaseRenewal).toBeTypeOf('function');
-    expect(
-      mod.decideAuditLeaseRenewal!({
-        itemId: ITEM_A,
-        paneId: PANE_A,
-        now: WINDOW_START + 5 * 60 * 60_000,
-        lastRenewAt: WINDOW_START + 5 * 60 * 60_000 - 60_000,
-        leaseExpiresAt: WINDOW_START + 6 * 60 * 60_000,
-        renewCount: 1_000,
-        renewBound: 100,
-        ttlMs: PROXY_LEASE_TTL_MS,
-        livePaneIds: new Set([PANE_A]),
-      }),
-    ).toMatchObject({ action: 'escalate', reason: 'renewal-bound-exceeded' });
+  it('escalates past the renewal bound and expresses NO release (AC4)', () => {
+    const decision = decideAuditLeaseRenewal({ ...base, renewCount: 1_000, renewBound: 100 });
+    expect(decision).toMatchObject({
+      action: 'escalate',
+      reason: 'renewal-bound-exceeded',
+      renewCount: 1_000,
+      renewBound: 100,
+    });
+    // The arm carries no session to release and no release action at all: the
+    // return type cannot express "drop a genuinely-held lease".
+    expect(decision).not.toHaveProperty('sessionId');
+    expect(JSON.stringify(decision)).not.toMatch(/release/);
   });
 
-  it.skip('TODO(WL-0MXMH5P790053EKZ): maps renew failures to unreachable / timeout / http-404 evidence', async () => {
-    const mod = (await import('./downtime-worker.audit-lease.js')) as unknown as RenewalModule;
-    expect(mod.classifyAuditLeaseRenewFailure).toBeTypeOf('function');
-    expect(mod.classifyAuditLeaseRenewFailure!({ status: 'unreachable', reason: 'network' })).toBe(
+  it('escalates at the default bound when the caller passes none (AC4)', () => {
+    expect(
+      decideAuditLeaseRenewal({ ...base, renewCount: DEFAULT_AUDIT_LEASE_RENEWAL_BOUND }),
+    ).toMatchObject({ action: 'escalate', renewBound: DEFAULT_AUDIT_LEASE_RENEWAL_BOUND });
+    // One renewal short of the default bound the live, due audit still renews.
+    expect(
+      decideAuditLeaseRenewal({ ...base, renewCount: DEFAULT_AUDIT_LEASE_RENEWAL_BOUND - 1 }),
+    ).toMatchObject({ action: 'renew' });
+  });
+
+  it('never throws on partial input and always answers with one typed arm (AC1)', () => {
+    const partials: unknown[] = [
+      undefined,
+      null,
+      {},
+      { now: Number.NaN },
+      { now: Number.POSITIVE_INFINITY },
+      { leaseExpiresAt: Number.NaN, lastRenewAt: Number.NaN, ttlMs: Number.NaN },
+      { itemId: '', paneId: '', livePaneIds: null },
+      { renewCount: -5, renewBound: 0, intervalMs: -1 },
+      { livePaneIds: [PANE_A], now: WINDOW_START },
+    ];
+    for (const partial of partials) {
+      const decision = decideAuditLeaseRenewal(partial as never);
+      expect(['renew', 'skip', 'escalate']).toContain(decision.action);
+    }
+    // A broken clock can never prove a renewal is due: fail closed.
+    expect(decideAuditLeaseRenewal({ ...base, now: Number.NaN })).toMatchObject({
+      action: 'skip',
+      reason: 'not-due',
+    });
+    // No item id ⇒ no identifiable session ⇒ nothing to renew.
+    expect(decideAuditLeaseRenewal({ ...base, itemId: '' })).toMatchObject({
+      action: 'skip',
+      reason: 'no-lease',
+    });
+  });
+});
+
+describe('classifyAuditLeaseRenewFailure (F2 AC6)', () => {
+  it('maps every renew outcome to the decision log failure evidence', () => {
+    expect(classifyAuditLeaseRenewFailure({ status: 'unreachable', reason: 'network' })).toBe(
       'unreachable',
     );
-    expect(mod.classifyAuditLeaseRenewFailure!({ status: 'unreachable', reason: 'timeout' })).toBe(
+    expect(classifyAuditLeaseRenewFailure({ status: 'unreachable', reason: 'timeout' })).toBe(
       'timeout',
     );
-    expect(mod.classifyAuditLeaseRenewFailure!({ status: 'not-found', reason: 'http-404' })).toBe(
+    // A non-404 HTTP fault keeps its own status so a 5xx stays distinguishable.
+    expect(classifyAuditLeaseRenewFailure({ status: 'unreachable', reason: 'http-500' })).toBe(
+      'http-500',
+    );
+    expect(classifyAuditLeaseRenewFailure({ status: 'not-found', reason: 'http-404' })).toBe(
       'http-404',
     );
+    expect(classifyAuditLeaseRenewFailure({ status: 'unparsable', reason: 'bad-body' })).toBe(
+      'bad-body',
+    );
+    // Nothing failed ⇒ no failure evidence.
+    expect(
+      classifyAuditLeaseRenewFailure({ status: 'ok', lease: { sessionId: 'herdr-audit-WL-X' } }),
+    ).toBeUndefined();
+    // Unrecognised/partial input still names something (fail closed).
+    expect(classifyAuditLeaseRenewFailure(null)).toBe('unreachable');
+    expect(classifyAuditLeaseRenewFailure({})).toBe('unreachable');
+    expect(classifyAuditLeaseRenewFailure({ status: 'unreachable' })).toBe('unreachable');
+  });
+
+  it('classifies the REAL renew outcome produced by the client (AC6)', async () => {
+    const notFound = createAuditLeaseClient(
+      PROXY_URL,
+      vi.fn().mockResolvedValue(jsonResponseFixture({ reason: 'not-found' }, 404)),
+    );
+    const lost = await notFound.renew(auditLeaseSessionId(ITEM_A));
+    expect(lost).toEqual({ status: 'not-found', reason: 'http-404' });
+    expect(classifyAuditLeaseRenewFailure(lost)).toBe('http-404');
+
+    const broken = createAuditLeaseClient(
+      PROXY_URL,
+      vi.fn().mockRejectedValue(new Error('connect ECONNREFUSED')),
+    );
+    const lostConnection = await broken.renew(auditLeaseSessionId(ITEM_A));
+    expect(lostConnection).toEqual({ status: 'unreachable', reason: 'network' });
+    expect(classifyAuditLeaseRenewFailure(lostConnection)).toBe('unreachable');
+  });
+});
+
+describe('audit lease renewal reason tokens (F2 AC5)', () => {
+  it('pins the exact token strings and the documented order', () => {
+    expect(AUDIT_LEASE_RENEWED_REASON).toBe('audit-lease-renewed');
+    expect(AUDIT_LEASE_RENEW_FAILED_REASON).toBe('audit-lease-renew-failed');
+    expect(AUDIT_LEASE_RENEWAL_BOUNDED_REASON).toBe('audit-lease-renewal-bounded');
+    expect(AUDIT_LEASE_LAPSE_OBSERVED_REASON).toBe('audit-lease-lapse-observed');
+    expect(AUDIT_LEASE_LIFECYCLE_REASONS).toEqual([
+      'audit-lease-renewed',
+      'audit-lease-renew-failed',
+      'audit-lease-renewal-bounded',
+      'audit-lease-lapse-observed',
+    ]);
+    // The guard recognises exactly the lease tokens, never a budget token.
+    for (const reason of AUDIT_LEASE_LIFECYCLE_REASONS) {
+      expect(isAuditLeaseLifecycleReason(reason)).toBe(true);
+    }
+    expect(isAuditLeaseLifecycleReason('audit-budget-divergence')).toBe(false);
+    expect(isAuditLeaseLifecycleReason('audit-budget-saturated')).toBe(false);
+    expect(isAuditLeaseLifecycleReason(undefined)).toBe(false);
+  });
+
+  it('accepts each token on the decision-log event union', () => {
+    const events: AuditLeaseLifecycleLogEvent[] = [
+      {
+        event: 'renewed',
+        reason: AUDIT_LEASE_RENEWED_REASON,
+        itemId: ITEM_A,
+        paneId: PANE_A,
+        severity: 'high',
+        nextDueAt: WINDOW_START + 40 * 60_000,
+        renewCount: 1,
+      },
+      {
+        event: 'renew-failed',
+        reason: AUDIT_LEASE_RENEW_FAILED_REASON,
+        itemId: ITEM_A,
+        paneId: PANE_A,
+        detail: 'timeout',
+      },
+      {
+        event: 'renewal-bounded',
+        reason: AUDIT_LEASE_RENEWAL_BOUNDED_REASON,
+        itemId: ITEM_A,
+        paneId: PANE_A,
+        renewCount: 145,
+        renewBound: DEFAULT_AUDIT_LEASE_RENEWAL_BOUND,
+      },
+      {
+        event: 'lapse-observed',
+        reason: AUDIT_LEASE_LAPSE_OBSERVED_REASON,
+        itemId: ITEM_A,
+        paneId: PANE_A,
+        observedAt: WINDOW_START,
+      },
+    ];
+    expect(events.map((event) => event.reason)).toEqual([
+      'audit-lease-renewed',
+      'audit-lease-renew-failed',
+      'audit-lease-renewal-bounded',
+      'audit-lease-lapse-observed',
+    ]);
+    expect(events.map((event) => event.event)).toEqual([
+      'renewed',
+      'renew-failed',
+      'renewal-bounded',
+      'lapse-observed',
+    ]);
   });
 });
 
