@@ -21,8 +21,7 @@ import type { WorklogConfig } from '../../types.js';
 import { buildForeignItemReport, applyForeignItemCleanup } from '../../doctor/foreign-items-check.js';
 import { rewriteAndForcePushDataFile } from '../../sync.js';
 import { getSyncDefaults } from '../sync.js';
-import { withFileLock, getLockPathForJsonl } from '../../file-lock.js';
-import { withStoreMutationLock } from '../../mutation-lock.js';
+import { withStoreMutationLock, withStorePublishLock } from '../../mutation-lock.js';
 
 /**
  * Narrow context the foreign-items subcommand needs from the CLI registrar —
@@ -100,16 +99,23 @@ export function registerForeignItemsCommand(doctor: Command, ctx: ForeignItemsCo
 
         // Optional remote ref rewrite: publish a clean JSONL (only own items)
         // to the project's worklog ref, bypassing the polluted remote history.
+        //
+        // Lock classification (two-lock model, WL-0MXIHA7JQ000YV4V): the
+        // `--push` ref rewrite is a JSONL/remote writer, so it takes the
+        // PUBLISHING lock — the same per-store lock a sync holds across its
+        // export/push. The JSONL export happens INSIDE that lock so no
+        // concurrent sync can interleave its own write or post-push delete
+        // between our export and our ref rewrite. The apply/delete above is a
+        // local DB mutation and keeps the mutation lock on its own.
         let pushResult: string | null = null;
         if (opts.push) {
-          const jsonlPath = await db.exportForSync();
-          const lockPath = getLockPathForJsonl(jsonlPath);
           const defaults = getSyncDefaults(config || undefined);
           const gitTarget = {
             remote: defaults.gitRemote,
             branch: defaults.gitBranch,
           };
-          pushResult = await withFileLock(lockPath, async () => {
+          pushResult = await withStorePublishLock(dataPath, async () => {
+            const jsonlPath = await db.exportForSync();
             const tipSha = await rewriteAndForcePushDataFile(
               jsonlPath,
               'Rewrite worklog ref: remove foreign items',
@@ -118,17 +124,21 @@ export function registerForeignItemsCommand(doctor: Command, ctx: ForeignItemsCo
             // The rewritten ref is a full clean snapshot — advance the
             // per-type watermarks so the next sync runs an incremental delta
             // from this baseline (WL-0MT2KY0RQ008F50Q AC5: advance only after
-            // a successful push).
-            const now = new Date().toISOString();
-            db.markLastExportTimestamps({
-              workitems: now,
-              comments: now,
-              edges: now,
-              audit_results: now,
+            // a successful push). Watermark writes are local mutations; take
+            // the mutation lock inside the publishing lock (the permitted
+            // publishing → mutation order).
+            withStoreMutationLock(dataPath, () => {
+              const now = new Date().toISOString();
+              db.markLastExportTimestamps({
+                workitems: now,
+                comments: now,
+                edges: now,
+                audit_results: now,
+              });
+              db.setDeltaSyncMetadata(0, 0);
+              // Ephemeral JSONL pattern: remove the local file after a successful push.
+              try { db.deleteLocalJsonl(); } catch (_) { /* best-effort */ }
             });
-            db.setDeltaSyncMetadata(0, 0);
-            // Ephemeral JSONL pattern: remove the local file after a successful push.
-            try { db.deleteLocalJsonl(); } catch (_) { /* best-effort */ }
             return tipSha;
           });
         }

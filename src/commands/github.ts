@@ -1,11 +1,17 @@
 /**
  * GitHub command - GitHub Issue sync commands (push and import)
+ *
+ * Lock classification (two-lock model, WL-0MXIHA7JQ000YV4V): `wl github push`
+ * is a JSONL/remote writer — it publishes store state to GitHub and rewrites
+ * the last-push timestamp — so it takes the store's PUBLISHING lock. That
+ * serialises it against a sync's export/push and its post-push JSONL delete
+ * instead of against ordinary mutations (which never publish). `wl github
+ * import` performs local DB writes and uses the mutation lock for those.
  */
 
 import type { PluginContext } from '../plugin-types.js';
 import { getRepoFromGitRemote, normalizeGithubLabelPrefix, SecondaryRateLimitError, setVerboseLogger } from '../github.js';
-import { getLockPathForJsonl, withFileLock } from '../file-lock.js';
-import { withStoreMutationLock } from '../mutation-lock.js';
+import { withStoreMutationLock, withStorePublishLock } from '../mutation-lock.js';
 import { resolveWorklogDir } from '../worklog-paths.js';
 import path from 'node:path';
 import { ProgressReporter, ProgressMode } from '../progress.js';
@@ -132,13 +138,12 @@ export default function register(ctx: PluginContext): void {
       };
 
       try {
-        // Acquire a per-repo file lock to serialize github push operations and
-        // avoid races where concurrent push runs update the last-push timestamp
-        // out-of-band and cause items to be skipped. Use the JSONL path as the
-        // lock target so it is repo-scoped and consistent with other file-locks.
+        // Take the store's PUBLISHING lock (not the mutation lock): push is a
+        // JSONL/remote writer that contends with a sync's export/push and its
+        // post-push JSONL delete, never with ordinary mutations. Use the JSONL
+        // store path so it is the same per-store lock a sync publishes under.
         const jsonlPath = path.join(resolveWorklogDir(), 'worklog-data.jsonl');
-        const lockPath = getLockPathForJsonl(jsonlPath);
-        await withFileLock(lockPath, async () => {
+        await withStorePublishLock(jsonlPath, async () => {
           const githubConfig = resolveGithubConfig({ repo: options.repo, labelPrefix: options.labelPrefix });
           const repoUrl = `https://github.com/${githubConfig.repo}/issues`;
           if (!isJsonMode) {
