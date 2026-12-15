@@ -26,7 +26,7 @@ import {
   registerBuiltInCommands,
   BUILT_IN_COMMAND_NAMES,
 } from './command-registry.js';
-import { setWorklogDirOverride } from './worklog-paths.js';
+import { setWorklogDirOverride, getWorklogDirEnvOverride } from './worklog-paths.js';
 import {
   shouldCacheReadInvocation,
   isPureReadCommand,
@@ -71,11 +71,14 @@ export async function main({ cache, cacheEnabled }: CliMainOptions): Promise<voi
   program.hook('preAction', () => {
     const opts = program.opts();
 
-    // Apply --worklog-dir override if provided
+    // Apply --worklog-dir override if provided, else fall back to
+    // WL_WORKLOG_DIR (precedence flag > env > cwd, WL-0MXNREW6F0059ZB0). The
+    // env fallback mirrors the early apply in src/cli.ts — clearing it here
+    // would silently drop the store the fast path resolved.
     if (opts.worklogDir) {
       setWorklogDirOverride(opts.worklogDir);
     } else {
-      setWorklogDirOverride(undefined);
+      setWorklogDirOverride(getWorklogDirEnvOverride());
     }
 
     const cliFormat = opts.format;

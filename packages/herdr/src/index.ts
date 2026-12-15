@@ -171,6 +171,7 @@ import {
   type DowntimeNextResult,
   type DowntimeClaimExpected,
   type DowntimeClaimResult,
+  type DowntimeSkillKind,
   type DowntimeSpawn,
   type DowntimeSpawnResult,
   type ScheduledPrompt,
@@ -193,6 +194,8 @@ import {
 import { createRoundRobinRegistry, type RoundRobinRegistry } from './downtime-round-robin.js';
 import {
   createBoundedLogSink,
+  singleLineDiagnostic,
+  sinkFromDeps,
   type DispatcherDiagnosticSink,
 } from './downtime-worker.diagnostic-sink.js';
 import type { AuditCandidateScopeResult } from './downtime-worker.gates.js';
@@ -327,12 +330,14 @@ export {
 // `DISPATCHER_ASSIGNEE` and `fetchCriticalBlockers` stay OUT of the consumed
 // public surface. The two claim identities are deliberately distinct
 // (WL-0MW55V82X009JYRV): interactive agent commands claim `Map`
-// (AGENT_ASSIGNEE, the producer sentinel), the downtime dispatcher claims
-// `dispatcher` (DISPATCHER_ASSIGNEE, a releasable claim).
+// (AGENT_ASSIGNEE, the producer sentinel), the downtime dispatcher claims a
+// skill-derived `* (D)` member of the claim family (DISPATCHER_ASSIGNEE is
+// the legacy member, still readable; WL-0MXL32NYG009SOTL).
 
 import {
   DISPATCHER_ASSIGNEE,
   claimItemForAgentCommand,
+  dispatcherClaimFor,
   fetchCriticalBlockers,
   resolveInteractiveDispatchPriority,
 } from './index.claim.js';
@@ -398,6 +403,7 @@ export {
 
 import {
   defaultRunningDowntimePanesResolver,
+  defaultStalledLastTurnReader,
   defaultStalledPaneRootResolver,
   defaultStalledPanesLister,
   defaultStalledResumePromptAgent,
@@ -872,6 +878,18 @@ export function createDowntimeDeps(
         // every return (WL-0MWJE9IEH001R3P1): the dispatch attempt threads it
         // into admission so ONE read answers the whole attempt.
         let proxyAvailability: AuditAvailabilityOutcome | undefined;
+        // ONE pane-list subprocess per `getActiveAudit` call
+        // (WL-0MXMH6G3N008JNCU AC6): the divergence evidence and the legacy
+        // repair read the SAME `hostBudgetLivePanes(...)` projection the
+        // dispatch-admission path counts against, memoised here so neither can
+        // pay for a second `herdr pane list`. It is still read LAZILY — the
+        // admitting pre-check (which runs once per audit candidate) never
+        // touches it; only the refusing/repair paths do.
+        let livePaneRead: HostBudgetLivePanesResult | undefined;
+        const readLivePanes = async (): Promise<HostBudgetLivePanesResult> => {
+          livePaneRead ??= await hostBudgetLivePanes(runningPanesResolver, cwd);
+          return livePaneRead;
+        };
         if (isLegacyAuditBudgetEnabled()) {
           const coordinationDir = getMachineCoordinationDir();
           if (coordinationDir !== null) {
@@ -884,7 +902,7 @@ export function createDowntimeDeps(
               // Repair only when the pane read SUCCEEDED; a failed read is
               // UNKNOWN and must not rewrite the corrupt ledger from nothing
               // (WL-0MW9VQX5T001GCUP AC1c — the audit repair half).
-              const livePanes = await hostBudgetLivePanes(runningPanesResolver, cwd);
+              const livePanes = await readLivePanes();
               state = readAuditBudgetState({
                 dir: coordinationDir,
                 root: cwd,
@@ -925,7 +943,17 @@ export function createDowntimeDeps(
           // no ledger read for evidence it cannot use.
           const availability =
             outcome !== undefined && outcome.status === 'ok' ? outcome.availability : undefined;
-          const localEvidence = decision.active ? readAuditLocalEvidence() : null;
+          // AC6: the SAME pane projection admission counts against, read
+          // LAZILY — only the refusing path needs local evidence, so the
+          // admitting pre-check (once per audit candidate) pays nothing. An
+          // UNKNOWN read (a failed pane list) passes NO projection, which
+          // degrades the evidence to the freshness rule — never to "no
+          // panes".
+          const paneRead = decision.active ? await readLivePanes() : undefined;
+          const localEvidence =
+            paneRead === undefined
+              ? null
+              : readAuditLocalEvidence(paneRead.ok ? { livePanes: paneRead.panes } : {});
           const coordinationDir = getMachineCoordinationDir();
           const leak = observeAuditLeak(
             coordinationDir,
@@ -1256,7 +1284,11 @@ export function createDowntimeDeps(
     // scheduled dispatch and the existing tiers are unaffected; `wl init` is
     // the provisioning path (AC2).
     async getDueScheduledPrompt(cwd: string): Promise<ScheduledPrompt | null> {
-      const { entries } = loadScheduledPrompts(cwd);
+      // The loader's logger is a dispatcher diagnostic
+      // (WL-0MXLS9FW3006IFMN AC1): route it through the bound sink so an
+      // unreadable/malformed config never writes to the interactive pane's
+      // pty. Absent sink ⇒ the loader's own stderr default (byte-identical).
+      const { entries } = loadScheduledPrompts(cwd, sinkFromDeps(this));
       return getFirstDuePrompt(entries);
     },
     // Scheduled-prompts persist (WL-0MSS1Q5ER007QDKX): atomic tmp+rename
@@ -1273,6 +1305,7 @@ export function createDowntimeDeps(
       expected: DowntimeClaimExpected,
       cwd?: string,
       migrateStage?: string,
+      kind?: DowntimeSkillKind,
     ): Promise<DowntimeClaimResult> {
       // CAS claim (RCA WL-0MSRBFFLN005W3VT design point 1): the transition
       // only applies while the item is still in the state the tier selected
@@ -1281,7 +1314,12 @@ export function createDowntimeDeps(
       // (no pane, no marker, no success record) and is never silently
       // discarded (WL-0MSLWJ310000ND0X absorbed): the outcome reason
       // ('claim-failed' / 'wl-error') is the durable observable, and the
-      // failure detail is written to stderr like claimItemForAgentCommand.
+      // failure detail goes to the dispatcher DIAGNOSTIC SINK
+      // (WL-0MXLS9FW3006IFMN AC1) — in the interactive TUI that is the bounded
+      // `downtime-console.log`, so a `wl` error blob can never corrupt the
+      // rendered worklist frame; standalone/CLI keeps the stderr default. The
+      // body is collapsed to one bounded line (AC3) because a raw
+      // pretty-printed JSON error would otherwise span lines.
       //
       // Cross-root (WL-0MTQ14W7L003II5A): `cwd` is the offer's worklog root
       // — the coordination leader claims offers in the offering instance's
@@ -1291,12 +1329,20 @@ export function createDowntimeDeps(
       // Retired-stage migration (WL-0MTYL7DX9000MZOH): `migrateStage`
       // advances a retired `in_progress`-stage item to the tier's target
       // stage atomically with the claim (see claimWorkItem).
-      const result = await claimWorkItem(itemId, assignee, expected, cwd, migrateStage);
+      //
+      // Skill-derived claim (WL-0MXL32NYG009SOTL): the dispatcher names the
+      // skill it started (`Implement (D)`, `Audit (D)`, …) instead of the
+      // opaque legacy literal, so the worklist shows WHAT is running. A caller
+      // with no tier (tests, scheduled prompts) keeps the legacy `assignee`.
+      const claimAssignee = kind === undefined ? assignee : dispatcherClaimFor(kind);
+      const result = await claimWorkItem(itemId, claimAssignee, expected, cwd, migrateStage);
       if (result.success) return { ok: true };
-      process.stderr.write(
-        `[worklog-plugin] Downtime claim failed for ${itemId}: ` +
-          `${result.error ?? 'unknown error'}` +
-          `${result.stale ? ' (another pane won the claim race — dispatch aborted)' : ''}\n`,
+      sinkFromDeps(this)(
+        singleLineDiagnostic(
+          `Downtime claim failed for ${itemId}: ` +
+            `${result.error ?? 'unknown error'}` +
+            `${result.stale ? ' (another pane won the claim race — dispatch aborted)' : ''}`,
+        ),
       );
       return result.stale
         ? { ok: false, reason: 'stale', error: result.error }
@@ -1724,6 +1770,11 @@ export function createDowntimeDeps(
         },
         {
           ledgerPath: opts.ledgerPath ?? join(cwd, '.worklog', 'pane-close-ledger.jsonl'),
+          // Diagnostics route through the dispatcher sink
+          // (WL-0MXLS9FW3006IFMN AC1): both the pass's own warnings and the
+          // error line below are tick-driven diagnostics, so neither may land
+          // on the interactive pane's pty. Absent sink ⇒ stderr default.
+          onWarn: (message) => sinkFromDeps(this)(singleLineDiagnostic(message)),
           // Idempotency across runs (WL-0MWJ7QYX0001KAQX AC1): the reaper
           // itself now writes the rolling-log pane-close record, so this read
           // of the SAME single record is a real cross-run guard (it also
@@ -1733,7 +1784,7 @@ export function createDowntimeDeps(
         },
       );
       if (result.error) {
-        process.stderr.write(`[worklog-plugin] Pane-close reaper: ${result.error}\n`);
+        sinkFromDeps(this)(singleLineDiagnostic(`Pane-close reaper: ${result.error}`));
       }
     },
     async rollbackClaim(
@@ -1883,8 +1934,20 @@ export function createDowntimeDeps(
     // an ADMITTED audit holds, re-deriving the session id from the item id
     // (`auditLeaseSessionId`) so no state is threaded. Idempotent and
     // best-effort: an unwired client, an unheld session or a throwing release
-    // is a non-event (a leaked lease is bounded by the proxy's own expiry,
-    // which the availability read reports as `reclaimed`).
+    // is a non-event.
+    //
+    // Corrected assumption (WL-0MXMH5WB10025E19, documented by
+    // WL-0MXMH6RVU003YZY6): a leaked lease is NO LONGER 'bounded by the
+    // proxy's own expiry' as a matter of course — the pane sweep renews a live
+    // audit's lease for as long as its pane is up
+    // (`downtime-worker.audit-lease-renew.ts`), precisely so a multi-hour audit
+    // keeps the proxy's `cap`. Expiry therefore bounds only a crashed/aborted
+    // dispatch whose release could not run (the proxy reclaims it one TTL
+    // after the last renewal); this terminal path is the only call that ends a
+    // healthy audit's lease, and the renewal sweep is the only call that
+    // extends it. The real backstops for an unreleased lease are the
+    // pane-close reaper's release, the tick reconciliation pass and the
+    // bounded leak self-heal/escalation (WL-0MXMH6LZG0060SFY).
     async releaseAuditLease(this: DowntimeWorkerDeps, itemId: string, cwd: string, release): Promise<void> {
       if (this.auditLeaseClient === undefined) return;
       try {
@@ -1917,6 +1980,12 @@ export function createDowntimeDeps(
           fetchItem: fetchAuditItemById,
           readEntries: readDowntimeLogEntries,
           resolveRoot: defaultStalledPaneRootResolver,
+          // Turn-end evidence (WL-0MXKTZHWN003SW8X AC4): the pane's own pi
+          // session log decides whether a resume is justified. Without this
+          // seam a pane that merely ended its turn to ask the producer a
+          // question would be nudged with `continue` once the stall threshold
+          // elapsed — the misfire this gate exists for.
+          readLastTurn: async (sessionPath) => defaultStalledLastTurnReader(sessionPath),
           // Bounded model-cooldown wake (WL-0MV5639GG00085Q7): the machine-wide
           // signal is read once per scan; a due entry lets the scan offer a
           // cooldown candidate that bypasses the generic stall threshold.
@@ -1961,6 +2030,9 @@ export function createDowntimeDeps(
           promptAgent: defaultStalledResumePromptAgent,
           startAgent: defaultStalledResumeStartAgent,
           readEntries: readDowntimeLogEntries,
+          // Re-read the turn end here too (WL-0MXKTZHWN003SW8X): the resume
+          // decides, not the scan's snapshot.
+          readLastTurn: async (sessionPath) => defaultStalledLastTurnReader(sessionPath),
           recordAttempt: async (root, entry) => {
             await appendDowntimeLogEntry(root, JSON.stringify(entry));
           },
@@ -2144,14 +2216,16 @@ export async function main(): Promise<void> {
   // change applies on restart, exactly like the poller). Fail-open by
   // construction: an older proxy answers 404 → the client resolves null and
   // dispatch behaves exactly as before.
-  // Dispatcher claim identity (WL-0MW55V82X009JYRV): the downtime dispatcher
-  // is an AGENT working the item, so it claims as `dispatcher` — a releasable
-  // claim, released on every terminal outcome and never treated as a
-  // scheduling hold. It must NOT use `AGENT_ASSIGNEE` (`Map`), the producer
-  // sentinel: a `Map` claim is preserved at session exit and skipped by the
-  // stale-claim reaper, which strands auto-dispatched items forever
-  // (WL-0MW51OB1Y0073TLG). Interactive agent commands keep claiming `Map`
-  // via `claimItemForAgentCommand`.
+  // Dispatcher claim identity (WL-0MW55V82X009JYRV, family WL-0MXL32NYG009SOTL):
+  // the downtime dispatcher is an AGENT working the item, so it claims with the
+  // skill it started — `Implement (D)`, `Audit (D)`, … (`dispatcherClaimFor`) —
+  // a releasable claim, released on every terminal outcome and never treated
+  // as a scheduling hold. The legacy `dispatcher` literal below is only the
+  // fallback for a caller with no tier (kept readable for in-flight items). It
+  // must NOT use `AGENT_ASSIGNEE` (`Map`), the producer sentinel: a `Map` claim
+  // is preserved at session exit and skipped by the stale-claim reaper, which
+  // strands auto-dispatched items forever (WL-0MW51OB1Y0073TLG). Interactive
+  // agent commands keep claiming `Map` via `claimItemForAgentCommand`.
   const downtimeDeps = createDowntimeDeps(SEND_TO_PI_SCRIPT, DISPATCHER_ASSIGNEE);
   // TUI-owned diagnostic sink (parent WL-0MX7YMCBH002L1LQ child 3): main() is
   // the interactive worklist entry (herdr launches `src/start.ts` → main() →
@@ -2227,7 +2301,17 @@ export async function main(): Promise<void> {
         // Per-turn locality preference (slice C4 AC1), forwarded to every
         // dispatched pane as `HERDR_LOCAL_PREFERENCE`. The extension turns it
         // into the `X-Local-Preference` header and records the route log.
-        localPreference: s.downtimeLocalPreference,
+        //
+        // WL-0MXNWTM1O000V03P: forward the value ONLY when the operator
+        // persisted it. With no persisted key the dispatch boundary resolves
+        // against its own default (downtime backlog → DOWNTIME_LOCAL_PREFERENCE
+        // `local-preferred`, scheduled/background → BACKGROUND_LOCAL_PREFERENCE
+        // `remote-ok`). Forwarding the non-explicit default here would drag
+        // scheduled/background panes onto the backlog default and break the
+        // background policy (unattended work never queues local capacity).
+        ...(s.downtimeLocalPreferenceExplicit
+          ? { localPreference: s.downtimeLocalPreference }
+          : {}),
         // Locality precedence (WL-0MVNUIW77000VYAX AC2/AC4): an explicitly
         // persisted `downtimeLocalPreference` is the operator's policy and
         // wins for every dispatch; when the key is absent the dispatch

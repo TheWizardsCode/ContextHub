@@ -296,7 +296,8 @@ export function importWorkItems(
         (stored.summary ?? null) !== (audit.summary ?? null) ||
         (stored.rawOutput ?? null) !== (audit.rawOutput ?? null) ||
         (stored.author ?? null) !== (audit.author ?? null) ||
-        (stored.fingerprint ?? null) !== (audit.fingerprint ?? null)
+        (stored.fingerprint ?? null) !== (audit.fingerprint ?? null) ||
+        (stored.fingerprintSchema ?? null) !== (audit.fingerprintSchema ?? null)
       );
     });
     if (auditsToSave.length > 0) {

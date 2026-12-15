@@ -11,6 +11,31 @@ These options apply to any command:
 - `--verbose` — Enable verbose output (extra timing / debug info where supported).
 - `-F, --format <format>` — Choose human display format: `full` (default), `summary`, `concise`, `normal`, `raw`, `markdown`, `text`/`plain`, or `auto`.
 - `-w, --watch [seconds]` — Rerun the command every N seconds (default: 5).
+- `--worklog-dir <path>` — Explicit path to the `.worklog` directory to operate on,
+  bypassing automatic directory resolution. Also accepted as `--worklog-dir=<path>`.
+
+### Store resolution precedence
+
+Every command resolves one worklog store. The resolution order is
+**flag > environment > cwd**:
+
+1. `--worklog-dir <path>` (or `--worklog-dir=<path>`) — wins over everything.
+2. `WL_WORKLOG_DIR=<path>` — the environment equivalent of the flag; a non-empty
+   value names the `.worklog` directory to operate on. It is ignored when unset,
+   empty or whitespace-only. This is the same variable name the Python skill
+   scripts use, so one environment can point the whole toolchain at one store.
+3. cwd discovery — walk up from the working directory to the repository root and
+   use the nearest genuine `.worklog/`.
+
+The override is applied **before any store is loaded**, so `ctx.dataPath`, the
+`-f/--file` default and the read-cache key all describe the resolved store.
+Use case: a driven agent session working inside another repository's worktree can
+be pointed at its owning project's store with one variable, instead of editing
+every invocation (`--worklog-dir` still wins for a one-off override).
+
+The `wl sync` guards are unchanged by the fallback: a store resolved from a
+different git repository than the process cwd is still refused
+(cross-project sync blocked), and a worktree never gets a second store.
 
 
 ### Read cache (environment variables)
@@ -80,6 +105,25 @@ The check resolves through the same `node_modules/@worklog/shared` link the
 runtime uses, so a linked worktree without its own `dist/` (which resolves the
 main checkout's build) never trips it. Details:
 [`docs/dev/wl-shared-dist-diagnostic.md`](docs/dev/wl-shared-dist-diagnostic.md).
+
+**Stale build and the global `wl` link.** `dist/` is gitignored, so a source
+edit or `git pull` does not change the installed CLI until it is rebuilt, and
+`wl --version` cannot reveal the gap (the version string is baked into the same
+build). `wl --version` therefore warns on **stderr** when `dist/cli.js` predates
+a non-generated file under `src/` — stdout stays the bare version, so `--json`
+parsers are unaffected — and `WL_IGNORE_STALE_BUILD=1` silences that warning
+without making the build fresh. Rebuild and relink `/usr/local/bin/wl` with one
+idempotent command:
+
+```sh
+npm run install:wl     # rebuild + verify + relink + verify
+npm run check:wl       # verify only (no build, no writes)
+```
+
+The one place covering the link chain, the freshness guard and troubleshooting
+is [`docs/dev/wl-rebuild-and-relink.md`](docs/dev/wl-rebuild-and-relink.md);
+the guard's cost and import-budget ratchet are in
+[`docs/dev/wl-startup-import-budget.md`](docs/dev/wl-startup-import-budget.md#stale-build-warning-on---version-wl-0mxih5khf003qtfg).
 
 ### Spawn instrumentation and CPU-seconds per refresh cycle
 
@@ -1111,6 +1155,40 @@ Leaf items (items without children, or whose children are all completed) continu
 
 Items whose parent (or ancestor) has status `in-progress` are **not** returned — the entire in-progress subtree is skipped from `wl next` recommendations. This includes critical-priority children.
 
+**An epic's readiness is derived from its children.** An item that has non-closed children but no *startable* child — every child dependency-blocked, or inside an in-progress subtree — is not returned, even though the epic's own `status` stays `open` and it owns no blocking edge. A child blocked by an unresolved cross-project target holds its epic too (fail closed). The hold is a **read-time derivation**: no status, stage or dependency edge is written, so unblocking one child makes the very next read offer the epic again. Pass `--include-blocked` to inspect such an epic anyway; the same gate applies to `wl worklist` and batch mode, and leaves leaves (and items whose children are all closed) untouched.
+
+A worked cycle, with an epic (`PROJ-EPIC`) whose two children each depend on an
+open blocker:
+
+```sh
+# Both children held: the epic is not offered (its blockers compete instead).
+$ wl next --json
+{ "success": true, "workItem": { "id": "PROJ-B1", ... },
+  "reason": "Blocking issue for ... PROJ-C1" }
+
+# Inspect it deliberately: the hold names the children and their edges.
+$ wl next --include-blocked --json
+{ "success": true,
+  "workItem": { "id": "PROJ-EPIC", ... },
+  "child_readiness": { "id": "PROJ-EPIC", "holding_children": [
+    { "id": "PROJ-C1", "status": "blocked", "blockers": ["PROJ-B1"] },
+    { "id": "PROJ-C2", "status": "blocked", "blockers": ["PROJ-B2"] } ] } }
+
+# One blocker reaches a closing stage: the epic is a candidate again, with no
+# write by the hold itself (`child_readiness` is now omitted).
+$ wl next --json
+{ "success": true, "workItem": { "id": "PROJ-EPIC", ... },
+  "reason": "Next open item by sort_index (priority high)" }
+```
+
+A batch read (`wl next -n <count> --json`) reports the held epics beside the
+feed instead, as `held_items` — every open held epic with its
+`holding_children` — so a dispatcher or a report citing the selection payload
+can name what the gate excluded rather than showing a bare absence. The key is
+omitted when nothing is held; the single-item shape never carries `held_items`,
+and an item that is not held never carries `child_readiness`, so every other
+payload stays byte-identical.
+
 In blocker-surfacing and critical-escalation paths, child blockers are never returned directly: a child blocker whose parent is a selectable actionable root is surfaced as that parent instead, and a child blocker whose parent is not selectable is hidden entirely (returning null with a clear reason when no other work is available).
 
 In batch mode (`-n <count>`), children of returned parents are also excluded from subsequent results, ensuring the batch never contains items from the same subtree.
@@ -1187,6 +1265,7 @@ When using `--json` mode with a single item result, the output contains:
   - `auditResult` — the audit readiness value (`true`, `false`, or `null`).
   - `childCount` (integer) — number of direct children for this work item. Items with no children return `0`.
 - `reason` (string) — the selection reason.
+- `child_readiness` (object, optional) — the item's own child-derived hold, present only when its children are all held: `{ id, holding_children: [{ id, status, blockers }] }`, where `blockers` are the dependency-edge target ids holding that child. Only reachable for a held epic, i.e. under `--include-blocked` (see *Hierarchy-aware selection*).
 
 When requesting multiple items (`-n <count>`) with grouping enabled (the default when `-n > 1`), each result entry includes an additional `group` field:
 
@@ -1198,6 +1277,7 @@ When requesting multiple items (`-n <count>`), the output wraps results in:
 - `count` (integer) — number of results returned.
 - `requested` (integer) — the requested count.
 - `results` (array) — array of result objects, each with `workItem` (including `childCount`), `reason`, and optionally `group`.
+- `held_items` (array, optional) — every open epic held by child readiness in the store, as `{ id, holding_children: [{ id, blockers }] }`; omitted when nothing is held. The per-item `results`/`workItems` shape is unchanged.
 - `note` (string, optional) — note about available vs requested counts.
 
 #### Parallel-safe grouping

@@ -74,6 +74,11 @@ function parseStartOnNotReached(message: string): { startOn?: string } | null {
  * (WL-0MV85WCJJ0087VMP). Targets the configured worklog database via
  * `--worklog-dir` when set.
  *
+ * The `assignee` argument is written verbatim: the downtime dispatcher passes
+ * the skill-derived claim for the tier it dispatched
+ * (`dispatcherClaimFor(kind)` → `Implement (D)`, `Audit (D)`, …,
+ * WL-0MXL32NYG009SOTL), so this leaf stays free of any claim-identity policy.
+ *
  * With `expected` (status/stage), the claim is a compare-and-swap (RCA
  * WL-0MSRBFFLN005W3VT design point 1): `--if-status`/`--if-stage` are
  * passed to `wl update`, so the transition only applies while the item is

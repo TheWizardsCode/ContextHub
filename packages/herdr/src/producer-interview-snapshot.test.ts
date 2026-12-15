@@ -315,6 +315,26 @@ describe('deriveProducerInterviewHolds — the dispatcher predicates', () => {
     expect(
       deriveProducerInterviewHolds({ ...item, assignee: 'dispatcher' }, [], NOW),
     ).not.toContain('assignee-hold');
+    // WL-0MXL32NYG009SOTL AC2: the whole dispatch-claim family is not a hold —
+    // the inline `!== 'dispatcher'` comparison this predicate used to run
+    // would have turned a skill-named claim into a spurious producer hold.
+    for (const claim of [
+      'Implement (D)',
+      'Audit (D)',
+      'Plan (D)',
+      'Intake (D)',
+      'Risk-effort (D)',
+      ' audit (d) ',
+    ]) {
+      expect(
+        deriveProducerInterviewHolds({ ...item, assignee: claim }, [], NOW),
+        claim,
+      ).not.toContain('assignee-hold');
+    }
+    // A bare skill name (the session's own claim) still IS a hold.
+    expect(
+      deriveProducerInterviewHolds({ ...item, assignee: 'Implement' }, [], NOW),
+    ).toContain('assignee-hold');
     expect(
       deriveProducerInterviewHolds(
         { ...item, startOn: '2026-11-26T00:00:00.000Z' },

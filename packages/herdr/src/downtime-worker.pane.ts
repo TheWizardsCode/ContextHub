@@ -205,7 +205,17 @@ export interface DowntimeSpawnHandle {
  * appeared is never logged as a success.
  */
 export type DowntimeSpawnResult =
-  | { ok: true }
+  | {
+      ok: true;
+      /**
+       * Pane id of the spawned agent, when the spawn boundary can name it
+       * (WL-0MXHFEBNT007UPFW). The fire-and-forget `send-to-pi.sh` spawn has
+       * no `--pane-id-file`, so production resolves the pane separately (a
+       * running-dispatch pane snapshot diff); injectable seams may supply it
+       * directly. Absent means "not resolved" — never "the spawn failed".
+       */
+      paneId?: string;
+    }
   | { ok: false; error?: string; exitCode?: number | null };
 
 /** Injectable spawn boundary (matches the repo's injectable-seam pattern). */

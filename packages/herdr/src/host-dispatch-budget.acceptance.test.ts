@@ -127,6 +127,7 @@ import {
   makeDeps,
 } from './downtime-worker.fixtures.js';
 import { createDowntimeDeps } from './index.js';
+import { DISPATCHER_ASSIGNEE } from './assignee-identities.js';
 
 /** Deterministic clock: 2026-11-03T12:00:00.000Z. */
 const T0 = Date.parse('2026-11-03T12:00:00.000Z');
@@ -1182,7 +1183,7 @@ describe('audit pre-check and admission agree (WL-0MWAMSK9H005BOHD AC2)', () => 
     await withMachineDir(async (dir) => {
       writeCaps(dir, { maxAudit: 5 });
       // The real production pre-check; only the availability seam is injected.
-      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', 'dispatcher');
+      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
 
       const states: AuditAvailabilityOutcome[] = [
         { status: 'ok', availability: { cap: 5, live: 0, available: true } },
@@ -1232,8 +1233,18 @@ describe('audit divergence logged by the real pre-check (WL-0MWAMSK9H005BOHD AC2
     await withMachineDir(async (dir) => {
       writeCaps(dir, { maxAudit: 5 });
       // The worklog root IS the temp dir, so the real coordination-log append
-      // lands somewhere observable.
-      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', 'dispatcher');
+      // lands somewhere observable. The live-pane projection is INJECTED (an
+      // authoritative empty machine-wide read) so the evidence rule — and the
+      // provenance field it records — is deterministic instead of depending on
+      // whatever `herdr pane list` answers on this host
+      // (WL-0MXMH6G3N008JNCU).
+      const deps = createDowntimeDeps(
+        '/path/to/send-to-pi.sh',
+        DISPATCHER_ASSIGNEE,
+        undefined,
+        undefined,
+        async () => ({ ok: true, count: 0, paneIds: [], records: [] }),
+      );
       deps.readAuditAvailability = async () => ({
         status: 'ok',
         availability: { cap: 5, live: 5, available: false },
@@ -1257,7 +1268,10 @@ describe('audit divergence logged by the real pre-check (WL-0MWAMSK9H005BOHD AC2
         expect(divergences).toHaveLength(1);
         expect(divergences[0].auditBudget).toEqual({
           proxy: { live: 5, cap: 5, available: false },
-          local: { live: 0, maxAudit: 5 },
+          // Pane-aware evidence: a trusted projection was supplied, so the
+          // figure names the rule that produced it (AC2). No audit entry is
+          // in the ledger, so both rules agree on `live: 0`.
+          local: { live: 0, maxAudit: 5, source: 'pane-aware' },
         });
       });
     });
@@ -1269,7 +1283,7 @@ describe('audit divergence logged by the real pre-check (WL-0MWAMSK9H005BOHD AC2
 describe('audit lease released at audit pane close (WL-0MWFJH3NW006F5GN AC3)', () => {
   it('the real recordPaneClose seam releases the proxy lease for a closed audit pane', async () => {
     await withMachineDir(async (dir) => {
-      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', 'dispatcher');
+      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
       const released: string[] = [];
       deps.auditLeaseClient = {
         acquire: async () => ({ status: 'ok', lease: { sessionId: 'x', expiresAt: 0 } }),
@@ -1300,7 +1314,7 @@ describe('audit lease released at audit pane close (WL-0MWFJH3NW006F5GN AC3)', (
 
   it('an unwired lease client is a non-event (the pane-close record still lands)', async () => {
     await withMachineDir(async (dir) => {
-      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', 'dispatcher');
+      const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
       deps.auditLeaseClient = undefined;
       // The close path runs to completion with no lease client and no throw.
       await expect(

@@ -18,6 +18,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 describe('parent demotion on child add', () => {
   let tempState: { tempDir: string; originalCwd: string };
@@ -34,7 +35,7 @@ describe('parent demotion on child add', () => {
 
   async function createItem(flags = ''): Promise<string> {
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "Item" ${flags}`
+      `tsx ${cliPath} --json create -t "Item" --description "${IN_REVIEW_AC_SECTION}" ${flags}`
     );
     return JSON.parse(stdout).workItem.id;
   }

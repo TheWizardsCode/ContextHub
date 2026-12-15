@@ -22,6 +22,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 describe('audit lifecycle preservation and provenance', () => {
   let tempState: { tempDir: string; originalCwd: string };
@@ -38,7 +39,7 @@ describe('audit lifecycle preservation and provenance', () => {
 
   async function createItem(flags = '', title = 'Item'): Promise<string> {
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "${title}" ${flags}`,
+      `tsx ${cliPath} --json create -t "${title}" --description "${IN_REVIEW_AC_SECTION}" ${flags}`,
     );
     return JSON.parse(stdout).workItem.id;
   }
@@ -104,6 +105,17 @@ describe('audit lifecycle preservation and provenance', () => {
 
   it('names the empty acceptance-criteria case on an AC-less demotion (AC2)', async () => {
     const childId = await createItem('--status completed --stage in_review', 'AC-less child');
+
+    // The in-review guard back-fills rows from the fixture description, so the
+    // "AC-less" shape is produced the way legacy data has it: an item already
+    // in review whose rows were removed. (`wl doctor acceptance-criteria`
+    // reports and triages that population.)
+    const { stdout: beforeDelete } = await execAsync(
+      `tsx ${cliPath} --json ac show ${childId}`,
+    );
+    for (const row of JSON.parse(beforeDelete).criteria ?? []) {
+      await execAsync(`tsx ${cliPath} --json ac delete ${row.id}`);
+    }
 
     const { stdout } = await execAsync(
       `tsx ${cliPath} --json ac show ${childId}`,

@@ -140,6 +140,43 @@ it('should auto-sync after deleting a single work item', async () => {
   expect(result.stderr).not.toContain('auto-sync after delete failed');
 });
 
+/**
+ * AC5(c) of WL-0MXI98ZQY000D5VK: a fast push is unaffected — it does not hit
+ * the wall-clock ceiling, and the ephemeral JSONL is removed exactly as it was
+ * before the bound existed.
+ *
+ * The deletion must be observed, not assumed. Two assertions make it
+ * non-vacuous:
+ *   1. the mock push copied `.worklog/worklog-data.jsonl` to the remote, which
+ *      proves the export happened and the push published it;
+ *   2. the local copy is gone afterwards, which proves the command layer
+ *      deleted it only after that successful push.
+ * (The push layer itself never deletes the caller's file; that boundary is
+ * covered in tests/sync/push-timeout.test.ts.)
+ */
+it('should delete the ephemeral JSONL after a successful auto-sync push (WL-0MXI98ZQY000D5VK AC5c)', async () => {
+  const created = await createItem('Test item proving ephemeral JSONL cleanup');
+  expect(created.success).toBe(true);
+
+  const localJsonl = path.join(worklogDir, 'worklog-data.jsonl');
+  const remoteJsonl = path.join(remoteDir, '.worklog', 'worklog-data.jsonl');
+
+  const result = await deleteItem(created.workItem.id);
+
+  // The fast (mock) push succeeded: no timeout, no auto-sync failure.
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout).success).toBe(true);
+  expect(result.stderr).not.toContain('auto-sync after delete failed');
+  expect(result.stderr).not.toContain('syncPushTimeoutMs / WL_SYNC_PUSH_TIMEOUT_MS');
+
+  // 1. The export existed and reached the remote during the push.
+  expect(fs.existsSync(remoteJsonl), 'the successful push must publish the exported JSONL').toBe(true);
+  expect(fs.readFileSync(remoteJsonl, 'utf-8')).toContain(created.workItem.id);
+
+  // 2. The local ephemeral copy is deleted after that successful push.
+  expect(fs.existsSync(localJsonl), 'a successful push must delete the local ephemeral JSONL').toBe(false);
+});
+
 it('should auto-sync after recursive delete of parent with children', async () => {
   // Create parent and child
   const parent = await createItem('Parent item');
@@ -198,6 +235,57 @@ it('should handle sync failures gracefully without failing the delete', async ()
   // If there's no warning (sync succeeded), that's also fine
   // The important thing is the delete result is returned regardless
 });
+
+it('should warn and exit 0 when the auto-sync push times out (WL-0MXI98ZQY000D5VK)', async () => {
+  // Make `git push` hang and bound it tightly so the delete's auto-sync hits
+  // the push timeout instead of waiting for the connection.
+  const shimDir = path.join(tempDir, 'hanging-push-shim');
+  fs.mkdirSync(shimDir, { recursive: true });
+  const mockGit = path.join(path.dirname(new URL(import.meta.url).pathname), 'mock-bin', 'git');
+  const shimPath = path.join(shimDir, 'git');
+  fs.writeFileSync(
+    shimPath,
+    [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "push" ]; then',
+      '    sleep 60',
+      '    exit 1',
+      '  fi',
+      'done',
+      `exec ${JSON.stringify(mockGit)} "$@"`,
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+  fs.chmodSync(shimPath, 0o755);
+
+  const savedPath = process.env.PATH;
+  const savedPushTimeout = process.env.WL_SYNC_PUSH_TIMEOUT_MS;
+  process.env.PATH = `${shimDir}${path.delimiter}${savedPath ?? ''}`;
+  process.env.WL_SYNC_PUSH_TIMEOUT_MS = '300';
+
+  try {
+    const created = await createItem('Test item for push timeout warning');
+    expect(created.success).toBe(true);
+
+    const result = await deleteItem(created.workItem.id);
+
+    // The delete itself succeeds; the timeout is a warning, not a failure.
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.success).toBe(true);
+    expect(result.stderr).toContain('Warning: auto-sync after delete failed');
+    expect(result.stderr).toContain('syncPushTimeoutMs / WL_SYNC_PUSH_TIMEOUT_MS');
+
+    // The exported JSONL is retained so the next successful push publishes it.
+    expect(fs.existsSync(path.join(worklogDir, 'worklog-data.jsonl'))).toBe(true);
+  } finally {
+    process.env.PATH = savedPath;
+    if (savedPushTimeout === undefined) delete process.env.WL_SYNC_PUSH_TIMEOUT_MS;
+    else process.env.WL_SYNC_PUSH_TIMEOUT_MS = savedPushTimeout;
+  }
+}, 30000);
 
 it('should work with --no-recursive and --no-sync together', async () => {
   // Create parent and child

@@ -204,10 +204,26 @@ export interface AuditBudgetProxyEvidence {
 
 /** The local ledger's side of a divergence: the observability-only view. */
 export interface AuditBudgetLocalEvidence {
-  /** Fresh (non-stale) audit entries the local ledger holds. */
+  /** Live audit entries the local ledger holds (see `source` for the rule). */
   live: number;
   /** The local `budget.json` `maxAudit` cap. */
   maxAudit: number;
+  /**
+   * Which counting rule produced `live` (WL-0MXMH6G3N008JNCU) — the evidence
+   * is self-describing, so an operator reading the log knows whether the figure
+   * came from a pane-aware read or from the fallback freshness rule.
+   *
+   *  - `pane-aware` — a TRUSTED live-pane projection was supplied and a
+   *    confirmed audit entry was counted by pane liveness, so a multi-hour
+   *    audit with a live pane is not reported as `live: 0`;
+   *  - `freshness` — no pane projection was available (a failed `herdr pane
+   *    list` is UNKNOWN, never "no panes", WL-0MW9VQX5T001GCUP) and the 2 h
+   *    freshness rule produced the figure.
+   *
+   * Optional and additive: evidence a caller constructs itself (or that was
+   * written before this field existed) keeps the exact pre-existing shape.
+   */
+  source?: 'pane-aware' | 'freshness';
 }
 
 /**
@@ -263,3 +279,137 @@ export interface AuditBudgetDivergence {
    */
   leak?: AuditBudgetLeakEvidence;
 }
+
+// ── Audit-lease renewal lifecycle (WL-0MXMH5P790053EKZ AC5) ────────────
+
+/**
+ * Decision token: a live audit's proxy lease was RENEWED this pass
+ * (WL-0MXMH5P790053EKZ AC1, parent WL-0MXM21EC800532WG AC6).
+ *
+ * The lease lifecycle is the second family of audit-budget evidence beside the
+ * divergence/leak tokens above: `audit-lease-renewed` says the dispatcher kept
+ * an already-held lease alive, so an operator can tell "the lease is being
+ * refreshed" from "the proxy granted a new admission". Emitted at most once per
+ * renew, rate-limited by the decision log's own minimum interval.
+ */
+export const AUDIT_LEASE_RENEWED_REASON = 'audit-lease-renewed';
+/**
+ * Decision token: a renew attempt FAILED (WL-0MXMH5P790053EKZ AC1/AC6).
+ *
+ * Evidence only: the audit keeps running (a failed renew is never a release and
+ * never a pane action) and the failing exchange rides along as `detail` —
+ * `unreachable`, `timeout`, `http-404` or `bad-body`, the vocabulary
+ * {@link AuditLeaseRenewFailureEvidence} fixes.
+ */
+export const AUDIT_LEASE_RENEW_FAILED_REASON = 'audit-lease-renew-failed';
+/**
+ * Decision token: one audit episode exceeded its renewal BOUND
+ * (WL-0MXMH5P790053EKZ AC4).
+ *
+ * Escalation, not release: the parent constraint "never release a
+ * genuinely-held lease" stands, so a wedged-but-alive audit keeps its lease and
+ * is made operator-visible instead. Emitted once per episode.
+ */
+export const AUDIT_LEASE_RENEWAL_BOUNDED_REASON = 'audit-lease-renewal-bounded';
+/**
+ * Decision token: a renew answered `404` — the lease is LOST (WL-0MXMH5P790053EKZ
+ * AC1). The proxy no longer holds the session, so the renewal state is reset and
+ * the next pass re-acquires; the token makes that lapse explainable from the
+ * log alone.
+ */
+export const AUDIT_LEASE_LAPSE_OBSERVED_REASON = 'audit-lease-lapse-observed';
+
+/** Every audit-lease lifecycle token, in documentation order. */
+export const AUDIT_LEASE_LIFECYCLE_REASONS = [
+  AUDIT_LEASE_RENEWED_REASON,
+  AUDIT_LEASE_RENEW_FAILED_REASON,
+  AUDIT_LEASE_RENEWAL_BOUNDED_REASON,
+  AUDIT_LEASE_LAPSE_OBSERVED_REASON,
+] as const;
+
+/** One of the audit-lease lifecycle tokens. */
+export type AuditLeaseLifecycleReason = (typeof AUDIT_LEASE_LIFECYCLE_REASONS)[number];
+
+/**
+ * True when `reason` is an audit-lease lifecycle token.
+ *
+ * The lease-lifecycle counterpart of {@link isHostBudgetDecisionReason}: used by
+ * the decision-log readers to pick the lease-lifecycle entries out of the mixed
+ * decision stream without re-spelling the tokens.
+ */
+export function isAuditLeaseLifecycleReason(
+  reason: unknown,
+): reason is AuditLeaseLifecycleReason {
+  return (
+    typeof reason === 'string' &&
+    (AUDIT_LEASE_LIFECYCLE_REASONS as readonly string[]).includes(reason)
+  );
+}
+
+/**
+ * Why one renew attempt failed, as the decision log names it
+ * (WL-0MXMH5P790053EKZ AC2/AC6).
+ *
+ * Produced by `classifyAuditLeaseRenewFailure` in
+ * `downtime-worker.audit-lease.ts`: the mapping lives there (beside the renew
+ * verb and its outcome type), the vocabulary lives here so a log reader can
+ * recognise every arm without importing the wire client.
+ */
+export type AuditLeaseRenewFailureEvidence =
+  | 'unreachable'
+  | 'timeout'
+  | 'http-404'
+  | 'bad-body'
+  | `http-${number}`;
+
+/**
+ * The four audit-lease lifecycle decision events
+ * (WL-0MXMH5P790053EKZ AC5).
+ *
+ * A discriminated union over `event` whose `reason` is the matching exported
+ * token, so the renewal pass (WL-0MXMH5WB10025E19) can append a decision entry
+ * from a typed value and no caller can invent a fifth spelling. No schema or
+ * file-format change: these are ordinary `kind: 'decision'` entries carrying a
+ * named reason, exactly like the divergence/leak evidence above.
+ */
+export type AuditLeaseLifecycleLogEvent =
+  | {
+      event: 'renewed';
+      reason: typeof AUDIT_LEASE_RENEWED_REASON;
+      /** The work item whose lease was renewed. */
+      itemId: string;
+      /** The live pane the audit is still running in. */
+      paneId: string;
+      /** The dispatch's severity label, echoed from the decision input. */
+      severity?: string;
+      /** When the next renewal becomes due (epoch ms). */
+      nextDueAt: number;
+      /** Renewals already performed in this episode, after this one. */
+      renewCount: number;
+    }
+  | {
+      event: 'renew-failed';
+      reason: typeof AUDIT_LEASE_RENEW_FAILED_REASON;
+      itemId: string;
+      paneId: string;
+      /** The failing exchange, from {@link AuditLeaseRenewFailureEvidence}. */
+      detail: AuditLeaseRenewFailureEvidence;
+    }
+  | {
+      event: 'renewal-bounded';
+      reason: typeof AUDIT_LEASE_RENEWAL_BOUNDED_REASON;
+      itemId: string;
+      paneId: string;
+      /** Renewals performed in this episode when the bound was crossed. */
+      renewCount: number;
+      /** The bound that was crossed. */
+      renewBound: number;
+    }
+  | {
+      event: 'lapse-observed';
+      reason: typeof AUDIT_LEASE_LAPSE_OBSERVED_REASON;
+      itemId: string;
+      paneId: string;
+      /** When the lapsed lease was observed (epoch ms). */
+      observedAt: number;
+    };

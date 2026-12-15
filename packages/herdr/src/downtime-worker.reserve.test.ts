@@ -701,15 +701,15 @@ describe('local-preference forwarding to the pane (C4-AC1)', () => {
   });
 
   it(
-    'AC4/AC5: the settings value reaches the pane — remote-ok by default, local-preferred when persisted',
+    'AC4/AC5: the settings value reaches the pane — local-preferred by default, remote-ok when persisted',
     async () => {
-      // `index.ts` always supplies `loadSettings().downtimeLocalPreference`, so
-      // an unconfigured deployment (no persisted key) dispatches with the
-      // settings default (WL-0MVNUHWH500196K1 AC4), while an explicit
-      // `local-preferred` opt-in is forwarded verbatim and never overridden (AC5).
-      expect(defaultSettings.downtimeLocalPreference).toBe('remote-ok');
+      // WL-0MXNWTM1O000V03P flipped the deployment default: an unconfigured
+      // deployment (no persisted key) dispatches `local-preferred`, while an
+      // explicit `remote-ok` opt-out is forwarded verbatim and never
+      // overridden (AC5).
+      expect(defaultSettings.downtimeLocalPreference).toBe('local-preferred');
 
-      for (const preference of ['remote-ok', 'local-preferred'] as const) {
+      for (const preference of ['local-preferred', 'remote-ok'] as const) {
         const deps = makeDeps({
           getHerdrListHead: vi.fn().mockResolvedValue({ ok: true, items: [planCandidate()] }),
         });
@@ -736,11 +736,11 @@ describe('local-preference forwarding to the pane (C4-AC1)', () => {
     },
   );
 
-  it('AC2: a deployment whose setting is the retired local-only forwards remote-ok instead', async () => {
-    // loadSettings clamps at load (AC3), so the dispatch seam sees `remote-ok`
+  it('AC2: a deployment whose setting is the retired local-only forwards the clamped default instead', async () => {
+    // loadSettings clamps at load (AC3), so the dispatch seam sees the default
     // and never the retired value — the legacy file cannot leak onto the wire.
     const loaded = loadSettings(tempSettingsPathWith({ downtimeLocalPreference: 'local-only' }));
-    expect(loaded.downtimeLocalPreference).toBe('remote-ok');
+    expect(loaded.downtimeLocalPreference).toBe('local-preferred');
     expect(loaded.downtimeLocalPreferenceExplicit).toBe(false);
 
     const deps = makeDeps({
@@ -750,15 +750,15 @@ describe('local-preference forwarding to the pane (C4-AC1)', () => {
 
     expect(outcome.dispatched).toBe(true);
     const spawnOpts = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    expect(spawnOpts.localPreference).toBe('remote-ok');
+    expect(spawnOpts.localPreference).toBe('local-preferred');
     const args = buildDowntimePaneArgs('plan', '/skill:plan WL-X', {
       model: 'code',
       cwd: C2_CWD,
       localPreference: spawnOpts.localPreference,
     });
-    expect(args[args.indexOf('--local-preference') + 1]).toBe('remote-ok');
+    expect(args[args.indexOf('--local-preference') + 1]).toBe('local-preferred');
     const paneSpawn = buildDowntimeSpawnOptions(C2_CWD, { localPreference: spawnOpts.localPreference });
-    expect(paneSpawn.env[LOCAL_PREFERENCE_ENV_VAR]).toBe('remote-ok');
+    expect(paneSpawn.env[LOCAL_PREFERENCE_ENV_VAR]).toBe('local-preferred');
   });
 });
 
@@ -809,9 +809,9 @@ describe('priority-aware locality preference (WL-0MVNUIW77000VYAX)', () => {
 
     expect(outcome.dispatched).toBe(true);
     const spawnOpts = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    expect(spawnOpts.localPreference).toBe('remote-ok');
+    expect(spawnOpts.localPreference).toBe('local-preferred');
     expect(deps.recordDispatch).toHaveBeenCalledWith(
-      expect.objectContaining({ localPreference: 'remote-ok', localPreferenceReason: 'default' }),
+      expect.objectContaining({ localPreference: 'local-preferred', localPreferenceReason: 'default' }),
     );
   });
 

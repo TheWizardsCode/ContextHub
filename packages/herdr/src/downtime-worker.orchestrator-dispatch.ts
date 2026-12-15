@@ -55,6 +55,7 @@ import {
   writeCapacityStarvationSignal,
 } from './downtime-worker.orchestrator-signals.js';
 import type { LeafAuditAdmission } from './downtime-worker.gates.js';
+import type { AuditLeaseRenewEpisode } from './downtime-worker.audit-lease.js';
 import { emitHostBudgetSkipLine } from './host-budget-status.js';
 import { pinKnownProxyRefusalReason, pinProxyRefusalReason } from './downtime-worker.proxy-refusal-tokens.js';
 import { withHostIdentity } from './host-identity.js';
@@ -128,6 +129,8 @@ export interface OrchestratorContext {
    * pass on the first tick.
    */
   lastBudgetReconcileAt: number;
+  /** Audit-lease renewal state (WL-0MXMH5WB10025E19 AC1/AC3/AC5): the cadence gate (0 forces a first-tick pass) and the per-item renewal episodes. */
+  auditLeaseRenewal: { lastPassAt: number; episodes: Map<string, AuditLeaseRenewEpisode> };
   cooldownUntil: number | null;
   errorStrikes: number;
   lastDecisionReason: string | null;

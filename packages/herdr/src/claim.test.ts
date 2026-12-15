@@ -10,7 +10,11 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createDowntimeDeps, extractWorkItemId, claimItemForAgentCommand } from './index.js';
-import { AGENT_ASSIGNEE, DISPATCHER_ASSIGNEE } from './index.claim.js';
+import {
+  AGENT_ASSIGNEE,
+  DISPATCHER_ASSIGNEE,
+  dispatcherClaimFor,
+} from './index.claim.js';
 import {
   claimWorkItem,
   rollbackClaimWorkItem,
@@ -445,26 +449,36 @@ describe('dispatcher claim identity (WL-0MW55V82X009JYRV)', () => {
     resetWorklogDir();
   });
 
-  // The collision this item fixes: one `Map` constant served BOTH the
-  // interactive agent claim and the downtime dispatcher claim, so an
-  // auto-dispatched claim was indistinguishable from a producer hold.
+  // Legacy read (WL-0MXL32ULQ005QW0T AC3): the retired literal is still
+  // DEFINED and readable so in-flight items carrying it keep being treated as
+  // dispatcher claims. New writes use `dispatcherClaimFor(kind)` below.
   it('defines a single dispatcher identity distinct from the Map producer sentinel', () => {
     expect(DISPATCHER_ASSIGNEE).toBe('dispatcher');
     expect(AGENT_ASSIGNEE).toBe('Map');
     expect(DISPATCHER_ASSIGNEE).not.toBe(AGENT_ASSIGNEE);
   });
 
-  it('claims a downtime dispatch with DISPATCHER_ASSIGNEE (releasable claim, not a producer hold)', async () => {
+  it('claims a downtime dispatch with the tier’s skill-derived claim (releasable, not a producer hold)', async () => {
     const mockFn = vi.fn().mockResolvedValue({ stdout: '{"success":true}', stderr: '' });
     setExecFileAsync(mockFn as any);
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
-    const result = await deps.claimItem('WL-ABC', { status: 'open', stage: 'intake_complete' });
+    const result = await deps.claimItem(
+      'WL-ABC',
+      { status: 'open', stage: 'plan_complete' },
+      undefined,
+      undefined,
+      'implement',
+    );
 
     expect(result).toEqual({ ok: true });
     const callArgs = mockFn.mock.calls[0][1] as string[];
-    expect(callArgs[callArgs.indexOf('--assignee') + 1]).toBe('dispatcher');
+    const written = callArgs[callArgs.indexOf('--assignee') + 1];
+    // The tier names the skill it started, never the retired opaque literal.
+    expect(written).toBe(dispatcherClaimFor('implement'));
+    expect(written).toBe('Implement (D)');
+    expect(written).not.toBe(DISPATCHER_ASSIGNEE);
     // The producer sentinel must never appear on a dispatcher claim.
-    expect(callArgs[callArgs.indexOf('--assignee') + 1]).not.toBe('Map');
+    expect(written).not.toBe(AGENT_ASSIGNEE);
   });
 });

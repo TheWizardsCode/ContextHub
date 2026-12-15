@@ -43,9 +43,16 @@ import { AGENT_ASSIGNEE } from './assignee-identities.js';
  * Both identities are DEFINED ONCE in `./assignee-identities.ts` (a leaf
  * module) so `downtime-worker.selection.ts` can consume them without a runtime
  * cycle; this module re-exports them for its own dispatch paths and the
- * existing test surface (WL-0MW55V8PA000CD6P).
+ * existing test surface (WL-0MW55V8PA000CD6P). The dispatcher's skill-derived
+ * claim family (`dispatcherClaimAssignees` / `dispatcherClaimFor`) is
+ * re-exported the same way (WL-0MXL32NYG009SOTL AC5).
  */
-export { AGENT_ASSIGNEE, DISPATCHER_ASSIGNEE } from './assignee-identities.js';
+export {
+  AGENT_ASSIGNEE,
+  DISPATCHER_ASSIGNEE,
+  dispatcherClaimAssignees,
+  dispatcherClaimFor,
+} from './assignee-identities.js';
 
 /**
  * Claim the work-item referenced by an agent command (set its status to

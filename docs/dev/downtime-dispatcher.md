@@ -46,6 +46,13 @@ export type DispatcherDiagnosticSink = (message: string) => void;
 
 - **Message contract:** the sink receives the diagnostic **body only** — no
   `[worklog-plugin] ` prefix and no trailing newline. The default sink adds both.
+- **One bounded line:** a body which may carry arbitrary tool output is passed
+  through `singleLineDiagnostic()` (`downtime-worker.diagnostic-sink.ts`) first
+  — whitespace runs (including the embedded newlines of a raw `wl` JSON error)
+  collapse to one space and the body is capped at 500 characters
+  (`…[truncated]` marks a shortened body, the marker counting toward the cap).
+  A multi-line `wl` error therefore can never break the sink's
+  one-body-per-line contract, the log's line structure, or the rendered frame.
 - **Default sink:** `defaultDispatcherDiagnosticLog` writes
   `[worklog-plugin] <message>\n` to `process.stderr` (byte-identical to the
   historical direct writes), so standalone/CLI callers are unchanged.
@@ -60,13 +67,31 @@ The sites routed through the seam live in the six dispatch modules
 `.dispatch-claims.ts`, `.budget-reconcile.ts`, `.route-outcome.ts`, `.pane.ts`);
 no `process.stderr.write` remains in them.
 
+The **tick-driven** sites inside the interactive dispatcher dependency factory
+(`index.ts` `createDowntimeDeps`) are routed too, and no `process.stderr.write`
+remains in that factory's object literal (WL-0MXLS9FW3006IFMN):
+
+| Site | Diagnostic body | Sink resolution |
+|---|---|---|
+| `claimItem` | `Downtime claim failed for <item>: <wl error> [(another pane won the claim race — dispatch aborted)]` | `sinkFromDeps(this)` |
+| `runPaneCloseReaper` | the pass's warnings (`onWarn`) and `Pane-close reaper: <error>` | `sinkFromDeps(this)` |
+| `getDueScheduledPrompt` | the `loadScheduledPrompts(cwd, log)` logger (`scheduled-prompts: …`) | `sinkFromDeps(this)` |
+
+Interactive, user-initiated feedback sites (`index.claim.ts`,
+`index.background.ts`, `index.ts` `notify` / host-budget-gate /
+background-dispatch notices, `worklist.ts` `[herdr] …` errors) and the
+CLI/standalone entrypoints keep their own stderr behaviour — they never share a
+pty with the rendered worklist frame.
+
 ### TUI-owned sink → bounded durable log
 
 `index.ts main()` (the interactive path only) injects a TUI-owned sink built by
 `createBoundedLogSink(<cwd>/.worklog/downtime-console.log)`:
 
 - Diagnostics are **appended** to `.worklog/downtime-console.log` in the same
-  `[worklog-plugin] …\n` form, **not** to the pane's pty.
+  `[worklog-plugin] …\n` form — one line per diagnostic (a body that arrived
+  multi-line is collapsed by `singleLineDiagnostic()` and capped at 500
+  characters) — **not** to the pane's pty.
 - The file is **bounded**: past a 512 KiB soft cap it is rotated in place to its
   most recent ~half, so it can never grow without bound.
 - **Fail-closed:** any filesystem error is swallowed — a broken log never crashes
@@ -123,12 +148,14 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.dispatch-filter.ts` | The Herdr list-head FILTER pipeline (sequential safety filters; critical-first selector) | `selectCriticalFirstCandidates` |
 | `downtime-worker.dispatch-cpu-gate.ts` | Host-CPU dispatch gate (host-utilisation seam) | `CPU_SATURATED_REASON` |
 | `downtime-worker.dispatch-claims.ts` | The claim → reservation → admission → placement → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
-| `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor) and the fail-safe placeholder root-pane cleanup | *(internal to the dispatch entry)* |
+| `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor), the fail-safe placeholder root-pane cleanup, and the `Dispatcher` workspace's initial-terminal retirement on the scheduled-dispatch success path (repoint-then-close) | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
 | `downtime-worker.local-reservation.ts` | The local-capacity reservation handshake (wire contract, tolerant 429s, proxy-published sizing) | `createLocalReserver`, `parseLocalReservationResponse`, `buildLocalReservationRequest`, `estimateReservationTokens` |
 | `downtime-worker.audit-availability.contract.ts` | The proxy audit-availability read's WIRE types + fail-closed parser (shipped path + numeric `0`/`1` verdict, sibling proxy item `LP-0MW95FYMH006XYNK`) | `parseAuditAvailabilityResponse`, `AuditAvailability`, `AUDIT_BUDGET_SATURATED_REASON`, `AUDIT_BUDGET_UNKNOWN_REASON` |
 | `downtime-worker.audit-availability.ts` | The fail-closed audit-availability `GET` client — one bounded call, one typed outcome; consumed by the audit pre-check and admission (WL-0MWAMSDNW000SL0E) | `createAuditAvailabilityClient` |
+| `downtime-worker.audit-lease.ts` | The audit-lease wire client (`acquire`/`renew`/`release`), item-derived session id, pure renewal decision helper and failure classifier (WL-0MWFJH3NW006F5GN, WL-0MXMH5P790053EKZ) | `createAuditLeaseClient`, `auditLeaseSessionId`, `decideAuditLeaseRenewal`, `classifyAuditLeaseRenewFailure`, `DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS`, `AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS`, `DEFAULT_AUDIT_LEASE_RENEWAL_BOUND` |
+| `downtime-worker.audit-lease-renew.ts` | The audit-lease renewal SWEEP (WL-0MXMH5WB10025E19, parent WL-0MXM21EC800532WG): reads the host-budget ledger's `kind: "audit"` entries, re-derives the trusted live-pane projection every pass, renews or re-acquires via the lease client and emits lifecycle evidence — never releases a lease | `runAuditLeaseRenewPass`, `maybeRunAuditLeaseRenewPass`, `resetAuditLeaseRenewEpisodes`, `AuditLeaseRenewPassInput`, `AuditLeaseRenewPassResult` |
 | `downtime-worker.stalled-resume.ts` | Prefer resuming a stalled pane in place over opening a new one | `resumeStalledWorkIfAble` |
 | `downtime-worker.coordination.ts` | The coordination OFFER computation (the single most-important offer + the per-bucket nominees of the same window) | `computeMostImportantItem`, `coordinationTierRank`, `toCoordinationCandidate` |
 | `downtime-worker.coordination-leader.ts` | Leader-side coordination dispatch (per-offer iteration), own-head fallback, check-in | `dispatchFromCoordination`, `runCoordinationCheckIn` |
@@ -233,6 +260,46 @@ No `wl next`/database scoring change is required; the observable contract is
 "dispatcher == Herdr list head". The head is fetched with the **live per-root
 `browseItemCount`** limit (clamped 1–50) as its *initial* window — see
 *Whole-backlog dispatch window* below.
+
+### Derived epic readiness — inherited through `wl next` (WL-0MXHSMQH40011TG4)
+
+An epic's readiness is derived from its children inside `wl next`'s shared
+stage-8 candidate gate (`filterBlockedCandidates` →
+`packages/shared/src/database/child-readiness.ts`): when every non-closed child
+is itself held — dependency-blocked, or inside an in-progress subtree — the epic
+is not a `wl next` candidate, even though its own `status` stays `open` and it
+owns no blocking edge. The derivation is **read-time only**: no status, stage or
+edge is written and no reconciler exists, so unblocking one child makes the very
+next read offer the epic again. Leaves and epics with a startable child are
+untouched, and `--include-blocked` stays the escape hatch that offers the held
+epic anyway.
+
+What that means for this dispatcher:
+
+- **Stage-filtered tier lookups need no dispatcher change.** `getNextItem` runs
+  `wl next --stage <stage> -n 10 --json` without `--include-blocked`, so a held
+  epic is simply absent from the plan / intake / risk-effort candidate list.
+- **The Herdr list head still SHOWS it; the dispatcher now refuses it.**
+  The head is the selection list (`dispatcher == Herdr list head`), whose browse
+  feed reads `wl worklist` / `wl next … --include-blocked` under the display
+  invariant below (*display includes blocked items*). A child-held epic
+  therefore remains a ranked head item — deliberately, so the operator can
+  still see parked work — carrying its `child_readiness` evidence. The
+  dispatch classifier (`classifyItemForDispatchDetail`) refuses that item with
+  the `children-held` gate, so no dispatch or offer ever targets it
+  (WL-0MXHSMXF8006QFDL, `child-readiness-hold.ts`). The hold clears by itself:
+  the CLI stops attaching the evidence the moment one child becomes startable,
+  so the epic is dispatchable again on the very next read. When a head holds
+  nothing but held epics the tick reports the neutral `child-readiness-hold`
+  reason — never `no-candidate`, which would arm the empty-backlog cooldown.
+- **The held-epic evidence rides the selection payload.** `wl next --json`
+  carries `child_readiness` on a single held result (`{ id, holding_children:
+  [{ id, status, blockers }] }`) and `held_items` on a batch read (`wl next -n
+  N --json`) naming every open held epic with its holding children and their
+  dependency-edge targets. The dispatcher carries the per-item view onto the
+  head item (the browse entry's key, beside `workItem`) and gates on it; the
+  keys themselves are not copied into the decision-log fields. A run report
+  that cites the selection payload names the hold instead of a bare absence.
 
 ### Per-bucket nominees from one head read (parent WL-0MWDDHQON0015T3P AC2/AC3)
 
@@ -369,7 +436,7 @@ of truth in two places):
 |---|---|---|---|
 | 1 | `producer-review` | `needsProducerReview` is set (the only persistent hold) | `classifyItemForDispatchDetail` → `producer-review` |
 | 2 | `dispatch-marker` | a fresh `plan`/`intake` success marker exists at the item's CURRENT stage | `dispatchedItemMarkers` + `markerStillExcludes` (`stage-guard`) |
-| 3 | `assignee-hold` | a non-empty assignee holds it (the producer sentinel included; the dispatcher's own claim is not a hold) | `classifyItemForDispatchDetail` → `assignee-hold` |
+| 3 | `assignee-hold` | a non-empty assignee holds it (the producer sentinel included; no member of the dispatcher claim family — `Audit (D)` … `Risk-effort (D)` or the legacy `dispatcher` — is a hold) | `classifyItemForDispatchDetail` → `assignee-hold` → `isAssigneeHeld` / `isDispatcherAssignee` |
 | 4 | `dependency` | a dependency edge points at a non-terminal blocker (an unresolvable blocker counts as unmet) | `wl` dependency edges |
 | 5 | `startOn` | the effective start instant (`startOn ?? createdAt`) is still in the future | `classifyItemForDispatchDetail` → `startOnNotReached` |
 | 6 | `other-gated` | the classifier refuses for a reason with no dedicated bucket (e.g. an `in-progress` claim at a prep stage) | any other classifier gate |
@@ -3000,14 +3067,34 @@ availability without it.
 **Divergence log (AC2).** The local `dispatch-budget.json` ledger keeps
 recording the audit entry, but it is **observability only** for admission. When
 the proxy and the local ledger disagree about audit capacity (the proxy admits
-while the local fresh audit count is at/over `maxAudit`, or the proxy refuses
-while the local count is below it) ONE decision entry with reason
+while the local audit count is at/over `maxAudit`, or the proxy refuses while
+the local count is below it) ONE decision entry with reason
 `audit-budget-divergence` is written, carrying both sides' evidence
-(`{ proxy: { live, cap, available }, local: { live, maxAudit } }`). An agreeing
-state emits nothing (no log noise), and the entry never changes the admission
-answer — the proxy always wins. The pre-check logs the "proxy refuses / local
-not at cap" half (admission never runs, because the tier is skipped before
-selection), and admission logs the "proxy admits / local at cap" half.
+(`{ proxy: { live, cap, available }, local: { live, maxAudit, source } }`). An
+agreeing state emits nothing (no log noise), and the entry never changes the
+admission answer — the proxy always wins. The pre-check logs the "proxy
+refuses / local not at cap" half (admission never runs, because the tier is
+skipped before selection), and admission logs the "proxy admits / local at
+cap" half.
+
+**Pane-aware local evidence (WL-0MXMH6G3N008JNCU, WL-0MXMH6RVU003YZY6 AC5).**
+The local `live` figure is counted by PANE liveness when a trusted
+machine-wide pane list is available: such a list is threaded into the
+pre-check from the SAME `hostBudgetLivePanes(...)` projection admission counts
+against (one pane-list read per pre-check evaluation, lazily — the admitting
+tick pays none). A confirmed audit entry whose pane is live counts however old
+its heartbeat is, so a multi-hour audit is never reported as `live: 0` (and
+each successful lease renewal also refreshes `heartbeatAt`, so the 2 h stale
+reap cannot drop it from the ledger); a confirmed entry whose pane is gone does
+not count; an entry in the reserve→spawn window (no pane id yet) counts while
+fresh, and the 2 h stale window still releases everything with no live pane.
+When the pane list is UNKNOWN (a failed `herdr pane list`), the read falls back
+to the freshness-only rule — its tri-state contract, never "no panes"; the
+admission-path leak detector deliberately keeps that `freshness` rule too.
+`local.source` is the provenance field (`pane-aware` | `freshness`) recording
+which rule produced the figure, so the `audit-budget-divergence` entry is
+self-describing for a reader that already parses `proxy`/`local`; it is
+additive and optional.
 
 **Leaked-slot evidence (WL-0MX1V0KT00086GWB, parent AC1).** A proxy that keeps
 reporting `live > 0` while the local ledger holds `0` fresh audits may be
@@ -3161,8 +3248,12 @@ reason as `retryAfterS`, exactly like the admission arm.
 **Release discipline — every terminal path releases.** An audit admitted with
 a held lease releases it at every terminal outcome, and the release is
 idempotent and best-effort (an unwired client, an unheld session or a throwing
-release is a non-event; a leaked lease is bounded by the proxy's own expiry,
-which the next availability read reports as `reclaimed`):
+release is a non-event). While the audit runs, the pane sweep renews its lease
+for the audit's whole lifetime (below), so the 1 h proxy TTL no longer bounds
+a live audit: expiry bounds only a crashed/aborted dispatch whose release
+could not run (one TTL after the last renewal). The real backstops for an
+unreleased lease are the pane-close reaper's release, the tick reconciliation
+pass, and the bounded leak self-heal/escalation (WL-0MXMH6LZG0060SFY):
 
 - **dispatch abort paths** — claim rollback, host-budget refusal, local
   reservation refusal, marker-write failure and spawn failure
@@ -3187,6 +3278,73 @@ which the next availability read reports as `reclaimed`):
   terminal outcome, `audit` records `requires-attention` (the reaper must not
   invent an audit verdict), and an idle-threshold reap is an abandonment.
 
+**Lease lifetime — renewal by the pane sweep (WL-0MXMH5WB10025E19,
+WL-0MXMH6LZG0060SFY, docs WL-0MXMH6RVU003YZY6; parent WL-0MXM21EC800532WG
+AC8).** The lease lifecycle is acquire-on-admission, renew-for-the-lifetime,
+release-on-terminal-path. A dispatched audit acquires its lease at admission
+(session id `herdr-audit-<itemId>`) and holds it for the audit's WHOLE
+lifetime, not the proxy's 1 h TTL. Every dispatcher tick's `runPaneMaintenance`
+calls `maybeRunAuditLeaseRenewPass` (fire-and-forget, cadence-gated, never on
+the pre-dispatch await path): `runAuditLeaseRenewPass` re-reads the
+host-budget ledger's `kind: "audit"` entries and the trusted live-pane
+projection (an UNKNOWN pane read skips the pass rather than renewing against
+an untrusted projection), decides per entry with `decideAuditLeaseRenewal`,
+renews `herdr-audit-<itemId>` through
+`POST /llama/local/audit/lease/renew`, and refreshes the ledger entry's
+`heartbeatAt` so the 2 h stale reap cannot drop a live multi-hour audit.
+Renewal stops when the pane stops being live: liveness is re-derived every
+pass, so a closed/finished pane is `pane-not-live` and its lease is left to
+the terminal release path (the sweep never releases it either). A ledger
+entry removed by a release path is never renewed again.
+
+**Cadence.** The default cadence is ten minutes
+(`DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS = 10 * 60_000`), floored at 60 s
+(`AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS = 60_000`) so a misconfigured interval
+can never hammer the proxy; no operator knob ships — see `CONFIG.md` (the
+internal `auditLeaseRenewIntervalMs` config field is wiring, not a setting or
+env var). At the shipped 1 h proxy TTL the default is six renewals per hour
+per live audit, negligible against the audit's own model traffic; the 1 h
+proxy TTL is no longer a dispatch cadence because a live audit's lease is kept
+fresh for as long as its pane is live. The served-`expiresAt` rule overrides
+the fixed cadence when the proxy served an expiry and TTL: renewal is due in
+the last third of the served TTL (`leaseExpiresAt - ttl / 3`) and the next
+check is predicted two thirds of the TTL out; a served expiry without a TTL is
+due at expiry, and an entry with neither expiry nor renewal history is
+`no-lease` (nothing to renew). `DEFAULT_AUDIT_LEASE_RENEWAL_BOUND = 144`
+renewals per audit episode (24 h at the default ten-minute cadence) is the
+episode ceiling: crossing it emits `audit-lease-renewal-bounded` once
+(evidence only) and renewal continues — a wedged-but-alive pane stays
+operator-visible while its lease is still never released.
+
+**Failure modes.** A failed renew is evidence, never a release, never a pane
+action and never a dispatch-outcome change: renewal never releases a lease and
+a failed renew never stops a running audit. The pass emits
+`audit-lease-renew-failed` with the classified `detail`; `unreachable` and
+`timeout` (or another `http-<status>`) simply retry on a later due pass,
+`bad-body` (`unparsable`) likewise, and a `404` (`not-found`) is a lost lease
+— `audit-lease-lapse-observed` is emitted and the next pass re-acquires the
+same item-derived session (the proxy still arbitrates: a refused re-acquire
+leaves the state lost and retries one attempt per later pass).
+
+| Renew outcome | Evidence `detail` | Action |
+|---|---|---|
+| `ok` (200) | — | lease extended, heartbeat refreshed, `audit-lease-renewed` emitted (`nextDueAt`, `renewCount`) |
+| `unreachable` / network | `unreachable` | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| `unreachable` / timeout | `timeout` | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| other `http-<status>` | `http-<status>` verbatim | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| `unparsable` | `bad-body` | `audit-lease-renew-failed`; audit keeps running; retries on a later due pass |
+| `not-found` (404) — lost lease | `http-404` | `audit-lease-renew-failed` + `audit-lease-lapse-observed`; next pass re-acquires `herdr-audit-<itemId>` (proxy arbitrates; refusal retries on a later pass) |
+| renewal count crosses the bound | — | `audit-lease-renewal-bounded` once per episode; keeps renewing |
+| any outcome | — | never releases a lease, closes a pane or changes a dispatch outcome |
+
+**Evidence tokens.** The four audit-lease lifecycle tokens sit beside
+`audit-budget-divergence` in the gate table above: `audit-lease-renewed`
+proves the dispatcher kept an already-held lease alive; `audit-lease-renew-failed`
+proves a renew attempt failed (with `detail` `unreachable` / `timeout` /
+`http-404` / `bad-body`); `audit-lease-renewal-bounded` proves one episode
+exceeded its renewal bound (escalation, not release); `audit-lease-lapse-observed`
+proves the lease is lost (a `404`), so the next pass re-acquires.
+
 **Coordination capability gate (parent AC4).** A modern check-in advertises
 `capabilities: ["audit-lease"]` (see *Shared coordination file* above); the
 leader refuses an **audit** offer from a peer that does not advertise it
@@ -3207,7 +3365,9 @@ refusal (offer kept, no strike, unchanged implement/prep offers, the
 rule; `downtime-worker.audit-precheck-cooldown.test.ts` pins the derived
 cooldown; `pane-close-reaper.test.ts` drives the reaper (not
 `recordPaneClose`) and asserts the rolling-log record it writes matches the
-monitor's field set.
+monitor's field set; `downtime-worker.audit-lease-renewal.test.ts` pins the
+renewal lifetime (renews across TTLs, stops with the pane, re-acquires after a
+`404`, bounded escalation, and the failure-mode evidence).
 
 ### Host-budget relief while a pane waits for a model (WL-0MWTAD9NV000IVK5)
 
@@ -3455,8 +3615,10 @@ wl update <id> --assignee <agent> --if-status completed --if-stage in_review --i
   (`--assignee "" --if-assignee <agent>`), so the item can never be stranded
   off the review queue.
 - Assignee-based scheduling hold: `classifyItemForDispatch` and every tier's
-  `select*` helper exclude items with a non-empty assignee **other than the
-  dispatcher's own `dispatcher` claim** (see [Dispatcher claim
+  `select*` helper exclude items with a non-empty assignee **other than a
+  member of the dispatcher claim family** — `Audit (D)`, `Implement (D)`,
+  `Plan (D)`, `Intake (D)`, `Risk-effort (D)` or the legacy `dispatcher` (see
+  [Dispatcher claim
   identity](#dispatcher-claim-identity-wl-0mw51ob1y0073tlg)), and the parse
   helpers (`parseShowItemOutput`, `parseAuditCandidatesOutput`,
   `parseNextCandidatesOutput`, `parseImplementCandidatesOutput`,
@@ -3469,14 +3631,42 @@ keeps the legacy status restore guarded by `--if-status in_progress`.
 
 ### Dispatcher claim identity (WL-0MW51OB1Y0073TLG)
 
-The downtime dispatcher claims every item it auto-dispatches — at every tier
-(audit, implement, plan, intake, risk-effort) — with its own identity,
-**`dispatcher`** (`DISPATCHER_ASSIGNEE`), never with the producer sentinel
-`Map` (`AGENT_ASSIGNEE`). Both constants are defined once in
-`packages/herdr/src/assignee-identities.ts`; the interactive agent-command
-claim (`claimItemForAgentCommand`) keeps claiming `Map`.
+*(Claim family: WL-0MXL32NYG009SOTL.)* The downtime dispatcher claims every item
+it auto-dispatches — at every tier (audit, implement, plan, intake,
+risk-effort) — with **the skill it started**, never with the producer sentinel
+`Map` (`AGENT_ASSIGNEE`):
 
-Why the two must differ:
+| Dispatched tier (`DowntimeSkillKind`) | Claim written |
+|---|---|
+| `audit` | `Audit (D)` |
+| `implement` | `Implement (D)` |
+| `plan` | `Plan (D)` |
+| `intake` | `Intake (D)` |
+| `risk-effort` | `Risk-effort (D)` |
+| *(legacy only — read, never written)* | `dispatcher` |
+
+The values are quoted verbatim from `dispatcherClaimAssignees` (written by
+`dispatcherClaimFor(kind)`), which is the **source of truth**: the whole family
+is defined once in `packages/herdr/src/assignee-identities.ts` alongside
+`AGENT_ASSIGNEE`, the legacy `DISPATCHER_ASSIGNEE`, and the one predicate
+`isDispatcherAssignee`. The Python side mirrors that predicate as
+`is_dispatcher_assignee` (`skill/shared/claim_release.py`); no surface may
+re-derive the family or compare against a claim literal. The interactive
+agent-command claim (`claimItemForAgentCommand`) keeps claiming `Map`.
+
+**`(D)` records *who set the claim* — the dispatcher.** A skill claims itself
+with its bare skill name once its session starts (`intake.py start --assignee
+Intake`, …), which deliberately replaces `Intake (D)` with `Intake`: by then
+the claim is the session's, not the dispatcher's, so the marker is **not**
+re-applied mid-flight.
+
+**The legacy `dispatcher` value is still read but no longer written.**
+`DISPATCHER_ASSIGNEE` stays a member of the family because items already
+carrying it are in flight in live databases — release, reap and rollback keep
+treating it as a dispatcher claim until it ages out — but it is **deprecated
+for new writes** and no code path may stamp it again.
+
+Why the family and `Map` must differ:
 
 - `Map` is the producer's **scheduling hold**: sessions preserve it at exit,
   `wl next` skips it, and the shared Python release predicate
@@ -3484,14 +3674,21 @@ Why the two must differ:
   it. A dispatcher claim parked on `Map` is therefore indistinguishable from a
   deliberate producer hold, so an auto-dispatched item whose session ends
   without completing it is stranded forever (observed on WL-0MVR8GDJ3008WY3Y).
-- `dispatcher` is an **agent claim**: it means "an agent is on it". It is
-  released on every terminal outcome, the TTL stale-claim reaper
-  (`reap_stale_claims`) reaps it when the session dies, and it is **not** a
-  scheduling hold.
+- Every member of the family — `Audit (D)`, `Implement (D)`, `Plan (D)`,
+  `Intake (D)`, `Risk-effort (D)` and the legacy `dispatcher` — is an **agent
+  claim**: it means "an agent is on it". It is released on every terminal
+  outcome, the TTL stale-claim reaper (`reap_stale_claims`) reaps it when the
+  session dies, and it is **not** a scheduling hold.
+
+`isDispatcherAssignee` is the single hold predicate over the whole family: trim
+the ends, collapse internal whitespace runs to one space (so a hand-typed
+`implement (d)` still matches), case-insensitive, then exact membership.
+`dispatch-window-hold.ts` and `producer-interview-snapshot.ts` route their hold
+reads through it rather than re-deriving "non-empty assignee = hold".
 
 Consequences (each covered by a test):
 
-| Surface | Behaviour for a `dispatcher` claim |
+| Surface | Behaviour for a dispatcher claim (`Audit (D)` … `Risk-effort (D)`, legacy `dispatcher`) |
 |---|---|
 | `isAssigneeHeld` (`downtime-worker.selection.ts`) | `false` — the item stays a dispatch candidate |
 | `classifyItemForDispatch` (`downtime-worker.gates.ts`) | no `assignee-hold` gate |
@@ -3618,8 +3815,10 @@ tier's `select*` helper exclude it, and the audit claim's `--if-assignee ""`
 CAS fails stale on it. Assigning an item therefore *pauses its automatic
 scheduling*, with no magic DB flag involved.
 
-The one non-empty assignee that is **not** a hold is the downtime dispatcher's
-own claim, `dispatcher` (see below).
+The one non-empty assignee family that is **not** a hold is the downtime
+dispatcher's own claim family — `Audit (D)`, `Implement (D)`, `Plan (D)`,
+`Intake (D)`, `Risk-effort (D)`, plus the legacy `dispatcher` still carried by
+in-flight items (see below).
 
 The per-item **producer pause switch** is assigning the item to the
 producer's wl identity. The reserved sentinel is `AGENT_ASSIGNEE` (`'Map'`,
@@ -3700,7 +3899,8 @@ sufficient on its own:
 
 1. `soft-deleted` — a non-empty `deletedBy` excludes the item;
 2. `producer-review` — `needsProducerReview === true` (the only persistent hold);
-3. `assignee-hold` — any non-empty `assignee` (the scheduling hold);
+3. `assignee-hold` — any non-empty `assignee` (the scheduling hold), except a
+   member of the dispatcher claim family (`isAssigneeHeld`);
 4. `startOnNotReached` — effective `startOn` still in the future;
 5. the tier classification (`audit`, `implement`, `plan`, `intake`, or
    `not-dispatchable`).
@@ -3918,13 +4118,43 @@ A pane is **stalled** only when **all** hold:
 
 1. it hosts a live pi agent — the parsed `herdr pane list` record has an
    `agent` value;
-2. its label suffix parses to a non-terminal item — status not
+2. its label is a **downtime dispatched** pane (`Downtime triggered …`): an
+   operator's `Manually triggered …` pane is never hijacked
+   (`operator-pane`, WL-0MXKTZHWN003SW8X);
+3. its label suffix parses to a non-terminal item — status not
    `completed`/`deleted`, stage not `in_review`/`done` (reuses the canonical
    `isActiveBlocker` predicate);
-3. its `agent_status` is neither actively working (active set
-   `work`/`working`/`busy`/`running`) nor `blocked`; and
-4. its not-`working` state has persisted at least the stall threshold
+4. its `agent_status` is neither actively working (active set
+   `work`/`working`/`busy`/`running`) nor `blocked`;
+5. its own session log shows a turn that was **cut short** — see *Turn-end
+   evidence* below (WL-0MXKTZHWN003SW8X); and
+6. its not-`working` state has persisted at least the stall threshold
    (`downtimeStallThresholdMs`).
+
+**Turn-end evidence (WL-0MXKTZHWN003SW8X).** "Not working for five minutes" is
+not evidence of a stall. The pi↔herdr bridge can report `working`, `idle` and
+`blocked`, but `blocked` is only reported on a `herdr:blocked` event and pi
+never emits one — so a session that ends its turn to ask the producer a
+question reports **`idle`**, exactly like a genuinely stuck one, and herdr's
+documented "`blocked` means an approval/question UI" never happens for pi.
+
+The generic path therefore also requires the pane's own pi session log
+(`agent_session.value`, read through the bounded tail reader in
+`pane-close-herdr.ts`, injected as the `readLastTurn` seam) to show a **cut
+short** turn:
+
+| Last `stopReason` | Verdict |
+|---|---|
+| `error`, `length` | `resumable` — the turn never completed. |
+| `stop` | `awaiting-operator` — the turn completed; control is with the producer (this is the case a producer question/approval request produces). |
+| `aborted` | `awaiting-operator` — the operator cancelled the turn. |
+| `toolUse`, anything unfamiliar | `last-turn-unknown` — ambiguous, so no injection. |
+| absent / unreadable / no session path | `last-turn-unknown` — fail safe. |
+
+The read is bounded (`SESSION_TAIL_BYTES`) and re-done by the resume itself, so
+the decision always uses the CURRENT turn end. A **due model-cooldown marker**
+skips this gate: the in-pane recovery loop writes it only on provider
+exhaustion, so it is authoritative evidence on its own (below).
 
 #### Exclusion rules and machine-readable reasons (parent AC4)
 
@@ -3935,6 +4165,7 @@ machine-readable reason:
 | Reason | Meaning |
 |---|---|
 | `no-agent` | The pane hosts no live pi agent. |
+| `operator-pane` | The label is not a downtime dispatched pane (`Manually triggered …` / free-form) — never hijacked (WL-0MXKTZHWN003SW8X). |
 | `no-item-id` | The label has no parseable work-item id. |
 | `kind-unknown` | The label carries no recognisable dispatch kind. |
 | `item-terminal` | The item is completed/deleted or `in_review`/`done`. |
@@ -3946,13 +4177,17 @@ machine-readable reason:
 | `model-cooldown-active` | A machine-wide model cooldown is still active (`cooldownUntil` in the future); the pane is never woken early. |
 | `attempt-cap-exhausted` | The per-item/per-kind dispatch-attempt cap is reached. |
 | `last-activity-unknown` | No parseable activity timestamp to measure a stall. |
+| `awaiting-operator` | The last turn ended cleanly (`stop`) or was cancelled (`aborted`): the producer has the session (WL-0MXKTZHWN003SW8X). |
+| `last-turn-unknown` | No readable turn-end evidence, so a stall cannot be proven (WL-0MXKTZHWN003SW8X). |
 | `stall-threshold-not-elapsed` | Not-`working` for less than the threshold. |
 
 The dispatched kind is derived from the pane label convention
 `<Downtime|Manually> triggered <kind> …` (the kind token immediately follows
 `triggered`), recognising `implement`, `risk-effort`, `intake`, `audit` and
 `plan`. Other labels — including a free-form `Manually triggered prompt …`
-pane — have no kind and are skipped.
+pane — have no kind and are skipped. The `Manually` alternative is kept for
+reporting consumers (`long-running-panes.ts`); the **resume** path never acts
+on it (`operator-pane`).
 
 **Kind vs stage progression (`kind-stale`).** Stage ranks are `idea` 0,
 `intake_complete` 1, `plan_complete`/`in_progress` 2, `in_review` 3, `done` 4;
@@ -3977,16 +4212,20 @@ item; the resume always targets the candidate's `paneId`:
   (`herdr agent prompt <paneId> continue`, `STALLED_RESUME_PROMPT`);
 - a pane whose agent has **exited** (`agent_status` `done`/`exited`) has pi
   relaunched in the **same** pane continuing its session
-  (`herdr agent start pi --kind pi --pane <paneId> -- --session <path>`, or
-  `-- --continue` when the pane records no session path), after which the
-  literal `continue` prompt is submitted.
+  (`herdr agent start pi --kind pi --pane <paneId> -- --session <path>`), after
+  which the literal `continue` prompt is submitted. The session path is also
+  the evidence source, so a pane that records none is never resumed
+  (`last-turn-unknown`) and the `-- --continue` fallback in
+  `buildStalledResumeStartArgs` is not reachable through the scan.
 
 A successful resume records a dispatch attempt for `(item, kind)` in the item
 root's rolling dispatch log, so the existing per-item/per-kind attempt cap
 applies to resumes too; the cap is enforced up front and escalates via
-`needsProducerReview` when exhausted. Concurrent resumes of the same
-`(paneId, itemId)` are prevented by an in-process in-flight guard (a second
-attempt is the neutral `concurrent-resume` skip).
+`needsProducerReview` when exhausted. The marker also carries
+`lastTurnStopReason` — the evidence that justified the injection — so a misfire
+can be audited from the log alone (WL-0MXKTZHWN003SW8X AC6). Concurrent resumes
+of the same `(paneId, itemId)` are prevented by an in-process in-flight guard (a
+second attempt is the neutral `concurrent-resume` skip).
 
 #### Model-cooldown wake (WL-0MV5639GG00085Q7; parent WL-0MV54ZP3Y00514Y9)
 
@@ -4006,7 +4245,11 @@ session-only entry cannot be mapped to a pane record and is ignored):
   `last-activity`/`stall-threshold` checks are bypassed). Every other safety
   gate still applies — the non-terminal pane-close cooldown, the
   per-item/per-kind attempt cap, the `needsProducerReview` flag and the
-  kind-vs-stage (`kind-stale`) check.
+  kind-vs-stage (`kind-stale`) check. The due marker also **skips the turn-end
+  evidence read** (WL-0MXKTZHWN003SW8X): it is written only by the in-pane
+  recovery loop on provider exhaustion, which means a turn was already cut
+  short, so it is authoritative evidence on its own and a pane with no readable
+  session log can still be woken.
 
 A due cooldown candidate is ordered **before** generic stall candidates and is
 resumed through the **unchanged** stalled-resume path (the literal `continue`
@@ -4044,10 +4287,12 @@ above:
 
 Fail-safe degradation: an unreadable/unparseable `herdr pane list` yields no
 candidates; a per-pane failure (unresolvable root, failed `wl show`, thrown log
-read) skips that pane without aborting the scan; unwired `scanStalledPanes` /
-`resumeStalledPane` deps and a disabled scan both fall through to normal
-dispatch; a thrown resume is neutral and the scan tries the next candidate. A
-code-frozen/ambiguous cycle skips `audit` and `implement` panes (freeze
+read) skips that pane without aborting the scan; an unwired `readLastTurn` seam
+yields no candidates at all (no evidence → no injection); unwired
+`scanStalledPanes` / `resumeStalledPane` deps and a disabled scan both fall
+through to normal dispatch; a thrown resume is neutral and the scan tries the
+next candidate. A code-frozen/ambiguous cycle skips `audit` and `implement`
+panes (freeze
 split-by-skill), so a resume can never bypass the freeze.
 
 #### Cross-root resume contract (parent AC5)
@@ -4271,8 +4516,11 @@ WL-0MW5JE0SZ0057K30):
    (query failed/absent) the anchor is left open (fail-safe) so a running
    agent pane is never closed. On a later dispatch for the same item the
    surviving dispatch pane is the anchor and is correctly spared. The
-   retained `Dispatcher` fallback anchor is deliberately exempt: closing it
-   would trigger the stale-detection re-provision loop.
+   retained `Dispatcher` fallback anchor is deliberately exempt from THIS
+   tab-root cleanup (`anchorIsTabRoot = false`): closing it would trigger the
+   stale-detection re-provision loop. Its own initial terminal is retired by
+   the separate repoint-then-close path described under
+   [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw).
 
 When the workspace resolves but the item-ID tab cannot be provisioned, the
 dispatch fails closed with `anchor-unavailable` — it never places the pane in
@@ -4318,8 +4566,12 @@ The cleanup is **fail-safe** and **fail-open**:
 - a failed liveness query or a throwing `closePane` is swallowed: cleanup never
   changes the dispatch outcome, never throws, and never turns a neutral refusal
   into a strike;
-- the retained single `Dispatcher` anchor is deliberately exempt (`anchorIsTabRoot
-  = false`): closing it would trigger the stale-detection re-provision loop.
+- the retained single `Dispatcher` anchor is deliberately exempt from the
+  tab-root cleanup (`anchorIsTabRoot = false`): closing it would trigger the
+  stale-detection re-provision loop. The scheduled-dispatch success path
+  retires only the workspace's captured *initial terminal*, after repointing
+  the anchor (see
+  [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw)).
 
 Because placement now happens on an already-claimed item, an
 `anchor-unavailable` failure rolls the claim back to its pre-claim
@@ -4401,8 +4653,11 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
   <id> --label <prefix> --no-focus` and returns the new `tab_id` +
   `root_pane.pane_id`. Consulted only when no project workspace resolves. Its
   initial root pane is cleaned up after the first dispatch by the same
-  fail-safe rule as the project item tab (step 4); the fallback
-  `getDispatcherAnchor` pane is never closed.
+  fail-safe rule as the project item tab (step 4). The fallback anchor is not
+  a tab root, so it is not closed by that cleanup; a scheduled dispatch
+  instead retires the fallback workspace's captured *initial terminal* after
+  repointing the anchor at its spawned pane (see
+  [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw)).
 - **Fallback anchor:** `getDispatcherAnchor(cwd, deps)` provisions one
   `Dispatcher` workspace + persisted anchor pane in the machine coordination
   dir (`~/.herdr/downtime/downtime-dispatch-anchor.json`, atomic tmp+rename,
@@ -4411,15 +4666,81 @@ fallback anchor: `packages/herdr/src/dispatcher-anchor.tab-anchors.ts`):
   project workspace nor the per-prefix resolver yields an anchor. The
   freshly-provisioned root pane is adopted into a `Downtime` tab (`herdr pane
   move <id> --new-tab --tab-label Downtime --no-focus`, best-effort) so the
-  workspace never shows a blank pane (WL-0MU2EOHK900425VU). `isPaneAlive`
-  (`herdr pane get <id>`) detects a closed anchor and re-provisions. Before
-  provisioning, the shared recovery path prefers adopting an existing dormant
-  `Dispatcher` workspace (see *Dispatcher workspace adoption and backlog
-  cleanup*) so a restart stops adding a husk.
+  workspace never shows a blank pane (WL-0MU2EOHK900425VU). The provisioned
+  (or, when adopting a dormant workspace, freshly tab-created) root pane is
+  captured on the anchor as `initialTerminalPaneId`, so the scheduled-dispatch
+  success path can retire it without guessing a tab label
+  (WL-0MXHFEBNT007UPFW; see
+  [`Dispatcher` workspace lifecycle](#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw)).
+  `isPaneAlive` (`herdr pane get <id>`) detects a closed anchor and
+  re-provisions. Before provisioning, the shared recovery path prefers
+  adopting an existing dormant `Dispatcher` workspace (see *Dispatcher
+  workspace adoption and backlog cleanup*) so a restart stops adding a husk.
 - **Wiring:** `createDowntimeDeps` wires `defaultProjectWorkspaceResolver` /
   `defaultItemTabAnchorResolver` (primary), `defaultDispatcherTabAnchorResolver`
   (per-prefix fallback), and `defaultDispatcherAnchorResolver` (final fallback
   + scheduled prompts).
+
+#### `Dispatcher` workspace lifecycle (WL-0MXHFEBNT007UPFW)
+
+`herdr workspace create` always auto-provisions a root pane with the
+workspace. Provisioning adopts that root pane into the `Downtime` tab and
+records it on the persisted anchor as the optional `initialTerminalPaneId`
+(`{ paneId, workspaceId, initialTerminalPaneId? }` in
+`~/.herdr/downtime/downtime-dispatch-anchor.json`). A dormant-workspace
+adoption captures the same way, using the freshly created `Downtime` tab's
+root pane. A pre-change anchor file has no capture and is left alone.
+
+**Success path — repoint FIRST, then close.** A scheduled-prompt dispatch
+(no work-item id) is the only path that uses the fallback anchor. Once its Pi
+session pane exists, the worker:
+
+1. **Resolves the spawned pane** — the spawn result's `paneId` when the seam
+   supplies one, else the single live downtime pane absent from the snapshot
+   taken immediately before the spawn (`runningDowntimePaneIdsBestEffort`). A
+   failed liveness read, or an ambiguous diff (0 or >1 new panes), resolves
+   nothing and the lifecycle stops there.
+2. **Repoints the anchor first** — atomically rewrites the anchor to
+   `{ paneId: <spawned>, workspaceId }`, dropping `initialTerminalPaneId`.
+   Repointing first is the ordering invariant: a removed root pane can never
+   make the next dispatch re-provision a fresh `Dispatcher` workspace (the
+   WL-0MWH50EN4007C6YH wedge), and the dropped field means a later dispatch
+   performs no second close.
+3. **Closes the captured initial terminal once** — behind the same
+   **positive-confirmation** liveness rule as the tab-root cleanup: the close
+   is issued only when the running-downtime-pane read succeeds AND does not
+   contain the captured pane. When that read is unavailable (failed/absent)
+   the terminal is left in place — a live agent pane is never closed. The pane
+   the anchor now points at is never closed.
+
+**Confinement.** The dispatch acts only on the capture it resolved: before
+writing it re-reads the persisted anchor and returns when
+`initialTerminalPaneId` no longer equals the captured value, so a racing
+dispatch that already repointed (and cleared) the anchor is never
+overwritten.
+
+**Fail-open.** An absent anchor, a terminal a previous dispatch already
+retired, an unresolved spawned pane, an unwritable anchor or a throwing close
+is a **non-event**: the terminal simply stays and the dispatch outcome is
+unchanged (no refusal, no strike, no extra log entry).
+
+**Scope.** Removal happens on the scheduled-dispatch **success path only**.
+The pre-spawn abort paths (marker-write failure, spawn failure) leave the
+initial terminal in place. Project-workspace item-ID tabs and per-prefix
+`Dispatcher` tabs are untouched — their placeholder root panes follow the
+tab-root cleanup above (`anchorIsTabRoot = true`), not this path.
+
+**Anchor lifecycle invariants** (fallback anchor file):
+
+- After a successful scheduled dispatch the persisted anchor names a **live**
+  pane: the adopted initial root before retirement, the spawned Pi session
+  pane after it.
+- `initialTerminalPaneId` is **set on provisioning/adoption** and dropped by
+  the first successful retirement; a re-provision (dead anchor) captures the
+  next workspace's root pane afresh.
+- The anchor's **`paneId` remains the aliveness test** (`isPaneAlive`); the
+  capture never becomes one, so retiring the initial terminal cannot make the
+  workspace look dead.
 
 #### Troubleshooting: pane landed in the wrong tab/workspace
 
@@ -4748,30 +5069,36 @@ request the pane makes.
 | response | `X-Local-Fallback-Reason` | Why the request left the local route |
 
 **Policy knob.** `downtimeLocalPreference` (herdr setting, clamped to the two
-values, default `remote-ok` since WL-0MVNUHWH500196K1; `local-preferred` is the
-explicit per-deployment opt-in) is read live on every tick and threaded
+values, default `local-preferred` since WL-0MXNWTM1O000V03P — it was `remote-ok`
+after WL-0MVNUHWH500196K1; `remote-ok` is now the explicit per-deployment
+opt-out) is read live on every tick and threaded
 through `DowntimeWorkerConfig.config()` → both dispatch paths →
 `dispatchClaimedTier` → `spawnAgentPane` → `buildDowntimePaneArgs` /
 `buildDowntimeSpawnOptions`:
 
 - **Downtime backlog panes** carry the resolved value (see the priority rule
-  below); with no persisted key a `medium`/`high`/`critical` item still
-  forwards `remote-ok` — unattended work goes remote rather than stall on a
-  contended local slot — while a `low`-priority item becomes `local-preferred`.
+  below); with no persisted key a `medium`/`high`/`critical` item and a
+  `low`-priority item both resolve `local-preferred` — the deployment default.
+  Persist `remote-ok` to let unattended backlog go remote instead.
 - **Scheduled-prompt panes** and **headless background dispatches**
   (`spawnBackgroundPi`) default to `remote-ok`: unattended work never queues
   local capacity the operator may need. They also *inherit the knob when it
-  is present* — so an explicit `local-preferred` deployment also makes scheduled
-  work local-preferred. For an unconfigured deployment the knob and the
-  background fallback agree on `remote-ok`.
+  is explicit* — `index.ts` forwards `downtimeLocalPreference` only when the
+  operator persisted it, so an explicit `local-preferred` deployment also makes
+  scheduled work local-preferred while an unconfigured deployment leaves the
+  scheduled pane on the `BACKGROUND_LOCAL_PREFERENCE` (`remote-ok`) fallback.
 - **Interactive panes** carry no preference unless the operator exports
   `HERDR_LOCAL_PREFERENCE` — requests stay byte-identical to today.
 
 > **This deployment's decision (WL-0MX5MQQ9P00220TS).** The host settings file
 > `~/.config/herdr/worklog-plugin.json` persists
-> `"downtimeLocalPreference": "local-preferred"`; the shipped `remote-ok`
-> default and the priority rule above are unchanged in code (the value is an
-> explicit per-deployment opt-in, hot-read every tick — no restart). The reason:
+> `"downtimeLocalPreference": "local-preferred"`. When that decision was taken
+> the shipped default was still `remote-ok` and the priority rule above was
+> unchanged in code; WL-0MXNWTM1O000V03P has since flipped the shipped default
+> to `local-preferred`, so an unconfigured deployment now resolves the same
+> value (with `localPreferenceReason: default`/`priority-low` instead of
+> `operator-setting`). The persisted key remains valid and hot-read every tick
+> — no restart. The reason:
 > unattended downtime backlog should use this box's local capacity
 > deliberately rather than occupy remote capacity by default. Two consequences
 > are accepted with the choice. First, a contended local slot now **defers**
@@ -4824,23 +5151,26 @@ highest first:
    dispatched `local-preferred` (cheap work absorbs contention on the local slot
    instead of consuming remote capacity); `medium`, `high`, `critical` and an
    absent/unknown priority resolve to the deployment default
-   `DOWNTIME_LOCAL_PREFERENCE` (`remote-ok`).
-3. **Deployment default.** `remote-ok`, also used when no priority exists (a
-   scheduled prompt has no work item).
+   `DOWNTIME_LOCAL_PREFERENCE` (`local-preferred`).
+3. **Deployment default.** `local-preferred` (WL-0MXNWTM1O000V03P), also used
+   when no priority exists (a scheduled prompt has no work item — but the
+   scheduled path resolves against `BACKGROUND_LOCAL_PREFERENCE` `remote-ok`
+   when no explicit setting is persisted).
 
 Explicitness is a **derived, never-persisted** signal: `loadSettings` reports
 `downtimeLocalPreferenceExplicit` `true` only when the settings file holds a
 valid two-value preference (an absent key, a missing file and out-of-alphabet
 values are not explicit). The persisted alphabet is
-`local-preferred | remote-ok`, the setting's `remote-ok` default is unchanged,
-and the `X-Local-Preference` wire contract emits the same two values — the
-rule only chooses between them.
+`local-preferred | remote-ok`, the setting's default is `local-preferred`, and
+the `X-Local-Preference` wire contract emits the same two values — the rule
+only chooses between them.
 
 > **`local-only` removed (WL-0MVSI1RX2005O9NE).** The retired value is not a
 > deprecated alias: it is rejected on every input surface. A settings file
-> still holding `local-only` loads as `downtimeLocalPreference: 'remote-ok'`
-> with `downtimeLocalPreferenceExplicit: false` (the low-priority rule applies
-> again) and a save round-trip drops the key; `send-to-pi.sh` warns and drops
+> still holding `local-only` loads as the clamped default
+> (`downtimeLocalPreference: 'local-preferred'`) with
+> `downtimeLocalPreferenceExplicit: false` (the dispatch rule applies again)
+> and a save round-trip drops the key; `send-to-pi.sh` warns and drops
 > `--local-preference local-only` while still exiting successfully (fail-open).
 > Migration: rewrite the setting to `local-preferred`.
 
@@ -4861,12 +5191,16 @@ marker readers ignore unknown/absent fields, so existing logs stay valid. The
 route log's `preference` field therefore shows `local-preferred` for a low-priority
 dispatch and the deployment default for a high-priority one.
 
-> **Default flip (WL-0MVNUHWH500196K1).** The C4-AC1 downtime default of
-> `local-only` (WL-0MVLJTV03000KIQZ) is superseded by `remote-ok`. The
-> trade is deliberate: contended downtime work may now leave the box for a
-> remote (possibly metered) provider rather than silently not run. Persist
-> `local-preferred` where that spend/reach profile is unwanted; the route log
-> makes the actual route visible either way.
+> **Default flips.** The C4-AC1 downtime default of `local-only`
+> (WL-0MVLJTV03000KIQZ) was superseded by `remote-ok` (WL-0MVNUHWH500196K1),
+> and `remote-ok` is in turn superseded by `local-preferred`
+> (WL-0MXNWTM1O000V03P). Contended downtime work now defers (a retryable 429 +
+> `Retry-After`) rather than silently leaving the box for a remote (possibly
+> metered) provider; persist `remote-ok` where deferral is unwanted.
+> Background/scheduled work keeps its `remote-ok` fallback: `index.ts` forwards
+> the knob only when the operator persisted it, so the backlog default flip
+> does not drag scheduled panes onto `local-preferred`. The route log makes the
+> actual route visible either way.
 
 **Transport.** `send-to-pi.sh --local-preference <local-preferred|remote-ok>`
 injects the value into the pane process (`exec env
@@ -5127,6 +5461,10 @@ entered and the next idle tick re-checks (as with `audit-budget-saturated`).
 | audit (one-release legacy path, `HERDR_AUDIT_LOCAL_BUDGET=1`) | fresh entries (no live-pane requirement) **<** `maxAudit` / `audit` cap | admit + reserve (pre-proxy behaviour) | `audit-budget-legacy` (warning entry, once per tick) | — |
 | audit (legacy path) | at cap at ANY `audit` cap (including the `1` default and `0`) | skip that candidate and keep scanning | `host-budget-audit` | `budget-audit` |
 | audit (either path) | the proxy verdict and the local (observability-only) ledger disagree about capacity | decision unchanged — the proxy wins; ONE evidence entry with both sides' figures | `audit-budget-divergence` | — |
+| audit (lease renewal) | a live audit's proxy lease was renewed this pass | decision unchanged (evidence only) | `audit-lease-renewed` (kept an already-held lease alive — `itemId`, `paneId`, `nextDueAt`, `renewCount`) | — |
+| audit (lease renewal) | a renew attempt failed (any failure arm) | decision unchanged; the audit keeps running | `audit-lease-renew-failed` (a renew attempt failed — `itemId`, `paneId`, `detail`: `unreachable` / `timeout` / `http-<status>` / `bad-body`) | — |
+| audit (lease renewal) | one audit episode exceeded its renewal bound | no release — keeps renewing; escalation evidence once per episode | `audit-lease-renewal-bounded` (exceeded its renewal bound — `itemId`, `paneId`, `renewCount`, `renewBound`) | — |
+| audit (lease renewal) | a renew answered `404` | next pass re-acquires the same item-derived session (proxy arbitrates); the lease is not released | `audit-lease-lapse-observed` (the lease is lost — `itemId`, `paneId`, `observedAt`) | — |
 | audit (proxy path, confirmed leak past the grace window) | the proxy keeps serving a lease the local ledger shows finished after the `DEFAULT_DOWNTIME_AUDIT_LEAK_GRACE_WINDOW_MS` window | decision unchanged — refuse; ONE bounded self-heal releases the SAME still-served stale lease via the shared `DELETE` verb (or escalates, fail closed) | `audit-budget-leak-healed` / `audit-budget-leak-escalated` (once per episode) | — |
 | any capped kind | ledger exists but cannot be read as a valid document (corrupt/unreadable bytes) | **fail closed** — skip that candidate and keep scanning; the ledger stays **byte-identical**, because an admission read never repairs it (WL-0MWFJD8ZO000J1R8; recovery is the explicit operator repair below) | `host-budget-corrupt` | `budget-unknown` |
 | any capped kind | the reservation lock or an I/O read fails — the ledger's state is unknown rather than corrupt | **fail closed** — skip that candidate and keep scanning | `host-budget-unknown` | `budget-unknown` |
@@ -5657,7 +5995,7 @@ disagree:
 
 | Surface | What it shows | Source |
 |---|---|---|
-| Decision log (`.worklog/downtime-coordination.log`) | the refusal token (`host-budget-<kind>` for every capped kind — `host-budget-implement`, `audit-budget-saturated` / `audit-budget-unknown` for the proxy-derived audit tier, `host-budget-audit` / `host-budget-unknown` under `HERDR_AUDIT_LOCAL_BUDGET=1`, `host-budget-corrupt` for an unreadable ledger document, and `host-budget-plan` / `host-budget-intake` / `host-budget-risk-effort` when those kinds are capped) plus a `budget` evidence figure (`live`/`max` for the kind) and, on a fail-closed audit read, the failing exchange as `detail` (`http-404` / `timeout` / `network` / `bad-body` / `seam-absent`) — the decision entry names the broken proxy contract without reading code (WL-0MWDDHVF2004PTYX AC3); plus the `audit-budget-divergence` / `audit-budget-legacy` evidence entries; plus `budgetRelief` evidence (`kind`, `baseCap`, `effectiveCap`, `blockedPaneIds`, `reason`, `until`) on any admission or refusal that touched a model-blocked pane (WL-0MWTAD9NV000IVK5 AC9) | `downtime-log.ts` + `downtime-log-budget.ts` vocabulary, written by the tick |
+| Decision log (`.worklog/downtime-coordination.log`) | the refusal token (`host-budget-<kind>` for every capped kind — `host-budget-implement`, `audit-budget-saturated` / `audit-budget-unknown` for the proxy-derived audit tier, `host-budget-audit` / `host-budget-unknown` under `HERDR_AUDIT_LOCAL_BUDGET=1`, `host-budget-corrupt` for an unreadable ledger document, and `host-budget-plan` / `host-budget-intake` / `host-budget-risk-effort` when those kinds are capped) plus a `budget` evidence figure (`live`/`max` for the kind) and, on a fail-closed audit read, the failing exchange as `detail` (`http-404` / `timeout` / `network` / `bad-body` / `seam-absent`) — the decision entry names the broken proxy contract without reading code (WL-0MWDDHVF2004PTYX AC3); plus the `audit-budget-divergence` / `audit-budget-legacy` evidence entries and the audit-lease lifecycle evidence tokens (`audit-lease-renewed`, `audit-lease-renew-failed`, `audit-lease-renewal-bounded`, `audit-lease-lapse-observed`); plus `budgetRelief` evidence (`kind`, `baseCap`, `effectiveCap`, `blockedPaneIds`, `reason`, `until`) on any admission or refusal that touched a model-blocked pane (WL-0MWTAD9NV000IVK5 AC9) | `downtime-log.ts` + `downtime-log-budget.ts` vocabulary, written by the tick |
 | Herdr header token | `budget-<kind>` per capped kind (`budget-implement`, `budget-audit`, `budget-plan`, `budget-intake`, `budget-risk-effort`) plus `budget-unknown`, from the shared `decisionHeaderToken` mapping, so the header says *why* the tick stopped — consistent with `contention` / `slot-owner` / `saturated` | `downtime-worker.constants.ts` |
 | stderr skip line | `[worklog-plugin] Downtime <kind> tier skipped: <reason> (live=n, max=m)` (`kind` is `budget` for `audit-budget-unknown` / `host-budget-unknown`); an uncapped kind can never produce this line | `hostBudgetSkipLine` (`host-budget-status.ts`) |
 | Worklist header counter | read-only `[budget: implement n/max · audit n/max]`, extended with one segment per further configured kind (`[budget: implement 1/2 · audit 0/1 · plan 0/3]`, canonical `HOST_BUDGET_KINDS` order); rendered from already-available state, it never spawns `wl`, never mutates and never changes a dispatch decision, lists **no segment for an uncapped kind**, and renders nothing when the budget is unavailable (no chrome in the common case). While a model-blocked pane raises a kind's cap (WL-0MWTAD9NV000IVK5 AC9) the segment shows the **effective** cap with the `budget-relief` token — `[budget: implement 1/4 (budget-relief) · audit 0/1]` — so a doubled cap cannot be mistaken for a configured one | `readHostBudgetStatus` (`host-budget-status.ts`) |
@@ -7401,7 +7739,7 @@ runs one live tick through the production path and prints the entry it wrote.
 | Setting | Default | Source |
 |---|---|---|
 | Dispatch poll interval | **10 s** (`downtimePollIntervalMs`) | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, floor 10 s (`downtime-worker.constants.ts`) |
-| LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee; the per-threshold collision numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
+| LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee, re-confirmed 2026-12-15 under the current cache (`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`, *Recommendation and follow-ups*); the per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
 | Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
@@ -7434,6 +7772,21 @@ flat, so 75 s's extra 15 s bought only ~1 pp of collision reduction while
 discarding ~half the quiet windows. The shipped 60 s threshold sits at the top
 of that measured knee; the per-threshold numbers are the hazard table in
 `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`).
+
+**Re-measured 2026-12-14/15 under the current cache** (dated report
+[`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`](./idle-gate-hazard-remeasurement-2026-12-14.md),
+48 h window `2026-12-12 20:00` → `2026-12-14 20:00` GMT, `cache-ram` 40,960 MiB,
+2 slots, `local_max_concurrent_prefills: 1`): the hazard curve is flat 30 → 90 s
+(still-quiet 7.63 → 3.57 %, 4.65 % at 60 s; mid-task 85–87 %, flat), a threshold
+change moves well under one interruption per day at 35.1 dispatches/day, and a
+collision no longer incurs a cold-prefill penalty (10 of 11 colliding 16–32 k
+interactive prompts restored their slot; no first-byte delta). The
+recommendation (WL-0MXNNWGP1005CFLF) is therefore **no change**: keep the 60 s
+default and keep every tier's free-slot minimum —
+`DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2` (the 190 `audit-tier-budget-skipped` blocks at `freeSlots = 1` were the
+only free-slot blocks; dropping the minimum breaks the spare-slot invariant and
+gains no throughput), and the leaf-audit band unchanged (`downtimeLeafAuditImmediate`
+opt-in stays the 1-slot lever). No default or config value changed.
 The success-marker staleness
 window (`downtimeMarkerStaleWindowMs`) is likewise configurable and clamped
 on load
@@ -7464,6 +7817,7 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/leader-election.ts` | Lock acquisition, lease management, re-election (machine dir) |
 | `packages/herdr/src/coordination.ts` | Coordination file read/write (entries, prune, upsert) — machine dir `downtime-coordination.json` |
 | `packages/herdr/src/downtime-worker*.ts` | The downtime-worker module family: the barrel (`downtime-worker.ts`, re-exports only) over the sibling modules — worker tick orchestration (`downtime-worker.orchestrator*.ts`, `worker-contract.ts`, `launch-fence.ts`), dispatch (`dispatch.ts`, `dispatch-filter.ts`, `dispatch-claims.ts`, `dispatch-cpu-gate.ts`, `dispatch-contract.ts`), coordination (`coordination.ts`, `coordination-leader.ts`), the bounded head scan + registered-root sweep (`head-scan.ts`), gates/prompts/stalled-resume, pane, idle/poller, parsers/selection, constants/types/clamps (full layout: [Module layout](#module-layout)) |
+| `packages/herdr/src/downtime-worker.audit-lease-renew.ts` | The audit-lease renewal sweep (`runAuditLeaseRenewPass`, `maybeRunAuditLeaseRenewPass`, `resetAuditLeaseRenewEpisodes`): renews a live audit's proxy lease for its whole lifetime and re-acquires after a `404` lost lease — never releases a lease (WL-0MXMH5WB10025E19, WL-0MXMH6RVU003YZY6) |
 | `packages/herdr/src/stalled-work.ts` | Stalled-pane classifier + machine-wide scan + in-place resume orchestrator (`classifyStalledPane`, `scanStalledPanes`, `resumeStalledPane`) |
 | `packages/herdr/src/capacity-starvation.ts` | Capacity-refusal episode tracker + `capacity-starved` signal (`CapacityStarvationTracker`, `isCapacityRefusal`, clamp) — observation only (WL-0MVKNC2N50025HXE) |
 | `packages/herdr/src/long-running-panes.ts` | Long-running pane detector (`classifyLongRunningPane`, `scanLongRunningPanes`, clamp) — observation only (WL-0MVKNC2N50025HXE) |
@@ -7477,7 +7831,7 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
 | `packages/herdr/shared/send-to-pi.sh` | `--anchor <paneId>` \u2192 `herdr pane split --pane <anchor>` (no `pane current` in anchor mode); forwards `--cwd`/`--model`/`AUDIT_PHASE2_PARALLELISM` and injects `HERDR_REQUEST_PRIORITY` from `--request-priority` |
 | `packages/herdr/shared/grid.py` | Grid rebalance around anchor pane |
-| `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId }` (machine dir; AC4 fallback + scheduled prompts only) |
+| `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId, initialTerminalPaneId? }` (machine dir; AC4 fallback + scheduled prompts only). The optional capture names the workspace's initial terminal and is dropped once the scheduled-dispatch success path retires it (WL-0MXHFEBNT007UPFW) |
 | ~~`~/.herdr/downtime/downtime-dispatch-tab-anchors.json`~~ | **Retired** (per-prefix map). Item tabs are discovered via `herdr tab list`; a leftover file is no longer read. |
 | `~/.herdr/downtime/downtime-leader.lock` | Leader lock file (machine dir, `O_CREAT\|O_EXCL`) |
 | `~/.herdr/downtime/downtime-leader-lease.json` | Leader lease (5-min TTL, machine dir) |
@@ -8263,6 +8617,11 @@ local-slot-seconds column needs the per-host dispatch logs (and eventually
   item-ID-tab placement for worklist dispatch (both channels) and its
   fail-safe placeholder root-pane cleanup* (documented in *Interactive
   dispatch pane placement* above)
+- Work item: **WL-0MXHFEBNT007UPFW** *Repoint Dispatcher anchor and remove
+  initial terminal* (parent WL-0MXBWWW9K007ROBM) — the scheduled-dispatch
+  success path repoints the fallback anchor at its spawned pane, then retires
+  the workspace's captured initial terminal (documented in *`Dispatcher`
+  workspace lifecycle* above)
 - Work item: **WL-0MW5JE0SZ0057K30** *Dispatcher opening a pane but not
   executing a command* — late placement (after host-budget admission) and
   placeholder root-pane cleanup on every pre-spawn abort (documented in *No

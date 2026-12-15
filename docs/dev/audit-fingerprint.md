@@ -47,6 +47,29 @@ wrongly read fresh.
   absent). The caller's order is preserved, so reordering criteria moves the
   digest. `originalText`/`modificationJustification` are **not** hashed: they
   describe how a criterion changed, not the criterion being audited.
+- **One AC-row source, table first with a prose fallback.**
+  `resolveFingerprintAcceptanceCriteria({ acceptanceCriteria, description })`
+  returns the item's persisted rows when it has any, otherwise the criteria
+  parsed from the description's `## Acceptance Criteria` section
+  (`extractAcceptanceCriteria`, the same parser the back-fill migration uses)
+  as `{id: null, position: <0-based>, text, status: null}`. This mirrors
+  `shared.tree_coverage.fetch_acceptance_criteria`, so a description-only item
+  no longer hashes zero rows and its digest matches the audit runner's. The
+  resolver is pure (one description parse, no I/O), so it adds no subprocess to
+  the `wl list` read path; it only runs for an item that has a stored
+  fingerprint.
+- **What makes an item fingerprint-reusable.** A stored audit is reused when
+  its stored digest equals the item's *current* digest — i.e. when both sides
+  hash the same inputs: an unchanged `title`, an unchanged `description`, and
+  the same ordered AC rows. "The same rows" is decided by the one resolver on
+  each side (`resolveFingerprintAcceptanceCriteria` here, `fetch_acceptance_criteria`
+  in the audit runner): the item's persisted table rows when it has any,
+  otherwise the description's `## Acceptance Criteria` prose. A description-only
+  item is therefore fingerprint-reusable exactly like a table-backed one —
+  both sides hash the prose-derived rows (`id`/`status` `null`, zero-based
+  `position`) — provided every write path resolves through the shared resolver
+  (see the write-path table below). An item with neither table rows nor prose
+  hashes the empty list, which both sides agree on.
 - **No git state, no comments, no lifecycle fields.** The computation performs
   zero git invocations: unrelated commits, touched-file edits, a dirty working
   tree, comments, assignee changes and stage transitions never invalidate an
@@ -68,15 +91,19 @@ schema 2 is computed byte-for-byte only so a transition peer can be compared.
 A schema outside `AUDIT_CONTENT_FINGERPRINT_SCHEMAS` (`[2, 3]`) returns `null`
 (fail open — an unknown formula is never trusted).
 
-Every write path threads the item's AC rows through, so the stored digest and
-the read-time `currentFingerprint` agree:
+Every write path threads the item's AC rows through the **shared resolver**
+`resolveFingerprintAcceptanceCriteria({ acceptanceCriteria, description })`
+(table first, description-prose fallback — WL-0MXJ4XM3Q000C46J), so the stored
+digest and the read-time `currentFingerprint` hash the same list the audit
+runner hashes. No write site reads AC rows on its own (`db.getAcceptanceCriteria`
+appears only as the resolver's input, never as a second row source):
 
 | Path | Call |
 |---|---|
-| `src/list-enrichment.ts` (`wl list` / `wl worklist`) | `computeContentFingerprint({ title, description, acceptanceCriteria: db.getAcceptanceCriteria(item.id) })` |
-| `src/commands/update.ts` (`wl update --audit-text`) | same, over the **pre-update** item and rows |
-| `src/commands/audit-result.ts` (`wl audit-set`) | same, over the **pre-write** item and rows |
-| `src/commands/create.ts` (`wl create --audit-text` / `--audit`) | `computeContentFingerprint({ title, description })` — the item does not exist yet and `create` persists no AC rows, so the read-time digest hashes the same empty row list |
+| `src/list-enrichment.ts` (`wl list` / `wl worklist`) | `computeContentFingerprint({ title, description, acceptanceCriteria: resolveFingerprintAcceptanceCriteria({ acceptanceCriteria, description }) })` — rows via the shared resolver |
+| `src/commands/update.ts` (`wl update --audit-text`) | same, over the **pre-update** item and rows, through the shared resolver |
+| `src/commands/audit-result.ts` (`wl audit-set`) | same, over the **pre-write** item and rows, through the shared resolver |
+| `src/commands/create.ts` (`wl create --audit-text` / `--audit`) | `computeContentFingerprint({ title, description, acceptanceCriteria: resolveFingerprintAcceptanceCriteria({ description }) })` — the item does not exist yet and `create` persists no AC rows, so the fallback hashes the description's `## Acceptance Criteria` prose, exactly as the read path does for the row-less item |
 | `src/api.ts` (`POST /items`, create) | same as `wl create --audit-text` |
 | `src/api.ts` (`PUT /items/:id`, update) | same as `wl update --audit-text` — over the **pre-update** item and rows (`db.get`) |
 
@@ -84,7 +111,14 @@ Python counterpart: `audit_runner._compute_content_fingerprint` with
 `_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3` and
 `_AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})` (SorraAgents
 `skill/audit`). It reads the rows through
-`shared.tree_coverage.fetch_acceptance_criteria` (table first, prose fallback).
+`shared.tree_coverage.fetch_acceptance_criteria` (table first, prose fallback),
+and `resolveFingerprintAcceptanceCriteria` mirrors that reader: table rows when
+present, otherwise the description prose parsed by the shared
+`extractAcceptanceCriteria` (`id`/`status` `null`, zero-based `position`).
+Passing raw rows or omitting the description reintroduces the zero-row skew
+(`WL-0MXIVZJ3Z004PX8J`), so a source guard in
+`tests/unit/audit-fingerprint-ac-resolver.test.ts` asserts every call site binds
+`acceptanceCriteria` to the resolver and threads the description.
 
 ## Manual (synthetic) audit writes
 
@@ -100,7 +134,7 @@ below, and the first available value wins:
 | 1 | `--fingerprint <value>` | `--audit-fingerprint <value>` | `--audit-fingerprint <value>` | `auditFingerprint` field |
 | 2 | `Audit content fingerprint:` line in `--raw-output`/`--audit-file` | `Audit content fingerprint:` line in the audit text | `Audit content fingerprint:` line in the audit text | `Audit content fingerprint:` line in the `audit` text |
 | 3 | `Audit content fingerprint:` line in `--summary` | — | — | — |
-| 4 | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` over the pre-write item | same, over the **pre-update** item | **auto-computed** `computeContentFingerprint({ title, description })` (no item/AC rows exist yet) | create: `computeContentFingerprint({ title, description })`; update: over the **pre-update** item and rows |
+| 4 | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` over the pre-write item (rows via `resolveFingerprintAcceptanceCriteria`) | same, over the **pre-update** item | **auto-computed** `computeContentFingerprint({ title, description, acceptanceCriteria })` — no item/AC rows exist yet, so the resolver's prose fallback hashes the description's criteria | create: same as `wl create --audit-text`; update: over the **pre-update** item and rows |
 
 The fallback exists because manual approvals — the herdr `a-y` chord
 (`wl audit-set --ready-to-close yes --summary 'Approved by manual review'`)
@@ -117,13 +151,15 @@ Properties of the fallback:
 - **Both verdicts.** The fallback applies to `--ready-to-close yes` and
   `--ready-to-close no` alike — a rejected audit is time-bound the same way.
 - **Parity by construction.** It calls the same `computeContentFingerprint`
-  `list-enrichment` uses to compute `currentFingerprint` at read time, so a
-  stored digest matches the read-time digest whenever the content is
-  unchanged. Zero git invocations on the write path. The create surfaces have
-  no AC rows to hash (the item does not exist yet, and `create` cannot persist
-  criteria), which matches the read-time row list for a freshly created item.
-  The HTTP update surface reads the **pre-update** item and rows for the same
-  fail-safe reason as `wl update --audit-text`.
+  `list-enrichment` uses to compute `currentFingerprint` at read time, with the
+  same `resolveFingerprintAcceptanceCriteria` row source, so a stored digest
+  matches the read-time digest whenever the content is unchanged. Zero git
+  invocations on the write path. The create surfaces have no AC rows to hash
+  (the item does not exist yet, and `create` cannot persist criteria), so the
+  resolver falls back to the description prose — the same rows the read-time
+  fingerprint parses for that freshly created item. The HTTP update surface
+  reads the **pre-update** item and rows for the same fail-safe reason as
+  `wl update --audit-text`.
 - **Not a backfill.** Audits already stored without a fingerprint are left
   untouched: the content they were performed against cannot be proven
   retroactively, so backfilling could mark changed content as fresh. Affected
@@ -138,6 +174,38 @@ Properties of the fallback:
 The automated audit-skill path is unchanged: `persist_audit.py` supplies the
 fingerprint explicitly (flag or embedded report line), so resolution stops at
 step 1 or 2.
+
+### The audit record declares its digest's schema (`fingerprintSchema`)
+
+The digest's formula cannot be derived from the digest itself, so `wl` records
+it beside the digest in `audit_results.fingerprint_schema` and exposes it as
+`audit.fingerprintSchema` from `wl audit-show --json`
+(`WL-0MXLZN6E1000Z8UE`). `fingerprint` is unchanged and never renamed.
+
+- A digest `wl` **computed** during this write records schema `3` — the
+  current formula. A consumer (the audit skill's
+  `_resolve_stored_content_fingerprint`) re-derives the digest under the
+  declared schema, so a session-persisted report with no embedded fingerprint
+  line (`wl audit-set --audit-file`) is reused instead of defaulting to schema
+  2 and reading the unchanged item as stale. Schema 3 covers **both** AC
+  sources: an item whose criteria are persisted `acceptance_criteria` table
+  rows hashes those rows, and only a row-less item falls back to the
+  description prose, so the marker names a formula that is correct for either.
+  `tests/unit/audit-fingerprint-parity.test.ts` pins the reuse-and-stale
+  contract for a table-row-backed item as well as a description-only one
+  (`WL-0MXM1OTIZ001KXKJ`); without that coverage a change to either side of the
+  row source could silently restore the false-stale verdict.
+- An **explicit** `--fingerprint` / `--audit-fingerprint` value, or an embedded
+  `Audit content fingerprint:` line, has no schema provenance: the schema is
+  left unset, so the consumer fails safe to a re-audit rather than trusting a
+  guess.
+- A legacy row's schema is unset (`NULL`) until it is re-audited. The row stays
+  valid and fails safe: a record written *before* the marker existed is
+  indistinguishable from an explicit digest, so the consumer re-audits rather
+  than guessing a formula. The `20261213-add-audit-fingerprint-schema` migration
+  adds the nullable column to older stores, and the additive store repair does
+  the same on open (sentinel `audit_fingerprint_schema_added`), so the two
+  paths converge and the migration cannot stay pending after a normal open.
 
 ## Parity check and host tooling skew
 
@@ -233,6 +301,43 @@ decision for this delivery.
 
 Run it before the AC strip migration lands, so the re-audit cost is known
 before the descriptions change too.
+
+### The description-only zero-row wave (WL-0MXIVZJ3Z004PX8J)
+
+A second, independent wave follows the AC-source fix (WL-0MXJ4XM3Q000C46J).
+Before it, the `wl` write paths (`wl audit-set`, `wl update --audit-text`,
+`wl create --audit-text` and the HTTP API) hashed **only the item's persisted
+AC table rows**. Most items keep their criteria in the **description prose
+only**, so for those the write paths stored a digest computed from **zero AC
+rows**, while the audit runner (`audit_runner._compute_content_fingerprint`)
+always parsed the prose criteria out of the description. The two digests could
+never be equal: every session-persisted child audit of a description-only item
+read `stale` at the runner's verdict-reuse gate, and the in-main-slot child
+workflow never converged (`WL-0MXIVZJ3Z004PX8J`).
+
+After the fix, every write path and the read path resolve rows through the
+shared resolver, so a description-only item's **current** digest now includes
+its prose-derived rows. The digests **stored before** the fix were computed
+from zero rows and therefore no longer match — a **one-shot re-audit wave**
+confined to items whose stored digest was computed from zero rows (in practice,
+description-only items audited before WL-0MXJ4XM3Q000C46J). It is one-shot:
+re-auditing (or favourably re-instating) an affected item stores a digest over
+the same prose rows the runner hashes, and the item is reusable from then on.
+No data migration rewrites the old digests — for the same reason as the
+schema wave above, a stored digest cannot be recomputed retroactively without
+risking marking changed content as fresh.
+
+`wl doctor`'s informational `audit-fingerprint.stale-wave` finding
+(`src/doctor/audit-fingerprint-stale-wave.ts`) reports this wave with the same
+machinery as the schema wave: it recomputes every stored fingerprint with the
+same `computeContentFingerprint` and the same `resolveFingerprintAcceptanceCriteria`
+(table first, prose fallback), so it can never disagree with `isAuditFresh`.
+The finding carries `totalFingerprints`, `staleFingerprints` and
+`freshFingerprints` counts plus the sorted affected work-item ids (first 40
+listed inline in the message; the full list in `context.staleItemIds`).
+Description-only items whose stored digest came from zero rows appear in that
+list; the remedy is the same re-audit route, and the finding is advisory —
+severity `info`, never auto-fixable, never a gate.
 
 ## Retained utilities
 

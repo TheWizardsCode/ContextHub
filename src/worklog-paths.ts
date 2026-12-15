@@ -110,6 +110,25 @@ export function getWorklogDirOverride(): string | undefined {
 }
 
 /**
+ * Environment variable naming the `.worklog` directory the CLI should operate
+ * on. The name matches the convention already used by the Python skill scripts
+ * (`skill/shared/project_name.py`, `skill/standup/scripts/generate_standup.py`).
+ */
+export const WL_WORKLOG_DIR_ENV = 'WL_WORKLOG_DIR';
+
+/**
+ * The `WL_WORKLOG_DIR` value as an override, or `undefined` when it is unset,
+ * empty or whitespace-only. Used as the fallback below `--worklog-dir` and
+ * above cwd discovery (precedence: flag > env > cwd, WL-0MXNREW6F0059ZB0).
+ */
+export function getWorklogDirEnvOverride(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env[WL_WORKLOG_DIR_ENV];
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/**
  * Parse `--worklog-dir <path>` (or `--worklog-dir=<path>`) from raw argv and
  * apply the override immediately.
  *
@@ -120,6 +139,12 @@ export function getWorklogDirOverride(): string | undefined {
  * (and the `-f/--file` default derived from it) from the process cwd instead
  * of the override, fetching the WRONG project's remote ref while writing to
  * the right project's database (cross-project pollution, WL-0MSAH26DD001XXST).
+ *
+ * Precedence (WL-0MXNREW6F0059ZB0): `--worklog-dir` (flag) >
+ * `WL_WORKLOG_DIR` (environment) > cwd discovery. A caller that must point
+ * `wl` at a store other than the one its cwd resolves to — a driven agent
+ * session inside another repository's worktree — sets the variable once
+ * instead of editing every invocation.
  */
 export function applyWorklogDirOverrideFromArgv(argv: string[]): void {
   for (let i = 0; i < argv.length; i++) {
@@ -138,9 +163,10 @@ export function applyWorklogDirOverrideFromArgv(argv: string[]): void {
       }
     }
   }
-  // No --worklog-dir in argv: clear any (possibly stale) override so the
-  // override state always reflects the current invocation.
-  setWorklogDirOverride(undefined);
+  // No --worklog-dir in argv: fall back to WL_WORKLOG_DIR, clearing any
+  // (possibly stale) override when the variable is unset/empty so the override
+  // state always reflects the current invocation.
+  setWorklogDirOverride(getWorklogDirEnvOverride());
 }
 
 /**

@@ -1,6 +1,6 @@
 import { Command } from 'commander';
 import { createPluginContext, normalizeFieldsArgv } from '../../src/cli-utils.js';
-import { applyWorklogDirOverrideFromArgv, setWorklogDirOverride } from '../../src/worklog-paths.js';
+import { applyWorklogDirOverrideFromArgv, setWorklogDirOverride, getWorklogDirEnvOverride } from '../../src/worklog-paths.js';
 // Import the shared throttler so the in-process harness can wait for any
 // scheduled GitHub tasks to drain when a parse timeout occurs. Accessing the
 // instance here is a pragmatic test-harness-only measure to avoid closing
@@ -410,7 +410,8 @@ export async function runInProcess(commandLine: string, timeoutMs: number = 1500
         // from commander's parsed options so path resolution stays consistent.
         if (opts && typeof opts === 'object' && 'worklogDir' in opts) {
           if (opts.worklogDir) setWorklogDirOverride(opts.worklogDir);
-          else setWorklogDirOverride(undefined);
+          // Mirror the WL_WORKLOG_DIR fallback (flag > env > cwd).
+          else setWorklogDirOverride(getWorklogDirEnvOverride());
         }
         lastActionName = name;
         lastActionOpts = opts || {};

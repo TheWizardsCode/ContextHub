@@ -12,12 +12,31 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { execAsync, escapeShellArg } from './git-exec.js';
+import { execAsync, boundedGitExecAsync, escapeShellArg, type GitTimeoutKnob } from './git-exec.js';
+import { loadConfigRelaxed, resolveSyncPushTimeoutMs } from '../config.js';
 import { getRemoteTrackingRef } from './refs.js';
 import { getRepoRoot, getRepoRelativePath, assertDataFileInCwdRepo } from './repo-context.js';
 import { enforcePushAuthorIdentity } from './author-identity.js';
 import { withTempWorktree, listTrackedFiles, ensureDir } from './worktree.js';
 import type { GitTarget, PushAuthorityOptions } from './types.js';
+
+/** Knob pair named in a push-bound timeout diagnostic (WL-0MXI98ZQY000D5VK). */
+const SYNC_PUSH_TIMEOUT_KNOB: GitTimeoutKnob = {
+  configKey: 'syncPushTimeoutMs',
+  envVar: 'WL_SYNC_PUSH_TIMEOUT_MS',
+};
+
+/**
+ * Bound options for a network push: the configured ceiling (config → env →
+ * default) and the push knob label, so a stalled connection is cut short and
+ * the diagnostic names the right knob rather than the fetch pair.
+ */
+function pushBoundOptions(): { timeoutMs: number; knob: GitTimeoutKnob } {
+  return {
+    timeoutMs: resolveSyncPushTimeoutMs(loadConfigRelaxed()),
+    knob: SYNC_PUSH_TIMEOUT_KNOB,
+  };
+}
 
 interface DataFilePreambleOptions {
   /** `'skip'` no-op (tail not invoked); `'throw'` raises. */
@@ -109,6 +128,22 @@ async function withDataFileInTempWorktree<T>(
 }
 
 /**
+ * Transfer-progress wiring for the push (WL-0MXI991F8009E53E AC2/AC3).
+ *
+ * `enabled` means the operator is attached to a TTY: git's `--progress` meter
+ * is then requested and its stderr chunks are forwarded verbatim (a carriage
+ * return updates the meter in place). Progress lives on stderr, so it can
+ * never pollute a `--json` payload on stdout; the sync layer disables it for
+ * `--json` anyway.
+ */
+export interface PushTransferProgressOptions {
+  /** Request `--progress` from git and stream its stderr to `stderr`. */
+  enabled?: boolean;
+  /** Sink for git's progress chunks (default `process.stderr.write`). */
+  stderr?: (chunk: string) => void;
+}
+
+/**
  * Push the serialized worklog data file to the dedicated remote ref.
  *
  * Delta-aware (WL-0MSAKUBKW006FN8Q): the file is a FULL snapshot or a DELTA;
@@ -119,7 +154,8 @@ export async function gitPushDataFileToBranch(
   repoDataFilePath: string,
   commitMessage: string,
   target: GitTarget,
-  authorityOptions: PushAuthorityOptions = {}
+  authorityOptions: PushAuthorityOptions = {},
+  progressOptions: PushTransferProgressOptions = {}
 ): Promise<void> {
   // Push-side identity guard (WL-0MWGO58KL00187CO): refuse BEFORE committing or
   // pushing when user.email is empty or an incident-era sentinel. The empty
@@ -132,8 +168,22 @@ export async function gitPushDataFileToBranch(
     target,
     // Push only this commit to the dedicated ref.
     async ({ worktreePath, pushTarget }) => {
-      await execAsync(
-        `git -C ${escapeShellArg(worktreePath)} push --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`
+      const showProgress = progressOptions.enabled === true;
+      const progressFlag = showProgress ? ' --progress' : '';
+      const progressStderr =
+        progressOptions.stderr ??
+        ((chunk: string) => {
+          process.stderr.write(chunk);
+        });
+      await boundedGitExecAsync(
+        `git -C ${escapeShellArg(worktreePath)} push --no-verify${progressFlag} ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`,
+        {
+          ...pushBoundOptions(),
+          // Surface the transfer meter as it arrives; supplying the sink also
+          // caps the retained stderr so the chatty progress stream is never
+          // accumulated indefinitely (AC3 / Constraints).
+          ...(showProgress ? { onStderrData: progressStderr } : {}),
+        }
       );
     },
     {
@@ -186,9 +236,13 @@ export async function rewriteAndForcePushDataFile(
     commitMessage,
     target,
     async ({ worktreePath, pushTarget }) => {
-      // Force-push the orphan commit, replacing the polluted remote ref.
-      await execAsync(
-        `git -C ${escapeShellArg(worktreePath)} push --force --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`
+      // Force-push the orphan commit, replacing the polluted remote ref. Same
+      // stall bound as the incremental push: a dead uplink must not hang an
+      // operator-driven `wl doctor foreign-items --apply --push`
+      // (WL-0MXI98ZQY000D5VK AC4).
+      await boundedGitExecAsync(
+        `git -C ${escapeShellArg(worktreePath)} push --force --no-verify ${escapeShellArg(target.remote)} HEAD:${escapeShellArg(pushTarget)}`,
+        pushBoundOptions()
       );
       const { stdout } = await execAsync(`git -C ${escapeShellArg(worktreePath)} rev-parse HEAD`);
       return stdout.trim();

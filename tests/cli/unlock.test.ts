@@ -21,12 +21,14 @@ import type { FileLockInfo } from '../../src/file-lock.js';
 describe('wl unlock', () => {
   let tempState: { tempDir: string; originalCwd: string };
   let lockPath: string;
+  let publishLockPath: string;
 
   beforeEach(() => {
     tempState = enterTempDir();
     writeConfig(tempState.tempDir, 'Test Project', 'TEST');
     writeInitSemaphore(tempState.tempDir);
     lockPath = path.join(tempState.tempDir, '.worklog', 'worklog-data.jsonl.lock');
+    publishLockPath = path.join(tempState.tempDir, '.worklog', 'worklog-data.jsonl.publish.lock');
   });
 
   afterEach(() => {
@@ -46,6 +48,10 @@ describe('wl unlock', () => {
     const result = JSON.parse(stdout);
     expect(result.success).toBe(true);
     expect(result.lockFound).toBe(false);
+    // Both lock files are reported even when absent, so JSON consumers can
+    // see which lock the two-lock model inspects.
+    expect(result.locks.map((l: { kind: string }) => l.kind)).toEqual(['mutation', 'publishing']);
+    expect(result.locks.every((l: { found: boolean }) => l.found === false)).toBe(true);
   });
 
   // -----------------------------------------------------------------------
@@ -157,6 +163,92 @@ describe('wl unlock', () => {
     const { stdout } = await execAsync(`tsx ${cliPath} unlock --force`);
     expect(stdout).toMatch(/not running|no longer running|dead/i);
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  // -----------------------------------------------------------------------
+  // Two-lock model: the publishing lock is inspected and removed too
+  // -----------------------------------------------------------------------
+  it('should inspect and remove both lock files with --force', async () => {
+    const lockInfo = (pid: number): FileLockInfo => ({
+      pid,
+      hostname: os.hostname(),
+      acquiredAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+    });
+    fs.writeFileSync(lockPath, JSON.stringify(lockInfo(99999)));
+    fs.writeFileSync(publishLockPath, JSON.stringify(lockInfo(99998)));
+
+    const { stdout } = await execAsync(`tsx ${cliPath} unlock --force`);
+    expect(stdout).toMatch(/mutation/i);
+    expect(stdout).toMatch(/publishing/i);
+    expect(stdout).toMatch(/PID 99999/);
+    expect(stdout).toMatch(/PID 99998/);
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(publishLockPath)).toBe(false);
+  });
+
+  it('should name both lock files found and removed in JSON output', async () => {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999, hostname: os.hostname(), acquiredAt: new Date().toISOString() }));
+    fs.writeFileSync(publishLockPath, JSON.stringify({ pid: 99998, hostname: os.hostname(), acquiredAt: new Date().toISOString() }));
+
+    const { stdout } = await execAsync(`tsx ${cliPath} --json unlock --force`);
+    const result = JSON.parse(stdout);
+    expect(result.success).toBe(true);
+    expect(result.lockFound).toBe(true);
+    expect(result.removed).toBe(true);
+
+    const byKind = Object.fromEntries(
+      result.locks.map((l: { kind: string }) => [l.kind, l]),
+    ) as Record<string, { path: string; found: boolean; removed: boolean; lockInfo?: { pid: number } }>;
+    expect(byKind.mutation.found).toBe(true);
+    expect(byKind.mutation.removed).toBe(true);
+    expect(byKind.mutation.lockInfo?.pid).toBe(99999);
+    expect(byKind.publishing.found).toBe(true);
+    expect(byKind.publishing.removed).toBe(true);
+    expect(byKind.publishing.lockInfo?.pid).toBe(99998);
+    expect(byKind.publishing.path).toContain('.publish.lock');
+
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(publishLockPath)).toBe(false);
+  });
+
+  it('should recover a stale publishing lock even when no mutation lock exists', async () => {
+    const lockInfo: FileLockInfo = {
+      pid: 99998,
+      hostname: os.hostname(),
+      acquiredAt: new Date(Date.now() - 60 * 1000).toISOString(),
+    };
+    fs.writeFileSync(publishLockPath, JSON.stringify(lockInfo));
+
+    const { stdout } = await execAsync(`tsx ${cliPath} --json unlock --force`);
+    const result = JSON.parse(stdout);
+    expect(result.success).toBe(true);
+    expect(result.lockFound).toBe(true);
+    expect(result.removed).toBe(true);
+
+    const publishing = result.locks.find((l: { kind: string }) => l.kind === 'publishing');
+    expect(publishing.found).toBe(true);
+    expect(publishing.removed).toBe(true);
+    const mutation = result.locks.find((l: { kind: string }) => l.kind === 'mutation');
+    expect(mutation.found).toBe(false);
+    expect(mutation.removed).toBe(false);
+
+    expect(fs.existsSync(publishLockPath)).toBe(false);
+  });
+
+  it('should remove a corrupted publishing lock with --force', async () => {
+    fs.writeFileSync(publishLockPath, 'not-valid-json!!!');
+
+    const { stdout } = await execAsync(`tsx ${cliPath} --json unlock --force`);
+    const result = JSON.parse(stdout);
+    expect(result.success).toBe(true);
+    expect(result.lockFound).toBe(true);
+    expect(result.removed).toBe(true);
+    expect(result.corrupted).toBe(true);
+
+    const publishing = result.locks.find((l: { kind: string }) => l.kind === 'publishing');
+    expect(publishing.corrupted).toBe(true);
+    expect(publishing.removed).toBe(true);
+    expect(fs.existsSync(publishLockPath)).toBe(false);
   });
 
   // -----------------------------------------------------------------------

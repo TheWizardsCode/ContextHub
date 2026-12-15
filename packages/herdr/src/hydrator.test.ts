@@ -389,6 +389,8 @@ describe('pane-based active marker (selection list)', () => {
       // the wider `listAllActivePanes` read (WL-0MWHBSWC20067SMY).
       const applied: Array<{ id: string; status: string; stage: string }> = [];
       const deps: CrossWorkspaceDeps = {
+        // Legacy `dispatcher` claim (WL-0MXL32ULQ005QW0T AC3): the hydrator
+        // must keep releasing in-flight claims written before the rename.
         listInProgressItems: async () => [
           { id: WL, status: 'in-progress', stage: 'plan_complete', assignee: 'dispatcher' },
         ],

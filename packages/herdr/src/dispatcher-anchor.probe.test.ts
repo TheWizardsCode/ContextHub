@@ -35,8 +35,10 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 import {
   createDispatcherAnchorDeps,
+  DISPATCHER_ROOT_TAB_LABEL,
   type DispatcherAnchorDeps,
 } from './dispatcher-anchor.js';
+import { FakeDispatcherWorkspaceTopology } from './__fixtures__/fake-dispatcher-workspace.js';
 
 const HERDR_BIN = '/test/bin/herdr';
 
@@ -196,5 +198,73 @@ describe('listWorkspaces (via createDispatcherAnchorDeps)', () => {
     const [cmd, args] = mockExecFile.mock.calls[0] as [string, string[]];
     expect(cmd).toBe(HERDR_BIN);
     expect(args).toEqual(['workspace', 'list']);
+  });
+});
+
+// ── Probe evidence: closing the `Downtime` tab's only pane ─────────────
+//
+// WL-0MXHFE77X003GJX7 AC5: record whether closing the only pane of the
+// `Downtime` tab leaves an empty tab, and pin the tab-close (or equivalent)
+// call needed so no empty terminal tab remains.
+//
+// Answer, established by the live probes recorded in
+// `__fixtures__/fake-dispatcher-workspace.ts` (herdr 0.9.5, protocol 22,
+// 2026-12-13): **herdr removes a tab as soon as its last pane closes, and
+// removes a workspace when its last tab goes with it.** No `tab close` call is
+// needed — and none is added — because the tab id is already gone by the time
+// anything could be called on it. The "equivalent call" that makes the
+// initial terminal disappear is the existing `closePane` on the captured
+// root-pane id.
+//
+// On the dispatch success path the spawned Pi session pane is a SIBLING in the
+// same `Downtime` tab (`send-to-pi.sh --anchor <root>` splits), so the tab
+// survives holding the live pane: probe 1. These specs pin the model to that
+// recorded behaviour, so a later fixture edit cannot quietly change the
+// assumption the production removal relies on.
+
+describe('initial-terminal removal — herdr close cascade (WL-0MXHFE77X003GJX7 AC5)', () => {
+  it('probe 1: closing the root pane while a sibling live pane remains leaves the tab (no empty tab)', async () => {
+    const topology = new FakeDispatcherWorkspaceTopology();
+    const { workspaceId, paneId: rootPaneId } = await topology.createWorkspace('Dispatcher');
+    await topology.movePaneToNewTab(rootPaneId, DISPATCHER_ROOT_TAB_LABEL);
+    const spawnedPaneId = topology.spawnSiblingPane(rootPaneId, 'Downtime /skill:refactor');
+    expect(spawnedPaneId).not.toBeNull();
+
+    await topology.closePane(rootPaneId);
+
+    const tabs = await topology.listTabs(workspaceId);
+    expect(tabs?.map((tab) => tab.label)).toEqual([DISPATCHER_ROOT_TAB_LABEL]);
+    // The surviving tab holds exactly the live Pi session pane.
+    expect(topology.paneIdsOfTab(workspaceId, tabs![0].tabId)).toEqual([spawnedPaneId]);
+    expect(topology.hasWorkspace(workspaceId)).toBe(true);
+  });
+
+  it('probe 2: closing the only pane of a tab removes the tab — never an empty terminal tab', async () => {
+    const topology = new FakeDispatcherWorkspaceTopology();
+    const { workspaceId, paneId: rootPaneId } = await topology.createWorkspace('Dispatcher');
+    // A second tab stands in for a live pane living elsewhere in the workspace.
+    const otherTabPane = topology.spawnSiblingPane(rootPaneId, 'Live');
+    expect(otherTabPane).not.toBeNull();
+    await topology.movePaneToNewTab(rootPaneId, DISPATCHER_ROOT_TAB_LABEL);
+
+    await topology.closePane(rootPaneId);
+
+    const tabs = await topology.listTabs(workspaceId);
+    // herdr dropped the emptied `Downtime` tab by itself: nothing left to close.
+    expect(tabs?.map((tab) => tab.label)).toEqual(['1']);
+    expect(tabs?.some((tab) => tab.label === DISPATCHER_ROOT_TAB_LABEL)).toBe(false);
+  });
+
+  it('probe 3: closing the last pane of the last tab destroys the workspace — removal needs a sibling', async () => {
+    const topology = new FakeDispatcherWorkspaceTopology();
+    const { workspaceId, paneId: rootPaneId } = await topology.createWorkspace('Dispatcher');
+    await topology.movePaneToNewTab(rootPaneId, DISPATCHER_ROOT_TAB_LABEL);
+
+    await topology.closePane(rootPaneId);
+
+    // Documents WHY the removal only runs after a successful spawn: a premature
+    // close would delete the whole `Dispatcher` workspace and orphan the anchor.
+    expect(topology.hasWorkspace(workspaceId)).toBe(false);
+    await expect(topology.listTabs(workspaceId)).resolves.toBeNull();
   });
 });

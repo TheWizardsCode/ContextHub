@@ -16,6 +16,7 @@ import * as path from 'path';
 import { runInProcess } from './cli-inproc.js';
 import { writeConfig, writeInitSemaphore, cliPath } from './cli-helpers.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 describe('wl list --stage in_review -F concise ordering (WL-0MUWDW0N6003KF6G)', () => {
   let tempDir: string;
@@ -37,7 +38,7 @@ describe('wl list --stage in_review -F concise ordering (WL-0MUWDW0N6003KF6G)', 
 
   async function createInReview(title: string, priority: string): Promise<string> {
     const createRes = await runInProcess(
-      `tsx ${cliPath} --json --worklog-dir ${wlDir} create -t "${title}" --priority ${priority}`,
+      `tsx ${cliPath} --json --worklog-dir ${wlDir} create -t "${title}" --priority ${priority} --description "${IN_REVIEW_AC_SECTION}"`,
     );
     const created = JSON.parse(createRes.stdout);
     expect(created.success).toBe(true);
@@ -126,7 +127,7 @@ describe('wl list --stage in_review -F concise ordering (WL-0MUWDW0N6003KF6G)', 
      */
     async function createAttributedInReview(title: string): Promise<string> {
       const createRes = await runInProcess(
-        `tsx ${cliPath} --json --worklog-dir ${wlDir} create -t "${title}"`,
+        `tsx ${cliPath} --json --worklog-dir ${wlDir} create -t "${title}" --description "${IN_REVIEW_AC_SECTION}"`,
       );
       const created = JSON.parse(createRes.stdout);
       expect(created.success).toBe(true);

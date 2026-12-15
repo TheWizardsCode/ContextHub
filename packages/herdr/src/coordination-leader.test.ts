@@ -401,7 +401,13 @@ describe('legacy v1 dispatch by a v2-aware leader (parent AC9)', () => {
     // its OWN worklog root.
     expect(deps.fetchItem).toHaveBeenCalledWith(LEGACY_V1_WORK_ITEM_ID, '/repo/legacy-root');
     // The CAS claim lands in the offered item's root (never the leader's cwd).
-    expect(deps.claimItem).toHaveBeenCalledWith(expect.anything(), expect.anything(), '/repo/legacy-root');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      '/repo/legacy-root',
+      undefined,
+      'implement',
+    );
     // The dispatch pane names the legacy offered item.
     const spawnCall = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(String(spawnCall[0])).toContain(LEGACY_V1_WORK_ITEM_ID);

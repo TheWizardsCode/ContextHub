@@ -15,6 +15,7 @@
  */
 
 import type { WorkItem } from './fetcher.types.js';
+import type { ChildReadinessEvidence } from './child-readiness-hold.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────
 
@@ -68,10 +69,36 @@ export function extractJson(raw: string): unknown {
 }
 
 /**
+ * Normalise the wire `child_readiness` evidence (WL-0MXHSMXF8006QFDL).
+ *
+ * `wl next` / `wl worklist` attach the key to the RESULT ENTRY (beside
+ * `workItem`), not inside the item, and only when the shared pipeline derived
+ * a hold. Absent or malformed evidence returns `undefined` (fail-open: a
+ * garbled hold never narrows dispatch), and an empty `holding_children` list
+ * is not a hold.
+ */
+function normalizeChildReadiness(raw: any): ChildReadinessEvidence | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  if (typeof raw.id !== 'string' || raw.id.length === 0) return undefined;
+  if (!Array.isArray(raw.holding_children)) return undefined;
+  const holding = raw.holding_children
+    .filter((child: any) => child && typeof child.id === 'string')
+    .map((child: any) => ({
+      id: String(child.id),
+      ...(typeof child.status === 'string' ? { status: child.status } : {}),
+      ...(Array.isArray(child.blockers) ? { blockers: child.blockers.map(String) } : {}),
+    }));
+  if (holding.length === 0) return undefined;
+  return { id: raw.id, holding_children: holding };
+}
+
+/**
  * Normalize a raw work item from the wl API into a consistent WorkItem.
  */
-export function normalizeItem(raw: any): WorkItem {
+export function normalizeItem(raw: any, childReadiness?: unknown): WorkItem {
+  const evidence = normalizeChildReadiness(childReadiness);
   return {
+    ...(evidence !== undefined ? { childReadiness: evidence } : {}),
     id: String(raw?.id ?? ''),
     title: String(raw?.title ?? 'Untitled'),
     status: String(raw?.status ?? 'unknown'),
@@ -111,7 +138,7 @@ export function normalizeItem(raw: any): WorkItem {
  */
 export function extractItems(payload: unknown): WorkItem[] {
   if (Array.isArray(payload)) {
-    return payload.map(normalizeItem);
+    return payload.map((entry) => normalizeItem(entry));
   }
 
   if (payload && typeof payload === 'object') {
@@ -127,19 +154,21 @@ export function extractItems(payload: unknown): WorkItem[] {
           if (!item) return null;
           if (entry.group !== undefined) item.group = entry.group;
           if (entry.groupLabel !== undefined) item.groupLabel = entry.groupLabel;
-          return normalizeItem(item);
+          // The derived child-readiness hold rides on the entry, beside
+          // `workItem` (WL-0MXHSMXF8006QFDL).
+          return normalizeItem(item, entry.child_readiness);
         })
         .filter(Boolean) as WorkItem[];
     }
 
     // Check `workItems` next — from wl list
     if (Array.isArray(obj.workItems) && obj.workItems.length > 0) {
-      return (obj.workItems as any[]).map(normalizeItem);
+      return (obj.workItems as any[]).map((entry) => normalizeItem(entry));
     }
 
     // Single item under { workItem: {...} } — from wl next (no -n) or wl show
     if (obj && typeof obj === 'object' && obj.workItem && typeof obj.workItem === 'object') {
-      return [normalizeItem(obj.workItem)];
+      return [normalizeItem(obj.workItem, obj.child_readiness)];
     }
 
     // Direct single item: { id: "...", title: "..." }

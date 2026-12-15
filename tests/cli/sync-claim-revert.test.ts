@@ -225,9 +225,13 @@ function createItem(local: string, title: string): string {
   return id;
 }
 
-/** Path of the store's advisory lock file (see `getLockPathForJsonl`). */
-function lockPath(local: string): string {
-  return path.join(local, '.worklog', 'worklog-data.jsonl.lock');
+/**
+ * Path of the lock a sync holds during its network phase (see
+ * `getLockPathForPublish`). Two-lock model (WL-0MXIH9PRZ003S1B3): the fetch
+ * runs under the PUBLISHING lock; the mutation lock is free.
+ */
+function networkLockPath(local: string): string {
+  return path.join(local, '.worklog', 'worklog-data.jsonl.publish.lock');
 }
 
 /**
@@ -240,9 +244,13 @@ function lockPath(local: string): string {
  * remaining age-expiry path is a lock from a different host (where a PID
  * cannot be trusted). Stamping the back-dated lock with a foreign host models
  * that residual hazard deterministically — no sleeping.
+ *
+ * Targets the network-phase (publishing) lock: under the two-lock model the
+ * sync no longer holds the mutation lock across `git fetch`, so the residual
+ * "long sync whose lock is age-expired" hazard applies to the publishing lock.
  */
-function expireLock(local: string): void {
-  const p = lockPath(local);
+function expireNetworkLock(local: string): void {
+  const p = networkLockPath(local);
   const info = JSON.parse(fs.readFileSync(p, 'utf8'));
   info.hostname = 'some-other-host-that-is-not-this-one';
   info.acquiredAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
@@ -294,21 +302,23 @@ describe('wl sync cannot revert a held claim', () => {
     const seed = runCli(s.local, ['--json', 'sync']);
     expect(seed.status, seed.stderr).toBe(0);
 
-    // Park a sync inside `git fetch`: it has already taken its local snapshot
-    // (pre-claim) and now waits on the network, holding the store lock.
+    // Park a sync inside `git fetch`: it now waits on the network holding the
+    // store's PUBLISHING lock (the mutation lock is released for the network
+    // phase under the two-lock model, WL-0MXIH9PRZ003S1B3).
     const sync = spawnCli(s.local, ['--json', 'sync', '--if-idle'], shimEnv(s));
     await waitForFile(s.marker, 20000);
 
-    // A sync whose lock belongs to a foreign host and is older than
-    // DEFAULT_MAX_LOCK_AGE_MS has that lock treated as stale by the next
+    // A sync whose network-phase lock belongs to a foreign host and is older
+    // than DEFAULT_MAX_LOCK_AGE_MS has that lock treated as stale by the next
     // acquirer. Back-date it (and stamp a foreign host) to model that
     // deterministically — a same-host live lock would no longer be stolen
     // (SA-0MVL7YG2S009L6PU).
-    expireLock(s.local);
+    expireNetworkLock(s.local);
 
-    // Claim the item. This steals the age-expired foreign-host lock,
-    // completes, and is then overwritten by the parked sync's pre-claim
-    // snapshot; the claim-hold guard must prevent the revert.
+    // Claim the item while the sync is parked. The mutation lock is free, so
+    // the claim lands; the sync re-reads its merge inputs inside the mutation
+    // window, and the claim-hold guard backs that up — neither may revert the
+    // claim or re-stamp the losing row as newer.
     const claim = runCli(s.local, ['--json', 'update', id, '-s', 'in_progress', '--no-re-sort']);
     expect(claim.status, claim.stderr).toBe(0);
     const claimed = showItem(s.local, id);

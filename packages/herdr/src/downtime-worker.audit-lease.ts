@@ -58,18 +58,26 @@
  *
  * Layering: imports `./downtime-worker.constants.js`,
  * `./downtime-worker.audit-availability.contract.js` (the shared budget
- * vocabulary) and `./downtime-worker.poller.js` (the shared poll timeout)
- * only — never the barrel, so no runtime cycle can form.
+ * vocabulary), `./downtime-log-budget.js` (the renewal lifecycle
+ * vocabulary — a pure leaf module) and `./downtime-worker.poller.js` (the
+ * shared poll timeout) only — never the barrel, so no runtime cycle can form.
+ *
+ * ## Renewal decision (WL-0MXMH5P790053EKZ)
+ *
+ * `decideAuditLeaseRenewal` is the PURE policy half of the same module: given
+ * the clock, the lease numbers and the caller's trusted live-pane projection it
+ * answers `renew` / `skip` / `escalate`. It performs no I/O, never throws and
+ * never expresses a release — renewing a genuinely-held lease is the only
+ * action it can authorise. `classifyAuditLeaseRenewFailure` maps a failed
+ * {@link AuditLeaseRenewOutcome} to the decision log's failure evidence.
  */
 
 import {
   AUDIT_BUDGET_SATURATED_REASON,
   AUDIT_BUDGET_UNAVAILABLE_REASON,
 } from './downtime-worker.audit-availability.contract.js';
-import {
-  AUDIT_LEASE_PATH,
-  AUDIT_LEASE_RENEW_PATH,
-} from './downtime-worker.constants.js';
+import { AUDIT_LEASE_PATH, AUDIT_LEASE_RENEW_PATH } from './downtime-worker.constants.js';
+import type { AuditLeaseRenewFailureEvidence } from './downtime-log-budget.js';
 import { DEFAULT_DOWNTIME_POLL_TIMEOUT_MS } from './downtime-worker.poller.js';
 
 // ── Session id discipline ─────────────────────────────────────────────
@@ -194,6 +202,320 @@ export interface AuditLeaseClient {
   renew(sessionId: string): Promise<AuditLeaseRenewOutcome>;
   /** `DELETE {proxyUrl}{AUDIT_LEASE_PATH}/{sessionId}` (idempotent). */
   release(sessionId: string): Promise<AuditLeaseReleaseOutcome>;
+}
+
+/**
+ * Default audit-lease renewal cadence (WL-0MXMH5P790053EKZ AC2): ten minutes,
+ * used when the proxy serves no lease expiry and the caller passes no
+ * override. At the shipped 1 h proxy TTL that is six renewals per hour per
+ * live audit — negligible against the audit's own model traffic.
+ */
+export const DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS = 10 * 60_000;
+/**
+ * Defensive floor for the renewal interval (WL-0MXMH5P790053EKZ AC2): a
+ * renewal can never be requested more often than once a minute, whatever the
+ * caller or a future setting asks for, so a misconfigured cadence cannot turn
+ * the sweep into a proxy hammer.
+ */
+export const AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS = 60_000;
+/**
+ * Default renewal-count bound for one audit episode
+ * (WL-0MXMH5P790053EKZ AC4): 144 renewals, i.e. 24 h at the ten-minute
+ * default cadence. Exceeding it does not release anything — the decision
+ * escalates as EVIDENCE (`audit-lease-renewal-bounded`) so a wedged-but-alive
+ * pane is operator-visible while its lease keeps being renewed.
+ */
+export const DEFAULT_AUDIT_LEASE_RENEWAL_BOUND = 144;
+
+// ── Renewal decision (WL-0MXMH5P790053EKZ AC1–AC4) ────────────────────
+
+/**
+ * The renewal state of ONE audit EPISODE (one ledger entry's lifetime) —
+ * WL-0MXMH5WB10025E19 AC3/AC5.
+ *
+ * The decision helper is pure; this is the small amount of state its caller
+ * (`downtime-worker.audit-lease-renew.ts`) must remember across passes: the
+ * episode renewal count (bounded evidence) and a lost-lease marker so a `404`
+ * lapse re-acquires on the next pass instead of assuming the lease is held.
+ * Everything else is re-derived from the ledger entry and the live-pane
+ * projection each pass, so a closed pane needs no bookkeeping.
+ */
+export interface AuditLeaseRenewEpisode {
+  /** Renewals (including re-acquisitions) performed in this episode. */
+  renewCount: number;
+  /** When this episode last held a lease (epoch ms). */
+  lastRenewAt?: number;
+  /** A renew answered `404`: the lease is LOST; the next pass re-acquires. */
+  leaseLost: boolean;
+  /** The `audit-lease-renewal-bounded` evidence was already emitted (AC5). */
+  boundedEmitted: boolean;
+}
+
+/**
+ * The policy inputs of one renewal decision. Everything the decision needs is
+ * handed in — there is no clock read, no ledger read and no proxy call, so the
+ * caller owns both the projection and the `now` the sweep observed.
+ *
+ * A partial projection is a first-class input, not an error: an absent
+ * `leaseExpiresAt`/`lastRenewAt` (no lease evidence yet), an absent
+ * `livePaneIds` (the projection could not be trusted) and an unknown `paneId`
+ * each resolve a typed arm instead of throwing.
+ */
+export interface AuditLeaseRenewalInput {
+  /** The work item whose audit lease this decision is about. */
+  itemId?: string;
+  /** The pane the audit was dispatched into; unknown ⇒ never renewed (AC3). */
+  paneId?: string | undefined;
+  /**
+   * The dispatch's severity label, echoed as EVIDENCE only (the helper never
+   * branches on it), so the decision log can quote it beside the outcome.
+   */
+  severity?: string;
+  /** The instant the sweep observed (epoch ms) — injected, never read here. */
+  now?: number;
+  /** When this episode last renewed (epoch ms), when the caller tracks it. */
+  lastRenewAt?: number | undefined;
+  /** The proxy-served lease expiry (epoch ms), when it served one. */
+  leaseExpiresAt?: number | undefined;
+  /** Renewals already performed in this episode. */
+  renewCount?: number;
+  /** The proxy's lease TTL (epoch ms), when known — drives the due margin. */
+  ttlMs?: number;
+  /** Cadence to use when no expiry is served; floored at 60 s (AC2). */
+  intervalMs?: number;
+  /** Episode renewal bound; defaults to {@link DEFAULT_AUDIT_LEASE_RENEWAL_BOUND}. */
+  renewBound?: number;
+  /**
+   * The caller's TRUSTED live-pane projection: a `Set` or an array of pane ids.
+   * Absent, non-collection or a set without `paneId` ⇒ `pane-not-live`
+   * (fail closed, AC3).
+   */
+  livePaneIds?: ReadonlySet<string> | readonly string[] | null;
+}
+
+/** Why a decision declined to renew. */
+export type AuditLeaseSkipReason = 'pane-not-live' | 'not-due' | 'no-lease';
+
+/** Evidence echoed on every arm so the decision log can explain the tick. */
+interface AuditLeaseRenewalEvidence {
+  /** The work item the decision is about, when it was usable. */
+  itemId?: string;
+  /** The pane the decision is about, when the projection named one. */
+  paneId?: string;
+  /** The dispatch's severity label, echoed through from the input. */
+  severity?: string;
+}
+
+/**
+ * Exactly one outcome of one renewal decision (AC1):
+ *
+ *  - `renew` — the lease is held, its pane is live and renewal is due; carries
+ *    the item-derived session id and the next-due instant;
+ *  - `skip` — nothing to do, with a named reason (`pane-not-live`, `not-due`,
+ *    `no-lease`);
+ *  - `escalate` — the episode crossed its renewal bound; EVIDENCE ONLY. There is
+ *    deliberately no release arm: a genuinely-held lease is never released by
+ *    this policy (AC4).
+ */
+export type AuditLeaseRenewalDecision =
+  | ({
+      action: 'renew';
+      /** `herdr-audit-<itemId>` — the session id this attempt renews. */
+      sessionId: string;
+      /** When the sweep should next consider renewing (epoch ms). */
+      nextDueAt: number;
+    } & AuditLeaseRenewalEvidence)
+  | ({
+      action: 'skip';
+      reason: AuditLeaseSkipReason;
+      /** For `not-due`: the instant the renewal becomes due (epoch ms). */
+      nextDueAt?: number;
+    } & AuditLeaseRenewalEvidence)
+  | ({
+      action: 'escalate';
+      reason: 'renewal-bound-exceeded';
+      /** Renewals already performed in this episode. */
+      renewCount: number;
+      /** The bound that was crossed. */
+      renewBound: number;
+    } & AuditLeaseRenewalEvidence);
+
+/** A finite number, or `undefined` for anything unusable (`NaN`, strings, …). */
+function usableNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** A positive finite number, or `undefined` (a zero/negative lease figure is not usable). */
+function usablePositive(value: unknown): number | undefined {
+  const parsed = usableNumber(value);
+  return parsed !== undefined && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Normalise the caller's trusted pane projection: a `Set` as-is, an array of
+ * pane-id strings as a set, and `undefined` for anything else — so a projection
+ * the caller could not read is INDISTINGUISHABLE from an empty one (AC3).
+ */
+function trustedPaneIds(
+  source: unknown,
+): ReadonlySet<string> | undefined {
+  if (source instanceof Set) {
+    return new Set(
+      [...(source as ReadonlySet<unknown>)].filter(
+        (paneId): paneId is string => typeof paneId === 'string',
+      ),
+    );
+  }
+  if (Array.isArray(source)) {
+    return new Set(source.filter((paneId): paneId is string => typeof paneId === 'string'));
+  }
+  return undefined;
+}
+
+/**
+ * Decide whether a dispatched audit's proxy lease is renewed this pass
+ * (WL-0MXMH5P790053EKZ AC1–AC4).
+ *
+ * Policy, in order — every step is a pure comparison:
+ *
+ *  1. **Liveness (AC3).** `paneId` must be present in the caller's trusted
+ *     `livePaneIds`; an absent projection, an absent `paneId` or a pane that is
+ *     not in the set is `pane-not-live`. Renewal can therefore never keep a
+ *     closed audit's lease alive, however long the sweep runs.
+ *  2. **Lease evidence (AC2).** Renewal is due historically:
+ *     - a served `leaseExpiresAt` plus a usable `ttlMs` ⇒ due when the
+ *       remaining life is within one third of the TTL
+ *       (`leaseExpiresAt - now <= ttlMs / 3`);
+ *     - otherwise `lastRenewAt` ⇒ due when `now >= lastRenewAt + interval`
+ *       (default {@link DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS}, floored at
+ *       {@link AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS});
+ *     - an expiry with neither a TTL nor a renewal history ⇒ due AT expiry (the
+ *       last instant before the proxy may reclaim it);
+ *     - neither an expiry nor a renewal history ⇒ `no-lease`.
+ *  3. **Bound (AC4).** `renewCount >= renewBound` (default
+ *     {@link DEFAULT_AUDIT_LEASE_RENEWAL_BOUND}) escalates as evidence — the
+ *     lease is still renewed by the caller; nothing is released.
+ *  4. **Due?** Not yet due ⇒ `not-due`; due ⇒ `renew` with the item-derived
+ *     session id and the next-due instant (two thirds of a fresh TTL, or one
+ *     cadence interval when no TTL is known).
+ *
+ * Never throws: unusable numbers are treated as absent, a non-finite `now`
+ * cannot prove renewal is due (fail closed as `not-due`), and an unusable
+ * `itemId` identifies no lease (`no-lease`).
+ */
+export function decideAuditLeaseRenewal(
+  input: AuditLeaseRenewalInput | null | undefined,
+): AuditLeaseRenewalDecision {
+  const raw = (input ?? {}) as AuditLeaseRenewalInput;
+  const itemId =
+    typeof raw.itemId === 'string' && raw.itemId.length > 0 ? raw.itemId : undefined;
+  const paneId = typeof raw.paneId === 'string' && raw.paneId.length > 0 ? raw.paneId : undefined;
+  const severity =
+    typeof raw.severity === 'string' && raw.severity.length > 0 ? raw.severity : undefined;
+  const evidence: AuditLeaseRenewalEvidence = {
+    ...(itemId !== undefined ? { itemId } : {}),
+    ...(paneId !== undefined ? { paneId } : {}),
+    ...(severity !== undefined ? { severity } : {}),
+  };
+
+  // 1. Liveness first: a pane we cannot prove is live is never renewed.
+  const livePaneIds = trustedPaneIds(raw.livePaneIds);
+  if (paneId === undefined || livePaneIds === undefined || !livePaneIds.has(paneId)) {
+    return { action: 'skip', reason: 'pane-not-live', ...evidence };
+  }
+
+  // No identifiable item ⇒ no identifiable session ⇒ nothing to renew.
+  if (itemId === undefined) return { action: 'skip', reason: 'no-lease', ...evidence };
+
+  const now = usableNumber(raw.now);
+  if (now === undefined) return { action: 'skip', reason: 'not-due', ...evidence };
+
+  const leaseExpiresAt = usablePositive(raw.leaseExpiresAt);
+  const lastRenewAt = usableNumber(raw.lastRenewAt);
+  const ttlMs = usablePositive(raw.ttlMs);
+  const intervalMs = Math.max(
+    AUDIT_LEASE_RENEW_INTERVAL_FLOOR_MS,
+    usablePositive(raw.intervalMs) ?? DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS,
+  );
+
+  // 2. Lease evidence: where does the due instant come from?
+  let dueAt: number;
+  let nextDueAt: number;
+  if (leaseExpiresAt !== undefined && ttlMs !== undefined) {
+    // Renew inside the last third of the served TTL.
+    dueAt = leaseExpiresAt - ttlMs / 3;
+    nextDueAt = now + (ttlMs * 2) / 3;
+  } else if (lastRenewAt !== undefined) {
+    // No expiry served: fall back to the fixed cadence.
+    dueAt = lastRenewAt + intervalMs;
+    nextDueAt = now + intervalMs;
+  } else if (leaseExpiresAt !== undefined) {
+    // Expiry without a TTL or history: act at the last safe instant.
+    dueAt = leaseExpiresAt;
+    nextDueAt = now + intervalMs;
+  } else {
+    return { action: 'skip', reason: 'no-lease', ...evidence };
+  }
+
+  // 3. Bound: escalation is evidence, never a release.
+  const renewBound =
+    usablePositive(raw.renewBound) !== undefined
+      ? Math.floor(usablePositive(raw.renewBound)!)
+      : DEFAULT_AUDIT_LEASE_RENEWAL_BOUND;
+  const renewCount = Math.max(0, Math.floor(usablePositive(raw.renewCount) ?? 0));
+  if (renewCount >= renewBound) {
+    return {
+      action: 'escalate',
+      reason: 'renewal-bound-exceeded',
+      renewCount,
+      renewBound,
+      ...evidence,
+    };
+  }
+
+  // 4. Due?
+  if (now < dueAt) {
+    return { action: 'skip', reason: 'not-due', nextDueAt: dueAt, ...evidence };
+  }
+  return {
+    action: 'renew',
+    sessionId: auditLeaseSessionId(itemId),
+    nextDueAt: Math.round(nextDueAt),
+    ...evidence,
+  };
+}
+
+/**
+ * Map a failed renew to the decision log's failure evidence
+ * (WL-0MXMH5P790053EKZ AC2/AC6).
+ *
+ * The mapping lives HERE, beside the renew verb and its outcome type, so the
+ * renewal pass never re-derives failure vocabulary from a status code:
+ *
+ *  - `not-found` (`http-404`) ⇒ `http-404` — the session is lost, which the
+ *    caller must treat as a lapse;
+ *  - `unreachable/timeout` ⇒ `timeout`; `unreachable/network` ⇒ `unreachable`;
+ *    any other `http-<status>` ⇒ verbatim, so a 5xx is distinguishable;
+ *  - `unparsable` ⇒ `bad-body`;
+ *  - `ok` (nothing failed) ⇒ `undefined`;
+ *  - anything unrecognised ⇒ `unreachable` (fail closed, still nameable).
+ */
+export function classifyAuditLeaseRenewFailure(
+  outcome: unknown,
+): AuditLeaseRenewFailureEvidence | undefined {
+  const status = (outcome as { status?: unknown } | null | undefined)?.status;
+  if (status === 'ok') return undefined;
+  if (status === 'not-found') return 'http-404';
+  if (status === 'unparsable') return 'bad-body';
+  if (status === 'unreachable') {
+    const reason = (outcome as { reason?: unknown }).reason;
+    if (reason === 'timeout') return 'timeout';
+    if (typeof reason === 'string' && reason.startsWith('http-')) {
+      return reason as `http-${number}`;
+    }
+    return 'unreachable';
+  }
+  return 'unreachable';
 }
 
 // ── Tolerant normaliser (acquire/renew 2xx body, evidence only) ───────

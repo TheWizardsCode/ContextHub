@@ -17,6 +17,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 describe('wl update --audit-text stage preservation', () => {
   let tempState: { tempDir: string; originalCwd: string };
@@ -37,7 +38,7 @@ describe('wl update --audit-text stage preservation', () => {
       stage ? `--stage ${stage}` : '',
     ].filter(Boolean).join(' ');
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "Test item" ${flags}`
+      `tsx ${cliPath} --json create -t "Test item" --description "${IN_REVIEW_AC_SECTION}" ${flags}`
     );
     return JSON.parse(stdout).workItem.id;
   }

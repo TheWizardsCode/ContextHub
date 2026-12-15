@@ -90,206 +90,216 @@ export default function register(ctx: PluginContext): void {
       'Identity to record as deletedBy attribution (default: the configured git identity). ' +
         'A blank or whitespace-only value falls back to the configured identity.'
     )
-    .action(async (ids: string[], options: DeleteOptions & { sync?: boolean }) =>
-      withStoreMutationLock(dataPath, async () => {
+    .action(async (ids: string[], options: DeleteOptions & { sync?: boolean }) => {
       utils.requireInitialized();
-      const db = utils.getDatabase(options.prefix);
       const isJsonMode = utils.isJsonMode();
 
-      // Recursive is the default; only disabled when --no-recursive is set.
-      const recursive = options.recursive !== false;
+      const { anyFailures, deletedCount } = await withStoreMutationLock(dataPath, async () => {
+        const db = utils.getDatabase(options.prefix);
 
-      // Attribution (WL-0MSKZ30SK007K9TO, F4): record who deleted the item(s)
-      // and why, so the soft-delete carries real intent. The merge layer's
-      // delete-side protection only propagates ATTRIBUTED deletes over a live
-      // remote item — an unattributed delete would silently fail to propagate.
-      //
-      // `--deleted-by` gives CLI parity with the REST API (src/api.ts:208): an
-      // explicit non-blank flag wins, while a blank/whitespace value falls back
-      // to the configured git identity. The trim guard is load-bearing
-      // (AC-4, WL-0MVZ5Y0VR0065TPJ): `isAttributedDelete()` treats a
-      // whitespace-only `deletedBy` as attribution while `isSoftDeleted()`
-      // (trim-aware) does not, so a blank value must never reach the DB.
-      const flagDeletedBy = typeof options.deletedBy === 'string' ? options.deletedBy.trim() : '';
-      const deletedBy = flagDeletedBy || (await getConfiguredUserEmail()) || undefined;
-      // AC3 (WL-0MW8078CA006Q2P7): do NOT fabricate a default deleteReason.
-      // When no --reason is supplied we pass `undefined` so the DB layer's
-      // fallback (`|| item.deleteReason`) becomes reachable — pre-set reasons
-      // survive and unreasoned deletes store empty, which `isAttributedDelete`
-      // correctly refuses to treat as deliberate intent (the fabricated
-      // "deleted via wl delete" string was the root bug).
-      const reasonProvided = typeof options.reason === 'string';
-      const deleteReason = reasonProvided ? String(options.reason).trim() || undefined : undefined;
+        // Recursive is the default; only disabled when --no-recursive is set.
+        const recursive = options.recursive !== false;
 
-      if (reasonProvided && !deleteReason) {
-        const message = 'Error: --reason must be a non-empty string';
-        if (isJsonMode) {
-          output.json({ success: false, error: message });
-        } else {
-          console.error(message);
+        // Attribution (WL-0MSKZ30SK007K9TO, F4): record who deleted the item(s)
+        // and why, so the soft-delete carries real intent. The merge layer's
+        // delete-side protection only propagates ATTRIBUTED deletes over a live
+        // remote item — an unattributed delete would silently fail to propagate.
+        //
+        // `--deleted-by` gives CLI parity with the REST API (src/api.ts:208): an
+        // explicit non-blank flag wins, while a blank/whitespace value falls back
+        // to the configured git identity. The trim guard is load-bearing
+        // (AC-4, WL-0MVZ5Y0VR0065TPJ): `isAttributedDelete()` treats a
+        // whitespace-only `deletedBy` as attribution while `isSoftDeleted()`
+        // (trim-aware) does not, so a blank value must never reach the DB.
+        const flagDeletedBy = typeof options.deletedBy === 'string' ? options.deletedBy.trim() : '';
+        const deletedBy = flagDeletedBy || (await getConfiguredUserEmail()) || undefined;
+        // AC3 (WL-0MW8078CA006Q2P7): do NOT fabricate a default deleteReason.
+        // When no --reason is supplied we pass `undefined` so the DB layer's
+        // fallback (`|| item.deleteReason`) becomes reachable — pre-set reasons
+        // survive and unreasoned deletes store empty, which `isAttributedDelete`
+        // correctly refuses to treat as deliberate intent (the fabricated
+        // "deleted via wl delete" string was the root bug).
+        const reasonProvided = typeof options.reason === 'string';
+        const deleteReason = reasonProvided ? String(options.reason).trim() || undefined : undefined;
+
+        if (reasonProvided && !deleteReason) {
+          const message = 'Error: --reason must be a non-empty string';
+          if (isJsonMode) {
+            output.json({ success: false, error: message });
+          } else {
+            console.error(message);
+          }
+          process.exit(1);
         }
-        process.exit(1);
-      }
 
-      const results: DeleteResult[] = [];
-      const seen = new Set<string>();
+        const results: DeleteResult[] = [];
+        const seen = new Set<string>();
 
-      for (const rawId of ids) {
-        const normalizedId = utils.normalizeCliId(rawId, options.prefix) || rawId;
-        const idLookup = normalizedId.toUpperCase();
+        for (const rawId of ids) {
+          const normalizedId = utils.normalizeCliId(rawId, options.prefix) || rawId;
+          const idLookup = normalizedId.toUpperCase();
 
-        // Deduplicate repeated ids in the same invocation so an item is never
-        // processed (and never deleted) twice.
-        if (seen.has(idLookup)) {
-          results.push({
+          // Deduplicate repeated ids in the same invocation so an item is never
+          // processed (and never deleted) twice.
+          if (seen.has(idLookup)) {
+            results.push({
+              id: normalizedId,
+              success: true,
+              skipped: true,
+              skippedReason: 'duplicate id in this invocation',
+              message: `Skipped work item: ${normalizedId} (duplicate id in this invocation)`,
+            });
+            continue;
+          }
+          seen.add(idLookup);
+
+          const existing = db.get(idLookup);
+          if (!existing) {
+            const message = `Work item not found: ${normalizedId}`;
+            results.push({ id: normalizedId, success: false, error: message, message });
+            continue;
+          }
+
+          // Already deleted — most commonly because an earlier id in this batch
+          // deleted it recursively as a descendant. Report coherently as a skip
+          // rather than a hard error.
+          if (existing.status === 'deleted') {
+            results.push({
+              id: normalizedId,
+              success: true,
+              skipped: true,
+              skippedReason: 'already deleted',
+              deletedId: normalizedId,
+              deletedWorkItem: existing,
+              recursive,
+              deleteReason: existing.deleteReason ?? '',
+              deletedBy: existing.deletedBy ?? '',
+              message: `Skipped work item: ${normalizedId} (already deleted)`,
+            });
+            continue;
+          }
+
+          // Get descendants before deletion for reporting.
+          const children = recursive ? db.getDescendants(idLookup) : [];
+          const childrenCount = children.length;
+          // Direct children that will survive a non-recursive delete and become
+          // orphans (R2, WL-0MWGRKYG0006N2A8). Captured before the delete so the
+          // parent -> child link is still intact.
+          const orphanedChildren = !recursive ? db.getChildren(idLookup) : [];
+
+          const deleted = db.delete(idLookup, recursive, { deletedBy, deleteReason });
+          // Re-read the persisted item so the reported attribution is the value
+          // the merge layer will actually see (explicit value, preserved
+          // pre-existing value, or empty when unattributed).
+          const applied = deleted ? db.get(idLookup) : undefined;
+          const appliedReason = deleted ? applied?.deleteReason ?? deleteReason ?? '' : undefined;
+          const appliedDeletedBy = deleted ? applied?.deletedBy ?? deletedBy ?? '' : undefined;
+          if (!deleted) {
+            const message = `Work item not found: ${normalizedId}`;
+            results.push({ id: normalizedId, success: false, error: message, message });
+            continue;
+          }
+
+          // Explicit orphaning (R2, WL-0MWGRKYG0006N2A8): every surviving child
+          // gets a comment naming the previous parent and the explicit decision,
+          // so the survivorship is traceable back to the deleted parent.
+          for (const orphanedChild of orphanedChildren) {
+            recordOrphanAttribution(db, orphanedChild.id, normalizedId, {
+              via: 'wl delete --no-recursive',
+              reason: appliedReason,
+            });
+          }
+
+          const message = childrenCount > 0
+            ? `Deleted work item: ${normalizedId} and ${childrenCount} descendant(s)`
+            : `Deleted work item: ${normalizedId}`;
+          const result: DeleteResult = {
             id: normalizedId,
             success: true,
-            skipped: true,
-            skippedReason: 'duplicate id in this invocation',
-            message: `Skipped work item: ${normalizedId} (duplicate id in this invocation)`,
-          });
-          continue;
-        }
-        seen.add(idLookup);
-
-        const existing = db.get(idLookup);
-        if (!existing) {
-          const message = `Work item not found: ${normalizedId}`;
-          results.push({ id: normalizedId, success: false, error: message, message });
-          continue;
-        }
-
-        // Already deleted — most commonly because an earlier id in this batch
-        // deleted it recursively as a descendant. Report coherently as a skip
-        // rather than a hard error.
-        if (existing.status === 'deleted') {
-          results.push({
-            id: normalizedId,
-            success: true,
-            skipped: true,
-            skippedReason: 'already deleted',
+            message,
             deletedId: normalizedId,
             deletedWorkItem: existing,
             recursive,
-            deleteReason: existing.deleteReason ?? '',
-            deletedBy: existing.deletedBy ?? '',
-            message: `Skipped work item: ${normalizedId} (already deleted)`,
-          });
-          continue;
+            deleteReason: appliedReason,
+            deletedBy: appliedDeletedBy,
+          };
+          if (childrenCount > 0) {
+            result.deletedDescendantsCount = childrenCount;
+            result.deletedDescendants = children.map(c => ({
+              id: c.id,
+              title: c.title,
+              deleteReason: db.get(c.id)?.deleteReason ?? '',
+            }));
+          }
+          results.push(result);
         }
 
-        // Get descendants before deletion for reporting.
-        const children = recursive ? db.getDescendants(idLookup) : [];
-        const childrenCount = children.length;
-        // Direct children that will survive a non-recursive delete and become
-        // orphans (R2, WL-0MWGRKYG0006N2A8). Captured before the delete so the
-        // parent -> child link is still intact.
-        const orphanedChildren = !recursive ? db.getChildren(idLookup) : [];
+        const deletedCount = results.filter(r => r.success && !r.skipped).length;
+        const failedCount = results.filter(r => !r.success).length;
+        const anyFailures = failedCount > 0;
 
-        const deleted = db.delete(idLookup, recursive, { deletedBy, deleteReason });
-        // Re-read the persisted item so the reported attribution is the value
-        // the merge layer will actually see (explicit value, preserved
-        // pre-existing value, or empty when unattributed).
-        const applied = deleted ? db.get(idLookup) : undefined;
-        const appliedReason = deleted ? applied?.deleteReason ?? deleteReason ?? '' : undefined;
-        const appliedDeletedBy = deleted ? applied?.deletedBy ?? deletedBy ?? '' : undefined;
-        if (!deleted) {
-          const message = `Work item not found: ${normalizedId}`;
-          results.push({ id: normalizedId, success: false, error: message, message });
-          continue;
-        }
-
-        // Explicit orphaning (R2, WL-0MWGRKYG0006N2A8): every surviving child
-        // gets a comment naming the previous parent and the explicit decision,
-        // so the survivorship is traceable back to the deleted parent.
-        for (const orphanedChild of orphanedChildren) {
-          recordOrphanAttribution(db, orphanedChild.id, normalizedId, {
-            via: 'wl delete --no-recursive',
-            reason: appliedReason,
-          });
-        }
-
-        const message = childrenCount > 0
-          ? `Deleted work item: ${normalizedId} and ${childrenCount} descendant(s)`
-          : `Deleted work item: ${normalizedId}`;
-        const result: DeleteResult = {
-          id: normalizedId,
-          success: true,
-          message,
-          deletedId: normalizedId,
-          deletedWorkItem: existing,
-          recursive,
-          deleteReason: appliedReason,
-          deletedBy: appliedDeletedBy,
-        };
-        if (childrenCount > 0) {
-          result.deletedDescendantsCount = childrenCount;
-          result.deletedDescendants = children.map(c => ({
-            id: c.id,
-            title: c.title,
-            deleteReason: db.get(c.id)?.deleteReason ?? '',
-          }));
-        }
-        results.push(result);
-      }
-
-      const deletedCount = results.filter(r => r.success && !r.skipped).length;
-      const failedCount = results.filter(r => !r.success).length;
-      const anyFailures = failedCount > 0;
-
-      if (isJsonMode) {
-        if (results.length === 1) {
-          // Preserve the legacy single-id JSON shape (deletedId,
-          // deletedWorkItem, recursive) for existing consumers/tests, adding
-          // the batch summary fields additively.
-          const r = results[0];
-          if (r.success) {
-            const jsonOut: Record<string, any> = {
-              success: true,
-              message: r.message,
-              deletedId: r.deletedId ?? r.id,
-              deletedWorkItem: r.deletedWorkItem,
-              recursive: r.recursive ?? recursive,
-            };
-            // Echo the applied reason per id (AC1). Unreasoned deletes report
-            // an empty string, never a fabricated default.
-            if (r.deleteReason !== undefined) jsonOut.deleteReason = r.deleteReason;
-            // Echo the applied deletedBy so callers can confirm attribution
-            // without a follow-up read (AC-1, WL-0MVZ5Y0VR0065TPJ).
-            if (r.deletedBy !== undefined) jsonOut.deletedBy = r.deletedBy;
-            if (r.skipped) jsonOut.skipped = true;
-            if (r.skippedReason) jsonOut.skippedReason = r.skippedReason;
-            if (r.deletedDescendantsCount !== undefined) {
-              jsonOut.deletedDescendantsCount = r.deletedDescendantsCount;
-              jsonOut.deletedDescendants = r.deletedDescendants;
+        if (isJsonMode) {
+          if (results.length === 1) {
+            // Preserve the legacy single-id JSON shape (deletedId,
+            // deletedWorkItem, recursive) for existing consumers/tests, adding
+            // the batch summary fields additively.
+            const r = results[0];
+            if (r.success) {
+              const jsonOut: Record<string, any> = {
+                success: true,
+                message: r.message,
+                deletedId: r.deletedId ?? r.id,
+                deletedWorkItem: r.deletedWorkItem,
+                recursive: r.recursive ?? recursive,
+              };
+              // Echo the applied reason per id (AC1). Unreasoned deletes report
+              // an empty string, never a fabricated default.
+              if (r.deleteReason !== undefined) jsonOut.deleteReason = r.deleteReason;
+              // Echo the applied deletedBy so callers can confirm attribution
+              // without a follow-up read (AC-1, WL-0MVZ5Y0VR0065TPJ).
+              if (r.deletedBy !== undefined) jsonOut.deletedBy = r.deletedBy;
+              if (r.skipped) jsonOut.skipped = true;
+              if (r.skippedReason) jsonOut.skippedReason = r.skippedReason;
+              if (r.deletedDescendantsCount !== undefined) {
+                jsonOut.deletedDescendantsCount = r.deletedDescendantsCount;
+                jsonOut.deletedDescendants = r.deletedDescendants;
+              }
+              jsonOut.deleted = deletedCount;
+              jsonOut.failed = failedCount;
+              jsonOut.results = results;
+              output.json(jsonOut);
+            } else {
+              output.json({
+                success: false,
+                error: r.error,
+                deleted: deletedCount,
+                failed: failedCount,
+                results,
+              });
             }
-            jsonOut.deleted = deletedCount;
-            jsonOut.failed = failedCount;
-            jsonOut.results = results;
-            output.json(jsonOut);
           } else {
-            output.json({
-              success: false,
-              error: r.error,
-              deleted: deletedCount,
-              failed: failedCount,
-              results,
-            });
+            output.json({ success: !anyFailures, deleted: deletedCount, failed: failedCount, results });
           }
         } else {
-          output.json({ success: !anyFailures, deleted: deletedCount, failed: failedCount, results });
-        }
-      } else {
-        for (const r of results) {
-          if (r.success) {
-            console.log(r.message ?? `Deleted work item: ${r.id}`);
-          } else {
-            console.error(r.error ?? `Failed to delete work item: ${r.id}`);
+          for (const r of results) {
+            if (r.success) {
+              console.log(r.message ?? `Deleted work item: ${r.id}`);
+            } else {
+              console.error(r.error ?? `Failed to delete work item: ${r.id}`);
+            }
           }
         }
-      }
 
-      // Auto-sync once, after every id in this invocation has been processed.
+        return { anyFailures, deletedCount };
+      });
+
+      // Auto-sync once, after every id in this invocation has been processed —
+      // and ONLY after the store mutation lock is released (WL-0MXIH9PRZ003S1B3,
+      // parent WL-0MXI995OE0058FIY). The local deletion is durable before the
+      // network push starts, so wrapping the push in the mutation lock protected
+      // nothing and froze every other mutation on the store for the push's
+      // duration (RCA 2026-12-10: push=619931.4ms). `performSync` takes the
+      // publishing lock itself, so the caller must not hold the mutation lock.
       // Skip when --no-sync is set or when nothing was actually deleted.
       const skipSync = (options as any).sync === false || (options as any).noSync === true;
       if (!skipSync && deletedCount > 0) {
@@ -327,6 +337,5 @@ export default function register(ctx: PluginContext): void {
       }
 
       if (anyFailures) process.exit(1);
-      }),
-    );
+    });
 }

@@ -119,9 +119,12 @@
 
 import {
   DEFAULT_HOST_BUDGET_CONFIG,
+  HOST_BUDGET_STALE_WINDOW_MS,
+  countAuditLocalEvidence,
   freshCount,
   HERDR_AUDIT_LOCAL_BUDGET_ENV,
   isLegacyAuditBudgetEnabled,
+  readBudget,
   readBudgetConfig,
   release,
   replaceBudget,
@@ -638,20 +641,54 @@ export interface AuditLeaseAdmissionDecision {
 }
 
 /**
+ * Inputs to {@link readAuditLocalEvidence}.
+ *
+ * `livePanes` is the trusted, machine-wide live-pane projection (the SAME list
+ * admission counts against). OMITTED means pane liveness is UNKNOWN — a
+ * failed/unwired/unparseable `herdr pane list` — which is never treated as "no
+ * panes": the read falls back to the freshness rule instead
+ * (WL-0MW9VQX5T001GCUP).
+ */
+export interface AuditLocalEvidenceOptions extends HostBudgetOptions {
+  livePanes?: readonly HostBudgetLivePane[];
+}
+
+/**
  * Read the LOCAL audit ledger for divergence evidence only (parent AC2).
  *
  * Returns `null` when the local ledger cannot be trusted, so a divergence is
  * only reported when both sides are actually observable (never a fabricated
  * zero). The callers use this ONLY to decide whether to log; the value never
  * changes the admission answer — the proxy is authoritative.
+ *
+ * Pane-aware since WL-0MXMH6G3N008JNCU (parent WL-0MXM21EC800532WG AC5): with a
+ * trusted `livePanes` projection the audit figure is
+ * {@link countAuditLocalEvidence}'s pane-liveness rule, so a multi-hour audit
+ * whose pane is alive is NOT reported as `live: 0`. Without one the read keeps
+ * its historical freshness-only behaviour. `source` records which rule ran, so
+ * the emitted `audit-budget-divergence` entry is self-describing.
  */
 export function readAuditLocalEvidence(
-  opts: HostBudgetOptions = {},
+  opts: AuditLocalEvidenceOptions = {},
 ): AuditBudgetLocalEvidence | null {
+  const { config } = readBudgetConfig(opts);
+  const maxAudit = config.audit ?? DEFAULT_HOST_BUDGET_CONFIG.audit;
+  if (opts.livePanes !== undefined) {
+    // Pure read: the evidence path owns no ledger mutation (no stale reap), so
+    // an observability read can never rewrite machine state.
+    const read = readBudget(opts);
+    if (!read.ok) return null;
+    const now = opts.now ?? Date.now();
+    const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
+    return {
+      live: countAuditLocalEvidence(read.ledger.entries, opts.livePanes, now, windowMs),
+      maxAudit,
+      source: 'pane-aware',
+    };
+  }
   const count = freshCount('audit', opts);
   if (!count.ok) return null;
-  const { config } = readBudgetConfig(opts);
-  return { live: count.count, maxAudit: config.audit ?? DEFAULT_HOST_BUDGET_CONFIG.audit };
+  return { live: count.count, maxAudit, source: 'freshness' };
 }
 
 /**
@@ -924,6 +961,12 @@ function admitAuditDispatch(
   // AC2: log a divergence ONLY when both sides are observable and disagree.
   // A failed-closed proxy read has no proxy evidence to compare, and an
   // unreadable local ledger has no local evidence — neither is a divergence.
+  // The evidence stays FRESHNESS-based on this path (`source: 'freshness'`):
+  // admission's job here is the leak detector, whose `local.live === 0`
+  // predicate must not start treating a fresh-but-pane-closed entry as a
+  // released slot (a heal/escalation behaviour change no AC authorises). The
+  // PREFERRED lane is read-only: the dispatcher's `getActiveAudit` pre-check
+  // threads the trusted pane projection (WL-0MXMH6G3N008JNCU AC6).
   const localEvidence = readAuditLocalEvidence(ledgerOptions);
   const divergence = detectAuditDivergence(opts.auditAvailability, localEvidence, decision);
   // Leaked-slot detector (WL-0MX1V0KT00086GWB AC1): the divergence shape only

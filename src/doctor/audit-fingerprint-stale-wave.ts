@@ -15,13 +15,16 @@
  *
  * Read-only: it recomputes digests with the same
  * {@link computeContentFingerprint} the `wl list` / `wl worklist` read path
- * uses, so the report can never disagree with the freshness predicate. No DB
- * mutation, no worklog write, no cache.
+ * uses, resolving the AC rows through the same
+ * {@link resolveFingerprintAcceptanceCriteria} (table first, description-prose
+ * fallback — WL-0MXJ4XM3Q000C46J), so the report can never disagree with the
+ * freshness predicate. No DB mutation, no worklog write, no cache.
  */
 
 import {
   AUDIT_CONTENT_FINGERPRINT_SCHEMA,
   computeContentFingerprint,
+  resolveFingerprintAcceptanceCriteria,
 } from '../audit-fingerprint.js';
 import type { AcceptanceCriterion } from '../types.js';
 
@@ -105,7 +108,10 @@ export function computeStaleFingerprintWave(
     const current = computeContentFingerprint({
       title: item.title ?? '',
       description: item.description ?? '',
-      acceptanceCriteria: acceptanceCriteriaFor(item.id),
+      acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+        acceptanceCriteria: acceptanceCriteriaFor(item.id),
+        description: item.description ?? '',
+      }),
       schema,
     });
     if (current === null || current !== stored) {

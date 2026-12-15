@@ -2071,7 +2071,9 @@ describe('runCoordinationCheckIn empty-offer attribution (WL-0MVR8FKMU009XTED)',
     // hold: a window refused for another reason stays all-window-items-gated.
     const root = mkdtempSync(join(tmpdir(), 'herdr-attrib-dispatcher-'));
     try {
-      const deps = makeCoordinationDeps({
+      // Legacy `dispatcher` claims (WL-0MXL32ULQ005QW0T AC3): items written
+    // before the rename must still read as agent claims, never holds.
+    const deps = makeCoordinationDeps({
         getHerdrListHead: vi.fn().mockResolvedValue({
           ok: true,
           items: [
@@ -3600,7 +3602,13 @@ describe('own-backlog fallback — leader selection contract (WL-0MUZPBQQ3001DAM
       expect(outcome.kind).toBe('implement');
       expect(outcome.candidate?.id).toBe('WL-BACKLOG-1');
       // Dispatched against the leader's OWN root (claim + spawn cwd).
-      expect(deps.claimItem).toHaveBeenCalledWith('WL-BACKLOG-1', expect.anything(), '/leader-root');
+      expect(deps.claimItem).toHaveBeenCalledWith(
+        'WL-BACKLOG-1',
+        expect.anything(),
+        '/leader-root',
+        undefined,
+        'implement',
+      );
       expect(deps.spawnAgentPane).toHaveBeenCalledWith(
         expect.stringContaining('/skill:implement WL-BACKLOG-1'),
         expect.objectContaining({ cwd: '/leader-root' }),
@@ -3609,12 +3617,12 @@ describe('own-backlog fallback — leader selection contract (WL-0MUZPBQQ3001DAM
   );
 
   it(
-    'AC4: an own-backlog dispatch forwards the settings-default preference (remote-ok) to the pane',
+    'AC4: an own-backlog dispatch forwards the deployment-default preference (local-preferred) to the pane',
     async () => {
-      // `index.ts` supplies `loadSettings().downtimeLocalPreference`, so with
-      // no key persisted the settings default reaches the own-backlog pane
-      // (WL-0MVNUHWH500196K1 AC4).
-      expect(defaultSettings.downtimeLocalPreference).toBe('remote-ok');
+      // WL-0MXNWTM1O000V03P flipped the deployment default: with no key
+      // persisted the backlog dispatch resolves `local-preferred` (previously
+      // `remote-ok`, WL-0MVNUHWH500196K1 AC4).
+      expect(defaultSettings.downtimeLocalPreference).toBe('local-preferred');
       const getHerdrListHead = rankedOwnRoot([eligibleBacklog('WL-BACKLOG-PREF')]);
       const deps = makeCoordinationDeps({ getHerdrListHead });
 
@@ -3630,7 +3638,7 @@ describe('own-backlog fallback — leader selection contract (WL-0MUZPBQQ3001DAM
       expect(outcome.candidate?.id).toBe('WL-BACKLOG-PREF');
       expect(deps.spawnAgentPane).toHaveBeenCalledWith(
         expect.stringContaining('/skill:implement WL-BACKLOG-PREF'),
-        expect.objectContaining({ localPreference: 'remote-ok' }),
+        expect.objectContaining({ localPreference: 'local-preferred' }),
       );
     },
   );
@@ -4011,7 +4019,7 @@ describe('audit-batch coordination continuation (parent AC4/AC6e/f)', () => {
     expect(ownBacklogFlag(third)).toBe(true);
   });
 
-  it('AC4: every audit-batch continuation pane carries the settings-default preference (remote-ok)', async () => {
+  it('AC4: every audit-batch continuation pane carries the settings-default preference (local-preferred)', async () => {
     // Two ranked audits beyond the sprint view keep the batch armed
     // (depth >= threshold); the first seed comes from the coordination offer.
     const tail = [auditHead('WL-AUD-2P', 1), auditHead('WL-AUD-3P', 2)];
@@ -4059,7 +4067,7 @@ describe('audit-batch coordination continuation (parent AC4/AC6e/f)', () => {
     const spawnCalls = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls;
     expect(spawnCalls).toHaveLength(2);
     for (const call of spawnCalls) {
-      expect((call[1] as { localPreference?: string }).localPreference).toBe('remote-ok');
+      expect((call[1] as { localPreference?: string }).localPreference).toBe('local-preferred');
     }
   });
 
@@ -4293,7 +4301,7 @@ describe('priority-aware locality preference at every dispatch path (WL-0MVNUIW7
     expect(deps.recordDispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         itemId: 'WL-AUD-PREF-2',
-        localPreference: 'remote-ok',
+        localPreference: 'local-preferred',
         localPreferenceReason: 'default',
       }),
     );
@@ -6076,7 +6084,13 @@ describe('sequential filter chain on the v2 offer path (parent AC4)', () => {
     );
     // 9. CAS claim — the surviving offer is claimed against ITS OWN root
     //    (the cross-root claim invariant, WL-0MTQ14W7L003II5A).
-    expect(deps.claimItem).toHaveBeenCalledWith(expect.anything(), expect.anything(), '/roots/a');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      '/roots/a',
+      undefined,
+      'implement',
+    );
   });
 
   it('attempt-budget limb: a budget-exhausted offer is rejected with the neutral token (per-offer attribution) and the entry\u2019s other offer dispatches', async () => {

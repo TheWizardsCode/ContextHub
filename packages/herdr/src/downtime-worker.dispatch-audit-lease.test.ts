@@ -219,7 +219,9 @@ describe('audit-lease gate in the dispatch pipeline (WL-0MWFJH3NW006F5GN)', () =
     await withMachineDir(async (dir) => {
       const { deps } = auditLeaseDeps(dir, { auditLease: HELD_LEASE });
       // No releaseAuditLease seam at all (legacy/test caller): the release is
-      // skipped, and a leaked lease is bounded by the proxy's own expiry.
+      // skipped. The renewal sweep still stops with the pane, so the lease
+      // expires one TTL after the pane ends (WL-0MXMH6LZG0060SFY) — it is no
+      // longer 'bounded by the proxy's expiry' for a live audit.
       delete (deps as Partial<DowntimeWorkerDeps>).releaseAuditLease;
       const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: '/repo' });
       expect(outcome).toMatchObject({ dispatched: true, kind: 'audit' });

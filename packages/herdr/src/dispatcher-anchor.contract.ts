@@ -55,6 +55,14 @@ export const DISPATCHER_PROJECT_WORKSPACES_FILE = 'downtime-project-workspaces.j
 export interface DispatcherAnchor {
   paneId: string;
   workspaceId: string;
+  /**
+   * The workspace's auto-provisioned root pane — herdr's "initial terminal"
+   * — captured as a pane id at provisioning time (WL-0MXHFEBNT007UPFW), so
+   * the scheduled-dispatch success path can name the pane to remove without
+   * guessing a tab label. Absent on pre-change anchor files and after the
+   * removal has retired the pane (the repointed anchor drops the field).
+   */
+  initialTerminalPaneId?: string;
 }
 
 /**

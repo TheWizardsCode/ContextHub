@@ -78,7 +78,7 @@ export function buildAuditMapForItems(ctx: WorklogDatabaseContext, items: WorkIt
  * Save or update an audit result for a work item (upsert).
  * Only the latest audit per work item is kept.
  */
-export function saveAuditResult(ctx: WorklogDatabaseContext, audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null }): void {
+export function saveAuditResult(ctx: WorklogDatabaseContext, audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null }): void {
   ctx.store.saveAuditResult(audit);
 }
 
@@ -109,7 +109,7 @@ export function reconcileAuditInvalidation(
  * Get the audit result for a work item.
  * Returns null if no audit result exists.
  */
-export function getAuditResult(ctx: WorklogDatabaseContext, workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null } | null {
+export function getAuditResult(ctx: WorklogDatabaseContext, workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null; fingerprintSchema: number | null } | null {
   return ctx.store.getAuditResult(workItemId);
 }
 

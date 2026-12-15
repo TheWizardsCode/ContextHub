@@ -16,6 +16,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { runInProcess } from './cli-inproc.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
 import { getPackageVersion } from './cli-helpers.js';
 import * as childProcess from 'child_process';
@@ -114,7 +115,7 @@ async function run(
 /** Create a work item and return its id. */
 async function createItem(title?: string): Promise<string> {
   const uniqueTitle = title ?? `item-${++titleCounter}-${Date.now()}`;
-  const result = await run(` --json create -t "${uniqueTitle}"`);
+  const result = await run(` --json create -t "${uniqueTitle}" --description "${IN_REVIEW_AC_SECTION}"`);
   expect(result.exitCode).toBe(0);
   return JSON.parse(result.stdout).workItem.id;
 }

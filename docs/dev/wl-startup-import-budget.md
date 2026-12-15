@@ -122,9 +122,37 @@ Adding either fails `tests/cli/startup-import-budget.test.ts`; moving an import
 behind `await import()` is therefore not a way around the budget. Regenerate
 both with the same `--update-budget` command.
 
-Current shape (after F7): **4 static modules** (`src/cli.ts`,
-`src/argv-normalize.ts`, `src/spawn-counter.ts`, `src/version.ts`) and 3 dynamic
-entrypoints, for an 8-module runtime union.
+Current shape (after F7 + the stale-build guard): **6 static modules**
+(`src/cli.ts`, `src/argv-normalize.ts`, `src/lib/build-freshness.ts`,
+`src/lib/stale-build-guard.ts`, `src/spawn-counter.ts`, `src/version.ts`) and 3
+dynamic entrypoints, for a 10-module runtime union. The two `src/lib/` modules
+are the stale-build warning described below; recording them in
+`bench/startup-import-budget.json` was the deliberate ratchet update for
+WL-0MXIH5KHF003QTFG.
+
+### Stale-build warning on `--version` (WL-0MXIH5KHF003QTFG)
+
+The version string is baked into the build it identifies, so it cannot reveal
+that `/usr/local/bin/wl` is running stale code. On the `--version` / `-V` fast
+path `src/cli.ts` therefore asks `staleBuildWarning()` (`src/lib/stale-build-guard.ts`)
+whether `dist/cli.js` predates a non-generated build input under `src/`, and
+writes the one-line answer to **stderr only** (stdout stays the bare version, so
+`--version --json` parsers are unaffected). `WL_IGNORE_STALE_BUILD=1` silences
+it; an absent or empty value leaves it enabled. No loaded build (running from
+`src/` via tsx) and a fresh build stay silent.
+
+The comparison itself lives in `src/lib/build-freshness.ts` and is shared with
+`isDistFresh()` in `bench/wl-startup-perf.ts` (which re-exports it), so the
+`src/`-vs-`dist/cli.js` walk exists once. Cost on the fast path, measured on
+this checkout (208 `src/` entries, warm cache): **~2.5–3.2 ms per call**, about
+0.5 % of the ~547 ms `wl --version` p95, and zero when there is no build to
+judge. Contracts are pinned by `tests/unit/stale-build-guard.test.ts` and
+`tests/cli/stale-build-version.test.ts`.
+
+The rebuild + relink half — `npm run install:wl` / `npm run check:wl`, the
+`/usr/local/bin/wl` link chain, and why a silenced warning never counts as a
+fresh build — is documented in
+[`wl-rebuild-and-relink.md`](wl-rebuild-and-relink.md).
 
 ## Regression policy (host-load tolerant)
 

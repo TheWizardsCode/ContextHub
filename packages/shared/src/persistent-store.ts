@@ -111,6 +111,12 @@ export interface LastExportTimestamps {
 // Version 11 adds the `acceptance_criteria` table (WL-0MWXJGVOQ0068QWK): first-
 // class acceptance-criteria rows with a stable id, status and ordering, instead
 // of criteria living only as prose in `workitems.description`.
+//
+// `audit_results.fingerprint_schema` (WL-0MXLZN6E1000Z8UE) is likewise an
+// in-version additive column: it declares the formula behind a stored
+// `fingerprint` so a consumer can re-derive the digest under the same schema.
+// It is repaired on open by REQUIRED_COLUMNS below and applied to older stores
+// by the `20261213-add-audit-fingerprint-schema` doctor migration.
 const SCHEMA_VERSION = 11;
 
 /**
@@ -188,6 +194,18 @@ const REQUIRED_COLUMNS: RequiredColumn[] = [
     column: 'fingerprint',
     ddl: 'ALTER TABLE audit_results ADD COLUMN fingerprint TEXT',
     sentinel: 'audit_fingerprint_added',
+  },
+  // fingerprint_schema (WL-0MXLZN6E1000Z8UE): the formula that produced the
+  // stored `fingerprint`. Additive and nullable so an older database keeps
+  // working the moment it is opened; a legacy row's NULL schema makes a
+  // consumer fail safe to a re-audit. The sentinel mirrors the
+  // `20261213-add-audit-fingerprint-schema` doctor migration so the two paths
+  // converge.
+  {
+    table: 'audit_results',
+    column: 'fingerprint_schema',
+    ddl: 'ALTER TABLE audit_results ADD COLUMN fingerprint_schema INTEGER',
+    sentinel: 'audit_fingerprint_schema_added',
   },
   // activityAt (WL-0MUBVH6JM0093KVM): a separate last-activity stamp so comment
   // writes no longer move the audit-relevant `updatedAt`. No sentinel here:
@@ -692,6 +710,7 @@ export class SqlitePersistentStore {
         raw_output TEXT,
         author TEXT,
         fingerprint TEXT,
+        fingerprint_schema INTEGER,
         FOREIGN KEY (work_item_id) REFERENCES workitems(id) ON DELETE CASCADE
       )
     `);
@@ -1840,17 +1859,18 @@ export class SqlitePersistentStore {
    * with an older `auditedAt` (e.g. replaying a known-good report). The bulk
    * path used by sync imports (`saveAuditResults`) is monotonic — see there.
    */
-  saveAuditResult(audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null }): void {
+  saveAuditResult(audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null }): void {
     const stmt = this.db.prepare(`
-      INSERT INTO audit_results (work_item_id, ready_to_close, audited_at, summary, raw_output, author, fingerprint)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO audit_results (work_item_id, ready_to_close, audited_at, summary, raw_output, author, fingerprint, fingerprint_schema)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(work_item_id) DO UPDATE SET
         ready_to_close = excluded.ready_to_close,
         audited_at = excluded.audited_at,
         summary = excluded.summary,
         raw_output = excluded.raw_output,
         author = excluded.author,
-        fingerprint = excluded.fingerprint
+        fingerprint = excluded.fingerprint,
+        fingerprint_schema = excluded.fingerprint_schema
     `);
     const values: unknown[] = [
       audit.workItemId,
@@ -1860,6 +1880,7 @@ export class SqlitePersistentStore {
       audit.rawOutput ?? null,
       audit.author ?? null,
       audit.fingerprint ?? null,
+      audit.fingerprintSchema ?? null,
     ];
     const normalized = normalizeSqliteBindings(values);
     // Align the content timestamp with the audit and keep activityAt >= it.
@@ -1948,7 +1969,7 @@ export class SqlitePersistentStore {
    * Get the audit result for a work item.
    * Returns null if no audit result exists.
    */
-  getAuditResult(workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null } | null {
+  getAuditResult(workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null; fingerprintSchema: number | null } | null {
     const stmt = this.db.prepare('SELECT * FROM audit_results WHERE work_item_id = ?');
     const row = stmt.get(workItemId) as any;
     if (!row) return null;
@@ -1960,6 +1981,7 @@ export class SqlitePersistentStore {
       rawOutput: row.raw_output ?? null,
       author: row.author ?? null,
       fingerprint: row.fingerprint ?? null,
+      fingerprintSchema: row.fingerprint_schema ?? null,
     };
   }
 
@@ -1986,6 +2008,7 @@ export class SqlitePersistentStore {
       rawOutput: row.raw_output ?? null,
       author: row.author ?? null,
       fingerprint: row.fingerprint ?? null,
+      fingerprintSchema: row.fingerprint_schema ?? null,
     }));
   }
 
@@ -2002,17 +2025,18 @@ export class SqlitePersistentStore {
    * as before. Explicit single-item writes (`saveAuditResult`, backed by
    * `wl audit-set`) remain unrestricted.
    */
-  saveAuditResults(audits: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null }[]): void {
+  saveAuditResults(audits: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null }[]): void {
     const stmt = this.db.prepare(`
-      INSERT INTO audit_results (work_item_id, ready_to_close, audited_at, summary, raw_output, author, fingerprint)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO audit_results (work_item_id, ready_to_close, audited_at, summary, raw_output, author, fingerprint, fingerprint_schema)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(work_item_id) DO UPDATE SET
         ready_to_close = excluded.ready_to_close,
         audited_at = excluded.audited_at,
         summary = excluded.summary,
         raw_output = excluded.raw_output,
         author = excluded.author,
-        fingerprint = excluded.fingerprint
+        fingerprint = excluded.fingerprint,
+        fingerprint_schema = excluded.fingerprint_schema
     `);
     const existingStmt = this.db.prepare('SELECT audited_at FROM audit_results WHERE work_item_id = ?');
     const normalized = audits.map(audit => {
@@ -2024,6 +2048,7 @@ export class SqlitePersistentStore {
         audit.rawOutput ?? null,
         audit.author ?? null,
         audit.fingerprint ?? null,
+        audit.fingerprintSchema ?? null,
       ];
       return normalizeSqliteBindings(values);
     });

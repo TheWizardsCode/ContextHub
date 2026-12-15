@@ -241,6 +241,8 @@ describe('AC1/AC2: dependency-blocked critical leaf — frontier available (RED 
         BLOCKER,
         expect.anything(),
         expect.anything(),
+        undefined,
+        'plan',
       );
       expect(deps.claimItem).not.toHaveBeenCalledWith(
         BLOCKED,

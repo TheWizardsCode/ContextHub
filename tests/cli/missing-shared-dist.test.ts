@@ -106,17 +106,27 @@ function stageBuiltCli(
   fs.mkdirSync(appRoot, { recursive: true });
   fs.cpSync(distSource, path.join(appRoot, 'dist'), { recursive: true });
   // The copied tree may predate this change (agent worktrees do not carry a
-  // current build), so transpile the CURRENT `src/cli.ts` over the copied
-  // `dist/cli.js`. Transpiling (not bundling) keeps cli.ts's module boundaries
-  // — which the preflight depends on — exactly as the real build does.
+  // current build), so transpile the CURRENT fast-path modules over the copied
+  // `dist/`. Transpiling (not bundling) keeps cli.ts's module boundaries —
+  // which the preflight depends on — exactly as the real build does. `src/lib/`
+  // is included because `src/cli.ts` statically imports the stale-build guard
+  // (WL-0MXIH5KHF003QTFG), which a build predating that change does not carry;
+  // without the overlay the staged CLI would die on `ERR_MODULE_NOT_FOUND`
+  // before reaching the diagnostic under test.
+  const srcRoot = path.join(repoRoot, 'src');
   const esbuild = require('esbuild') as typeof import('esbuild');
   esbuild.buildSync({
-    entryPoints: [cliSourcePath],
+    entryPoints: [
+      cliSourcePath,
+      path.join(srcRoot, 'lib', 'build-freshness.ts'),
+      path.join(srcRoot, 'lib', 'stale-build-guard.ts'),
+    ],
     bundle: false,
     platform: 'node',
     format: 'esm',
     target: 'node20',
-    outfile: path.join(appRoot, 'dist', 'cli.js'),
+    outbase: srcRoot,
+    outdir: path.join(appRoot, 'dist'),
     logLevel: 'silent',
   });
 

@@ -1,11 +1,19 @@
 /**
  * Export command - Export work items and comments to JSONL file
+ *
+ * Lock classification (two-lock model, WL-0MXIHA7JQ000YV4V): `wl export` is a
+ * JSONL-transport writer — it writes the same JSONL file a sync exports/pushes
+ * — so it takes the store's PUBLISHING lock. That makes it contend with a
+ * sync's export/push (and its post-push JSONL delete) instead of with ordinary
+ * mutations, which never touch the transport file. It does not take the
+ * mutation lock: it performs no read-modify-write of the store and a
+ * concurrent mutation is simply not part of this snapshot.
  */
 
 import type { PluginContext } from '../plugin-types.js';
 import type { ExportOptions } from '../cli-types.js';
 import { exportToJsonlAsync } from '../jsonl.js';
-import { withFileLock, getLockPathForJsonl } from '../file-lock.js';
+import { withStorePublishLock } from '../mutation-lock.js';
 
 export default function register(ctx: PluginContext): void {
   const { program, dataPath, output, utils } = ctx;
@@ -18,8 +26,7 @@ export default function register(ctx: PluginContext): void {
     .action(async (options: ExportOptions) => {
       utils.requireInitialized();
       const filePath = options.file || dataPath;
-      const lockPath = getLockPathForJsonl(filePath);
-      await withFileLock(lockPath, async () => {
+      await withStorePublishLock(filePath, async () => {
         const db = utils.getDatabase(options.prefix);
         const items = db.getAll();
         const comments = db.getAllComments();
