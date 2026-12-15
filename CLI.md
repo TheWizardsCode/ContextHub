@@ -11,6 +11,31 @@ These options apply to any command:
 - `--verbose` — Enable verbose output (extra timing / debug info where supported).
 - `-F, --format <format>` — Choose human display format: `full` (default), `summary`, `concise`, `normal`, `raw`, `markdown`, `text`/`plain`, or `auto`.
 - `-w, --watch [seconds]` — Rerun the command every N seconds (default: 5).
+- `--worklog-dir <path>` — Explicit path to the `.worklog` directory to operate on,
+  bypassing automatic directory resolution. Also accepted as `--worklog-dir=<path>`.
+
+### Store resolution precedence
+
+Every command resolves one worklog store. The resolution order is
+**flag > environment > cwd**:
+
+1. `--worklog-dir <path>` (or `--worklog-dir=<path>`) — wins over everything.
+2. `WL_WORKLOG_DIR=<path>` — the environment equivalent of the flag; a non-empty
+   value names the `.worklog` directory to operate on. It is ignored when unset,
+   empty or whitespace-only. This is the same variable name the Python skill
+   scripts use, so one environment can point the whole toolchain at one store.
+3. cwd discovery — walk up from the working directory to the repository root and
+   use the nearest genuine `.worklog/`.
+
+The override is applied **before any store is loaded**, so `ctx.dataPath`, the
+`-f/--file` default and the read-cache key all describe the resolved store.
+Use case: a driven agent session working inside another repository's worktree can
+be pointed at its owning project's store with one variable, instead of editing
+every invocation (`--worklog-dir` still wins for a one-off override).
+
+The `wl sync` guards are unchanged by the fallback: a store resolved from a
+different git repository than the process cwd is still refused
+(cross-project sync blocked), and a worktree never gets a second store.
 
 
 ### Read cache (environment variables)

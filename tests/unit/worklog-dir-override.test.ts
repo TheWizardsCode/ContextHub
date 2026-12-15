@@ -187,3 +187,104 @@ describe('applyWorklogDirOverrideFromArgv', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// WL_WORKLOG_DIR environment fallback — precedence flag > env > cwd
+// (WL-0MXNREW6F0059ZB0)
+// ---------------------------------------------------------------------------
+
+describe('WL_WORKLOG_DIR environment fallback', () => {
+  let tempDir: string;
+  let originalEnv: string | undefined;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'wl-env-override-'));
+    originalEnv = process.env.WL_WORKLOG_DIR;
+    delete process.env.WL_WORKLOG_DIR;
+  });
+
+  afterEach(async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    mod.setWorklogDirOverride(undefined);
+    if (originalEnv === undefined) delete process.env.WL_WORKLOG_DIR;
+    else process.env.WL_WORKLOG_DIR = originalEnv;
+    try { rmSync(tempDir, { recursive: true }); } catch { /* ignore */ }
+  });
+
+  it('applies WL_WORKLOG_DIR when argv carries no --worklog-dir', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    const envDir = join(tempDir, 'env-project', '.worklog');
+    mkdirSync(envDir, { recursive: true });
+    process.env.WL_WORKLOG_DIR = envDir;
+
+    mod.applyWorklogDirOverrideFromArgv(['show', 'WL-123']);
+    expect(mod.getWorklogDirOverride()).toBe(envDir);
+    expect(mod.resolveWorklogDir()).toBe(envDir);
+  });
+
+  it('flag (--worklog-dir <path>) wins over WL_WORKLOG_DIR', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    const envDir = join(tempDir, 'env-project', '.worklog');
+    const flagDir = join(tempDir, 'flag-project', '.worklog');
+    mkdirSync(envDir, { recursive: true });
+    mkdirSync(flagDir, { recursive: true });
+    process.env.WL_WORKLOG_DIR = envDir;
+
+    mod.applyWorklogDirOverrideFromArgv(['--worklog-dir', flagDir, 'show']);
+    expect(mod.getWorklogDirOverride()).toBe(flagDir);
+    expect(mod.resolveWorklogDir()).toBe(flagDir);
+  });
+
+  it('flag (--worklog-dir=<path>) wins over WL_WORKLOG_DIR', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    const envDir = join(tempDir, 'env-project', '.worklog');
+    const flagDir = join(tempDir, 'flag-project', '.worklog');
+    mkdirSync(envDir, { recursive: true });
+    mkdirSync(flagDir, { recursive: true });
+    process.env.WL_WORKLOG_DIR = envDir;
+
+    mod.applyWorklogDirOverrideFromArgv(['show', `--worklog-dir=${flagDir}`]);
+    expect(mod.getWorklogDirOverride()).toBe(flagDir);
+    expect(mod.resolveWorklogDir()).toBe(flagDir);
+  });
+
+  it('ignores an empty or whitespace-only WL_WORKLOG_DIR (falls back to cwd discovery)', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    for (const value of ['', '   ']) {
+      process.env.WL_WORKLOG_DIR = value;
+      mod.applyWorklogDirOverrideFromArgv(['show']);
+      expect(mod.getWorklogDirOverride()).toBeUndefined();
+      // cwd discovery result, not the empty env value
+      const resolved = mod.resolveWorklogDir();
+      expect(resolved).toContain('.worklog');
+    }
+  });
+
+  it('trims surrounding whitespace from WL_WORKLOG_DIR', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    const envDir = join(tempDir, 'env-project', '.worklog');
+    mkdirSync(envDir, { recursive: true });
+    process.env.WL_WORKLOG_DIR = `  ${envDir}  `;
+
+    mod.applyWorklogDirOverrideFromArgv(['show']);
+    expect(mod.getWorklogDirOverride()).toBe(envDir);
+  });
+
+  it('clears a stale override when neither flag nor env is present', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    mod.setWorklogDirOverride(join(tempDir, 'stale', '.worklog'));
+    mod.applyWorklogDirOverrideFromArgv(['show']);
+    expect(mod.getWorklogDirOverride()).toBeUndefined();
+  });
+
+  it('dataPath resolution order: getDefaultDataPath reflects WL_WORKLOG_DIR', async () => {
+    const mod = await import('../../src/worklog-paths.js');
+    const jsonl = await import('../../src/jsonl.js');
+    const envDir = join(tempDir, 'env-project', '.worklog');
+    mkdirSync(envDir, { recursive: true });
+    process.env.WL_WORKLOG_DIR = envDir;
+
+    mod.applyWorklogDirOverrideFromArgv(['show']);
+    expect(jsonl.getDefaultDataPath()).toBe(join(envDir, 'worklog-data.jsonl'));
+  });
+});
