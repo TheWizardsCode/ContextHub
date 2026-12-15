@@ -10,7 +10,7 @@ this file is the accumulative report, kept as a dated historical record.
 | Window, method and cache configuration | WL-0MXNNWBTB008YXY0 (this section) |
 | Effective idle gate and per-tier free-slot budget | WL-0MXNNWCMR0065QHG (this section) |
 | Hazard table and volume | WL-0MXNNWE9C005QDZO (pending) |
-| Collision cost under the current cache | WL-0MXNNWF2A003EFAB (pending) |
+| Collision cost under the current cache | WL-0MXNNWF2A003EFAB (this section) |
 | Free-slot block analysis and single-slot assessment | WL-0MXNNWFVD007OJAM (pending) |
 | Recommendation and follow-ups | WL-0MXNNWGP1005CFLF (pending) |
 
@@ -286,3 +286,219 @@ Note: the llama-server instance live at archive time started at
 `21:15:45` GMT (a restart after the window closed, coinciding with the
 `proxy.log.2026-12-14_211540` rotation). The window's configuration is the one
 above because none of these keys changed at or after that restart.
+
+## Collision cost under the current cache
+
+Re-measures the collision cost that the original 48 h local-Qwen study
+(WL-0MX4UR6LO009OIC1) put at cold prefill **8 % → 31 %** and first byte
+**3.2 s → 14.6 s** for colliding 16–32 k prompts. **The original estimator does
+not transfer to the archived window**, for a structural reason documented
+below; the closest measurable proxies are reported instead (AC2).
+
+### Headline
+
+Under the current cache (40,960 MiB `cache-ram`, 32 checkpoints, 655,360-token
+window, per-session slot save/restore) a collision no longer makes the
+returning interactive prompt cold: of the **11** colliding interactive 16–32 k
+prompts in the 48 h window, **10 restored their own slot context**
+(`cache_state=restored`, median cached ratio 0.8), 1 was `cold` (9.1 %), and
+first byte was **p50 1.10 s / p90 12.63 s / mean 3.95 s** versus **p50 1.55 s /
+p90 13.40 s / mean 4.15 s** for non-colliding returning prompts in the same
+band (a delta of −0.45 s p50 and −0.76 s p90 — no measurable penalty). The
+whole-corpus router-log full-prefill rate for 16–32 k prompts is **3.3 %**
+(49 of 1,470). A cold prefill is still expensive when it does happen (cold
+interactive 16–32 k, n = 15: p50 4.87 s, p90 29.97 s, mean 11.84 s), but a
+foreign local dispatch no longer causes one.
+
+### Why the original estimator cannot be reproduced
+
+1. **The archived llama-server segments are router-mode logs with a different
+   line format.** They contain no `server_prompt_cache` cache-state lines
+   (`cache state: N prompts, X MiB (limits: …)`), no
+   `slot update_slots: … | new prompt, n_ctx_slot = …` lines, no eviction
+   lines and no checkpoint-size lines — the lines `prompt_cache_analysis.py`
+   parses for `requests`, `cache_states`, `evictions` and checkpoint overhead.
+   - `prompt_cache_analysis.py --log-dir … --cache-ram-filter 40960` selects
+     **0 of 3** files: no file declares `limits: 40960.000 MiB` (the filter
+     cannot even find the corpus).
+   - Without the filter it reads all 3 files but reports `requests: 0`,
+     `full_prefill_requests: 0`, `cache_states: 0`, `evictions: 0`,
+     `checkpoints_observed: 0`; the only metrics it recovers are the
+     `prompt eval time` lines (`prefill_eval_lines: 6805`, prompt-eval
+     throughput p50 51.1 / p90 788.5 tok/s as the script aggregates them).
+     Its `large_full_prefill_*` metric therefore cannot be computed at all
+     from this corpus.
+   - Router-mode llama-server logs carry **no absolute timestamps** (only a
+     per-process relative `MM.SS.mmm.uuu` clock, reset on each restart), so
+     even an adapted parser cannot attribute tasks to the 48 h window or
+     condition them on a collision. The three archived segments represent
+     **36.5 h** of server uptime (23.5 h + 7.2 h + 5.8 h), not the exact
+     `20:00 → 20:00` window.
+2. **The collision mechanism itself changed.** The original cost model assumed
+   a foreign local prompt evicts the returning session's cached prefix, so its
+   next turn is a full prefill. Under the window's config the cache holds
+   ~8 prompts at ~5 GiB each and each session's context is persisted and
+   restored per slot: the archived 2026-12-14 llama-server segment alone
+   records 62 `restored N context checkpoint(s)` and 91
+   `appended N context checkpoint(s)` events. A single foreign 7–62 k prompt
+   displaces a slot, not the returning session's saved slot file, so the
+   eviction-to-cold-prefill link the estimator relied on is no longer the
+   dominant path.
+
+### Proxy-side measurement (48 h window, exact timestamps)
+
+Source: the archived `raw/` segments for `2026-12-12 20:00:00 → 2026-12-14
+20:00:00` GMT (612,854 lines, 23 proxy segments — see *Window, method and
+cache configuration* above). 4,025 local requests reached a first byte
+(`dispatch_first_byte_ms=…`), a further 342 were `local_refused`; 60,568
+`status_request` snapshots carry the slot/ETA timeline.
+
+**Classification.** `interactive` = requests carrying the CLI's
+`priority=high` header (`priority_decision … header=high`; 160 local requests
+over 17 sessions, prompts include the producer's typed questions and
+`/skill:` invocations); everything else (`priority=low|medium`) is
+non-interactive (downtime-dispatched panes and agent sessions). 76 interactive
+requests are in the 16–32 k band (`16384 ≤ estimated_tokens ≤ 32768`); 71 of
+them are returning turns (not the session's first local request).
+
+**Collision definition.** A non-interactive local request admitted while exactly
+one of the two slots was free (`status_request available_slots = 1` just before
+admission, `0` within the next 10 s — it *took the last free slot*) **and still
+in flight** when the interactive request arrived, with the admission inside the
+60 s idle threshold (`t_dispatch − 60 s ≤ dispatch ≤ t_dispatch`). The request
+arrival time is `ts(first byte) − dispatch_first_byte_ms`.
+
+**Result for interactive 16–32 k prompts (returning turns):**
+
+| Group | n | `cache_state=cold` | zero cached prefix (`routing_check cached_ratio=0.00`) | first byte p50 | first byte p90 | first byte mean | cached ratio p50 |
+|---|---|---|---|---|---|---|---|
+| Collision (`took last slot` ≤ 60 s before, still in flight) | 11 | **1 (9.1 %)** | 0 (0 %) | **1.10 s** | **12.63 s** | **3.95 s** | 0.8 |
+| Control — no such dispatch (returning) | 60 | 11 (18.3 %) | 4 (6.7 %) | 1.55 s | 13.40 s | 4.15 s | 0.9 |
+| All interactive 16–32 k (incl. first turns) | 76 | 15 (19.7 %) | 8 (10.5 %) | 1.66 s | 17.81 s | 5.36 s | 0.8 |
+| All local 16–32 k (interactive + panes) | 2,102 | 429 (20.4 %) | — | 1.40 s | 9.73 s | 3.68 s | 0.8 |
+
+- **Cache-state split of the colliding 11:** 10 `restored`, 1 `cold`, 0 `warm`.
+  The one cold collision (`22,758` tokens, cached ratio 0.469) took 17.0 s to
+  first byte; the other ten restored their saved slot and landed at
+  0.50–3.34 s.
+- **Sensitivity check (looser collision definition** — a `took last slot`
+  admission in the prior 60 s, regardless of whether it was still in flight):
+  26 of 71 returning interactive 16–32 k prompts, cold **2 (7.7 %)**, first
+  byte p50 1.55 s / p90 8.87 s / mean 3.41 s — same conclusion.
+- **What a cold prefill costs when it does occur** (interactive 16–32 k):
+  cold n = 15 → p50 4.87 s / p90 29.97 s / mean 11.84 s; `restored` n = 33 →
+  p50 2.83 s / p90 8.87 s; `warm` n = 25 → p50 0.82 s / p90 13.51 s. The
+  cold penalty is real; the collision does not trigger it under this cache.
+- **Dispatching volume and role.** `.worklog/downtime-dispatches.log` holds 70
+  rows → **37 unique dispatch events** in the window (2 `scheduled`, 35
+  work-item dispatches; two panes are reused for a follow-on audit). 36 map to
+  a unique proxy session (matched by the `herdr-<epoch>-…` session epoch within
+  +6 s of `dispatchedAt`; the 37th, the `08:25:06` audit of
+  `WL-0MXMJ41E60084RP5`, reused pane `w7D:pW4` and its session from the
+  `07:59:09` implement). Of the 36: **34 local requests accepted, 2 refused**;
+  just before admission `available_slots` was 2 for 16, 1 for 19 and 0 for 1
+  (stale status snapshot, queued). **17 accepted dispatches took the last free
+  slot** (`available_slots 1 → 0` within 10 s).
+- **The 11 collisions were not caused by ContextHub downtime dispatches.** None
+  of the 76 interactive 16–32 k prompts falls within 60 s of one of the 17
+  ContextHub last-slot dispatches (a dispatched pane's first request is
+  ~7.0–7.6 k tokens, below the 16–32 k band, and most dispatches start from an
+  idle pool). The 11 collision events were preceded by non-interactive local
+  admissions of *other* sessions (other-project dispatched panes and agent
+  panes, `priority=medium`, prompts 13.6–62 k tokens), which is the honest
+  measure of "a foreign local request took the last slot".
+- **Where the collision cost did land was the dispatcher itself.** 2 of the 36
+  dispatch sessions were refused and deferred rather than run: the
+  `2026-12-13T23:17:31Z` `plan` of `WL-0MXM21EC800532WG` was refused because an
+  interactive high-priority 22,986-token request had taken the last slot
+  (that request was admitted with `restored` context, first byte 3.34 s), and
+  the `2026-12-14T16:17:33Z` `implement` of `WL-0MXMGGPZC009V7RS` was refused
+  and deferred (`deferred`, retried ~30 s later).
+
+### Closest llama-side proxy: router-mode full-prefill rate (16–32 k)
+
+The router-mode llama-server logs still expose per-task `prompt eval time =
+… ms / N tokens`, `processing task`, `n_gen = N` and `stop processing:
+n_tokens = T`, so the original "large full-prefill" classification can be
+re-implemented without the `server_prompt_cache` lines: prompt tokens =
+`T − final n_gen`; a task is a **full prefill** when the evaluated prompt
+tokens are ≥ 98 % of the prompt (no reusable prefix), otherwise cached
+fraction = `1 − evaluated / prompt`. Window: the 3 archived segments,
+day-attributed only.
+
+| Segment | tasks with eval+release | 16–32 k tasks | full prefill | full-prefill ms median |
+|---|---|---|---|---|
+| llama-server.log-2026-12-12.gz (23.5 h uptime) | 5,977 | 971 | 35 (3.6 %) | — |
+| llama-server.log-2026-12-13.gz (7.2 h uptime) | 489 | 309 | 11 (3.6 %) | — |
+| llama-server.log-2026-12-14 (5.8 h uptime) | 339 | 190 | 3 (1.6 %) | — |
+| **Total** | **6,805** | **1,470** | **49 (3.3 %)** | 22.5 s / 885 tok/s |
+
+All tasks (any size): 301 of 6,805 full prefills (4.4 %); the 16–32 k non-full
+majority has a median cached ratio of 0.969. Caveat: this corpus is **not**
+window- or collision-aligned (no timestamps in router logs) and covers 36.5 h
+of uptime, so it anchors the whole-corpus cold-prefill rate — 3.3 %, below the
+original study's 8 % baseline and far below its 31 % collision figure — but it
+cannot itself produce a collision-conditional rate.
+
+### `prefill_eta_*` proxy in the window's status payload
+
+All 60,568 `status_request` snapshots in the window report
+`prefill_eta_kind: reference_cold_bound` and
+`prefill_eta_assumed_cached_ratio: 0.0`: the proxy prices every query with a
+**cold** bound only and never credits a resident/restored prefix.
+
+| Field | Observed in window |
+|---|---|
+| `prefill_eta_kind` | `reference_cold_bound` in 60,568 / 60,568 |
+| `prefill_eta_assumed_cached_ratio` | `0.0` in 60,568 / 60,568 |
+| `prefill_eta_seconds` | 5.2–302.0 s, median 79.4 s (773 distinct values; tracks the query) |
+| `prefill_eta_reference_tokens` | 2,682–77,426, median 20,326 |
+| rate | median 3.9 ms/token (97.5 s at 25,000 tokens); `cold` and `solitary_fallback` buckets 3.9 ms/token, `solitary` 1.59, `contended` 1.67 |
+| `prefill_eta_calibrated` | `true` in 27,192 / 60,568 (44.9 %) |
+| `prefill_eta_rate_bucket` | `cold` 31,872, `solitary` 14,587, `contended` 12,784, `solitary_fallback` 1,325 |
+
+Why this cannot stand in for the collision measurement: a 20–25 k prompt is
+priced at a 79–98 s cold bound, while the measured colliding interactive
+16–32 k prompts reached first byte at 1.10 s p50 because 10 of 11 restored a
+~0.8 cached ratio. Anchoring a resident-prefix-aware proxy on this data would
+require `prefill_eta_assumed_cached_ratio > 0` fed from the routing window /
+slot state — it is hard-coded to 0.0 in this window — and the `rate_bucket`
+label alone does not carry the prefix ratio needed to price a restored prompt.
+
+### Reproducibility and limitations
+
+- **Reproduced method.** All numbers above come from the archived raw segments
+  only (no live proxy-host reads at measurement time):
+  - `prompt_cache_analysis.py --log-dir raw --no-proxy --cache-ram-filter
+    40960 --large-tokens 16384 --json` → `error: no llama-server logs found`
+    (0/3 files declare the cap);
+  - the same command **without** `--cache-ram-filter` →
+    `requests: 0, cache_states: 0, evictions: 0, prefill_eval_lines: 6805`;
+  - the router-mode runner (task/prompt reconstruction as defined above) and
+    the proxy-window extractor were run over the same `raw/` directory; the
+    scripts and their JSON summaries were copied to the archive directory on
+    the proxy host as `collision-cost/` (`extract.py`, `extract2.py`,
+    `build2.py`, `analyse.py`, `collide2.py`, `llama_router.py`,
+    `llama_router2.py`, plus `llama-nofilter.json`, `llama_router2.json`,
+    `adm2.json`, `analysis.json`; the intermediate `events*.json` /
+    `requests.json` are regenerated by running the scripts in that order
+    against `raw/`). No llm-manager repo file was modified.
+- **Limitations.** (a) n = 11 colliding 16–32 k interactive requests — small,
+  so the cold-rate difference (9.1 % vs 18.3 %) is directional only, not a
+  significance claim; the direction is repeated under the looser 26-sample
+  definition. (b) `cache_state=cold` at first byte is a proxy classification,
+  not a full-prefill oracle (several `cold` records with cached ratio 0 still
+  had sub-second first bytes via slot restore), so the router-mode 3.3 % is the
+  full-prefill anchor. (c) llama-side data is day-attributed and covers 36.5 h
+  of uptime, not the exact 48 h window, and cannot be split by collision.
+  (d) `interactive = priority=high` is the proxy-side proxy for the producer's
+  interactive CLI sessions; prompts were spot-checked (all high-priority
+  sessions are typed questions or `/skill:` invocations from the CLI).
+  (e) The 37-dispatch mapping uses the proxy session epoch (nearest within
+  +6 s) cross-checked against the discrete dispatch timestamps; the one reused
+  pane is accounted for.
+- **Follow-up candidate.** Adding router-mode line support (`prompt eval time` +
+  `n_gen` + `stop processing: n_tokens`) to `prompt_cache_analysis.py` in
+  llm-manager would make future windows measurable with the canonical tool and
+  without a bespoke parser; this item only used the tool as-is and did not
+  modify the llm-manager repo.
