@@ -13,7 +13,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { WorkItem, WorkItemPriority, CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, Comment, CreateCommentInput, UpdateCommentInput, NextWorkItemResult, DependencyEdge, ForeignDependencyView, AuditResult, AuditWaiver, DemotedParent, RevertedItem, AcceptanceCriterion, CreateAcceptanceCriterionInput, UpdateAcceptanceCriterionInput } from './types.js';
+import { WorkItem, WorkItemPriority, CreateWorkItemInput, UpdateWorkItemInput, WorkItemQuery, Comment, CreateCommentInput, UpdateCommentInput, NextWorkItemResult, DependencyEdge, ForeignDependencyView, ChildReadinessView, AuditResult, AuditWaiver, DemotedParent, RevertedItem, AcceptanceCriterion, CreateAcceptanceCriterionInput, UpdateAcceptanceCriterionInput } from './types.js';
 import { SqlitePersistentStore, FtsSearchResult, PersistentStoreServices, PersistentStoreCacheOptions, LastExportTimestamps } from './persistent-store.js';
 // Self-referencing package export (WL-0MSJ4BT4Z002HH9B grep guard forbids a
 // relative `icons.js` import; `@worklog/shared/icons` is the canonical path
@@ -66,6 +66,7 @@ import * as hierarchyModule from './database/hierarchy.js';
 // (WL-0MVOBP6K0007574C). Method implementations moved here; the class members
 // below delegate with their ORIGINAL signatures.
 import * as dependenciesModule from './database/dependencies.js';
+import * as childReadinessModule from './database/child-readiness.js';
 import * as commentsModule from './database/comments.js';
 import * as acceptanceCriteriaModule from './database/acceptance-criteria.js';
 // Search, sync and import/export modules — thin-delegate targets
@@ -88,7 +89,6 @@ export {
 
 // ── Injectable service types ────────────────────────────────────────────
 
-
 /**
  * Open-mode options for {@link WorklogDatabase} (F6 — WL-0MVJV2PX4005JH8D).
  *
@@ -100,7 +100,6 @@ export interface WorklogDatabaseOptions {
   /** Open the store read-only and skip DDL when the schema is present. */
   readOnly?: boolean;
 }
-
 
 export class WorklogDatabase {
   private store: SqlitePersistentStore;
@@ -398,7 +397,7 @@ export class WorklogDatabase {
   // ── Audit Results ────────────────────────────────────────────────
 
   /** Save or update the audit result for a work item. Implementation in `./database/audit.js` (WL-0MVOBP2Q2002ZYCF). */
-  saveAuditResult(audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null }): void {
+  saveAuditResult(audit: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null }): void {
     auditModule.saveAuditResult(this.ctx, audit);
   }
 
@@ -411,7 +410,7 @@ export class WorklogDatabase {
   }
 
   /** Get the audit result for a work item (null when none). Implementation in `./database/audit.js` (WL-0MVOBP2Q2002ZYCF). */
-  getAuditResult(workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null } | null {
+  getAuditResult(workItemId: string): { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint: string | null; fingerprintSchema: number | null } | null {
     return auditModule.getAuditResult(this.ctx, workItemId);
   }
 
@@ -799,10 +798,9 @@ export class WorklogDatabase {
   }
 
   /**
-   * Ids of live rows whose stored `startOn` column is `NULL`/blank — a stored
-   * value that violates the field's "always populated with the effective
-   * instant" invariant, i.e. a back-fill migration that has not run
-   * (WL-0MWMGEPY2004EDZ8). Used by the `wl doctor` `startOn.missing` check.
+   * Ids of live rows whose stored `startOn` column is `NULL`/blank, violating
+   * the field's "always populated with the effective instant" invariant — a
+   * back-fill migration that has not run (WL-0MWMGEPY2004EDZ8).
    */
   getItemIdsMissingStartOn(): string[] {
     return this.store.getItemIdsMissingStartOn();
@@ -819,9 +817,8 @@ export class WorklogDatabase {
   /**
    * True when any tracked field changed semantically: whitespace-normalised
    * title/description, `Boolean()`-normalised `needsProducerReview` and the
-   * effective `startOn` (`startOn ?? createdAt`); shared by
-   * {@link hasWorkItemChanged} and the no-op guard in {@link update}.
-   * Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML).
+   * effective `startOn`; shared by {@link hasWorkItemChanged} and the no-op
+   * guard in {@link update}. Implementation in `./database/work-items.js`.
    */
   private compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, fields: (keyof WorkItem)[]): boolean {
     return workItemsModule.compareTrackedFields(oldItem, newItem, fields);
@@ -844,13 +841,11 @@ export class WorklogDatabase {
   }
 
   /**
-   * Add a dependency edge (fromId depends on toId)
-   *
-   * `toId` may reference a foreign (cross-project) item when the caller passes
-   * `allowForeignTarget` after validating it read-only against the sibling
-   * store (D2 — WL-0MVWABT2Z001XMSD).
-   *
-   * Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C).
+   * Add a dependency edge (fromId depends on toId). `toId` may reference a
+   * foreign (cross-project) item when the caller passes `allowForeignTarget`
+   * after validating it read-only against the sibling store (D2 —
+   * WL-0MVWABT2Z001XMSD). Implementation in `./database/dependencies.js`
+   * (WL-0MVOBP6K0007574C).
    */
   addDependencyEdge(
     fromId: string,
@@ -904,23 +899,28 @@ export class WorklogDatabase {
 
   /**
    * The foreign (cross-project) dependency edges of `itemId`, resolved from
-   * their own stores and reported in the shared view every gating surface
-   * emits. Empty when the item has no foreign edges or no resolver is
-   * injected.
-   *
-   * Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C).
+   * their own stores in the shared view every gating surface emits; empty when
+   * it has none. Implementation in `./database/dependencies.js`
+   * (WL-0MVOBP6K0007574C).
    */
   getForeignDependencyViews(itemId: string, edgeCache?: EdgeCache): ForeignDependencyView[] {
     return dependenciesModule.getForeignDependencyViews(this.ctx, itemId, edgeCache);
   }
 
   /**
-   * True when `itemId` depends on at least one still-active item.
-   *
-   * Foreign (cross-project) targets are resolved from their own store; an
-   * unresolved target keeps the dependent blocked (D3 fail-safe).
-   *
-   * Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C).
+   * Every open epic held by child readiness, for the batch `held_items`
+   * evidence. Implementation in `./database/child-readiness.js`
+   * (WL-0MXHSMWIH000MNG7).
+   */
+  getChildReadinessHolds(): ChildReadinessView[] {
+    return childReadinessModule.collectChildHoldViews(this.ctx, this.ctx.store.getAllWorkItems());
+  }
+
+  /**
+   * True when `itemId` depends on at least one still-active item. Foreign
+   * targets are resolved from their own store; an unresolved target keeps the
+   * dependent blocked (D3 fail-safe). Implementation in
+   * `./database/dependencies.js` (WL-0MVOBP6K0007574C).
    */
   hasActiveBlockers(itemId: string, edgeCache?: EdgeCache): boolean {
     return dependenciesModule.hasActiveBlockers(this.ctx, itemId, edgeCache);

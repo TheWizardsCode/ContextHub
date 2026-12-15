@@ -19,6 +19,7 @@ import {
   writeInitSemaphore,
 } from './cli-helpers.js';
 import { runInProcess } from './cli-inproc.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 
 /**
  * Run a CLI command via tsx and return parsed JSON output.
@@ -68,7 +69,7 @@ describe('close command recursive close', () => {
     numChildren: number = 2,
     setInReview: boolean = false
   ): Promise<{ parentId: string; childIds: string[] }> {
-    const created = await runJson(`create -t "Parent item"`);
+    const created = await runJson(`create -t "Parent item" --description "${IN_REVIEW_AC_SECTION}"`);
     const parentId = created.workItem.id;
 
     const childIds: string[] = [];
@@ -182,7 +183,7 @@ describe('close command recursive close', () => {
 
   it('recursively closes nested descendants (grandchildren)', async () => {
     // Create grandparent -> parent -> child chain
-    const grandparent = await runJson(`create -t "Grandparent"`);
+    const grandparent = await runJson(`create -t "Grandparent" --description "${IN_REVIEW_AC_SECTION}"`);
     const gpId = grandparent.workItem.id;
 
     const parent = await runJson(`create -t "Parent" --parent ${gpId}`);
@@ -209,7 +210,7 @@ describe('close command recursive close', () => {
 
   it('does not close siblings or unrelated items', async () => {
     // Create two independent parent trees
-    const parent1 = await runJson(`create -t "Parent 1"`);
+    const parent1 = await runJson(`create -t "Parent 1" --description "${IN_REVIEW_AC_SECTION}"`);
     const p1Id = parent1.workItem.id;
     const child1 = await runJson(`create -t "Child of 1" --parent ${p1Id}`);
     const c1Id = child1.workItem.id;
@@ -260,7 +261,7 @@ describe('close command recursive close', () => {
 
   it('includes childrenClosed count for nested descendants (grandchildren)', async () => {
     // Create grandparent -> parent -> child chain
-    const grandparent = await runJson(`create -t "Grandparent"`);
+    const grandparent = await runJson(`create -t "Grandparent" --description "${IN_REVIEW_AC_SECTION}"`);
     const gpId = grandparent.workItem.id;
 
     const parent = await runJson(`create -t "Parent" --parent ${gpId}`);
@@ -303,7 +304,7 @@ describe('close command recursive close', () => {
 
   it('shows human-readable (0 children closed) for recursive close with no children', async () => {
     // Create an item with no children but that will trigger the recursive path
-    const created = await runJson(`create -t "No children"`);
+    const created = await runJson(`create -t "No children" --description "${IN_REVIEW_AC_SECTION}"`);
     const id = created.workItem.id;
     await runJson(`update ${id} --status completed --stage in_review`);
     await runJson(`update ${id} --audit-text "Ready to close: Yes\nAll criteria met"`);
@@ -503,7 +504,7 @@ describe('close command recursive close', () => {
 
   it('recovery path closes nested descendants (grandchildren)', async () => {
     // Create grandparent -> parent -> child chain
-    const grandparent = await runJson(`create -t "Grandparent"`);
+    const grandparent = await runJson(`create -t "Grandparent" --description "${IN_REVIEW_AC_SECTION}"`);
     const gpId = grandparent.workItem.id;
 
     const parent = await runJson(`create -t "Parent" --parent ${gpId}`);
@@ -651,7 +652,7 @@ describe('close command recursive close', () => {
   });
 
   it('closes nested descendants (grandchildren) when --force is used', async () => {
-    const grandparent = await runJson(`create -t "Grandparent"`);
+    const grandparent = await runJson(`create -t "Grandparent" --description "${IN_REVIEW_AC_SECTION}"`);
     const gpId = grandparent.workItem.id;
 
     const parent = await runJson(`create -t "Parent" --parent ${gpId}`);

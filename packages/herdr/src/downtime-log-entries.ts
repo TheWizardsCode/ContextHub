@@ -164,6 +164,14 @@ export interface DowntimeLogEntry {
   /** Discriminator for a post-spawn enrichment entry. */
   enrichment?: boolean;
   /**
+   * Turn-end evidence captured on a STALLED-RESUME attempt marker
+   * (WL-0MXKTZHWN003SW8X AC6): the last assistant `stopReason` that justified
+   * the injection. Absent on ordinary dispatch markers and legacy entries
+   * (backward compatible — readers ignore unknown fields), so a misfire is
+   * auditable from the rolling log alone.
+   */
+  lastTurnStopReason?: string;
+  /**
    * Stable machine-readable reason code for a pane-close entry
    * (WL-0MU308WSF0002JWN) — part of the monitor's idempotency key. Absent on
    * legacy/other entries.

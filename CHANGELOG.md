@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.5.1 (2026-12-15)
+> **Release focus:** This release focuses on making worklog sync and uploads more reliable and responsive, with progress visibility, incremental uploads, timeouts, and better concurrency so slow connections no longer stall sessions. It also tightens auditing, planning, and dispatch behavior so limits are respected, verdicts are accurate, and errors no longer corrupt the workspace.
+### Features
+- wl delete now shows when a push starts and how long it's been running, so slow uploads no longer look frozen. (WL-0MXI991F8009E53E)
+- Worklog uploads no longer slow to a crawl when several sync at once. (WL-0MXI99AT7009BWO3)
+- You can now point the CLI at a different worklog store using an environment variable, so cross-project work items resolve correctly. (WL-0MXNREW6F0059ZB0)
+- Sync commands now time out instead of hanging forever on a stalled connection, so your terminal never freezes for minutes. (WL-0MXI98ZQY000D5VK)
+- The Dispatcher workspace no longer shows a leftover empty terminal after a scheduled run. (WL-0MXBWWW9K007ROBM)
+- Background work now stays on your local model by default instead of silently going remote. (WL-0MXNWTM1O000V03P)
+- Downtime work now uses current data to decide when it can safely run without slowing your prompts. (WL-0MXNILW22002O3BC)
+### Bug Fixes
+- Sync now uploads only what changed instead of re-sending the entire 50 MB store every cycle, so auto-sync stops stalling your terminal. (WL-0MXI997X4001SL06)
+- Audits of parent items with child screens now complete instead of looping forever. (WL-0MXIVZJ3Z004PX8J)
+- Dependency help checks no longer fail intermittently, keeping command guidance reliable. (WL-0MXMJ41E60084RP5)
+- A slow upload no longer blocks or fails other sessions' edits to the worklog. (WL-0MXI995OE0058FIY)
+- Sessions waiting on your answer are no longer auto-resumed with "continue"; only failed turns resume. (WL-0MXKTZHWN003SW8X)
+- Audits now keep their slot for as long as they run, so your configured audit limit is actually respected. (WL-0MXM21EC800532WG)
+- Audits now flag when they can't see the right repo, instead of wrongly rejecting delivered work. (WL-0MXMGGFT900783BE)
+- Re-auditing against a corrected repository now re-checks properly instead of repeating the old verdict. (WL-0MXMGG527008Y8GI)
+- Planning no longer fills epics with empty placeholder tasks or marks them done when nothing was planned. (WL-0MXMHJ50U009D4KH)
+- Coverage reviews now count only real requirements, not file paths, so percentages are accurate. (WL-0MXAXO0PW002E4NT)
+- Child audits with checklist-based acceptance criteria are now reused instead of wrongly flagged as stale. (WL-0MXM1OTIZ001KXKJ)
+- Epics with no startable child are no longer offered as work, and their blockers are now named. (WL-0MXHSMQH40011TG4)
+- Dispatcher errors no longer corrupt the Work Items pane; they now log cleanly to the console file. (WL-0MXLS9FW3006IFMN)
+- Keeps stalled-work tests reliable so future updates don't break gameplay. (WL-0MXLSJO5E0000AXN)
+### Other
+- Release reviews now only include items that can actually ship, so releases stay clean and predictable. (WL-0MX8WKI600082TBM)
+
 ## v1.5.0 (2026-12-12)
 > **Release focus:** This release focuses on improving the reliability and responsiveness of work dispatch and sync, fixing stalls in idle agents, queue admission, and worklog syncing so work keeps flowing without lock timeouts or lost updates. It also tightens work item handling, ensuring rejected items stay visible, blocked items can't silently reopen, and completed or covered work isn't duplicated or removed.
 ### Features

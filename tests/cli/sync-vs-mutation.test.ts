@@ -22,13 +22,15 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { spawn, spawnSync, execFileSync, type ChildProcess } from 'child_process';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { writeConfig, writeInitSemaphore } from './cli-helpers.js';
 import { cliInvocation } from './cli-bundle.js';
 import { fixtureGitEnv } from './git-helpers.js';
+import { buildParkShim, findRealGit, parkShimEnv } from './sync-shim-helpers.js';
 
 const __dirname = path.dirname(new URL(import.meta.url).pathname);
 // The pre-compiled CLI bundle (cli-bundle.ts) runs the same `src/cli.ts`
@@ -152,25 +154,8 @@ function setupProject(): Setup {
   const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-git-shim-'));
   const marker = path.join(shimDir, 'fetch-started');
   const release = path.join(shimDir, 'fetch-release');
-  const realGit = execFileSync('which', ['git'], {
-    encoding: 'utf-8',
-    env: fixtureGitEnv(),
-  }).trim();
-  const shim = [
-    '#!/bin/sh',
-    'if [ "$1" = "fetch" ]; then',
-    '  : > "$GIT_SHIM_MARKER"',
-    '  n=0',
-    '  while [ ! -f "$GIT_SHIM_RELEASE" ] && [ "$n" -lt 600 ]; do',
-    '    sleep 0.1',
-    '    n=$((n + 1))',
-    '  done',
-    'fi',
-    'exec "$GIT_SHIM_REAL" "$@"',
-    '',
-  ].join('\n');
-  const shimPath = path.join(shimDir, 'git');
-  fs.writeFileSync(shimPath, shim, { mode: 0o755 });
+  const realGit = findRealGit();
+  buildParkShim({ shimDir, park: 'fetch', marker, release, realGit });
 
   // Fake `gh` CLI: returns a single GitHub issue whose body carries a Worklog
   // marker for $WL_TEST_ID, so `wl github import` updates that existing item
@@ -192,18 +177,12 @@ fi
 
 /** Environment for a spawned sync: the git shim is first on PATH. */
 function shimEnv(s: Setup): Record<string, string> {
-  return {
-    ...fixtureGitEnv(),
-    PATH: `${s.shimDir}${path.delimiter}${fixtureGitEnv().PATH}`,
-    GIT_SHIM_MARKER: s.marker,
-    GIT_SHIM_RELEASE: s.release,
-    GIT_SHIM_REAL: s.realGit,
-  };
+  return parkShimEnv(s.shimDir, s.marker, s.release, s.realGit);
 }
 
 /** Create a work item via the CLI and return its id. */
 function createItem(local: string, title: string): string {
-  const res = runCli(local, ['--json', 'create', '-t', title]);
+  const res = runCli(local, ['--json', 'create', '-t', title, '--description', IN_REVIEW_AC_SECTION]);
   if (res.status !== 0) {
     throw new Error(`wl create failed: ${res.stderr}\n${res.stdout}`);
   }
@@ -213,9 +192,16 @@ function createItem(local: string, title: string): string {
   return id;
 }
 
-/** Path of the store's advisory lock file (see `getLockPathForJsonl`). */
-function lockPath(local: string): string {
-  return path.join(local, '.worklog', 'worklog-data.jsonl.lock');
+/**
+ * Path of the lock a sync holds during its network phase (see
+ * `getLockPathForPublish`).
+ *
+ * Two-lock model (WL-0MXIH9PRZ003S1B3): a parked `git fetch` runs under the
+ * store's PUBLISHING lock; the mutation lock is released for the network
+ * phases and taken again only for the local snapshot → merge → persist window.
+ */
+function networkLockPath(local: string): string {
+  return path.join(local, '.worklog', 'worklog-data.jsonl.publish.lock');
 }
 
 /**
@@ -228,8 +214,8 @@ function lockPath(local: string): string {
  * authoritative regardless of age, so the back-dated lock is never stolen.
  * Deterministic: no sleeping.
  */
-function backdateLock(local: string): void {
-  const p = lockPath(local);
+function backdateNetworkLock(local: string): void {
+  const p = networkLockPath(local);
   const info = JSON.parse(fs.readFileSync(p, 'utf8'));
   info.acquiredAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   fs.writeFileSync(p, JSON.stringify(info));
@@ -863,8 +849,9 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
     const seed = runCli(s.local, ['--json', 'sync']);
     expect(seed.status, seed.stderr).toBe(0);
 
-    // Park a sync inside `git fetch`: it has taken its local snapshot and is
-    // holding the store lock with a LIVE same-host PID (this test process).
+    // Park a sync inside `git fetch`: it is holding the store's PUBLISHING
+    // lock (the lock that guards the network phase of the two-lock model) with
+    // a LIVE same-host PID.
     const sync = spawnCli(s.local, ['--json', 'sync', '--if-idle'], shimEnv(s));
     await waitForFile(s.marker, 20000);
 
@@ -872,9 +859,9 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
     // DEFAULT_MAX_LOCK_AGE_MS. Before the fix this let a second writer steal
     // the lock mid-sync; after the fix a same-host live PID is authoritative
     // and is never age-expired.
-    backdateLock(s.local);
+    backdateNetworkLock(s.local);
 
-    const held = JSON.parse(fs.readFileSync(lockPath(s.local), 'utf8')) as {
+    const held = JSON.parse(fs.readFileSync(networkLockPath(s.local), 'utf8')) as {
       pid: number;
       hostname: string;
       acquiredAt: string;
@@ -890,18 +877,18 @@ describe('wl sync vs concurrent mutation (lost-update race)', () => {
 
     // The back-dated lock file is still the parked sync's — it was not
     // unlinked/stolen by the `--if-idle` contender.
-    const afterIdle = JSON.parse(fs.readFileSync(lockPath(s.local), 'utf8')) as {
+    const afterIdle = JSON.parse(fs.readFileSync(networkLockPath(s.local), 'utf8')) as {
       pid: number;
       acquiredAt: string;
     };
     expect(afterIdle.pid).toBe(held.pid);
     expect(afterIdle.acquiredAt).toBe(held.acquiredAt);
 
-    // (2) A mutating command must WAIT on the still-held lock (the normal
-    // path) rather than steal it: it completes only after the sync releases.
-    // We start it while the sync is parked, then release the sync and await
-    // the mutation — its update must be the only write, applied after the
-    // sync's write-back, so nothing is clobbered.
+    // (2) A mutating command must not be clobbered by the sync's snapshot. It
+    // takes only the mutation lock (free during the network phase), so it lands
+    // while the sync is parked; the sync re-reads its merge inputs inside the
+    // mutation window and merges the update instead of writing a stale
+    // pre-fetch snapshot back over it.
     const mutation = (async () => {
       const upd = spawnCli(
         s.local,

@@ -17,9 +17,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { admitHostDispatch } from './host-dispatch-budget.admission.js';
+import { admitHostDispatch, detectAuditDivergence, decideAuditAvailability, readAuditLocalEvidence } from './host-dispatch-budget.admission.js';
 import { countLiveWork, readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
-import { HOST_BUDGET_STALE_WINDOW_MS } from './host-dispatch-budget.js';
+import {
+  HOST_BUDGET_STALE_WINDOW_MS,
+  countAuditLocalEvidence,
+} from './host-dispatch-budget.js';
 import { readHostBudgetStatus } from './host-budget-status.js';
 import { HOST_BUDGET_CONFIG_FILE } from './host-dispatch-budget.js';
 import {
@@ -298,6 +301,168 @@ describe('the header gains no new chrome (AC6)', () => {
       // Unreserved panes are folded into the existing `n/max` figure — no extra
       // chip, row or suffix (the dialog carries the detail instead).
       expect(status?.implement).toEqual({ live: 2, max: 6 });
+    });
+  });
+});
+
+// ── Pane-aware LIVE-audit evidence (WL-0MXMH6G3N008JNCU) ───────────────
+//
+// The 2026-12-13 report: `audit-budget-divergence` kept logging
+// `proxy {live:1, cap:1, available:false}` vs `local {live:0, maxAudit:1}`
+// while four audit panes were alive. The local figure used the freshness-only
+// rule, and a multi-hour audit's heartbeat is written once at dispatch, so the
+// audit vanished from the evidence after the 2 h stale window even though its
+// pane was up. These specs pin the pane-aware rule, the UNKNOWN fallback, the
+// provenance field and the fact that closing the pane returns the figure to
+// zero (so the change can never masquerade as a permanent hold).
+
+/** The trusted machine-wide projection listing the running audit's pane. */
+const LIVE_AUDIT_PANES = makeLivePaneList([
+  { paneId: 'p:a', title: auditPane('WL-AUD') },
+]);
+
+/** A heartbeat older than the 2 h stale window — a multi-hour audit. */
+const staleHeartbeat = (now: number): string =>
+  new Date(now - HOST_BUDGET_STALE_WINDOW_MS - HOUR).toISOString();
+
+const multiHourAuditEntry = (): ReturnType<typeof makeBudgetEntry> =>
+  makeBudgetEntry({
+    kind: 'audit',
+    itemId: 'WL-AUD',
+    paneId: 'p:a',
+    heartbeatAt: staleHeartbeat(NOW),
+  });
+
+describe('countAuditLocalEvidence — the pane-aware local audit figure (AC1/AC2/AC5)', () => {
+  it('counts a multi-hour audit whose pane is LIVE, however old its heartbeat (AC3)', () => {
+    const entries = [multiHourAuditEntry()];
+
+    expect(countAuditLocalEvidence(entries, LIVE_AUDIT_PANES, NOW)).toBe(1);
+    // The freshness rule alone reports the same running audit as zero — the
+    // exact figure the bug report carried.
+    expect(countAuditLocalEvidence(entries, undefined, NOW)).toBe(0);
+  });
+
+  it('counts a confirmed audit whose pane is live even inside the stale window', () => {
+    const entries = [makeBudgetEntry({ kind: 'audit', itemId: 'WL-AUD', paneId: 'p:a' })];
+    expect(countAuditLocalEvidence(entries, LIVE_AUDIT_PANES, NOW)).toBe(1);
+  });
+
+  it('does NOT count an audit whose pane is absent — closed panes free the figure (AC4)', () => {
+    // Fresh heartbeat, confirmed pane, but the pane is gone from the trusted
+    // read: the audit is dead, so the evidence must not claim it is in flight.
+    const entries = [makeBudgetEntry({ kind: 'audit', itemId: 'WL-AUD', paneId: 'p:gone' })];
+    expect(countAuditLocalEvidence(entries, LIVE_AUDIT_PANES, NOW)).toBe(0);
+  });
+
+  it('counts a just-reserved audit with no pane yet while it is fresh (reserve→spawn)', () => {
+    const fresh = [makeBudgetEntry({ kind: 'audit', itemId: 'WL-NEW' })];
+    expect(countAuditLocalEvidence(fresh, LIVE_AUDIT_PANES, NOW)).toBe(1);
+    // …and the 2 h stale window still releases an unconfirmed entry.
+    const stale = [
+      makeBudgetEntry({ kind: 'audit', itemId: 'WL-NEW', heartbeatAt: staleHeartbeat(NOW) }),
+    ];
+    expect(countAuditLocalEvidence(stale, LIVE_AUDIT_PANES, NOW)).toBe(0);
+  });
+
+  it('falls back to the freshness rule on an UNKNOWN pane read (AC2)', () => {
+    const entries = [
+      makeBudgetEntry({ kind: 'audit', itemId: 'WL-FRESH', paneId: 'p:fresh' }),
+      multiHourAuditEntry(),
+    ];
+    // UNKNOWN is never folded into "no panes": the fresh entry counts, the
+    // stale one does not, and no live pane is invented.
+    expect(countAuditLocalEvidence(entries, undefined, NOW)).toBe(1);
+  });
+
+  it('counts only the audit tier (the figure is the audit evidence)', () => {
+    const entries = [
+      makeBudgetEntry({ kind: 'implement', itemId: 'WL-IMP', paneId: 'p:a' }),
+      multiHourAuditEntry(),
+    ];
+    expect(countAuditLocalEvidence(entries, LIVE_AUDIT_PANES, NOW)).toBe(1);
+  });
+});
+
+describe('readAuditLocalEvidence — provenance and the divergence pair (AC2/AC3/AC4/AC5)', () => {
+  it('records WHICH rule produced the figure', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { maxAudit: 1 });
+      writeBudgetLedger(dir, [multiHourAuditEntry()]);
+
+      expect(readAuditLocalEvidence({ dir, now: NOW, livePanes: LIVE_AUDIT_PANES })).toEqual({
+        live: 1,
+        maxAudit: 1,
+        source: 'pane-aware',
+      });
+      // No projection (UNKNOWN) ⇒ the freshness fallback, labelled as such.
+      expect(readAuditLocalEvidence({ dir, now: NOW })).toEqual({
+        live: 0,
+        maxAudit: 1,
+        source: 'freshness',
+      });
+    });
+  });
+
+  it('the reported shape no longer diverges while the audit pane is live (AC3)', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { maxAudit: 1 });
+      writeBudgetLedger(dir, [multiHourAuditEntry()]);
+
+      // The proxy refuses because it counts ONE live audit (cap 1): the shape
+      // recorded between 14:55 and 15:01 on 2026-12-13.
+      const outcome = {
+        status: 'ok' as const,
+        availability: { cap: 1, live: 1, available: false },
+      };
+      const decision = decideAuditAvailability(outcome);
+      expect(decision.active).toBe(true);
+
+      const local = readAuditLocalEvidence({ dir, now: NOW, livePanes: LIVE_AUDIT_PANES });
+      expect(local?.live).toBeGreaterThanOrEqual(1);
+      // Both sides now agree: the local ledger also counts one live audit.
+      expect(detectAuditDivergence(outcome, local, decision)).toBeNull();
+
+      // The PRE-FIX freshness figure still diverges — proof the pane-aware rule
+      // is what removes the false `live: 0`.
+      const freshness = readAuditLocalEvidence({ dir, now: NOW });
+      expect(detectAuditDivergence(outcome, freshness, decision)).toMatchObject({
+        proxy: { live: 1, cap: 1, available: false },
+        local: { live: 0, maxAudit: 1, source: 'freshness' },
+      });
+    });
+  });
+
+  it('the divergence returns once the pane closes, so nothing is permanently held (AC4)', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { maxAudit: 1 });
+      writeBudgetLedger(dir, [multiHourAuditEntry()]);
+      const outcome = {
+        status: 'ok' as const,
+        availability: { cap: 1, live: 1, available: false },
+      };
+      const decision = decideAuditAvailability(outcome);
+
+      // Pane gone (an authoritative empty projection): the audit is dead and
+      // the disagreement is reported again — evidence only, never a gate.
+      const closed = readAuditLocalEvidence({ dir, now: NOW, livePanes: [] });
+      expect(closed).toEqual({ live: 0, maxAudit: 1, source: 'pane-aware' });
+      expect(detectAuditDivergence(outcome, closed, decision)).toMatchObject({
+        proxy: { live: 1, cap: 1, available: false },
+        local: { live: 0, maxAudit: 1, source: 'pane-aware' },
+      });
+    });
+  });
+
+  it('keeps the pre-existing evidence keys unchanged (live/maxAudit)', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { maxAudit: 2 });
+      writeBudgetLedger(dir, []);
+      expect(readAuditLocalEvidence({ dir, now: NOW, livePanes: [] })).toEqual({
+        live: 0,
+        maxAudit: 2,
+        source: 'pane-aware',
+      });
     });
   });
 });

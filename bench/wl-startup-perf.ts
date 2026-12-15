@@ -53,6 +53,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { isDistFresh } from '../src/lib/build-freshness.js';
 import { readSpawnRecords, type SpawnRecord } from '../src/spawn-counter.js';
 import {
   walkStaticImportGraph,
@@ -72,6 +73,12 @@ import {
   type StartupBaseline,
   type StartupBudget,
 } from './startup-budget.js';
+
+// The build-freshness comparison lives in `src/lib/build-freshness.ts` so this
+// harness and the CLI's stale-build warning (WL-0MXIH5KHF003QTFG) share one
+// walk implementation. Re-exported because `tests/unit/startup-target-freshness`
+// imports it from here.
+export { isDistFresh };
 
 /** Invocation targets the harness understands. */
 export type StartupTarget = 'src' | 'dist';
@@ -173,80 +180,6 @@ export function percentile(values: number[], fraction: number): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1));
   return sorted[index];
-}
-
-/**
- * Source files the build regenerates or emits itself, excluded from the
- * freshness comparison.
- *
- * `scripts/generate-version.cjs` rewrites `src/version.ts` *after* tsc, and
- * declaration files are compiler output — comparing against either would make
- * a freshly built `dist/cli.js` look stale.
- */
-function isGeneratedSource(fullPath: string): boolean {
-  return path.basename(fullPath) === 'version.ts' || fullPath.endsWith('.d.ts');
-}
-
-/**
- * Newest modification time under `dir` (recursive), or `null` when absent.
- *
- * An optional `filterFn` can exclude files from the comparison
- * (e.g. generated source files that are rewritten during the build).
- */
-function newestMtimeMs(dir: string, filterFn?: (fullPath: string) => boolean): number | null {
-  let newest: number | null = null;
-  const walk = (current: string): void => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-        continue;
-      }
-      if (filterFn && !filterFn(full)) continue;
-      try {
-        const stat = fs.statSync(full);
-        if (newest === null || stat.mtimeMs > newest) newest = stat.mtimeMs;
-      } catch {
-        // Ignore unreadable entries.
-      }
-    }
-  };
-  walk(dir);
-  return newest;
-}
-
-/**
- * Is the built `dist/cli.js` at least as new as every file under `src/`?
- *
- * A stale build silently makes the suite test *old* code: `entry-point-split`
- * asserts the `--version` spawn record added to `src/cli.ts`, which a build
- * predating that change does not emit — the test then fails intermittently
- * depending on whether the checkout happens to have been rebuilt. Detecting
- * staleness lets `auto` fall back to `src` instead of asserting against a
- * build that does not reflect the tree. A checkout with no `src/` (e.g. the
- * resolution fixtures) is treated as fresh.
- *
- * Generated sources (`src/version.ts`) are excluded: `generate-version.cjs`
- * rewrites them after tsc, so including them would make *every* fresh build
- * look stale and `auto` would silently stop covering the built `dist/`.
- */
-export function isDistFresh(repoRoot: string): boolean {
-  const distEntry = path.join(repoRoot, 'dist', 'cli.js');
-  let distStat: fs.Stats;
-  try {
-    distStat = fs.statSync(distEntry);
-  } catch {
-    return false;
-  }
-  const srcNewest = newestMtimeMs(path.join(repoRoot, 'src'), (fullPath) => !isGeneratedSource(fullPath));
-  if (srcNewest === null) return true;
-  return distStat.mtimeMs >= srcNewest;
 }
 
 /**

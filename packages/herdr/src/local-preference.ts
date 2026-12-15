@@ -14,23 +14,24 @@
  * route log.
  *
  * Policy defaults:
- *   - downtime panes → `remote-ok` (never queue local capacity the
- *     operator may need for interactive work — unattended backlog goes
- *     remote when the local slot is contended);
+ *   - downtime panes → `local-preferred` (WL-0MXNWTM1O000V03P): dispatched
+ *     prompts stay on the local model while they fit and are deferred — a
+ *     retryable 429 with `Retry-After`, never a silent remote fallback —
+ *     when the local slot is contended;
  *   - background/scheduled work → `remote-ok` (never queue local capacity
  *     for unattended work).
  *
- * `local-preferred` is the explicit per-deployment opt-in: an operator who
- * wants every dispatched prompt to stay local while it fits that capacity sets
- * `downtimeLocalPreference: 'local-preferred'` and every dispatch path keeps
- * it verbatim.
+ * `remote-ok` remains available as an explicit per-deployment opt-out: an
+ * operator who wants dispatched prompts to go remote rather than defer sets
+ * `downtimeLocalPreference: 'remote-ok'` and every dispatch path keeps it
+ * verbatim.
  *
  * `local-only` was **removed** (WL-0MVSI1RX2005O9NE) — it is not a deprecated
  * alias and is not normalised onto `local-preferred`. `isLocalPreference` is
  * the single strict validation gate, so a legacy `local-only` setting is
  * treated exactly like any other invalid value: it clamps to the fail-open
- * default `remote-ok` (and loses explicitness). Operators migrating an older
- * deployment rewrite the setting to `local-preferred`.
+ * default `local-preferred` (and loses explicitness). Operators migrating an
+ * older deployment rewrite the setting to the desired value.
  *
  * Both valid values are configurable through the herdr setting
  * `downtimeLocalPreference` (and the `HERDR_LOCAL_PREFERENCE` env var the
@@ -39,8 +40,8 @@
  * Priority rule (WL-0MVNUIW77000VYAX): cheap work should absorb contention on
  * the local slot instead of competing for remote capacity, so a `low`-priority
  * candidate is dispatched `local-preferred` while every other priority keeps
- * the deployment default. The rule LAYERS ON TOP of WL-0MVNUHWH500196K1's
- * `remote-ok` default and is applied at the dispatch boundary
+ * the deployment default. The rule LAYERS ON TOP of the deployment default
+ * (`local-preferred` since WL-0MXNWTM1O000V03P) and is applied at the dispatch boundary
  * (`dispatchClaimedTier`) through the single-dispatch resolution below.
  *
  * Precedence (highest first):
@@ -48,13 +49,13 @@
  *      valid `local-preferred`/`remote-ok`) wins for every dispatch — the
  *      priority rule is bypassed and the marker records `operator-setting`;
  *   2. the priority rule — `low` → `local-preferred`, everything else →
- *      `DOWNTIME_LOCAL_PREFERENCE` (`remote-ok`); the marker records
+ *      `DOWNTIME_LOCAL_PREFERENCE` (`local-preferred`); the marker records
  *      `priority-low` / `default`;
- *   3. the deployment default — the same `remote-ok` constant, used when no
- *      priority is known (scheduled prompts have no work item).
+ *   3. the deployment default — the same `local-preferred` constant, used when
+ *      no priority is known (scheduled prompts have no work item).
  *
  * Fail-open is mandatory: an unset/empty/invalid setting resolves to the
- * downtime default (`remote-ok`) and never invents a value. Legacy callers
+ * downtime default (`local-preferred`) and never invents a value. Legacy callers
  * that pass a preference WITHOUT the dispatch mode opt-in keep forwarding it
  * verbatim (byte-identical launch, no marker fields).
  */
@@ -66,11 +67,13 @@ export type LocalPreference = 'local-preferred' | 'remote-ok';
 export const LOCAL_PREFERENCE_ENV_VAR = 'HERDR_LOCAL_PREFERENCE';
 
 /**
- * Default for downtime-dispatched panes (WL-0MVNUHWH500196K1). `remote-ok`
- * lets unattended downtime work go remote rather than stall on a contended
- * local slot; `local-preferred` is the explicit per-deployment opt-in.
+ * Default for downtime-dispatched panes (flipped in WL-0MXNWTM1O000V03P;
+ * previously `remote-ok` since WL-0MVNUHWH500196K1). `local-preferred` keeps
+ * dispatched prompts on the local model while they fit and defers them (a
+ * retryable 429 + `Retry-After`) when the local slot is contended;
+ * `remote-ok` is the explicit per-deployment opt-out.
  */
-export const DOWNTIME_LOCAL_PREFERENCE: LocalPreference = 'remote-ok';
+export const DOWNTIME_LOCAL_PREFERENCE: LocalPreference = 'local-preferred';
 
 /** Default for background/scheduled work (C4-AC1). */
 export const BACKGROUND_LOCAL_PREFERENCE: LocalPreference = 'remote-ok';
@@ -86,8 +89,8 @@ export function isLocalPreference(value: unknown): value is LocalPreference {
  * Clamp a raw `downtimeLocalPreference` setting (or env value) to the
  * preference alphabet. Anything absent/invalid — including the retired
  * `local-only`, which is deliberately NOT mapped onto `local-preferred` —
- * resolves to the downtime default `remote-ok` (`DOWNTIME_LOCAL_PREFERENCE`),
- * never an invented value.
+ * resolves to the downtime default (`DOWNTIME_LOCAL_PREFERENCE`, now
+ * `local-preferred`), never an invented value.
  */
 export function clampDowntimeLocalPreference(value: unknown): LocalPreference {
   return isLocalPreference(value) ? value : DOWNTIME_LOCAL_PREFERENCE;
@@ -102,7 +105,7 @@ export function clampDowntimeLocalPreference(value: unknown): LocalPreference {
  *  - `priority-low` — no persisted setting and the candidate's priority is
  *    `low`, so the priority rule chose `local-preferred`;
  *  - `default` — no persisted setting and the priority rule left the
- *    deployment default (`remote-ok`) in place.
+ *    deployment default (`local-preferred`) in place.
  */
 export type LocalPreferenceReason = 'operator-setting' | 'priority-low' | 'default';
 

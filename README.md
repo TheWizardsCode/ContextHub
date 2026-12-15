@@ -26,6 +26,29 @@ npm link       # or: npm install -g .
 
 After installing, `worklog` and `wl` are available globally. For development without global install, use `npm run cli -- <command>`.
 
+### Rebuilding and relinking the global CLI
+
+`dist/` is gitignored build output and the global `wl` runs it through the npm
+link chain, so `git pull` (or a source edit) leaves the installed CLI executing
+stale code. Rebuild, verify and relink in one step:
+
+```bash
+npm run install:wl     # rebuild, verify freshness, relink /usr/local/bin/wl
+npm run check:wl       # verify only — no build, no writes
+```
+
+If `/usr/local` is root-owned, build as yourself and elevate only the relink:
+
+```bash
+npm run build
+sudo bash scripts/install-wl.sh --no-build
+```
+
+Both modes are idempotent and fail loudly with the remedy. `wl --version` also
+warns on stderr when the loaded build predates `src/` (silence with
+`WL_IGNORE_STALE_BUILD=1`; it does not make `--check` pass). Full procedure,
+link chain and troubleshooting: [docs/dev/wl-rebuild-and-relink.md](docs/dev/wl-rebuild-and-relink.md).
+
 ## Quick Start
 
 ```bash

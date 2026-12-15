@@ -119,6 +119,9 @@ export function buildOrchestratorContext(opts: DowntimeWorkerConfig): Orchestrat
     // Host-budget ledger reconciliation (WL-0MWFJDEY5002FBRE): 0 forces a pass
     // on the first tick, then the bounded cadence takes over.
     lastBudgetReconcileAt: 0,
+    // Audit-lease renewal (WL-0MXMH5WB10025E19 AC1): 0 forces a first-tick
+    // pass, then the renewal cadence (default 10 min) takes over.
+    auditLeaseRenewal: { lastPassAt: 0, episodes: new Map() },
     // No-candidate cooldown (WL-0MSI7DQL10016QYX): timestamp until which the
     // worker is fully paused (no poll, no idle tracking, no dispatch) after a
     // genuine empty backlog OR three consecutive CLI errors. Cancelled early

@@ -464,7 +464,13 @@ export type HostBudgetFailureReason =
   | 'lock-contention'
   | 'io-error'
   | 'invalid-input'
-  | 'identity-mismatch';
+  | 'identity-mismatch'
+  /**
+   * The ledger holds no entry matching the requested identity
+   * (WL-0MXMH5WB10025E19 heartbeat refresh) — a terminal dispatch already
+   * released it.
+   */
+  | 'not-found';
 
 /** Shared failure arm. `unknown` distinguishes "cannot tell" from "no ledger". */
 export interface HostBudgetFailure {
@@ -481,6 +487,11 @@ export type BudgetReadout =
 
 /** Result of {@link reserve}. */
 export type ReserveResult = { ok: true; entry: HostBudgetEntry } | HostBudgetFailure;
+
+/** Result of {@link refreshHostBudgetHeartbeat}. */
+export type HeartbeatRefreshResult =
+  | { ok: true; entry: HostBudgetEntry }
+  | HostBudgetFailure;
 
 /** Result of {@link release}. */
 export type ReleaseResult =
@@ -955,6 +966,69 @@ export function reduceAuditDisplayCounts(
 }
 
 /**
+ * The audit tier's LOCAL-EVIDENCE count — pane-aware
+ * (WL-0MXMH6G3N008JNCU, parent WL-0MXM21EC800532WG AC5).
+ *
+ * The proxy/local divergence evidence used to count the audit tier with the
+ * freshness-only rule ({@link reduceFreshCounts}), so a multi-hour audit whose
+ * heartbeat was written once at dispatch silently dropped out of
+ * `local.live` after the 2 h stale window — the log then claimed
+ * `local {live: 0}` while four audit panes were alive (the state that started
+ * the 2026-12-13 report).
+ *
+ * The rule, given a TRUSTED live pane list:
+ *
+ *  - CONFIRMED entry (non-empty `paneId`): the PANE decides, not the
+ *    heartbeat. A live pane counts the audit however old its heartbeat is (a
+ *    live pane is conclusive evidence the audit is still in flight, and the
+ *    audit-lease renewal pass refreshes the heartbeat of a live audit
+ *    independently — WL-0MXMH5WB10025E19); a pane ABSENT from the trusted list
+ *    means the audit is dead and is not counted, so closing the pane drops the
+ *    figure back to zero rather than holding a slot for the rest of the
+ *    staleness window.
+ *  - UNCONFIRMED entry (no `paneId` — the reserve→spawn window): falls back to
+ *    freshness, exactly as {@link reduceFreshCounts} does, so a just-reserved
+ *    audit is never invisible to the evidence.
+ *
+ * The ledger partition is the SHARED {@link reduceLedgerCounts} reduction, so
+ * the 2 h stale window still bounds every entry with no live pane: a stale and
+ * pane-less (or dead-pane) entry is reaped from the partition and never
+ * counted.
+ *
+ * `livePanes` of `undefined` means pane liveness is UNKNOWN (a failed
+ * `herdr pane list`, WL-0MW9VQX5T001GCUP): the figure falls back to the
+ * freshness rule — the same tri-state contract `readHostBudgetStatus` obeys —
+ * so a broken pane read can neither invent a live audit nor report a false
+ * zero.
+ *
+ * Pure and non-mutating (evidence only, like
+ * {@link reduceAuditDisplayCounts}): a divergence read must never reap or
+ * rewrite the ledger.
+ */
+export function countAuditLocalEvidence(
+  entries: readonly HostBudgetEntry[],
+  livePanes: readonly HostBudgetLivePane[] | undefined,
+  now: number,
+  staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+): number {
+  if (livePanes === undefined) {
+    return reduceFreshCounts(entries, now, staleWindowMs).counts.audit;
+  }
+  const livePaneIds = livePaneIdSet(livePanes);
+  const reduction = reduceLedgerCounts(entries, livePaneIds, now, staleWindowMs);
+  let live = 0;
+  for (const entry of reduction.retained) {
+    if (entry.kind !== 'audit') continue;
+    const confirmed =
+      typeof entry.paneId === 'string' && entry.paneId.length > 0;
+    // Unconfirmed entries only survive the reduction while fresh, so
+    // freshness alone decides them; a confirmed entry is decided by its pane.
+    if (!confirmed || livePaneIds.has(entry.paneId as string)) live += 1;
+  }
+  return live;
+}
+
+/**
  * Reduce a ledger by dropping CONFIRMED entries whose pane has closed
  * (WL-0MW5KC8J300942EA).
  *
@@ -1213,6 +1287,7 @@ const DEFAULT_AUDIT_REASON: Readonly<Record<BudgetAuditOp, string>> = {
   reap: 'reap-stale',
   sweep: 'sweep-closed-pane',
   repair: 'repair-from-live-panes',
+  heartbeat: 'lease-renewed',
 };
 
 /** Entries of `kind` (or the whole document for `all`) — the trail's evidence. */
@@ -1366,6 +1441,74 @@ export function reserve(
         instanceId: input.instanceId,
         liveBefore: auditCountOf(ledger.entries, input.kind),
         liveAfter: auditCountOf(next.entries, input.kind),
+      },
+    ]);
+    return { ok: true as const, entry };
+  });
+}
+
+/**
+ * Refresh ONE entry's `heartbeatAt` in place (WL-0MXMH5WB10025E19).
+ *
+ * The audit-lease renewal pass uses this narrow writer instead of
+ * {@link reserve}: a re-reserve would mint/allocate identity fields and
+ * (through `op: 'reserve'`) look like a fresh dispatch, while this refresh
+ * only proves the entry is still alive. Every other field — `startedAt`,
+ * `attemptId`, `instanceId`, `root`, `override` — is preserved byte-for-byte,
+ * so the 2 h stale reap (`HOST_BUDGET_STALE_WINDOW_MS`) can never drop a
+ * genuinely live multi-hour audit from the ledger.
+ *
+ * Identity: `itemId` + `kind`, refined by `paneId` when the caller supplies
+ * one, so a heartbeat can never refresh a DIFFERENT pane's entry for the same
+ * item. Outcomes:
+ *
+ *  - a matching entry ⇒ rewritten with a fresh `heartbeatAt`, and one
+ *    `heartbeat` audit-trail line (`liveBefore === liveAfter`: membership is
+ *    unchanged);
+ *  - no matching entry ⇒ `not-found` (the dispatch already reached a terminal
+ *    path and released it);
+ *  - an unusable input ⇒ `invalid-input`; an unresolvable dir, a corrupt
+ *    ledger, lock contention or an I/O failure surface their usual arm.
+ *
+ * Never throws; a caller may invoke it on every renewal pass.
+ */
+export function refreshHostBudgetHeartbeat(
+  itemId: string,
+  kind: HostBudgetKind,
+  paneId: string | undefined,
+  opts: HostBudgetOptions = {},
+): HeartbeatRefreshResult {
+  if (itemId.length === 0 || !isHostBudgetKind(kind)) {
+    return { ok: false, unknown: false, reason: 'invalid-input' };
+  }
+  const dir = resolveBudgetDir(opts);
+  if (dir === null) return noDir();
+  const nowIso = new Date(opts.now ?? Date.now()).toISOString();
+  return withLedgerLock(dir, (ledger) => {
+    const found = ledger.entries.find(
+      (candidate) =>
+        candidate.itemId === itemId
+        && candidate.kind === kind
+        && (paneId === undefined || candidate.paneId === paneId),
+    );
+    if (found === undefined) {
+      return { ok: false as const, unknown: false, reason: 'not-found' as const };
+    }
+    const entry: HostBudgetEntry = { ...found, heartbeatAt: nowIso };
+    const next: HostBudgetLedger = {
+      version: DISPATCH_BUDGET_VERSION,
+      entries: ledger.entries.map((candidate) => (candidate === found ? entry : candidate)),
+    };
+    if (!writeBudgetAt(dir, next)) return ioError();
+    emitBudgetAudit(dir, opts, [
+      {
+        op: 'heartbeat',
+        kind: entry.kind,
+        itemId: entry.itemId,
+        ...(entry.paneId !== undefined ? { paneId: entry.paneId } : {}),
+        instanceId: entry.instanceId,
+        liveBefore: auditCountOf(ledger.entries, entry.kind),
+        liveAfter: auditCountOf(next.entries, entry.kind),
       },
     ]);
     return { ok: true as const, entry };

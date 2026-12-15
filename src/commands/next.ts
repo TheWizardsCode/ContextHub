@@ -3,7 +3,7 @@
  */
 
 import type { PluginContext } from '../plugin-types.js';
-import type { ForeignDependencyView } from '../types.js';
+import type { ChildReadinessView, ForeignDependencyView } from '../types.js';
 import { humanFormatWorkItem, resolveFormat, formatTitleAndId } from './helpers.js';
 import { theme } from '../theme.js';
 import { normalizeActionArgs } from './cli-utils.js';
@@ -58,6 +58,27 @@ function withUnknownProjectRemediation(
       remediation: unknownProjectRemediation(resolution.prefix, projectsRoot),
     };
   });
+}
+
+/**
+ * Render a held epic's evidence as one human line.
+ *
+ * Only ids and edge targets are carried in the data layer, so titles are
+ * resolved here (the CLI owns presentation). Printed only when the epic is
+ * surfaced — under the default gate a held epic is not offered at all, so an
+ * ordinary result prints nothing extra.
+ */
+function formatChildReadiness(
+  db: { get: (id: string) => { title?: string } | null },
+  readiness: ChildReadinessView,
+): string {
+  const children = readiness.holding_children.map((child) => {
+    const item = db.get(child.id);
+    const label = item?.title ? `"${item.title}" (${child.id})` : child.id;
+    const edges = child.blockers.length > 0 ? child.blockers.join(', ') : 'no recorded edge target';
+    return `${label} ← ${edges}`;
+  });
+  return `Held by child readiness (${readiness.id}): ${children.join('; ')}`;
 }
 
 export default function register(ctx: PluginContext): void {
@@ -207,9 +228,24 @@ export default function register(ctx: PluginContext): void {
             // Present only when the selected item has foreign edges, so the
             // shape for items without them is unchanged.
             ...(foreignDependencies ? { foreign_dependencies: foreignDependencies } : {}),
+            // Present only when the item is held by its children, so every
+            // other item's output is byte-identical (WL-0MXHSMWIH000MNG7).
+            ...(single?.child_readiness ? { child_readiness: single.child_readiness } : {}),
           });
           return;
         }
+
+        // Batch evidence (WL-0MXHSMWIH000MNG7): the held epics the gate
+        // excluded, named so the herdr dispatcher and its report explain a
+        // skipped epic. Ids and edge targets only; present only when
+        // non-empty, and never changing the `workItems[]` per-item shape.
+        const heldItems = selection.heldItems.map((held) => ({
+          id: held.id,
+          holding_children: held.holding_children.map((child) => ({
+            id: child.id,
+            blockers: child.blockers,
+          })),
+        }));
 
         output.json({
           success: true,
@@ -217,6 +253,7 @@ export default function register(ctx: PluginContext): void {
           requested: count,
           results: selection.items,
           workItems: selection.items,
+          ...(heldItems.length > 0 ? { held_items: heldItems } : {}),
           ...(selection.note ? { note: selection.note } : {})
         });
         return;
@@ -247,6 +284,9 @@ export default function register(ctx: PluginContext): void {
         console.log(humanFormatWorkItem(result.workItem, db, chosenFormat));
         console.log(`\n${theme.text.muted('## Reason for Selection')}`);
         console.log(theme.text.muted(reasonText));
+        if (result.child_readiness) {
+          console.log(theme.text.muted(formatChildReadiness(db, result.child_readiness)));
+        }
         console.log('');
         console.log(`${theme.text.muted('ID')}: ${theme.text.muted(result.workItem.id)}`);
         if (selection.note) console.log(theme.text.muted(`Note: ${selection.note}`));
@@ -288,10 +328,16 @@ export default function register(ctx: PluginContext): void {
           if (res.workItem.parentId) console.log(`   Parent: ${res.workItem.parentId}`);
           if (res.workItem.description) console.log(`   ${res.workItem.description}`);
           console.log(`   Reason: ${theme.text.info(res.reason)}`);
+          if (res.child_readiness) {
+            console.log(`   ${theme.text.muted(formatChildReadiness(db, res.child_readiness))}`);
+          }
           console.log('');
         } else {
           console.log(humanFormatWorkItem(res.workItem, db, chosenFormat));
           console.log(`Reason: ${theme.text.info(res.reason)}`);
+          if (res.child_readiness) {
+            console.log(theme.text.muted(formatChildReadiness(db, res.child_readiness)));
+          }
           console.log('');
         }
       });

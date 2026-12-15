@@ -190,11 +190,19 @@ The plugin pane will then be available via the Herdr plugin system.
    when the update completes, mirroring `c q` quick create. The leader key is `o`
    (owner), keeping `a` reserved for audit. **Hold semantics:** a non-empty assignee is
    a scheduling hold — `producer` is the persistent hold, `agent` is a session claim,
-   and an empty assignee is dispatchable.
+   and an empty assignee is dispatchable. A downtime dispatcher claim (`Audit
+   (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`, `Risk-effort (D)`, or the
+   legacy `dispatcher`) is an agent claim, **not** a hold: the item stays
+   dispatchable and is never reported as held (see [Assignee scheduling-hold
+   surface](#assignee-scheduling-hold-surface)).
 
-   A dispatcher chord (`o d`) is **deferred**: the dispatcher identity's non-hold
-   semantics are not yet established (WL-0MW51OB1Y0073TLG), so no dispatcher chord
-   ships.
+   A dispatcher chord (`o d`) is **deferred**: the dispatcher claim family
+   (`Audit (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`, `Risk-effort (D)`)
+   is written only by the downtime dispatcher, and `(D)` records *who set the
+   claim* — a hand-pressed chord writing a family value would forge an
+   auto-dispatch claim, so no dispatcher chord ships; `o p` / `o a` / `o n`
+   cover the hold semantics (`isDispatcherAssignee`, WL-0MW51OB1Y0073TLG /
+   WL-0MXL32NYG009SOTL).
 
 11. Quit:
    - Press `q` to close the worklist pane
@@ -613,6 +621,22 @@ dispatches; the other herdr instances coordinate instead of polling:
   fail-safely (a reused tab's live pane and unknown liveness are left open),
   so a dispatch that never runs a command leaves no pane behind. Scheduled
   prompts (no work-item id) keep the `Dispatcher` anchor.
+  **`Dispatcher` workspace lifecycle (WL-0MXHFEBNT007UPFW):** `herdr
+  workspace create` auto-provisions a root pane with the workspace; provisioning
+  adopts it into a `Downtime` tab and captures it on the persisted anchor as
+  `initialTerminalPaneId`. Once a scheduled dispatch's Pi session pane exists
+  that empty initial terminal is removed — the worker **repoints the anchor at
+  the spawned pane FIRST** (so the next dispatch reuses the same workspace
+  instead of provisioning a fresh one, and a later dispatch performs no second
+  close), **then closes the captured pane once**, gated on
+  **positive-confirmation** liveness: never a pane the running-dispatch read
+  reports live, and never a close when that read is unavailable. Removal is
+  **fail-open** — an absent capture, an unresolved spawned pane, an unwritable
+  anchor or a failed close leaves the terminal in place and never changes the
+  dispatch outcome — and **confined** to the scheduled-dispatch success path:
+  pre-spawn aborts leave the terminal, and project/item tabs keep their own
+  placeholder root-pane cleanup above. See [the lifecycle
+  detail](../../docs/dev/downtime-dispatcher.md#dispatcher-workspace-lifecycle-wl-0mxhfebnt007upfw).
   See
   [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#pane-placement-project-workspace-first-dispatcher-fallback-wl-0mur5fuwd00024xn).
 - **Stalled-work scan and resume (WL-0MUYMBSA90092QV2)** — before selecting a
@@ -730,8 +754,12 @@ dispatches; the other herdr instances coordinate instead of polling:
     pane-closure reaper, which is the only ACTIVE close path and performs the
     host-budget release, the lease release and the rolling-log pane-close
     record in one block (the disabled dispatch monitor never runs). Releases
-    are idempotent and best-effort; a leaked lease is bounded by the proxy's
-    own expiry. See
+    are idempotent and best-effort. While the audit's pane is live the pane
+    sweep renews its lease for the audit's whole lifetime
+    (`downtime-worker.audit-lease-renew.ts`), so the shipped 1 h proxy TTL is
+    no longer a dispatch cadence; expiry bounds only an unreleased
+    crashed/aborted lease, and the pane-close reaper, tick reconciliation and
+    bounded leak self-heal/escalation are the backstops. See
     [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#audit-lease-acquisition-and-release-discipline).
   - **A finished session frees its slot without closing its pane
     (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI).** The
@@ -931,7 +959,12 @@ the mid-task share is flat across thresholds, so 75 s's extra 15 s (the
 superseded WL-0MUV0VEFW007ZBB7 ratifier) bought only
 ~1 pp of collision reduction while discarding ~half the quiet windows. The
 per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s
-comment (`downtime-worker.constants.ts`). When the proxy serves the
+comment (`downtime-worker.constants.ts`). Re-measured 2026-12-14/15 under the
+current cache (dated report
+[`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`](../../docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md)):
+the hazard curve is flat 30 → 90 s (still-quiet 4.65 % at 60 s, mid-task
+85–87 %) and collisions no longer incur a cold-prefill penalty, so the
+recommendation is to keep the 60 s default (no change). When the proxy serves the
 authoritative `local_idle_seconds`, this threshold is compared against that
 idle age rather than the locally accumulated idle run (see
 *Proxy-authoritative idle age* below)
@@ -956,21 +989,22 @@ pacing* below).
 `http://192.168.0.199:8000`)
 - `downtimeModel` — pi model pattern for dispatched panes (default: `plan`)
 - `downtimeLocalPreference` — Per-turn locality preference sent to the proxy by
-  every dispatched pane (default: `remote-ok`; the opt-in alternative is
-  `local-preferred`; anything else — including the removed `local-only` —
-  clamps back to `remote-ok`). It travels to the
+  every dispatched pane (default: `local-preferred` since WL-0MXNWTM1O000V03P;
+  the opt-out alternative is `remote-ok`; anything else — including the removed
+  `local-only` — clamps back to `local-preferred`). It travels to the
   pane as `HERDR_LOCAL_PREFERENCE`, where the Worklog pi extension turns it
   into the `X-Local-Preference` request header and records the response route
   headers in `.worklog/local-route.log` — see [Per-turn local preference and
   route log](#per-turn-local-preference-x-local-preference-and-route-log-wl-0mvljtv03000kiqz).
   An **explicitly persisted** value wins for every dispatch; when the key is
-  absent, `low`-priority candidates are dispatched `local-preferred` while every
-  other priority keeps the deployment default
-  (WL-0MVNUIW77000VYAX).
+  absent, `low`-priority candidates and the deployment default both resolve
+  `local-preferred` (WL-0MVNUIW77000VYAX, flipped in WL-0MXNWTM1O000V03P);
+  scheduled/background work keeps the `remote-ok` fallback unless the operator
+  persists a setting.
 
   > **`local-only` was removed** (WL-0MVSI1RX2005O9NE). It is not a deprecated
   > alias and is not normalised onto `local-preferred`: a settings file still
-  > holding it loads as `remote-ok` with
+  > holding it loads as the clamped default (`local-preferred`) with
   > `downtimeLocalPreferenceExplicit: false` (so the low-priority rule applies
   > again) and the key is dropped on the next save. Rewrite the setting to
   > `local-preferred` to keep local-first behaviour.
@@ -1805,27 +1839,30 @@ fallback decision instead of a silent ~120 s proxy-side wait.
 | response | `X-Local-Route` | The route the proxy took (e.g. `local`, `remote:<provider>`) |
 | response | `X-Local-Fallback-Reason` | Why the request left the local route (e.g. `queue-full`, `stall_after_reasoning`) |
 
-- **Policy knob.** `downtimeLocalPreference` (default `remote-ok` since
-  WL-0MVNUHWH500196K1; `local-preferred` is the explicit per-deployment opt-in)
-  governs downtime-dispatched panes. Scheduled-prompt panes and headless
-  background dispatches default to `remote-ok` (unattended work never queues
-  local capacity) and inherit an explicit knob — so a `local-preferred`
-  deployment also makes scheduled work local-preferred. Interactive panes carry
+- **Policy knob.** `downtimeLocalPreference` (default `local-preferred` since
+  WL-0MXNWTM1O000V03P; it was `remote-ok` after WL-0MVNUHWH500196K1, now the
+  explicit per-deployment opt-out) governs downtime-dispatched panes.
+  Scheduled-prompt panes and headless background dispatches default to
+  `remote-ok` (unattended work never queues local capacity) and inherit an
+  explicit knob — so a `local-preferred` deployment also makes scheduled work
+  local-preferred. Interactive panes carry
   no preference unless the operator exports `HERDR_LOCAL_PREFERENCE`
   themselves.
 - **Removed value (WL-0MVSI1RX2005O9NE).** `local-only` is no longer accepted on
   any input surface (the setting, `--local-preference`, or the pane env). It is
-  **not** aliased to `local-preferred`: reads clamp it to `remote-ok` and drop
-  its explicitness, and `send-to-pi.sh` warns and drops it. Migration is a
-  one-line settings edit — `downtimeLocalPreference: 'local-preferred'`.
+  **not** aliased to `local-preferred`: reads clamp it to the current default
+  and drop its explicitness, and `send-to-pi.sh` warns and drops it. Migration
+  is a one-line settings edit — `downtimeLocalPreference: 'local-preferred'`.
 - **Precedence (WL-0MVNUIW77000VYAX).** Explicit persisted setting > priority
   rule > deployment default. When the operator persists a valid
   `downtimeLocalPreference`, it is forwarded for every dispatch regardless of
   priority. When the key is absent, a **`low`-priority** candidate is
   dispatched `local-preferred` (cheap work absorbs local contention instead of
-  consuming remote capacity); `medium`/`high`/`critical` and scheduled prompts
-  (no work item, therefore no priority) keep the deployment default
-  `remote-ok`. The resolution happens once in `dispatchClaimedTier`, so the
+  consuming remote capacity); `medium`/`high`/`critical` keep the deployment
+  default `local-preferred`, while scheduled prompts (no work item, therefore
+  no priority) keep `BACKGROUND_LOCAL_PREFERENCE` `remote-ok` unless the
+  operator persisted a setting. The resolution happens once in
+  `dispatchClaimedTier`, so the
   coordination offer, registered-root sweep, own-backlog fallback,
   audit-batch continuation, critical-first/normal scan and the legacy tier
   chain all agree.
@@ -2649,10 +2686,13 @@ consumers keep their child-inclusive semantics.
 `assignee` doubles as the **scheduling hold**: a non-empty assignee means the
 item is deliberately parked and is never auto-dispatched at any tier
 (the producer sentinel is `wl update <id> --assignee Map`; clear it with
-`--assignee ""`). The one exception is the downtime dispatcher's own
-`dispatcher` claim (`DISPATCHER_ASSIGNEE`): it is an agent claim — released at
-session end, reaped when orphaned — so it never parks an item and is never
-named by the hold surface below (WL-0MW51OB1Y0073TLG; see
+`--assignee ""`). The one exception is the downtime dispatcher's claim
+family — `Audit (D)`, `Implement (D)`, `Plan (D)`, `Intake (D)`,
+`Risk-effort (D)` (`dispatcherClaimAssignees`), plus the legacy `dispatcher`
+(`DISPATCHER_ASSIGNEE`) still carried by in-flight items: each is an agent
+claim — released at session end, reaped when orphaned — so it never parks an
+item and is never named by the hold surface below (one predicate,
+`isDispatcherAssignee`; WL-0MW51OB1Y0073TLG / WL-0MXL32NYG009SOTL; see
 [downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#dispatcher-claim-identity-wl-0mw51ob1y0073tlg)).
 The refusal used to be completely silent, so a root whose
 entire dispatch window was parked looked exactly like an empty or broken

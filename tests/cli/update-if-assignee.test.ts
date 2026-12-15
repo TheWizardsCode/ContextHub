@@ -38,6 +38,7 @@ import {
   writeConfig,
   writeInitSemaphore,
 } from './cli-helpers.js';
+import { IN_REVIEW_AC_SECTION } from '../helpers/acceptance-criteria-fixture.js';
 import { cliInvocation } from './cli-bundle.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -93,7 +94,7 @@ describe('wl update --if-assignee (assignee CAS guard, WL-0MV85WARS000THEC)', ()
   /** Create a fresh item and return its id. */
   async function createItem(title = 'CAS assignee item'): Promise<string> {
     const { stdout } = await execAsync(
-      `tsx ${cliPath} --json create -t "${title}"`,
+      `tsx ${cliPath} --json create -t "${title}" --description "${IN_REVIEW_AC_SECTION}"`,
     );
     return JSON.parse(stdout).workItem.id;
   }

@@ -27,7 +27,7 @@
  */
 
 import type { AcceptanceCriterion, WorkItem } from './types.js';
-import { computeContentFingerprint } from './audit-fingerprint.js';
+import { computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from './audit-fingerprint.js';
 
 /** Audit/fingerprint fields `wl list --json` adds to every item. */
 export interface ListItemAuditFields {
@@ -111,13 +111,18 @@ export function createListEnricher(
     }
     // Schema 3: the item's own title/description plus its ordered AC rows —
     // no git invocations, so this is cheap enough to run for every listed
-    // item. The rows come from the same table `wl ac show` reads, so a
-    // criterion edit moves `currentFingerprint` exactly as a description edit
-    // does (WL-0MWXJH6GF004A7KF).
+    // item. The rows come from the shared resolver (table first, prose
+    // fallback), so a description-only item hashes its `## Acceptance
+    // Criteria` prose exactly as the audit runner does, and a criterion edit
+    // moves `currentFingerprint` exactly as a description edit does
+    // (WL-0MWXJH6GF004A7KF, WL-0MXJ4XM3Q000C46J).
     const computed = computeContentFingerprint({
       title: item.title ?? '',
       description: item.description ?? '',
-      acceptanceCriteria: db.getAcceptanceCriteria?.(item.id) ?? [],
+      acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+        acceptanceCriteria: db.getAcceptanceCriteria?.(item.id) ?? [],
+        description: item.description ?? '',
+      }),
     });
     fingerprintCache.set(item.id, computed);
     return computed;

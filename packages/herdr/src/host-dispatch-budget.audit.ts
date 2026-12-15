@@ -89,7 +89,13 @@ export type BudgetAuditOp =
   | 'release'
   | 'reap'
   | 'sweep'
-  | 'repair';
+  | 'repair'
+  /**
+   * Liveness-only refresh of an entry's `heartbeatAt` (WL-0MXMH5WB10025E19):
+   * the audit-lease renewal pass keeps a long-running audit's ledger entry
+   * fresh without re-reserving it or changing its membership.
+   */
+  | 'heartbeat';
 
 /** Entry kind of the mutation; `all` is a whole-document mutation (repair). */
 export type BudgetAuditKind =

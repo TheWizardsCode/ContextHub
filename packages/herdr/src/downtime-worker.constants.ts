@@ -140,6 +140,7 @@ export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
  * Mid-task share is flat 30 s→600 s, so 75 s's extra 15 s bought only ~1 pp (3.1 % → 2.1 %)
  * while discarding ~half the quiet windows (pool ≥ 75 s 8.5 %, ≥ 60 s 10.1 %, ≥ 30 s 17.3 %);
  * a collision costs cold-prefill 8 % → 31 % on 16–32 k prompts and first byte 3.2 s → 14.6 s.
+ * Re-measured 2026-12-14/15 under the current cache (WL-0MXNNWGP1005CFLF; `docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`): still-quiet 7.63 / 5.70 / 4.65 / 3.57 / 2.90 % at 30/45/60/90/180 s, mid-task 85–87 % flat, <1 interruption/day moved, collision cold-prefill penalty gone — keep 60 s.
  *
  * Superseded "1-minute slot-exhaustion cooldown + margin" rationale
  * (WL-0MUV0VEFW007ZBB7): refuted — the boundary is not a cliff; returns are
@@ -201,7 +202,8 @@ export function resolveRequiredFreeSlots(configured: number, totalSlots: number)
  * unchanged. Single machine-wide budget (one leader poll, one snapshot) -
  * see WL-0MT50LKAK001EF5Q bounded concurrent dispatches: the same cap
  * source, no per-worklog duplication. `AUDIT_PHASE2_PARALLELISM=1` → 2
- * slots minimum.
+ * slots minimum. Keep 2 (2026-12-15 re-measurement, WL-0MXNNWGP1005CFLF: the
+ * 190 `audit-tier-budget-skipped` blocks at `freeSlots = 1` were the only free-slot blocks).
  */
 export const DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2;
 /**
@@ -468,6 +470,8 @@ export interface DecisionEntryFields extends CapacityEvidence {
    * changing the terminal reason or the per-offer attribution.
    */
   auditBudgetClarity?: AuditBudgetClarityEvidence;
+  /** Audit-lease renewal evidence (WL-0MXMH5WB10025E19 AC3–AC5) on the four lease-lifecycle observations; absent on every other entry. */
+  itemId?: string; paneId?: string; nextDueAt?: number; renewCount?: number; renewBound?: number; observedAt?: number;
 }
 export function capacityEvidence(
   status: LlamaStatus,

@@ -36,3 +36,30 @@ layering and the "where to find X" pointer are in
 
 See [docs/ARCHITECTURE.md](../ARCHITECTURE.md#sync-module-layout) for the full
 module responsibility table and layering diagram.
+
+## Push-phase progress (`wl sync` / `wl delete` auto-sync)
+
+The push is the only network phase, and it runs through a buffered exec
+(`boundedGitExecAsync`): nothing it prints reaches the terminal until it
+returns. Progress reporting therefore lives in `src/sync/push-progress.ts` and
+is wired in `performSync`'s push branch (WL-0MXI991F8009E53E):
+
+- **Phase announcement.** `Pushing changes to git...` is emitted before the
+  push starts, even when the sync is `silent` — which is exactly how
+  `wl delete` auto-syncs. `--silent` silences the chatter, never the fact that
+  a network phase is running. The human-readable flow keeps the line on stdout;
+  `--silent` and `--json` runs get it on stderr, so a `--json` payload stays
+  valid JSON on stdout.
+- **Elapsed-time heartbeat.** While the push is in flight, a tick
+  (`Pushing changes to git... still running (10s elapsed)`) is written to
+  stderr every 10 s (well inside the 15 s bound), so a slow upload is
+  distinguishable from a wedged one. It is TTY-only and never emitted under
+  `--json`.
+- **Transfer meter.** On a TTY the push passes `--progress` to git and streams
+  its stderr meter to the operator. The streaming sink is what bounds the
+  retained stderr buffer (`DEFAULT_MAX_BUFFERED_STDERR_CHARS`, tail kept), so a
+  chatty meter is never accumulated indefinitely; the heartbeat alone is
+  sufficient when git cannot report progress.
+- **Failure line.** A failed push names the phase; the thrown error carries the
+  exact command (e.g. `GitTimeoutError` names the command, ceiling and the
+  `syncPushTimeoutMs` / `WL_SYNC_PUSH_TIMEOUT_MS` knob).

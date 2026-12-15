@@ -37,7 +37,7 @@
 
 import { resolveSprintViewWindow } from './browse-window.js';
 import { classifyItemForDispatch } from './downtime-worker.gates.js';
-import { classifyWindowHold } from './downtime-worker.selection.js';
+import { classifyWindowHold, isAssigneeHeld } from './downtime-worker.selection.js';
 import type { DowntimeItemInfo } from './downtime-worker.types.js';
 
 /**
@@ -126,8 +126,10 @@ export function summariseDispatchWindowHold(
     // by re-classifying with the hold released — no mutation of the caller's
     // item (a copy is classified, the item itself is untouched).
     const released = classifyItemForDispatch({ ...item, assignee: '' }, now) !== null;
-    const held = typeof item.assignee === 'string' && item.assignee.trim().length > 0;
-    if (held) {
+    // The ONE hold predicate (`isAssigneeHeld`), never an inline "non-empty
+    // assignee" test: a dispatcher claim (`Implement (D)`, legacy `dispatcher`)
+    // is an agent claim, not a producer hold (WL-0MXL32NYG009SOTL AC2).
+    if (isAssigneeHeld(item)) {
       heldCount += 1;
       if (released) wouldDispatchIfReleased += 1;
     } else {

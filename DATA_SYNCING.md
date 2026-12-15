@@ -44,6 +44,16 @@ Worklog stores work items and comments in `.worklog/worklog-data.jsonl` (the mos
 > carries just the records changed by that push, so it is judged by whether it
 > still descends from the last synced ref — a delta tip never forces a full
 > snapshot by itself, and the steady state stays delta-only.
+>
+> **Shrink guard (fail closed):** a full snapshot rebuilt from a partial or
+> near-empty local store is refused when it would carry less than a tenth of a
+> populated remote (>= 100 records of that record type, compared per type) —
+> because it would overwrite that remote with an order of magnitude fewer
+> records. The refusal happens before any local write, so local state and the
+> remote tip are untouched. Use
+> `wl sync --accept-shrink` to deliberately shrink the remote after verifying the
+> local store (a mass-delete or re-anchor); the bypass is written to the sync
+> log. See [docs/design/incremental-sync.md](docs/design/incremental-sync.md#56-fail-closed-shrink-guard).
 
 ### Typical Flow
 
@@ -58,15 +68,91 @@ Auto-sync is off by default to avoid unexpected git operations during local edit
 
 ### Auto-Sync Concurrency Guard (`wl sync --if-idle`)
 
-Interactive UIs (Herdr worklist panes) run background auto-syncs on a timer. Multiple panes can fire syncs at the same time; without a guard they queue up waiting for the file lock, which can produce a self-sustaining "lock storm" of stuck `wl sync` processes (60+ observed).
+Interactive UIs (Herdr worklist panes) run background auto-syncs on a timer. Multiple panes can fire syncs at the same time; without a guard they queue up waiting for the store's **publishing lock** (`<store>.jsonl.publish.lock`), which can produce a self-sustaining "lock storm" of stuck `wl sync` processes (60+ observed).
 
 To prevent this, auto-sync spawners pass `wl sync --if-idle`:
 
-- If the worklog file lock is **free**, the sync runs normally.
-- If the lock is **held by another sync**, `wl sync --if-idle` exits immediately with `skipped: true` (exit 0) instead of waiting up to the 30s lock timeout — so spawners skip instead of piling up.
+- If the store's publishing lock is **free**, the sync runs normally.
+- If the publishing lock is **held by another sync**, `wl sync --if-idle` exits immediately with `skipped: true` (exit 0) instead of waiting up to the 30s lock timeout — so spawners skip instead of piling up. The guard deliberately follows the publishing lock (the syncs it serialises), never the mutation lock an ordinary command holds.
 - Stale/age-expired locks are still cleaned up before the busy check, so a dead process's lock cannot wedge sync forever.
 
-Manual `wl sync` (without `--if-idle`) keeps the original behavior: it waits for the lock (with exponential backoff) and runs to completion.
+Manual `wl sync` (without `--if-idle`) keeps the original behavior: it waits for the publishing lock (with exponential backoff) and runs to completion.
+
+### Push Serialisation (Per-Host Semaphore)
+
+Pushes to one remote host are serialised by a **host-scoped semaphore** so two
+stores on the same machine cannot saturate a shared uplink with concurrent
+`git push` uploads (the 2026-12-10 RCA). At most `syncMaxConcurrentPushes`
+(default **1** — single-flight) pushes may run against one remote host at a
+time; raise it in `.worklog/config.yaml` or via `WL_SYNC_MAX_CONCURRENT_PUSHES`
+(see [Push concurrency limit](CONFIG.md#push-concurrency-limitsyncmaxconcurrentpushes)
+in CONFIG.md). Local paths, `file://` remotes and loopback hosts are never
+limited — there is no shared uplink to contend for.
+
+The semaphore is keyed by the **remote host**, not the store, because the
+contention spans stores: two different worklog stores pushing to the same host
+share one uplink. Its slot locks therefore live in the store-independent cache
+directory — `<cache dir>/locks/` (default `~/.cache/wl/locks/`, overridable
+with `WL_CACHE_DIR` or `XDG_CACHE_HOME`) — **not** in the per-store
+`.worklog/locks` directory, so every store on the machine contends for the
+same slots.
+
+An operator can inspect the slots directly. With the default limit of 1, each
+host has one lock file `push-<host>.lock`; a raised limit gives each slot its
+own file `push-<host>.slot-<index>.lock`. `<host>` is the normalised,
+lower-case remote host (from `[user@]host:path`, `ssh://`, `https://` or
+`git://` remotes). The lock file is JSON describing the holder:
+
+```json
+{"pid": 4242, "hostname": "workhost", "acquiredAt": "2026-12-13T14:02:11.884Z"}
+```
+
+#### The deferral contract
+
+Acquisition never waits and never queues: a sync that finds every slot for the
+host busy **defers** its push. A deferral is a **success**, not an error:
+
+- `wl sync` exits 0.
+- The local JSONL and the export watermarks are left untouched, so the next
+  sync **coalesces** the deferred records with anything newer and publishes
+  them in one push. Nothing is lost; only the timing moves.
+- The deferral is reported as `pushDeferred` under `sync.summary` in
+  `wl sync --json`:
+
+```json
+{
+  "sync": {
+    "summary": {
+      "itemsAdded": 0,
+      "pushDeferred": {
+        "reason": "push deferred: another sync is publishing to git.example.com (held by pid 4242 on workhost since 2026-12-13T14:02:11.884Z)",
+        "host": "git.example.com",
+        "holder": {
+          "pid": 4242,
+          "hostname": "workhost",
+          "acquiredAt": "2026-12-13T14:02:11.884Z"
+        },
+        "lockPath": "/home/op/.cache/wl/locks/push-git.example.com.lock"
+      }
+    }
+  }
+}
+```
+
+- The deferral is logged to the store's sync log (`.worklog/logs/sync.log`)
+  with the holder's pid, hostname and acquisition time:
+
+```
+push deferred: another sync is publishing to git.example.com (held by pid 4242 on workhost since 2026-12-13T14:02:11.884Z); keeping the local JSONL and leaving export watermarks unmoved for the next sync
+```
+
+Stale locks are reclaimed automatically: a same-host slot whose holder PID is
+dead is removed on the next acquisition attempt (including the non-blocking
+`--if-idle` path), and a foreign-host lock whose liveness cannot be checked
+age-expires after 5 minutes. See
+[Troubleshooting](#troubleshooting) below for persistent deferrals.
+
+(Documentation: WL-0MXII08DM008COOR; implementation: WL-0MXIHZJ6T003L3I3.)
 
 ### Concurrent Writes: Sync vs Mutating Commands
 
@@ -247,6 +333,10 @@ Set in `.worklog/config.yaml` (local) or `.worklog/config.defaults.yaml` (team d
     hours. Covers an 8-hour drive run with headroom. `0` disables the
     protection (newer-wins everywhere). See
     [Held Claims Are Never Downgraded by a Sync](#held-claims-are-never-downgraded-by-a-sync).
+- `syncMaxConcurrentPushes` (number, default `1`)
+  - Concurrent pushes allowed to one remote host; excess syncs defer their
+    push (exit 0, JSONL retained) until the next sync. See
+    [Push Serialisation (Per-Host Semaphore)](#push-serialisation-per-host-semaphore).
 - `syncAllowedAuthors` (allow-list, default `[]`)
   - Emails allowed to merge during `wl sync` besides the local `user.email`.
     `[]` = only `user.email`; `['a@x','b@y']` = plus listed emails
@@ -302,6 +392,22 @@ mutation is already committed locally and propagates on the next `wl sync`.
 
 - If `wl sync` shows no updates but you expected changes, confirm your local JSONL is up to date and the correct ref is used.
 - If you want to preview a sync without changes, use `wl sync --dry-run`.
+- **My syncs keep deferring (`pushDeferred` in the output).** Another `wl`
+  process is publishing to the same remote host. The deferral line names the
+  lock file — inspect it to see who holds the slot:
+
+  ```bash
+  cat ~/.cache/wl/locks/push-git.example.com.lock
+  # {"pid":4242,"hostname":"workhost","acquiredAt":"2026-12-13T14:02:11.884Z"}
+  kill -0 4242   # is the holder still alive?
+  ```
+
+  If the holder is a genuinely running sync on a slow uplink, wait for it — or
+  raise `syncMaxConcurrentPushes` on a shared/fat uplink (see CONFIG.md). If
+  the holder's PID is dead, no action is needed: a stale slot lock is
+  reclaimed automatically on the next sync's acquisition attempt (a
+  foreign-host lock age-expires after 5 minutes), and the next sync publishes
+  the deferred data.
 
 ## GitHub Issues Mirroring (Optional)
 

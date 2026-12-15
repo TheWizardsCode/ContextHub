@@ -56,6 +56,7 @@ import {
   riskOrdinal,
 } from './downtime-worker.selection.js';
 import type { ClassifyGateToken } from './downtime-worker.offer-attribution.js';
+import { hasChildReadinessHold } from './child-readiness-hold.js';
 import type {
   CriticalFirstGuardDecision,
   DowntimeActiveAuditResult,
@@ -929,6 +930,11 @@ export function classifyItemForDispatchDetail(
   if (isNotStarted({ startOn: info.startOn, createdAt: info.createdAt }, now)) {
     return { kind: null, gate: 'startOnNotReached' };
   }
+  // Derived child-readiness hold (WL-0MXHSMXF8006QFDL): the Herdr head is the
+  // worklist DISPLAY feed, which deliberately keeps an epic whose every child
+  // is blocked — now carrying the CLI's `child_readiness` evidence. Display
+  // stays unchanged; dispatch must never spend a slot re-deriving the block.
+  if (hasChildReadinessHold(info)) return { kind: null, gate: 'children-held' };
   const status = typeof info.status === 'string' ? info.status : '';
   const stage = typeof info.stage === 'string' ? info.stage : '';
   if (status === 'completed') {

@@ -61,7 +61,13 @@ describe('dispatch audit tier', () => {
     expect(outcome.candidate?.id).toBe('WL-AUD');
     expect(deps.getNextItem).not.toHaveBeenCalled();
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-AUD', { status: 'completed', stage: 'in_review' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-AUD',
+      { status: 'completed', stage: 'in_review' },
+      '/repo',
+      undefined,
+      'audit',
+    );
     // Observable contract: deps.spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:audit WL-AUD'),
@@ -189,7 +195,13 @@ describe('audit tier interim freshness re-check (WL-0MT8KSTOE00871E7)', () => {
     // No AUDIT dispatch side-effects: the audit candidate is never claimed,
     // no audit comment/marker, no audit spawn.
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-PLN', { status: 'open', stage: 'intake_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-PLN',
+      { status: 'open', stage: 'intake_complete' },
+      '/repo',
+      undefined,
+      'plan',
+    );
     // Observable contract: negative boundary assertion — proves recordDispatch NOT called with the downgraded marker; unique no-op coverage
     expect(deps.recordDispatch).not.toHaveBeenCalledWith(
       expect.objectContaining({ itemId: 'WL-AUD', kind: 'audit' }),
@@ -282,7 +294,13 @@ describe('audit tier interim freshness re-check (WL-0MT8KSTOE00871E7)', () => {
     expect(outcome.dispatched).toBe(true);
     expect(outcome.kind).toBe('audit');
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-AUD', { status: 'completed', stage: 'in_review' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-AUD',
+      { status: 'completed', stage: 'in_review' },
+      '/repo',
+      undefined,
+      'audit',
+    );
     expect(deps.recordDispatch).toHaveBeenCalledTimes(1); // marker/comment written
     // Observable contract: deps.spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(

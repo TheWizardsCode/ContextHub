@@ -13,6 +13,11 @@ export type WorkItemEffortLevel = 'XS' | 'S' | 'M' | 'L' | 'XL';
  * This is the sole source of truth for audit state.
  * fingerprint: optional content-fingerprint for the content-based freshness
  * gate (WL-0MUBVH5S0008NQ9K). When absent, the legacy 60 s time gate applies.
+ * fingerprintSchema: the formula that produced `fingerprint` (WL-0MXLZN6E1000Z8UE).
+ * A digest's formula is not derivable from the digest itself, so the producer
+ * records it. Set to 3 when `wl` computed the digest in the same write; unset
+ * (`null`) for an explicit/embedded digest with no provenance, and for every
+ * legacy row, so the runner fails safe to a re-audit.
  */
 export interface AuditResult {
   workItemId: string;
@@ -22,6 +27,7 @@ export interface AuditResult {
   rawOutput: string | null;
   author: string | null;
   fingerprint?: string | null;
+  fingerprintSchema?: number | null;
 }
 
 /**
@@ -402,6 +408,17 @@ export interface WorklogConfig {
    */
   syncFetchTimeoutMs?: number;
   /**
+   * Maximum number of concurrent `wl sync` pushes to the same remote host
+   * (WL-0MXIHZX930067DV6). Default 1: pushes to one host are single-flight and
+   * a sync that finds the semaphore busy defers its push instead of queueing.
+   * Operators on shared uplinks can raise it. Must be a positive integer;
+   * `0`, negatives, non-integers, `NaN` and non-numbers are rejected at load.
+   *
+   * Resolution: this config value > `WL_SYNC_MAX_CONCURRENT_PUSHES` env var >
+   * default 1.
+   */
+  syncMaxConcurrentPushes?: number;
+  /**
    * Allow `wl sync` to merge commits authored by a different identity than
    * the store's configured `user.email` (identity gate WL-0MSOYWWS4009HTCB).
    * Default false — the sync refuses foreign-author commits. The CLI flag
@@ -604,6 +621,29 @@ export interface ForeignDependencyView {
 }
 
 /**
+ * Derived child-readiness evidence for a held parent (epic).
+ *
+ * An epic's readiness is derived from its children at read time: when every
+ * non-closed child is itself held, the epic is not offered as startable work.
+ * This view names the hold instead of leaving a bare `blocked`, so a
+ * deliberately inspected epic (`wl next --include-blocked`) and the batch
+ * `held_items` summary can explain themselves.
+ *
+ * Ids and edge targets only — no prose composed in the data layer.
+ */
+export interface ChildReadinessView {
+  /** The held parent (epic) work-item id. */
+  id: string;
+  /** Every child still holding the parent, with the edge targets doing it. */
+  holding_children: Array<{
+    id: string;
+    status: WorkItemStatus;
+    /** Dependency-edge target ids (local or foreign) holding the child. */
+    blockers: string[];
+  }>;
+}
+
+/**
  * Result of finding the next work item with selection reason
  */
 export interface NextWorkItemResult {
@@ -615,6 +655,12 @@ export interface NextWorkItemResult {
    * edges is byte-identical to the pre-cross-repo shape).
    */
   foreign_dependencies?: ForeignDependencyView[];
+  /**
+   * The item's own child-derived hold, present only when its children are all
+   * held (so output for every other item is byte-identical to the shape before
+   * the child-readiness gate).
+   */
+  child_readiness?: ChildReadinessView;
 }
 
 /**

@@ -255,9 +255,9 @@ out-of-scope note.
 
 Audit admission is **proxy-derived** and therefore **cross-machine**: the proxy
 owns the audit budget and the live audit-lease registry, and herdr queries
-`GET {proxyUrl}/llama/local/audit/status` for the verdict. This is what stops
-two ContextHub hosts from each believing they are under their own cap while
-contending for the one local `llama-server` GPU.
+`GET {proxyUrl}/llama/local/audit/availability` for the verdict. This is what
+stops two ContextHub hosts from each believing they are under their own cap
+while contending for the one local `llama-server` GPU.
 
 - The URL is `downtimeProxyUrl` in `~/.config/herdr/worklog-plugin.json`
   (default `http://192.168.0.199:8000`) — the same URL the status poller and
@@ -280,6 +280,18 @@ contending for the one local `llama-server` GPU.
   refuse an audit. **To raise the audit cap, change the proxy's audit-budget
   configuration** (sibling llm item `LP-0MW95FYMH006XYNK`) — raising
   `maxAudit` has no effect on default audit admission.
+- **Lease lifetime and renewal cadence (WL-0MXMH5WB10025E19,
+  WL-0MXM21EC800532WG):** a dispatched audit's proxy lease is acquired on
+  admission and renewed by the pane sweep for as long as its pane is live, so
+  the shipped 1 h proxy TTL is no longer a dispatch cadence (it bounds only an
+  unreleased crashed/aborted lease). The renewal cadence is a
+  **constant, not a configuration knob**: default 10 minutes, floored at 60 s,
+  overridden by the
+  proxy's served `expiresAt` last-third rule, with a 144-renewal episode bound
+  that escalates as evidence (`audit-lease-renewal-bounded`) without releasing
+  anything. The internal `auditLeaseRenewIntervalMs` config field exists only
+  for tests/wiring and is not read from `worklog-plugin.json`, `budget.json` or
+  an environment variable; no operator setting or CONFIG knob ships.
 - **Fallback for one release:** `HERDR_AUDIT_LOCAL_BUDGET=1` restores the
   pre-proxy `maxAudit` + local-ledger decision (with the `host-budget-audit` /
   `host-budget-unknown` tokens and an `audit-budget-legacy` warning entry).
@@ -336,6 +348,76 @@ This is a **stall** bound, not a throughput ceiling: a genuinely slow but
 progressing fetch of a large JSONL is not killed while it keeps moving within
 the bound. Operators on very slow links can raise it. The `--if-idle` skip path
 is unaffected.
+
+## Sync push timeout (`syncPushTimeoutMs`)
+
+`wl sync` (and every command that auto-syncs, such as `wl delete` or
+`wl update`) publishes the worklog ref with `git push` — both the incremental
+push and the force-push used by `wl doctor foreign-items --apply --push`. That
+network call runs under a wall-clock bound so a stalled uplink cannot leave the
+terminal hanging indefinitely: on expiry the whole git process tree (git, ssh,
+`pack-objects`) is terminated, the local JSONL is retained for the next retry,
+and the command fails with a diagnostic naming the command, the timeout and
+this knob.
+
+```yaml
+# .worklog/config.yaml
+# Wall-clock stall bound for the worklog ref push, in milliseconds.
+# Default: 1200000 (20 minutes).
+syncPushTimeoutMs: 1200000
+```
+
+Resolution order is config > environment > default:
+
+1. `syncPushTimeoutMs` in `.worklog/config.yaml` (a positive finite number of
+   milliseconds; `0`, negatives and strings are rejected at load time).
+2. `WL_SYNC_PUSH_TIMEOUT_MS` environment variable (invalid values ignored).
+3. Default **1200000 ms (20 minutes)**, declared in `src/sync-defaults.ts`.
+
+This is a **stall** bound, not a throughput ceiling: a slow but progressing
+push is not killed while it keeps moving within the bound. The default is
+deliberately generous because a legitimate full-snapshot push has been
+observed taking about 620 s (10 m 20 s) on a slow uplink; it is roughly twice
+that, while an indefinite stall is still cut short. A push that does hit the
+bound is not lost — the local JSONL is retained and the next successful push
+publishes it. Operators on very slow links can raise the ceiling.
+
+## Push concurrency limit (`syncMaxConcurrentPushes`)
+
+`wl sync` publishes the worklog ref to the remote host. Several stores syncing
+at once used to push to the same host simultaneously, saturating a home uplink
+and starving every other upload (the 2026-12-10 RCA). Pushes to one remote host
+are therefore single-flight by default: a sync that finds the host's push
+semaphore busy **defers** its push — it exits 0, keeps its local JSONL and
+export watermarks, and the next sync publishes the same records. Nothing is
+lost; only the timing moves.
+
+Operators on a shared or fat uplink can raise the limit:
+
+```yaml
+# .worklog/config.yaml
+# Concurrent pushes allowed to one remote host. Default: 1 (single-flight).
+syncMaxConcurrentPushes: 2
+```
+
+Resolution order is config > environment > default:
+
+1. `syncMaxConcurrentPushes` in `.worklog/config.yaml` (a positive integer;
+   `0`, negatives, fractions, `NaN` and strings are rejected at load time).
+2. `WL_SYNC_MAX_CONCURRENT_PUSHES` environment variable (invalid values —
+   zero, negative, fractional or non-numeric — are ignored so a typo cannot
+   disable the limit).
+3. Default **1**, declared in `src/sync-defaults.ts`.
+
+`resolveSyncMaxConcurrentPushes()` in `src/config.ts` is the single source of
+the limit; the push semaphore takes its value from there rather than reading
+the config field or the environment variable itself. Local and `file://`
+remotes are never limited (there is no uplink to contend for).
+
+For the semaphore's lock location, the deferral contract and troubleshooting
+persistent deferrals, see
+[Push Serialisation (Per-Host Semaphore)](DATA_SYNCING.md#push-serialisation-per-host-semaphore)
+in DATA_SYNCING.md (documentation: WL-0MXII08DM008COOR).
 
 ## Cross-repo project discovery (`projectsRoot`)
 

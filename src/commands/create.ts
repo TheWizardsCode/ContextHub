@@ -10,10 +10,15 @@ import { canValidateStatusStage, validateStatusStageCompatibility, validateStatu
 import { promises as fs } from 'fs';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
-import { computeContentFingerprint } from '../audit-fingerprint.js';
+import { AUDIT_CONTENT_FINGERPRINT_SCHEMA, computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
 import { isAutomationAuthoredChild } from '../automation.js';
+import {
+  IN_REVIEW_STAGE,
+  evaluateInReviewAcceptanceCriteriaGuard,
+  backfillCriteriaFromProse,
+} from '../acceptance-criteria-guard.js';
 import { recordDemotionAuditTrail } from '../demotion-audit.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
 
@@ -131,6 +136,33 @@ export default function register(ctx: PluginContext): void {
         }
       }
 
+      // In-review acceptance-criteria guard (WL-0MX9I8TPS00127GV): creating an
+      // item directly at the `in_review` stage must satisfy the same rule as
+      // advancing one there — at least one addressable acceptance-criteria row
+      // (audits read the table, not the description prose). Criteria are
+      // extracted from the description and written once the item exists; a
+      // description with no `## Acceptance Criteria` section is refused, so a
+      // creation path cannot produce an unauditable item either (AC3).
+      let inReviewBackfill: string[] = [];
+      if (normalizedStage === IN_REVIEW_STAGE) {
+        const acDecision = evaluateInReviewAcceptanceCriteriaGuard({
+          targetStage: normalizedStage,
+          currentStage: null,
+          description,
+          existingCriteriaCount: 0,
+        });
+        if (acDecision.blocked) {
+          output.error(acDecision.message, {
+            success: false,
+            error: 'acceptance-criteria-required',
+            reason: 'acceptance-criteria-required',
+            message: acDecision.message,
+          });
+          process.exit(1);
+        }
+        inReviewBackfill = acDecision.backfill;
+      }
+
       if (normalized.provided.has('priority') && options.priority !== undefined) {
         const np = normalizePriority(options.priority);
         if (!np) {
@@ -182,7 +214,8 @@ export default function register(ctx: PluginContext): void {
       }
 
       let auditEntry;
-      let auditResultData: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null } | null = null;
+      let auditResultData: { workItemId: string; readyToClose: boolean; auditedAt: string; summary: string | null; rawOutput: string | null; author: string | null; fingerprint?: string | null; fingerprintSchema?: number | null } | null = null;
+      let createAuditFingerprintDerived = false;
       if (auditTextInput !== undefined) {
         const redacted = redactAuditText(String(auditTextInput));
         const inspection = inspectAuditFirstLine(redacted);
@@ -210,17 +243,29 @@ export default function register(ctx: PluginContext): void {
         // item's content fingerprint. The final fallback
         // (WL-0MVYUJZBS0094OJJ) lets a create-time audit participate in the
         // content-fingerprint freshness gate instead of degrading to the 60 s
-        // time gate. The item does not exist yet, so there are no acceptance
-        // criterion rows to hash; `create` cannot persist AC rows, so the
-        // read-time fingerprint for a freshly created item hashes the same
-        // empty row list (parity by construction).
+        // time gate. The item does not exist yet and `create` persists no
+        // acceptance criterion rows, so the shared resolver falls back to the
+        // description's `## Acceptance Criteria` prose — the same rows the
+        // read-time fingerprint parses for this item, so parity holds by
+        // construction (WL-0MXJ4XM3Q000C46J). A `--stage in_review` create
+        // back-fills rows from the description, so that case recomputes the
+        // digest after the item and its rows exist (below).
+        const explicitFingerprint =
+          options.auditFingerprint ?? extractAuditFingerprint(auditEntry.text);
+        createAuditFingerprintDerived = explicitFingerprint == null;
         const fingerprint =
-          options.auditFingerprint ??
-          extractAuditFingerprint(auditEntry.text) ??
+          explicitFingerprint ??
           computeContentFingerprint({
             title: options.title,
             description,
+            acceptanceCriteria: resolveFingerprintAcceptanceCriteria({ description }),
           });
+        // A schema is recorded only for a digest `wl` computed here; an
+        // explicit/embedded digest has no provenance (WL-0MXLZN6E1000Z8UE).
+        const fingerprintSchema =
+          createAuditFingerprintDerived && fingerprint
+            ? AUDIT_CONTENT_FINGERPRINT_SCHEMA
+            : null;
         auditResultData = {
           workItemId: '', // Will be set after item creation
           readyToClose: auditEntry.status === 'Complete',
@@ -229,6 +274,7 @@ export default function register(ctx: PluginContext): void {
           rawOutput: null,
           author: auditEntry.author,
           fingerprint,
+          fingerprintSchema,
         };
       }
 
@@ -290,9 +336,29 @@ export default function register(ctx: PluginContext): void {
           false,
       });
 
+      // Back-fill the criteria extracted from the description before the
+      // audit is persisted, so a create-time audit hashes the same rows the
+      // read path will hash (schema 3 includes the ordered criteria rows).
+      const backfilledCriteria = inReviewBackfill.length > 0
+        ? backfillCriteriaFromProse(db, item.id, inReviewBackfill)
+        : 0;
+
       // Write audit result to the dedicated audit_results table
       if (auditResultData) {
         auditResultData.workItemId = item.id;
+        if (backfilledCriteria > 0 && createAuditFingerprintDerived) {
+          auditResultData.fingerprint = computeContentFingerprint({
+            title: item.title,
+            description: item.description,
+            acceptanceCriteria: resolveFingerprintAcceptanceCriteria({
+              acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+              description: item.description,
+            }),
+          });
+          auditResultData.fingerprintSchema = auditResultData.fingerprint
+            ? AUDIT_CONTENT_FINGERPRINT_SCHEMA
+            : null;
+        }
         db.saveAuditResult(auditResultData);
       }
 

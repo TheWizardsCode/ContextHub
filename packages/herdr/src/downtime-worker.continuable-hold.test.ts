@@ -769,7 +769,13 @@ describe('registered-root sweep — budget refusal crosses to the next root (AC2
     expect(outcome.dispatched).toBe(true);
     expect(outcome.kind).toBe('plan');
     expect(outcome.candidate?.id).toBe('WL-PLAN-B');
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-PLAN-B', expect.anything(), secondRoot);
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-PLAN-B',
+      expect.anything(),
+      secondRoot,
+      undefined,
+      'plan',
+    );
   });
 });
 

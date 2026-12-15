@@ -17,6 +17,7 @@
 import type { WorkItem, Comment, ConflictDetail, DependencyEdge, AuditResult, AcceptanceCriterion } from '../types.js';
 import type { ClaimHoldDecision } from '../claim-hold.js';
 import type { SyncPhaseTimings } from '../sync-phase-timings.js';
+import type { FileLockInfo } from '../file-lock.js';
 
 export interface GitTarget {
   remote: string;
@@ -56,6 +57,27 @@ export interface SyncResult {
    * report 0 rather than disappearing.
    */
   phaseTimings?: SyncPhaseTimings;
+  /**
+   * Set when the host-scoped push semaphore was busy, so this sync **deferred**
+   * its push instead of overlapping another `wl` push to the same remote host
+   * (WL-0MXIHZJ6T003L3I3). A deferral is a success: the local JSONL and the
+   * export watermarks are left untouched so the next sync publishes the same
+   * data. `holder` identifies the process that held the slot (`pid`,
+   * `hostname`, `acquiredAt`) so an operator can see why nothing was pushed.
+   */
+  pushDeferred?: PushDeferral;
+}
+
+/** Why (and for whom) a sync deferred its push (WL-0MXIHZJ6T003L3I3). */
+export interface PushDeferral {
+  /** Human-readable reason, naming the contended host. */
+  reason: string;
+  /** Normalised remote host key the semaphore is scoped to. */
+  host: string;
+  /** Holder of the busy push slot, when its lock file was readable. */
+  holder: FileLockInfo | null;
+  /** Lock file that was busy (the slot the deferring sync would have taken). */
+  lockPath: string;
 }
 
 export interface MergeOptions {

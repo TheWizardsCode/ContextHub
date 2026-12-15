@@ -114,7 +114,8 @@ backbone applies unchanged to both kinds.
 - A record is **dirty** when its timestamp is strictly newer than the
   watermark for its type (`countDirtyRecords`).
 - **No-baseline rule**: no watermark at all → everything is dirty → full
-  export. Watermarks are advanced only post-push, under the file lock.
+  export. Watermarks are advanced only post-push, under a short mutation-lock
+  window (inside the publishing lock).
 - Soft-deleted records (`status: 'deleted'`) bump `updatedAt` on delete and
   are captured by the same predicate, so deletions propagate in deltas.
 
@@ -233,11 +234,14 @@ module is ≤ 1,000 lines — enforced by
 `packages/shared/src/database/decomposition-guard.test.ts`.
 
 ### Sync Command Flow
-1. Export SQLite data to temporary JSONL
-2. Acquire file lock
-3. Push JSONL to Git
-4. Release file lock
-5. Delete local JSONL (if push succeeded)
+1. Acquire the publishing lock (`withStorePublishLock`)
+2. Fetch/pull remote data (network phase)
+3. Merge under the store mutation lock (the short local window)
+4. Export SQLite data to temporary JSONL (delta)
+5. Push JSONL to Git (network phase, no mutation lock held)
+6. Advance watermarks under a short mutation-lock window
+7. Release the publishing lock
+8. Delete local JSONL (if push succeeded)
 
 ### Error Handling
 - **Offline**: Graceful error message, local data preserved
@@ -247,21 +251,66 @@ module is ≤ 1,000 lines — enforced by
 
 ### Concurrent access & the store mutation lock
 
-`wl sync` holds the per-store advisory file lock (`withFileLock`,
-`getLockPathForJsonl`) for its entire fetch → merge → write-back → push
-operation. Every DB-writing command acquires that same lock around its
-read-modify-write via `withStoreMutationLock(dataPath, fn)`
-(`src/mutation-lock.ts`), so a mutation and a sync can never interleave and a
-mutation can never be silently reverted by the sync's stale snapshot
-(WL-0MUV2U9QF002S9J1, WL-0MUVSQ4EO00092E7). `withFileLock` is reentrant per
-process, so a mutation that internally triggers a sync (e.g. `wl delete`'s
-auto-sync) does not deadlock.
+The store is serialised by **two** advisory file locks — the two-lock model
+(WL-0MXI995OE0058FIY). The contract detail lives in the
+[`src/mutation-lock.ts`](../src/mutation-lock.ts) module header; this section
+records what an operator needs:
 
-The locked commands are: `wl update`; `wl comment add/update/delete`;
-`wl audit-set`; `wl close`; `wl delete`; `wl undelete`; `wl dep add/rm`; `wl create`;
-`wl reviewed`; `wl interview`; `wl audit-waive/unwaive`; `wl re-sort`; the
-writing `wl doctor` subcommands; `wl github import`; `wl github push`;
-`wl import`; `wl init`; and `wl migrate`. See
+- **Mutation lock** — `<store>.jsonl.lock`, derived by `getLockPathForJsonl`.
+  Acquired via `withStoreMutationLock(dataPath, fn)` and released when its
+  callback settles. It covers the local read-modify-write and the sync's
+  snapshot-read → merge → persist window, so a mutation can never be
+  silently reverted by a sync's stale snapshot (WL-0MUV2U9QF002S9J1,
+  WL-0MUVSQ4EO00092E7).
+- **Publishing lock** — `<store>.jsonl.publish.lock`, derived by
+  `getLockPathForPublish`. Acquired via `withStorePublishLock` and released
+  when its callback settles. It covers the network/publish phases —
+  fetch/pull, export, push — serialises publishing between syncs, and is
+  never held against an ordinary mutation.
+
+`wl sync` does **not** serialise its whole run behind a single lock: it takes
+the publishing lock for the fetch/pull → export → push phases and the
+mutation lock only inside the short local windows (the snapshot → merge →
+persist window and the post-push watermark write-back). A slow network push
+therefore never freezes other mutating commands — the single-lock shape it
+replaces is the RCA 2026-12-10 incident (a 619 s push left the store
+unwritable; see WL-0MXI995OE0058FIY).
+
+**Ordering rule: publishing before mutation, never the reverse.**
+`withStorePublishLock` throws `LockOrderError` — before touching the
+filesystem — when asked to take the publishing lock while the mutation lock
+is held in-process. That one global acquisition order keeps the scheme
+deadlock-free and is the guard that stops a future auto-syncing command from
+regressing to the whole-action-inside-the-mutation-lock shape
+(WL-0MXIH9PRZ003S1B3).
+
+**Which command takes which lock:**
+
+- **Publishing lock** — `wl sync` (inside `performSync`), and the
+  JSONL-transport writers `wl export`, `wl github push` and
+  `wl doctor foreign-items --push` (their watermark/delete write-back runs
+  under a nested mutation lock).
+- **Mutation lock** — every DB-writing command: `wl update`;
+  `wl comment add/update/delete`; `wl audit-set`; `wl close`; `wl delete`;
+  `wl undelete`; `wl dep add/rm`; `wl create`; `wl reviewed`; `wl interview`;
+  `wl audit-waive/unwaive`; `wl re-sort`; the writing `wl doctor`
+  subcommands; `wl github import`; `wl import` (it destroys and replaces the
+  DB, so it must not run inside a sync's persist window); `wl init`; and
+  `wl migrate`.
+- **Both** — `wl unlock` inspects and removes both lock files; its `--json`
+  output names each one under `locks[]` (`kind`, `found`, `removed`,
+  `corrupted`, `lockInfo`).
+
+**`--if-idle` / `skipIfLocked`** follow the **publishing** lock, never the
+mutation lock an ordinary command holds: the `wl sync` CLI wrapper acquires
+the publishing lock with `skipIfLocked: true`, so a concurrent sync
+publishing to this store makes the run exit 0 (skipped, not an error), and
+`withFileLock`'s per-process reentrancy keeps that wrapper acquisition and
+`performSync`'s own acquisition from contending. Auto-sync call sites (e.g.
+`wl delete`) run after their mutation-lock window closes and never wrap the
+push in the mutation lock, which `LockOrderError` would refuse anyway.
+
+See
 [docs/design/incremental-sync.md § 9](design/incremental-sync.md#9-concurrency--existing-protections)
 and `tests/cli/sync-vs-mutation.test.ts`.
 
@@ -601,7 +650,8 @@ reading the prefix rename (WL-0MVGKH1770008MNU).
 The CLI-agnostic validators under `src/doctor/` (`status-stage-check.ts`,
 `dependency-check.ts`, `file-paths-check.ts`, `hook-upgrade.ts`,
 `hooks-installed-check.ts`, `foreign-items-check.ts`, `audit-gaps-check.ts`,
-`parent-check.ts`, `podcast-scripts-check.ts`, `prefix-check.ts`,
+`acceptance-criteria-check.ts`, `parent-check.ts`, `podcast-scripts-check.ts`,
+`prefix-check.ts`,
 `audit-fingerprint-skew-check.ts`, `hybrid-rows-check.ts`, `fix.ts`) are a **different**
 family: they are pure, `PluginContext`-free logic consumed as-is by the command
 modules.
@@ -620,6 +670,7 @@ modules.
 | `src/commands/doctor/foreign-items.ts` | `doctor foreign-items`: report foreign-prefix items and, with `--apply`, hard-delete them (optionally rewriting the remote worklog ref). |
 | `src/commands/doctor/prefix.ts` | `doctor prefix`: preview (default) or apply a project ID-prefix rename together with its revertible rename map. |
 | `src/commands/doctor/audit-gaps.ts` | `doctor audit-gaps`: read-only report of `completed`/`in_review` items with no audit record. |
+| `src/commands/doctor/acceptance-criteria.ts` | `doctor acceptance-criteria`: read-only report of items already at or past `in_review` with no acceptance-criteria rows, marking each as back-fillable from its description prose. Detection and ordering live in `src/doctor/acceptance-criteria-check.ts`. |
 | `src/commands/doctor/dangling-parents.ts` | `doctor dangling-parents`: detect and (with a fix flag) detach parent references to non-existent items. |
 | `src/commands/doctor/priority.ts` | `doctor priority`: detect non-canonical priorities and (`--apply`) map the mappable ones. |
 | `src/commands/doctor/file-paths.ts` | `doctor file-paths`: check intake-stage items for `**Key Files:**` sections and add placeholders. |

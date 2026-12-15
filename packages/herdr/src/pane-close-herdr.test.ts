@@ -198,6 +198,36 @@ describe('readFinalAssistantEntries', () => {
   it('returns [] for an unreadable file', () => {
     expect(readFinalAssistantEntries('/nonexistent/path/session.jsonl')).toEqual([]);
   });
+
+  // ── Turn-end evidence (WL-0MXKTZHWN003SW8X AC4) ────────────────────
+
+  it('carries the stopReason of the final assistant message', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Working' }], stopReason: 'stop' },
+      }),
+      JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', content: [], stopReason: 'error' },
+      }),
+    ];
+    withTempFile(lines.join('\n') + '\n', (path) => {
+      expect(readFinalAssistantEntries(path)).toEqual([
+        { type: 'assistant', text: 'Working', stopReason: 'stop' },
+        // A failed turn carries no text at all, so it must still be surfaced —
+        // otherwise the evidence gate would read the older, cleanly-ended
+        // message instead.
+        { type: 'assistant', text: '', stopReason: 'error' },
+      ]);
+    });
+  });
+
+  it('omits stopReason when the transcript never recorded one', () => {
+    withTempFile('{"type":"assistant","text":"Done"}\n', (path) => {
+      expect(readFinalAssistantEntries(path)).toEqual([{ type: 'assistant', text: 'Done' }]);
+    });
+  });
 });
 
 describe('readSessionTailLines (WL-0MUJMXVPO0016DZM AC4)', () => {

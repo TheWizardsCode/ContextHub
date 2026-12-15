@@ -14,10 +14,10 @@
  */
 
 import type { ModelCooldownEntry } from '@worklog/shared/model-cooldown';
-// The `startOn` scheduling fields (`startOn ?? createdAt`) are the shared
-// predicate's own structural shape, so the list-head and per-item shapes adopt
-// it directly rather than restating the fields (WL-0MWMGEWH7004VUFI).
+// `startOn` fields (`startOn ?? createdAt`) adopt the shared predicate's own shape (WL-0MWMGEWH7004VUFI).
 import type { StartOnFields } from '@worklog/shared/predicates';
+// Derived child-readiness evidence carrier (WL-0MXHSMXF8006QFDL).
+import type { ChildReadinessCarrier } from './child-readiness-hold.js';
 import type { EmptyOfferAttribution } from './downtime-worker.offer-attribution.js';
 import type { AuditAvailabilityOutcome } from './downtime-worker.audit-availability.contract.js';
 // Canonical homes (WL-0MWHWH6XL0025YX2): the discovery-facing pane record
@@ -431,7 +431,7 @@ export interface DowntimePoller {
 }
 export type DowntimeStage = 'intake_complete' | 'idea' | 'audit' | 'implement';
 /** Ordered Herdr list head item (canonical ranking: fetcher → smart-selection → grouping). */
-export interface DowntimeHerdrItem extends StartOnFields {
+export interface DowntimeHerdrItem extends StartOnFields, ChildReadinessCarrier {
   id: string;
   title: string;
   stage?: string;
@@ -600,7 +600,7 @@ export type DowntimeNextResult =
  * from the completed/in_review list query). Carries the fields the
  * coordinator needs to classify an item into its dispatch tier.
  */
-export interface DowntimeItemInfo extends StartOnFields {
+export interface DowntimeItemInfo extends StartOnFields, ChildReadinessCarrier {
   id: string;
   title?: string;
   /** Worklog status (`open` | `completed` | `in_progress` | …). */
@@ -940,10 +940,16 @@ export interface LongRunningScanOptions {
 /**
  * Machine-readable reason a stalled pane was NOT resumed. Every value is a
  * neutral "not this cycle" outcome — never a strike, never a crash.
+ *
+ * The three turn-end/attendance skips (WL-0MXKTZHWN003SW8X): `operator-pane`
+ * (not a downtime dispatched pane), `awaiting-operator` (the last turn ended
+ * cleanly or was cancelled — control is with the producer) and
+ * `last-turn-unknown` (no readable evidence). See `stalled-work.ts`.
  */
 export type StalledPaneReason =
   | 'no-agent'
   | 'no-item-id'
+  | 'operator-pane'
   | 'kind-unknown'
   | 'item-terminal'
   | 'needs-producer-review'
@@ -954,6 +960,8 @@ export type StalledPaneReason =
   | 'model-cooldown-active'
   | 'attempt-cap-exhausted'
   | 'last-activity-unknown'
+  | 'awaiting-operator'
+  | 'last-turn-unknown'
   | 'stall-threshold-not-elapsed';
 
 /** The seven documented resume failure modes. */

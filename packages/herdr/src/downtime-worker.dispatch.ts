@@ -33,6 +33,7 @@ import {
 } from './downtime-worker.constants.js';
 import { clampDowntimeAuditBatchMax } from './downtime-worker.clamps.js';
 import { HOST_BUDGET_AUDIT_REASON } from './downtime-log-budget.js';
+import { CHILD_READINESS_HOLD_REASON } from './child-readiness-hold.js';
 import {
   REVIEW_QUEUE_HOLD_REASON,
   auditItemEligible,
@@ -484,7 +485,7 @@ export async function dispatchDowntimeWork(
     // work exists, so the fallback is unreachable there and will be removed
     // once the suite is fully on Herdr-head stubs.
     {
-      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
+      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, childrenHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
       const head = await deps.getHerdrListHead(opts.cwd, sprintWindow);
       if (!head.ok) return { dispatched: false, reason: 'wl-error', error: (head as { error?: string }).error };
       if (head.items.length > 0) {
@@ -545,6 +546,7 @@ export async function dispatchDowntimeWork(
         const reviewHeld = flags.reviewHeld;
         const cooldownHeld = flags.cooldownHeld;
         const budgetExhausted = flags.budgetExhausted;
+        const childrenHeld = flags.childrenHeld;
         const cpuHeld = flags.cpuHeld;
         // Herdr list had items but every one was filtered by a safety gate:
         // compose the terminal reason and DO NOT fall through to the legacy
@@ -602,6 +604,14 @@ export async function dispatchDowntimeWork(
         // continues so other work still dispatches and the flag write is
         // retried if it failed.
         if (budgetExhausted) return finalize({ dispatched: false, reason: 'attempt-budget-exhausted' });
+        // Derived child-readiness hold (WL-0MXHSMXF8006QFDL): the head was
+        // not empty — it parked epics whose every child is blocked. Neutral,
+        // NEVER 'no-candidate' (which would arm the empty-backlog cooldown for
+        // a backlog that still has work), and it clears by itself the moment a
+        // child becomes startable.
+        if (childrenHeld) {
+          return finalize({ dispatched: false, reason: CHILD_READINESS_HOLD_REASON });
+        }
         // Pin beats an ambient budget hold (C4); otherwise report the
         // continuable host-budget refusal the filter recorded (AC5) with its
         // {live, max} evidence — never 'no-candidate'. Nothing else dispatched,

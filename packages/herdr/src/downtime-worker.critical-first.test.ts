@@ -574,7 +574,13 @@ describe('dispatch critical-first tier', () => {
     expect(deps.getNextCriticalCandidate).toHaveBeenCalledWith('/repo');
     expect(deps.getNextImplementCandidate).not.toHaveBeenCalled();
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-CRIT-I', { status: 'open', stage: 'idea' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-CRIT-I',
+      { status: 'open', stage: 'idea' },
+      '/repo',
+      undefined,
+      'intake',
+    );
     // Observable contract: spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:intake WL-CRIT-I'),
@@ -610,7 +616,13 @@ describe('dispatch critical-first tier', () => {
     expect(outcome.kind).toBe('plan');
     expect(outcome.candidate?.id).toBe('WL-CRIT-R');
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-CRIT-R', { status: 'open', stage: 'intake_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-CRIT-R',
+      { status: 'open', stage: 'intake_complete' },
+      '/repo',
+      undefined,
+      'plan',
+    );
     // Observable contract: spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:plan WL-CRIT-R'),
@@ -632,7 +644,13 @@ describe('dispatch critical-first tier', () => {
     expect(outcome.kind).toBe('implement');
     expect(outcome.candidate?.id).toBe('WL-CRIT-P');
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-CRIT-P', { status: 'open', stage: 'plan_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-CRIT-P',
+      { status: 'open', stage: 'plan_complete' },
+      '/repo',
+      undefined,
+      'implement',
+    );
     // Observable contract: spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:implement WL-CRIT-P'),
@@ -752,7 +770,13 @@ describe('dispatch critical-first tier', () => {
     expect(outcome.dispatched).toBe(true);
     expect(outcome.kind).toBe('plan');
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-CRIT-R', { status: 'open', stage: 'intake_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-CRIT-R',
+      { status: 'open', stage: 'intake_complete' },
+      '/repo',
+      undefined,
+      'plan',
+    );
     // Observable contract: spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:plan WL-CRIT-R'),
@@ -820,7 +844,13 @@ describe('dispatch critical-first tier', () => {
     expect(outcome.kind).toBe('plan');
     expect(outcome.candidate?.id).toBe('WL-BLOCKER');
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-BLOCKER', { status: 'open', stage: 'intake_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-BLOCKER',
+      { status: 'open', stage: 'intake_complete' },
+      '/repo',
+      undefined,
+      'plan',
+    );
     // Observable contract: spawnAgentPane boundary call — sole observable channel for the spawn
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:plan WL-BLOCKER'),
@@ -1163,6 +1193,8 @@ describe('needsProducerReview exclusion', () => {
         'B-PLAN',
         { status: 'blocked', stage: 'intake_complete' },
         '/repo',
+        undefined,
+        'plan',
       );
     });
   });
@@ -1264,7 +1296,13 @@ describe('review-queue depth gate (WL-0MT2UQWOR007CYY9)', () => {
     expect(outcome.dispatched).toBe(true);
     expect(outcome.kind).toBe('implement');
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('IMP-CRIT', { status: 'open', stage: 'plan_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'IMP-CRIT',
+      { status: 'open', stage: 'plan_complete' },
+      '/repo',
+      undefined,
+      'implement',
+    );
   });
 
   it('AC1: critical bypass works even when browseItemCount is 1 (queue deep)', async () => {
@@ -1295,7 +1333,13 @@ describe('review-queue depth gate (WL-0MT2UQWOR007CYY9)', () => {
     expect(outcome.dispatched).toBe(true);
     expect(outcome.kind).toBe('implement');
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
-    expect(deps.claimItem).toHaveBeenCalledWith('IMP-MED', { status: 'open', stage: 'plan_complete' }, '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'IMP-MED',
+      { status: 'open', stage: 'plan_complete' },
+      '/repo',
+      undefined,
+      'implement',
+    );
   });
 
   it('AC2: gate inactive — non-critical (high/low) dispatches when under threshold', async () => {

@@ -48,6 +48,7 @@ import {
 } from './downtime-worker.gates.js';
 import { paneCloseReaperDue } from './pane-close-scheduler.js';
 import { maybeRunBudgetReconcilePass } from './downtime-worker.budget-reconcile.js';
+import { maybeRunAuditLeaseRenewPass } from './downtime-worker.audit-lease-renew.js';
 import { capacityWithBranchEvidence } from './downtime-worker.branch-evidence.js';
 import {
   admitDispatch,
@@ -435,6 +436,8 @@ export function runPaneMaintenance(
   // already-closed set), so the two mechanisms never double-close.
   // Host-budget ledger reconciliation pass (WL-0MWFJDEY5002FBRE). 
   maybeRunBudgetReconcilePass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
+  // Audit-lease renewal sweep (WL-0MXMH5WB10025E19 AC1): fire-and-forget + cadence-bounded, like the reconcile pass.
+  maybeRunAuditLeaseRenewPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   if (paneCloseReaperDue(cfg.paneClose, ctx.lastPaneCloseReaperAt, tickNow)) {
     ctx.lastPaneCloseReaperAt = tickNow;
     const paneClose = cfg.paneClose!;

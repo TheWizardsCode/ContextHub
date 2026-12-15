@@ -64,6 +64,14 @@ export type { HerdrAgentSession } from './pane-discovery.js';
 export interface SessionEntry {
   type?: string;
   text?: string;
+  /**
+   * The message's `stopReason`, when the transcript recorded one
+   * (WL-0MXKTZHWN003SW8X). Carried so a consumer can tell a turn that ENDED
+   * cleanly (`stop`) from one that was cut short (`error`/`length`) without a
+   * second read. Absent on the simplified `{type, text}` shape and on
+   * messages that never recorded a stop reason (backward compatible).
+   */
+  stopReason?: string;
 }
 
 /** Default tail window when reading a session log (512 KiB). */
@@ -137,7 +145,19 @@ export function readFinalAssistantEntries(
       )
       .map((c) => c.text ?? '')
       .join('');
-    if (text !== '') entries.push({ type: 'assistant', text });
+    const stopReason =
+      typeof msg.stopReason === 'string' && msg.stopReason !== '' ? msg.stopReason : undefined;
+    // A turn that FAILED carries little or no text, so an empty-text assistant
+    // message must still be surfaced when it recorded a stop reason — otherwise
+    // the evidence gate would read an older, cleanly-ended message instead
+    // (WL-0MXKTZHWN003SW8X).
+    if (text !== '' || stopReason !== undefined) {
+      entries.push({
+        type: 'assistant',
+        text,
+        ...(stopReason !== undefined ? { stopReason } : {}),
+      });
+    }
   }
   return entries;
 }

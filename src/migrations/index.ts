@@ -296,6 +296,31 @@ export const MIGRATION_CATALOG: MigrationEntry[] = [
     }
   },
   {
+    id: '20261213-add-audit-fingerprint-schema',
+    description: 'Add nullable fingerprint_schema column to audit_results so a stored digest declares its formula (WL-0MXLZN6E1000Z8UE)',
+    safe: true,
+    // The column lives in audit_results, not workitems, so the plain
+    // requiredColumn check cannot see it; a `__meta:` sentinel is the
+    // established pattern (mirrors 20260923-add-audit-fingerprint). The
+    // additive store repair writes the same sentinel, so opening the CLI and
+    // `wl doctor upgrade` converge.
+    requiredColumn: '__meta:audit_fingerprint_schema_added',
+    apply: (db: Database.Database) => {
+      // The sibling `20260604-add-audit-results` migration creates the table
+      // first in catalog order; guard anyway so a filtered run cannot fail on
+      // a missing table (the store repair adds the column on next open).
+      if (tablePresent(db, 'audit_results')) {
+        const cols = db.prepare(`PRAGMA table_info('audit_results')`).all() as any[];
+        if (!cols.some(c => String(c.name) === 'fingerprint_schema')) {
+          db.exec(`ALTER TABLE audit_results ADD COLUMN fingerprint_schema INTEGER`);
+        }
+      }
+      try {
+        db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run('audit_fingerprint_schema_added', '1');
+      } catch (_e) { /* best-effort */ }
+    }
+  },
+  {
     id: '20260923-add-activity-at',
     description: 'Add nullable activityAt column to workitems so comment writes no longer bump updatedAt (WL-0MUBVH6JM0093KVM)',
     safe: true,

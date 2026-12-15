@@ -14,7 +14,11 @@ import { createDowntimeDeps } from './index.js';
 import { DOWNTIME_WL_TIMEOUT_MS, createAuditAvailabilityClient } from './downtime-worker.js';
 import { DISPATCHER_ASSIGNEE } from './index.claim.js';
 import { appendDowntimeLogEntry, DOWNTIME_LOG_FILE } from './downtime-log.js';
-import { reserve } from './host-dispatch-budget.js';
+import { readCoordinationLogEntries } from './downtime-log-coordination.js';
+import {
+  AUDIT_BUDGET_DIVERGENCE_REASON,
+} from './downtime-log-budget.js';
+import { HOST_BUDGET_STALE_WINDOW_MS, reserve } from './host-dispatch-budget.js';
 import { classifyAuditScope } from './downtime-worker.gates.js';
 import { resetExecFileAsync, resetWorklogDir, setExecFileAsync, setWorklogDir, type WorkItem } from './fetcher.js';
 import { setupHostCpuPin, makeTempDir, useIsolatedCoordinationDir } from './index.fixtures.js';
@@ -879,4 +883,117 @@ describe('createDowntimeDeps', () => {
     });
   });
 
+  // Pane-aware local audit evidence (WL-0MXMH6G3N008JNCU AC6): the pre-check's
+  // `readAuditLocalEvidence` caller threads the SAME `hostBudgetLivePanes(...)`
+  // projection the dispatch-admission path counts against, so a multi-hour
+  // audit whose pane is alive is no longer reported as `live: 0`.
+  describe('getActiveAudit threads the live-pane projection into the divergence evidence (AC6)', () => {
+    const AUDIT_ITEM = 'WL-AUDIT-LIVE';
+    const AUDIT_PANE = 'w1:p-audit-live';
+
+    /** The trusted machine-wide read: one live audit pane for AUDIT_ITEM. */
+    const livePaneRead = (records: Array<{ paneId: string; label: string }>) =>
+      vi.fn().mockResolvedValue({
+        ok: true as const,
+        count: records.length,
+        paneIds: records.map((record) => record.paneId),
+        records: records.map((record) => ({ ...record, agentStatus: 'working' })),
+      });
+
+    /** Seed a multi-hour audit: heartbeat far past the 2 h stale window. */
+    const seedStaleAudit = (): void => {
+      const seeded = reserve(
+        { kind: 'audit', itemId: AUDIT_ITEM, instanceId: 'instance-test', root: '/repo', paneId: AUDIT_PANE },
+        { now: Date.now() - HOST_BUDGET_STALE_WINDOW_MS - 60 * 60 * 1000, env: {} },
+      );
+      if (!seeded.ok) throw new Error(`audit ledger seed failed: ${seeded.reason}`);
+    };
+
+    it('counts the live audit and logs NO false divergence, with exactly ONE pane read', async () => {
+      const root = makeTempDir();
+      seedStaleAudit();
+      const panes = livePaneRead([
+        { paneId: AUDIT_PANE, label: `Downtime triggered audit Audit it - ${AUDIT_ITEM}` },
+      ]);
+      const deps = createDowntimeDeps(
+        '/path/to/send-to-pi.sh',
+        DISPATCHER_ASSIGNEE,
+        undefined,
+        undefined,
+        panes,
+      );
+      // The proxy refuses because it counts the ONE live audit (cap 1) — the
+      // exact shape the 2026-12-13 report carried.
+      deps.readAuditAvailability = async () => ({
+        status: 'ok',
+        availability: { cap: 1, live: 1, available: false },
+      });
+
+      const result = await deps.getActiveAudit(root);
+
+      expect(result).toMatchObject({ ok: true, active: true, source: 'proxy' });
+      // ONE pane-list read on the refusing path: the evidence reuses the same
+      // projection, it never spawns a second `herdr pane list`.
+      expect(panes).toHaveBeenCalledTimes(1);
+
+      // Both sides now agree, so nothing is logged as a divergence: the false
+      // `local {live: 0}` entry the report showed can no longer appear.
+      const entries = await readCoordinationLogEntries(root);
+      expect(
+        entries.filter((entry) => entry.reason === AUDIT_BUDGET_DIVERGENCE_REASON),
+      ).toHaveLength(0);
+    });
+
+    it('logs the divergence once the pane closes (the figure is not a permanent hold)', async () => {
+      const root = makeTempDir();
+      seedStaleAudit();
+      // An authoritative EMPTY pane read: the audit pane is gone.
+      const panes = livePaneRead([]);
+      const deps = createDowntimeDeps(
+        '/path/to/send-to-pi.sh',
+        DISPATCHER_ASSIGNEE,
+        undefined,
+        undefined,
+        panes,
+      );
+      deps.readAuditAvailability = async () => ({
+        status: 'ok',
+        availability: { cap: 1, live: 1, available: false },
+      });
+
+      await deps.getActiveAudit(root);
+
+      await vi.waitFor(async () => {
+        const entries = await readCoordinationLogEntries(root);
+        const divergences = entries.filter(
+          (entry) => entry.reason === AUDIT_BUDGET_DIVERGENCE_REASON,
+        );
+        expect(divergences).toHaveLength(1);
+        expect(divergences[0].auditBudget).toMatchObject({
+          proxy: { live: 1, cap: 1, available: false },
+          local: { live: 0, maxAudit: 1, source: 'pane-aware' },
+        });
+      });
+    });
+
+    it('pays NO pane read when the proxy admits (the admitting tick is unchanged)', async () => {
+      const root = makeTempDir();
+      const panes = livePaneRead([]);
+      const deps = createDowntimeDeps(
+        '/path/to/send-to-pi.sh',
+        DISPATCHER_ASSIGNEE,
+        undefined,
+        undefined,
+        panes,
+      );
+      deps.readAuditAvailability = async () => ({
+        status: 'ok',
+        availability: { cap: 1, live: 0, available: true },
+      });
+
+      await deps.getActiveAudit(root);
+
+      expect(panes).not.toHaveBeenCalled();
+    });
+  });
 });

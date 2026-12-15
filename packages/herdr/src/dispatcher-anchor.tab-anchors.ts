@@ -293,7 +293,14 @@ async function tryAdoptDormantWorkspace(
       created = null;
     }
     if (created === null) continue; // could not anchor into it; try the next
-    const anchor: DispatcherAnchor = { paneId: created.paneId, workspaceId };
+    const anchor: DispatcherAnchor = {
+      paneId: created.paneId,
+      workspaceId,
+      // The tab's freshly created root pane IS the adopted workspace's initial
+      // terminal: record it so the scheduled-dispatch success path can retire
+      // it once a live Pi session pane exists (WL-0MXHFEBNT007UPFW).
+      initialTerminalPaneId: created.paneId,
+    };
     if (!writeAnchor(dir, anchor)) {
       // A workspace we cannot record is never adopted (fail closed).
       return { status: 'unreadable' };
@@ -387,7 +394,14 @@ async function provisionDispatcherAnchorUnderLock(
       // Adopt the freshly-provisioned root pane into its own tab so the
       // workspace never shows a blank pane (WL-0MU2EOHK900425VU).
       await adoptRootPaneIntoNewTab(deps, created.paneId);
-      const anchor: DispatcherAnchor = { paneId: created.paneId, workspaceId: created.workspaceId };
+      const anchor: DispatcherAnchor = {
+        paneId: created.paneId,
+        workspaceId: created.workspaceId,
+        // `createWorkspace` auto-provisioned this root pane: capture it as the
+        // workspace's initial terminal so a successful scheduled dispatch can
+        // remove it without guessing a tab label (WL-0MXHFEBNT007UPFW).
+        initialTerminalPaneId: created.paneId,
+      };
       if (!writeAnchor(dir, anchor)) return null;
       return anchor;
     },

@@ -195,7 +195,13 @@ describe('dispatchFromOwnHead — continuable dependency-lookup hold (AC4)', () 
     expect(ctx.holds.dependencyLookup).toEqual({ reason: DEPENDENCY_LOOKUP_FAILED_REASON });
     // The broken item is never claimed; the plan behind it is.
     expect(deps.claimItem).toHaveBeenCalledTimes(1);
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-OK', expect.anything(), '/repo');
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-OK',
+      expect.anything(),
+      '/repo',
+      undefined,
+      'plan',
+    );
   });
 
   it('keeps the neutral hold (not null/no-candidate) when every candidate read fails', async () => {
@@ -261,7 +267,13 @@ describe('dispatchFromOwnHead — continuable dependency-lookup hold (AC4)', () 
     expect(outcome?.dispatched).toBe(true);
     expect(outcome?.candidate?.id).toBe('WL-OK');
     expect(base.holds.dependencyLookup).toEqual({ reason: DEPENDENCY_LOOKUP_FAILED_REASON });
-    expect(deps.claimItem).toHaveBeenCalledWith('WL-OK', expect.anything(), secondRoot);
+    expect(deps.claimItem).toHaveBeenCalledWith(
+      'WL-OK',
+      expect.anything(),
+      secondRoot,
+      undefined,
+      'plan',
+    );
   });
 });
 

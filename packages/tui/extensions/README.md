@@ -819,8 +819,9 @@ estimator and waits out a refusal instead of failing the turn:
 > `HERDR_LOCAL_PREFERENCE=local-preferred`). See `packages/herdr/README.md`.
 
 See `packages/herdr/README.md` and `docs/dev/downtime-dispatcher.md` for the
-policy knob (`downtimeLocalPreference` — default `remote-ok`, `local-preferred`
-opt-in) and the transport. Precedence (WL-0MVNUIW77000VYAX): an explicitly
+policy knob (`downtimeLocalPreference` — default `local-preferred` since
+WL-0MXNWTM1O000V03P, `remote-ok` opt-out) and the transport. Precedence
+(WL-0MVNUIW77000VYAX): an explicitly
 persisted setting > the low-priority rule (`low` → `local-preferred`) > the
 deployment default, so a low-priority dispatch arrives here with
 `HERDR_LOCAL_PREFERENCE=local-preferred` and its route-log line records that

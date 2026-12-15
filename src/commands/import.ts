@@ -1,11 +1,20 @@
 /**
  * Import command - Import work items and comments from JSONL file
+ *
+ * Lock classification (two-lock model, WL-0MXIHA7JQ000YV4V): `wl import`
+ * destroys and replaces the entire database, so it takes the store's MUTATION
+ * lock, not the publishing lock. The mutation lock is the same window a sync
+ * uses for its snapshot → merge → persist, which is what stops an import from
+ * running inside a sync's persist window and being clobbered. Taking the
+ * publishing lock instead would exclude syncs but leave the DB replacement
+ * racing a sync's local persist. The lock is always the STORE's mutation lock
+ * (`dataPath`, the DB being replaced), never the `--file` source being read.
  */
 
 import type { PluginContext } from '../plugin-types.js';
 import type { ImportOptions } from '../cli-types.js';
 import { importFromJsonl } from '../jsonl.js';
-import { withFileLock, getLockPathForJsonl } from '../file-lock.js';
+import { withStoreMutationLock } from '../mutation-lock.js';
 
 export default function register(ctx: PluginContext): void {
   const { program, dataPath, output, utils } = ctx;
@@ -18,8 +27,9 @@ export default function register(ctx: PluginContext): void {
     .action((options: ImportOptions) => {
       utils.requireInitialized();
       const filePath = options.file || dataPath;
-      const lockPath = getLockPathForJsonl(filePath);
-      withFileLock(lockPath, () => {
+      // Lock the store being replaced, not the input file: the destructive
+      // DB replacement is what must not run inside a sync's persist window.
+      withStoreMutationLock(dataPath, () => {
         const db = utils.getDatabase(options.prefix);
         const { items, comments, dependencyEdges, auditResults, acceptanceCriteria } = importFromJsonl(filePath);
         // SAFETY: db.import() is destructive (clears all items before inserting).

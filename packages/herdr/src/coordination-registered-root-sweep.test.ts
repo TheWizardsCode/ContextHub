@@ -265,7 +265,13 @@ describe('registered-root sweep — reachability and canonical ranking (parent A
       expect(outcome.kind).toBe('implement');
       expect(outcome.candidate?.id).toBe('WL-SWEEP-1');
       // The claim, the marker and the pane all land in the REGISTERED root.
-      expect(deps.claimItem).toHaveBeenCalledWith('WL-SWEEP-1', expect.anything(), root);
+      expect(deps.claimItem).toHaveBeenCalledWith(
+        'WL-SWEEP-1',
+        expect.anything(),
+        root,
+        undefined,
+        'implement',
+      );
       expect(deps.spawnAgentPane).toHaveBeenCalledWith(
         expect.stringContaining('/skill:implement WL-SWEEP-1'),
         expect.objectContaining({ cwd: root }),
