@@ -508,6 +508,7 @@ interface ResumeSpies {
   startCalls: Array<[string, StalledResumeStartOptions]>;
   recorded: DowntimeLogEntry[];
   flagged: string[];
+  cleared: string[];
 }
 
 /**
