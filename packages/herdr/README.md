@@ -959,7 +959,12 @@ the mid-task share is flat across thresholds, so 75 s's extra 15 s (the
 superseded WL-0MUV0VEFW007ZBB7 ratifier) bought only
 ~1 pp of collision reduction while discarding ~half the quiet windows. The
 per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s
-comment (`downtime-worker.constants.ts`). When the proxy serves the
+comment (`downtime-worker.constants.ts`). Re-measured 2026-12-14/15 under the
+current cache (dated report
+[`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`](../../docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md)):
+the hazard curve is flat 30 → 90 s (still-quiet 4.65 % at 60 s, mid-task
+85–87 %) and collisions no longer incur a cold-prefill penalty, so the
+recommendation is to keep the 60 s default (no change). When the proxy serves the
 authoritative `local_idle_seconds`, this threshold is compared against that
 idle age rather than the locally accumulated idle run (see
 *Proxy-authoritative idle age* below)

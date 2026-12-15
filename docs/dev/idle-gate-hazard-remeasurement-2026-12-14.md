@@ -9,10 +9,10 @@ this file is the accumulative report, kept as a dated historical record.
 |---|---|
 | Window, method and cache configuration | WL-0MXNNWBTB008YXY0 (this section) |
 | Effective idle gate and per-tier free-slot budget | WL-0MXNNWCMR0065QHG (this section) |
-| Hazard table and volume | WL-0MXNNWE9C005QDZO (pending) |
+| Hazard table and volume | WL-0MXNNWE9C005QDZO (this section; proxy-side dated artefact in `llm-manager` `docs/dev/idle-gate-hazard-re-measurement-2026-12-15.md`) |
 | Collision cost under the current cache | WL-0MXNNWF2A003EFAB (this section) |
 | Free-slot block analysis and single-slot assessment | WL-0MXNNWFVD007OJAM (this section) |
-| Recommendation and follow-ups | WL-0MXNNWGP1005CFLF (pending) |
+| Recommendation and follow-ups | WL-0MXNNWGP1005CFLF (this section) |
 
 ## Effective idle gate and per-tier free-slot budget
 
@@ -286,6 +286,96 @@ Note: the llama-server instance live at archive time started at
 `21:15:45` GMT (a restart after the window closed, coinciding with the
 `proxy.log.2026-12-14_211540` rotation). The window's configuration is the one
 above because none of these keys changed at or after that restart.
+
+## Hazard table and volume
+
+Delivered as the dated proxy-side artefact
+`docs/dev/idle-gate-hazard-re-measurement-2026-12-15.md` in the `llm-manager`
+repo (commit `a9e3aef30`, item WL-0MXNNWE9C005QDZO) — the documented
+cross-repo remedy (WL-0MXN4WVSB008M42R), because the analyser script
+(`scripts/idle_gate_hazard_analysis.py`) and its tests live in `llm-manager`.
+The section below is the summary integrated into this ContextHub report; the
+full text (definitions, caveats, reproducible commands) is in that dated
+artefact.
+
+- **Window:** `2026-12-12 20:00:00` → `2026-12-14 20:00:00` GMT (the canonical
+  48 h window pinned above).
+- **Source:** the verified archive `raw/` (23 proxy segments, no gaps,
+  `sha256sum -c SHA256SUMS` OK).
+- **Cache configuration in effect:** the one recorded above (`cache-ram`
+  40,960 MiB, `ctx-checkpoints` 32, `local_model_ctx_size` 655,360 tokens,
+  `session_slot_pool_size` 2, `local_max_concurrent_prefills` 1,
+  `local_idle_admit_enabled: true` / 60 s,
+  `local_idle_lease_reuse_enabled: true`, model alias `Qwen`).
+- **Exact command (from the `llm-manager` checkout):**
+
+  ```bash
+  python3 scripts/idle_gate_hazard_analysis.py \
+      --log-dir /tmp/idle-gate-hazard-2026-12-15/raw \
+      --start "2026-12-12 20:00:00" --end "2026-12-14 20:00:00" \
+      --thresholds 30,45,60,90,180 --json
+  ```
+
+Totals over the window: **3,722 returns** from **353 returning sessions**
+(4,098 local turns / 373 local sessions), **844** pool-level quiet windows.
+
+| Threshold (s) | Still quiet (%) | Still-quiet count / 3,722 | Mid-task (%) | Mid-task count / still-quiet | Pool quiet ≥ T (%) | Pool quiet windows ≥ T / 844 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 30 | 7.63 | 284 | 85.92 | 244 | 9.72 | 82 |
+| 45 | 5.70 | 212 | 87.26 | 185 | 8.06 | 68 |
+| 60 | 4.65 | 173 | 87.28 | 151 | 7.58 | 64 |
+| 90 | 3.57 | 133 | 84.96 | 113 | 6.99 | 59 |
+| 180 | 2.90 | 108 | 84.26 | 91 | 5.69 | 48 |
+
+**Definitions** (pinned by `tests/test_idle_gate_hazard_analysis.py`):
+- *Return*: a local `Stream finished` for session S paired with the next local
+  `Stream started` for S inside the window; the gap is the elapsed time.
+- *Still quiet at T*: of all returns, the share whose gap is **strictly
+  greater** than T seconds (a returning session a T-second gate would still be
+  waiting on).
+- *Mid-task at T*: of the returns still quiet at T, the share whose returning
+  turn is followed by at least one further local turn for the same session.
+- *Pool quiet ≥ T*: a pool-level quiet window opens when the **last** active
+  local stream finishes and closes at the next local `Stream started` (or at
+  `--end`); the share is windows of at least T seconds over all 844 open
+  windows.
+
+**Supporting distribution.** Return gaps (3,722): p50 2.9 s, p75 7.4 s, p90
+20.6 s, p95 53.1 s, p99 2,688 s, max 31,296 s. Pool quiet windows (844): p50
+2.8 s, p75 6.9 s, p90 26.2 s, p99 1,046 s; they total **12.23 h = 25.47 %** of
+the window, and the 64 windows ≥ 60 s hold **11.11 h** (23.16 %).
+
+**Against the pre-cache-change 48 h local-Qwen study (WL-0MX4UR6LO009OIC1):**
+still-quiet is higher at every comparable threshold (30 s 7.63 % vs 4.1 %;
+60 s 4.65 % vs 3.1 %), pool-level quiet shares are lower (30 s 9.72 % vs
+17.3 %; 60 s 7.58 % vs 10.1 %), and mid-task is higher (85–87 % vs 59–64 %) —
+the last gap is partly definitional (the pinned contract counts a later turn
+anywhere in the window) and the comparison is **directional only**, not a
+like-for-like replication (the prior study's pipeline is not archived). The
+curve is flat from 30 s to 90 s: still-quiet falls (7.63 → 3.57 %) while
+mid-task barely changes (85.9 → 85.0 %).
+
+**Volume** (`.worklog/downtime-dispatches.log`, inside the window the ring
+covers 20.53 h, `2026-12-13T23:28:05Z` → `2026-12-14T20:00:00Z`;
+coordination logs cover 21 h): **30** non-enrichment dispatch records (17
+distinct work items) — implement 9, audit 8, plan 7, intake 4, scheduled 2;
+audit share **26.7 %**; **35.1 dispatches/day** (audit 9.4/day); lower bound
+spread over the full 48 h: 15.0/day (audit 4.0/day). The first ~27.5 h of the
+window is no longer in the ring-capped dispatch log.
+
+**Expected benefit in dispatches/day.** 60 → 45 s exposes 39 more returning
+sessions per 48 h (still quiet 4.65 → 5.70 %, 173 → 212 of 3,722; 34 of the 39
+are mid-task) = **~0.81 potentially interrupted returns/day**; 60 → 90 s avoids
+40 still-quiet returns per 48 h (~0.83/day) and costs 5 pool quiet windows per
+48 h (64 → 59 of 844, 0.59 pp). At 35.1 dispatches/day a threshold change
+moves the expected interruption count by **well under one session per day**.
+
+**Limitations.** n = 11 colliding interactive 16–32 k prompts in the sibling
+collision-cost section (directional only); llama router-mode data is
+day-attributed and covers 36.5 h of uptime, not the exact 48 h window; the
+volume figure is over the 20.53 h of log coverage, not the full 48 h; the
+prior-study comparison is directional. Authoritative reproducible commands,
+definitions and caveats: the `llm-manager` dated artefact above.
 
 ## Collision cost under the current cache
 
@@ -740,3 +830,119 @@ print('audit-tier-budget-skipped:', len(ats),
       dict(collections.Counter(e.get('skippedTier') for e in ats)))
 PY
 ```
+
+## Recommendation and follow-ups
+
+Dated **2026-12-15**, integrating the archive/current-state (2026-12-14),
+hazard/volume (2026-12-15) and collision-cost/free-slot (2026-12-15)
+sections above. Window: 48 h `2026-12-12 20:00:00` → `2026-12-14 20:00:00` GMT.
+Cache configuration in effect: `cache-ram` 40,960 MiB, `ctx-checkpoints` 32,
+`local_model_ctx_size` 655,360 tokens (327,680/slot),
+`session_slot_pool_size` 2, `local_max_concurrent_prefills` 1,
+`local_idle_admit_enabled: true` (60 s),
+`local_idle_lease_reuse_enabled: true`, model alias `Qwen`. Sample sizes and
+confidence limits: 3,722 returns / 353 sessions / 844 pool quiet windows, 30
+dispatches over 20.53 h of log coverage (35.1/day), 11 colliding interactive
+16–32 k prompts (directional only), whole-corpus router-mode full-prefill
+rate 49 of 1,470 tasks (3.3 %, day-attributed, 36.5 h uptime) — the
+comparison with the pre-cache-change study is directional, not a replication.
+
+**This item ships no behaviour change.** Both recommendations are *no
+change*; the follow-ups record the not-warranted closure of the pre-filed
+single-slot gate item and one measurement-tooling gap.
+
+### (a) Idle-threshold default — keep 60 s
+
+**Recommendation: keep the shipped default, no code or config change.**
+
+- **Keys and effective value on this box:** `downtimeIdleThresholdMs` is absent
+  from `~/.config/herdr/worklog-plugin.json`, so the shipped
+  `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 60_000`
+  (`packages/herdr/src/downtime-worker.constants.ts:148`) applies; the floor is
+  `DOWNTIME_IDLE_THRESHOLD_FLOOR_MS = 1_000` (`:124`), clamped by
+  `clampDowntimeIdleThresholdMs` (`downtime-worker.clamps.ts:71`). Dispatch
+  poll interval `DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000` (`:125`).
+- **Why keep it.** Under the current cache the still-quiet share is *higher*
+  than the pre-cache-change study at every comparable threshold (60 s: 4.65 %
+  vs 3.1 %), mid-task is 85–87 % and flat, and the hazard curve is flat from
+  30 s to 90 s (7.63 → 3.57 %). At 35.1 dispatches/day a threshold change moves
+  the expected interruption count by well under one session per day in either
+  direction: 60 → 45 s exposes ~0.81 more potentially interrupted returns/day
+  (34 of 39 mid-task); 60 → 90 s avoids ~0.83/day but loses 5 pool quiet
+  windows per 48 h (0.59 pp). The collision-cost re-measurement shows the
+  original penalty (cold prefill 8 % → 31 %, first byte 3.2 s → 14.6 s) no
+  longer holds under the current cache — 10 of 11 colliding interactive
+  16–32 k prompts restored their own slot (median cached ratio 0.8), first
+  byte p50 1.10 s vs 1.55 s control, whole-corpus router-mode full-prefill
+  rate 3.3 % (49 of 1,470) — so the threshold is a marginal lever, not a
+  material one. The evidence supports neither a shorter nor a longer default.
+- **Rollback.** Not applicable (no value changes). If an operator wants to
+  experiment, no code change is needed: set `downtimeIdleThresholdMs` (ms, e.g.
+  `45000` or `90000`) in `~/.config/herdr/worklog-plugin.json`; removing the
+  key restores the 60,000 ms default.
+
+### (b) Free-slot minima — keep every tier's minimum
+
+**Recommendation: no change to any free-slot minimum or tier gate.**
+
+- **Keys and shipped values:** `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS = 2`
+  (`downtime-worker.constants.ts:174`), a ceiling resolved against the live
+  pool by `resolveRequiredFreeSlots` as `min(configured, total_slots −
+  DOWNTIME_SPARE_CAPACITY_SLOTS)` with `DOWNTIME_SPARE_CAPACITY_SLOTS = 1`
+  (`:155`) → **1 of 2 free** at the shipped `N=2`; this box's operator
+  override `downtimeRequiredFreeSlots: 1` is inert at `N=2` (same resolution)
+  and would differ only at `N ≥ 3`. "Both slots free" holds for the audit
+  parent / unknown-scope tier only: `DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2`
+  (`:206`). Leaf audits have `DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS = 1` (`:219`)
+  but `DEFAULT_DOWNTIME_LEAF_AUDIT_IMMEDIATE = false` (`:228`) keeps the
+  relaxed leaf band unreachable at `N=2`.
+- **Why no change (audit parent minimum stays 2).** At `freeSlots = 1` (411
+  decision entries: 368 no-dispatch, 43 dispatch) **190** no-dispatch entries
+  (51.6 %) are `audit-tier-budget-skipped`, all `skippedTier: "audit"` — the
+  only tier blocked by the free-slot budget; single-pane tiers already resolve
+  to 1 of 2 and are not blocked (43 dispatches at `freeSlots = 1`). The 46
+  `audit-budget-saturated` entries are the proxy-derived audit concurrency cap
+  (`budget {live: 1, max: 1}`), not a free-slot block. Dropping the parent
+  audit minimum to 1 would break the interactive-slot invariant
+  (`DOWNTIME_SPARE_CAPACITY_SLOTS = 1`) when the Phase 2 child
+  (`AUDIT_PHASE2_PARALLELISM = '1'`) needs its second slot, and gains no
+  throughput: the audit budget caps live audits at 1 anyway,
+  `local_max_concurrent_prefills: 1` serialises the prefills, of the 190
+  audit-skipped ticks 43 already dispatched a single-pane tier in the same
+  tick, and the proxy-side dispatch-class map documents the same invariant
+  (`local_dispatch_kind_min_free_slots: {audit: 2, leaf-audit: 1, implement:
+  1, plan: 1}`, proxy host `proxy/config.yaml:2434-2437`).
+- **Leaf-audit band stays off by default.** The 190 skipped entries do not
+  distinguish leaf from parent candidates (the relaxed leaf band is
+  unreachable at `N=2` while `downtimeLeafAuditImmediate` is `false` and
+  `requiredFreeSlots = 1`), so there is no measured leaf-only claim to justify
+  flipping `DEFAULT_DOWNTIME_LEAF_AUDIT_IMMEDIATE` to `true`. The operator
+  opt-in `downtimeLeafAuditImmediate: true` in
+  `~/.config/herdr/worklog-plugin.json` remains the lever for trusted-leaf
+  1-slot throughput, with `DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS = 1` unchanged.
+- **Rollback.** Not applicable (no value changes). Any future change to these
+  keys/constants reverts by restoring the values above (or the operator
+  removing its `downtimeRequiredFreeSlots` / `downtimeLeafAuditImmediate`
+  override).
+
+### Follow-ups
+
+- **WL-0MXNR2O6T003IVQ2 — closed as not-warranted** (per its own constraint:
+  "if its recommendation is to keep the strict gate, close this item as
+  not-warranted rather than implementing"). The recommendation above keeps the
+  idle threshold at 60 s and keeps every tier minimum; the audit parent minimum
+  stays 2 for the reasons in (b). Note the relaxation the item asks for
+  (dispatch while one slot is busy, once a slot has been continuously free for
+  the 60 s threshold) is **already** shipped for single-pane tiers via the
+  per-slot continuous-free gate (`thresholdMetCount >= requiredFreeSlots`,
+  `downtime-worker.orchestrator-tick.ts`; per-slot idle tracker
+  WL-0MSG7P9N8009PCKG) — the 43 dispatches at `freeSlots = 1` above confirm it;
+  what remains stricter is only the audit parent minimum, which the evidence
+  says to keep.
+- **WL-0MXOLCJ52001EPBU — router-mode llama-server log support in
+  `prompt_cache_analysis.py`** (`llm-manager`, low priority): the collision-cost
+  slice could not run the canonical tool over router-mode logs and used a
+  bespoke parser; adding router-mode line support would make future windows
+  measurable with the canonical tool. Filed with `wl create`, linked from the
+  parent WL-0MXNILW22002O3BC by comment.
+
