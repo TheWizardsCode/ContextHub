@@ -11,7 +11,7 @@ this file is the accumulative report, kept as a dated historical record.
 | Effective idle gate and per-tier free-slot budget | WL-0MXNNWCMR0065QHG (this section) |
 | Hazard table and volume | WL-0MXNNWE9C005QDZO (pending) |
 | Collision cost under the current cache | WL-0MXNNWF2A003EFAB (this section) |
-| Free-slot block analysis and single-slot assessment | WL-0MXNNWFVD007OJAM (pending) |
+| Free-slot block analysis and single-slot assessment | WL-0MXNNWFVD007OJAM (this section) |
 | Recommendation and follow-ups | WL-0MXNNWGP1005CFLF (pending) |
 
 ## Effective idle gate and per-tier free-slot budget
@@ -502,3 +502,241 @@ label alone does not carry the prefix ratio needed to price a restored prompt.
   llm-manager would make future windows measurable with the canonical tool and
   without a bespoke parser; this item only used the tool as-is and did not
   modify the llm-manager repo.
+
+## Free-slot block analysis and single-slot dispatch assessment
+
+Snapshot **2026-12-15T00:34:35Z** (read-only). Both logs are appended live by
+the running downtime worker, so counts drift with the snapshot time; the
+reproducible command at the end of this section re-derives every figure.
+
+### Measured windows and sources
+
+| Source (read-only) | Files | Window (UTC) | Span | Records |
+|---|---|---|---|---|
+| `.worklog/downtime-coordination.log{,.1,.2,.3}` | 4 segments | 2026-12-14T03:34:33Z → 2026-12-15T00:33:57Z | 20.99 h | 1,405 `kind: decision` entries (1,314 no-dispatch, 70 dispatch, 21 `audit-budget-divergence`) + 285 coordination |
+| `.worklog/downtime-dispatches.log` | 1 file | 2026-12-13T16:50:44Z → 2026-12-15T00:32:46Z | 31.70 h | 100 lines: 80 dispatch records + 20 `wl-error` records |
+
+- Decision entries are from the running plugin source commit
+  `1e005042bd2e3a690c5b2710866679220b48a355` on host `rgardler-ai-laptop` —
+  the same commit as the sibling sections, so the constant line numbers
+  quoted there hold here.
+- Dispatch records by `kind`: 25 implement, 19 plan, 18 audit, 16 intake, 2
+  scheduled. 39 of the 80 are enrichment records pairing a spawned pane's
+  `paneId` onto the initial dispatch record, leaving **41 unique dispatches**
+  (13 implement, 9 audit, 9 plan, 8 intake, 2 scheduled). The brief's earlier
+  read (19 audit, 22 plan, 23 implement, 14 intake) predates the latest
+  rotation/appends.
+
+### Block counts at `freeSlots = 1` (the 1-of-2 window)
+
+411 decision entries recorded `freeSlots: 1` (368 `no-dispatch`, 43
+`dispatch`). The no-dispatch entries by reason:
+
+| Reason | Entries | Class | Tier affected |
+|---|---:|---|---|
+| `audit-tier-budget-skipped` | 190 | **free-slot budget only** | audit (parent / unknown scope) |
+| `cpu-saturated` | 52 | contention (host CPU) | tick-wide (all tiers) |
+| `audit-budget-saturated` | 46 | audit concurrency cap (`budget {live:1, max:1}`) — **not** free-slot | audit |
+| `capacity-saturated` | 25 | contention (proxy `capacityHint: saturated`) | tick-wide (all tiers) |
+| `prefill-eta` | 19 | contention / prefill ETA (17 `idle`, 2 `prefill_bound`) | tick-wide (all tiers) |
+| `wl-error` | 15 | worklog CLI error | tick-wide |
+| `reservation-refused` | 9 | reserve handshake refusal | tick-wide |
+| `idle-window-spent` | 8 | idle-window launch fence | tick-wide |
+| `host-budget-implement` | 4 | host dispatch budget | implement |
+| **no-dispatch total** | **368** | | |
+
+| Class | Entries | Share of 368 |
+|---|---:|---:|
+| **Free-slot budget only** (`audit-tier-budget-skipped`; `slots-unavailable` was 0) | 190 | 51.6 % |
+| Contention / prefill (`cpu-saturated` 52 + `capacity-saturated` 25 + `prefill-eta` 19; `idle-age-pending` was 0 at `freeSlots = 1`) | 96 | 26.1 % |
+| Audit concurrency budget (`audit-budget-saturated`) | 46 | 12.5 % |
+| Other gates (`wl-error` 15, `reservation-refused` 9, `idle-window-spent` 8, `host-budget-implement` 4) | 36 | 9.8 % |
+
+**Which tiers the free-slot blocks hit.** Only the **audit tier**: every one
+of the 190 `audit-tier-budget-skipped` entries carries `skippedTier: "audit"`
+and `effectiveFreeSlots: 1`. The single-pane tiers (implement, plan, intake,
+scheduled) resolve to 1 of 2 free slots (`resolveRequiredFreeSlots`,
+`downtime-worker.constants.ts:187`), so a 1-of-2 window already admits them —
+no other tier has a free-slot block at `freeSlots = 1` (and `slots-unavailable`
+never fired). "Blocked only by the free-slot budget" therefore means "the
+audit tier held out of a 1-of-2 window by `DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2`".
+
+**Reading the 190.** `audit-tier-budget-skipped` is the non-blocking
+observation emitted at `downtime-worker.orchestrator-tick.ts:982-998` when
+`admitted.freeSlots < DOWNTIME_AUDIT_MIN_FREE_SLOTS` and no relaxed leaf-audit
+pin was granted. With the default `DEFAULT_DOWNTIME_LEAF_AUDIT_IMMEDIATE =
+false` (`downtime-worker.constants.ts:228`) the C4 relaxed leaf band is
+unreachable at N=2 (`thresholdMetCount >= DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS`
+and `< cfg.requiredFreeSlots = 1` cannot both hold,
+`orchestrator-tick.ts:848-849`), so the 190 counts leaf and parent candidates
+alike; the entry does not distinguish them. 43 of the 190 coincide to the
+second with a `kind: decision, operation: dispatch` entry at `freeSlots: 1` —
+the tick dispatched a single-pane tier while the audit tier was skipped; the
+other 147 were no-dispatch ticks.
+
+**Premise correction — `audit-budget-saturated` at `freeSlots = 1` is not a
+free-slot block.** The brief's early read grouped the 46
+`audit-budget-saturated` entries at `freeSlots = 1` with the free-slot blocks.
+The evidence shows otherwise:
+
+- every `audit-budget-saturated` entry in the window (188: 46 at `freeSlots =
+  1`, 142 at `freeSlots = 2`) carries `budget: {"live": 1, "max": 1}` — the
+  proxy-derived audit concurrency budget is saturated (one audit live, cap 1);
+- the 142 at `freeSlots = 2` (both slots free) cannot be free-slot blocks, so
+  the same reason at `freeSlots = 1` is not one either;
+- admission had already passed on those ticks (`admit: true`, a granted
+  `reservationTicket`, then `reservationReleased: true`), and the per-offer
+  evidence at `freeSlots = 1` names 60 `audit-budget` gate rejections, 16
+  `audit-slot-min` and 1 `not-dispatchable` (at `freeSlots = 2`: 175
+  `audit-budget`, 1 `not-dispatchable`). 16 audit offers inside those 46 ticks
+  were refused by the 2-slot floor as well, but the terminal reason — and the
+  dominant audit block across both free-slot bands — is the one-live-audit
+  cap, not the slot budget. 188 of the 1,405 decision entries (13.4 %) carry
+  this reason.
+
+### Single-slot parent-audit dispatch assessment
+
+**What `DOWNTIME_AUDIT_MIN_FREE_SLOTS = 2` protects.**
+`downtime-worker.constants.ts:206` is a slot-count minimum evaluated against
+the **raw** `freeSlots`, never against `effectiveFreeSlots`
+(`docs/dev/downtime-dispatcher.md:2736-2745`). A parent audit runs a parent
+pane plus its Phase 2 child deep-analysis; `AUDIT_PHASE2_PARALLELISM: '1'`
+(`downtime-worker.pane.ts:271`; rationale `:238-241`) keeps the fan-out
+strictly serial, so parent + one child = **two concurrent local sessions =
+two local slots**. That is why the audit tier's minimum is 2 while every other
+tier's is 1.
+
+**Dropping it to 1 at N=2 — what would happen.**
+
+1. **The interactive-slot invariant breaks.** `DOWNTIME_SPARE_CAPACITY_SLOTS =
+   1` (`constants.ts:155`) caps the tick gate at `N − 1` free slots:
+   `resolveRequiredFreeSlots(2, 2) = 1`, i.e. at N=2 downtime may occupy at
+   most one slot and the free slot at dispatch time is the **spare** promised
+   to interactive work. A parent audit dispatched at `freeSlots = 1` takes
+   that spare slot (2 of 2 occupied once its requests run). When the Phase 2
+   child starts it needs a second slot: either (a) none is free, so the child
+   queues behind the parent / whatever took the other slot — the audit's
+   serial Phase 2 simply stalls and the audit takes longer; or (b) the other
+   slot has freed (e.g. the interactive job finished) and the child takes it —
+   both slots are now downtime, again with no interactive spare. Either way
+   "one slot stays free for interactive work at N=2" cannot hold for a parent
+   audit dispatched from a 1-of-2 window.
+2. **Throughput: no gain.** The audit tier is capped at **one live audit** by
+   the proxy-derived audit budget (`budget {live: 1, max: 1}` on all 188
+   `audit-budget-saturated` entries), and `AUDIT_PHASE2_PARALLELISM = '1'`
+   allows only one child at a time anyway. A single-slot dispatch can only
+   start the *same* one audit earlier within the 1-of-2 window; the Phase 2
+   child's own second-slot demand returns as soon as Phase 1 ends. The Phase 2
+   child is also a `--no-extensions` child process: the dispatch's reservation
+   ticket is beneficiary-bound to the pane's own **first** request within a
+   10 s TTL (`DEFAULT_RESERVATION_TTL_SECONDS = 10`, `local-reservation.ts:174`,
+   comment `:284-287`) and cannot be used by the child, which must take its
+   own reservation/slot. Of the 190 audit-skipped ticks, 43 already dispatched
+   a single-pane tier in the same tick, so the audit could not have started on
+   those anyway.
+3. **Admission-stack interaction** (proxy host `~/projects/llm` checkout at
+   `7e3d7cf86`, verified 2026-12-15; the brief's `proxy/config.yaml:2963` line
+   number is from the stale local `llm-manager` checkout — on the proxy host
+   the same keys are at `:3316-3317`):
+   - **Idle-aware local admission** — `local_idle_admit_enabled: true`,
+     `local_idle_admit_seconds: 60` (`proxy/config.yaml:3316-3317`). It fires
+     only when the local backend has been **idle ≥ 60 s and nothing is queued,
+     in flight or loading**; at `freeSlots = 1` a slot is generating, so it is
+     already ineligible, and a single-slot audit keeps the backend busier for
+     longer, so it fires *less* often. It neither neutralises nor softens the
+     change; it amplifies the cost for the economic-bypass prompts that rely
+     on it.
+   - **Resident-prefix ETA pricing** — `prefill_eta_kind:
+     reference_cold_bound` in 60,568/60,568 status snapshots of the archived
+     window (`prefill_eta_assumed_cached_ratio: 0.0`, `prefill_eta_calibrated`
+     true in 44.9 %; see the collision-cost section) — the guard prices a
+     newcomer against a cold bound and does not discount a second concurrent
+     session. It is a paced-stop gate in its own right: 19 `prefill-eta`
+     refusals at `freeSlots = 1` (5 at `freeSlots = 2`) show the guard already
+     defers dispatches. A single-slot audit would hit the same guard, so it
+     adds a stop condition rather than gaining capacity.
+   - **Prefill cap** — `local_max_concurrent_prefills: 1`
+     (`proxy/config.yaml:2189`). This **neutralises** the concurrency hazard
+     (no two prefills run at once, so an audit cannot double the prefill load
+     on an interactive prompt) but **amplifies** latency: with one prefill
+     gate, the audit's and the interactive prompt's prefills serialise
+     (head-of-line), and the Phase 2 child's large deep-analysis prefill
+     queues behind whatever holds the gate.
+     `docs/dev/downtime-dispatcher.md:2736-2745` also records that
+     `effectiveFreeSlots` (the prefill-capped count) is deliberately never
+     used for the audit slot minimum.
+   - **Proxy-side tier floor** — the proxy's dispatch-class map has
+     `local_dispatch_kind_min_free_slots: {audit: 2, leaf-audit: 1, implement:
+     1, plan: 1}` (`proxy/config.yaml:2434-2437`, comment `:2427-2429`) and
+     returns `429 reason=min_free_slots_unmet` for an `audit`-kind reserve with
+     fewer than 2 free slots. herdr's reserve/probe body
+     (`buildLocalReservationRequest`, `local-reservation.ts:258-266`:
+     `estimated_tokens`, `priority`, `cache_state`) sends no `kind`, so the
+     proxy applies floor 0 (fail-open) for the dispatcher's own reservations:
+     dropping the herdr constant alone would not trip the proxy floor, and the
+     herdr-side `DOWNTIME_AUDIT_MIN_FREE_SLOTS` is the effective gate — but the
+     proxy map documents the same invariant for `kind`-sending callers and
+     changing it needs a server restart (`:2432-2433`).
+   - **Reserve probe / admission** — the dry-run probe
+     (`downtime-worker.admission-probe.ts`) and the reservation handshake
+     already **admit** at `freeSlots = 1`: the 46 `audit-budget-saturated`
+     ticks at `freeSlots = 1` carry `admit: true` with a granted ticket (then
+     released). The proxy is not what holds the audit back at one free slot —
+     the herdr slot minimum and the audit budget are.
+
+**Verdict.** Do **not** lower `DOWNTIME_AUDIT_MIN_FREE_SLOTS` to 1 for
+parent / unknown-scope audits. At N=2, `freeSlots = 1` is exactly the spare
+slot; a parent audit needs 2 slots (parent + `AUDIT_PHASE2_PARALLELISM = 1`
+child), the audit budget caps live audits at 1 anyway, and
+`local_max_concurrent_prefills: 1` serialises the prefills regardless — so a
+single-slot parent audit would at best start the same audit a little earlier
+and would break the interactive-slot invariant (`DOWNTIME_SPARE_CAPACITY_SLOTS
+= 1`) when the Phase 2 child needs its second slot. The intended 1-slot audit
+path is the leaf-audit band (`DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS = 1`), which
+is already implemented but ships off (`DEFAULT_DOWNTIME_LEAF_AUDIT_IMMEDIATE =
+false`); if any 1-slot audit throughput is wanted, the lever is opting into
+that band for trusted leaves, not lowering the parent minimum.
+
+### Reproducible command
+
+```python
+# Run from the worklog root:  cd <ContextHub>/.worklog && python3 - <<'PY'
+import json, glob, collections
+
+def load(pat):
+    for f in sorted(glob.glob(pat)):
+        for line in open(f):
+            line = line.strip()
+            if line:
+                try: yield json.loads(line)
+                except ValueError: pass
+
+rows = list(load('downtime-coordination.log*'))
+dec = [e for e in rows if e.get('kind') == 'decision']
+at = [e['at'] for e in rows if e.get('at')]
+print('decision window:', min(at), '->', max(at), 'entries:', len(dec))
+
+d = list(load('downtime-dispatches.log'))
+dt = [e.get('dispatchedAt') or e.get('at') for e in d if e.get('dispatchedAt') or e.get('at')]
+print('dispatch window:', min(dt), '->', max(dt), 'lines:', len(d))
+print('dispatch records by kind:',
+      dict(collections.Counter(e['kind'] for e in d if e.get('dispatchedAt'))))
+
+nd1 = [e for e in dec if e.get('operation') == 'no-dispatch' and e.get('freeSlots') == 1]
+print('no-dispatch at freeSlots=1:', len(nd1))
+for r, n in collections.Counter(e.get('reason') for e in nd1).most_common():
+    print(f'  {r:26s} {n}')
+print('dispatch at freeSlots=1:',
+      sum(1 for e in dec if e.get('operation') == 'dispatch' and e.get('freeSlots') == 1))
+
+sat = [e for e in dec if e.get('reason') == 'audit-budget-saturated']
+print('audit-budget-saturated:', len(sat),
+      dict(collections.Counter(e.get('freeSlots') for e in sat)),
+      dict(collections.Counter(json.dumps(e.get('budget'), sort_keys=True) for e in sat)))
+
+ats = [e for e in dec if e.get('reason') == 'audit-tier-budget-skipped']
+print('audit-tier-budget-skipped:', len(ats),
+      dict(collections.Counter(e.get('freeSlots') for e in ats)),
+      dict(collections.Counter(e.get('skippedTier') for e in ats)))
+PY
+```
