@@ -84,11 +84,12 @@ describe('defaultSettings', () => {
     expect(defaultSettings.downtimeModel).toBe('plan');
   });
 
-  it('defaults downtimeLocalPreference to remote-ok (WL-0MVNUHWH500196K1)', () => {
-    // Unattended downtime panes go remote rather than stalling on a contended
-    // local slot; `local-preferred` is the explicit per-deployment opt-in.
-    // This supersedes the C4-AC1 `local-only` default (WL-0MVLJTV03000KIQZ).
-    expect(defaultSettings.downtimeLocalPreference).toBe('remote-ok');
+  it('defaults downtimeLocalPreference to local-preferred (WL-0MXNWTM1O000V03P)', () => {
+    // Dispatched downtime panes stay on the local model while they fit and
+    // defer (a retryable 429) when the local slot is contended; `remote-ok` is
+    // the explicit per-deployment opt-out. This supersedes the `remote-ok`
+    // default of WL-0MVNUHWH500196K1.
+    expect(defaultSettings.downtimeLocalPreference).toBe('local-preferred');
   });
 });
 
@@ -116,9 +117,9 @@ describe('loadSettings', () => {
     expect(settings.autoRefresh).toBe(true);
     expect(settings.refreshIntervalMs).toBe(30000);
     expect(settings.syncIntervalMs).toBe(60000);
-    // An unconfigured deployment dispatches with the `remote-ok` default
-    // (WL-0MVNUHWH500196K1 AC3).
-    expect(settings.downtimeLocalPreference).toBe('remote-ok');
+    // An unconfigured deployment dispatches with the `local-preferred` default
+    // (WL-0MXNWTM1O000V03P).
+    expect(settings.downtimeLocalPreference).toBe('local-preferred');
   });
 
   it('clamps browseItemCount when loading out-of-range persisted value', () => {
@@ -151,25 +152,25 @@ describe('loadSettings', () => {
     expect(loadSettings(settingsPath).downtimeIdleThresholdMs).toBe(45000);
   });
 
-  it('accepts both local-preference values and clamps anything else to remote-ok', () => {
+  it('accepts both local-preference values and clamps anything else to the default', () => {
     for (const value of ['local-preferred', 'remote-ok']) {
       writeFileSync(settingsPath, JSON.stringify({ downtimeLocalPreference: value }), 'utf-8');
       expect(loadSettings(settingsPath).downtimeLocalPreference).toBe(value);
     }
-    // Absent keys and out-of-alphabet values resolve to the default
-    // (WL-0MVNUHWH500196K1 AC3).
+    // Absent keys and out-of-alphabet values resolve to the current default
+    // (WL-0MXNWTM1O000V03P).
     writeFileSync(settingsPath, JSON.stringify({}), 'utf-8');
-    expect(loadSettings(settingsPath).downtimeLocalPreference).toBe('remote-ok');
+    expect(loadSettings(settingsPath).downtimeLocalPreference).toBe('local-preferred');
     writeFileSync(settingsPath, JSON.stringify({ downtimeLocalPreference: 'auto' }), 'utf-8');
-    expect(loadSettings(settingsPath).downtimeLocalPreference).toBe('remote-ok');
+    expect(loadSettings(settingsPath).downtimeLocalPreference).toBe('local-preferred');
     writeFileSync(settingsPath, JSON.stringify({ downtimeLocalPreference: 42 }), 'utf-8');
-    expect(loadSettings(settingsPath).downtimeLocalPreference).toBe('remote-ok');
+    expect(loadSettings(settingsPath).downtimeLocalPreference).toBe('local-preferred');
   });
 
-  it('AC3: a persisted local-only is rejected (clamped to remote-ok), not treated as an alias', () => {
+  it('AC3: a persisted local-only is rejected (clamped to the default), not treated as an alias', () => {
     writeFileSync(settingsPath, JSON.stringify({ downtimeLocalPreference: 'local-only' }), 'utf-8');
     const settings = loadSettings(settingsPath);
-    expect(settings.downtimeLocalPreference).toBe('remote-ok');
+    expect(settings.downtimeLocalPreference).toBe('local-preferred');
     expect(settings.downtimeLocalPreferenceExplicit).toBe(false);
   });
 

@@ -984,21 +984,22 @@ pacing* below).
 `http://192.168.0.199:8000`)
 - `downtimeModel` — pi model pattern for dispatched panes (default: `plan`)
 - `downtimeLocalPreference` — Per-turn locality preference sent to the proxy by
-  every dispatched pane (default: `remote-ok`; the opt-in alternative is
-  `local-preferred`; anything else — including the removed `local-only` —
-  clamps back to `remote-ok`). It travels to the
+  every dispatched pane (default: `local-preferred` since WL-0MXNWTM1O000V03P;
+  the opt-out alternative is `remote-ok`; anything else — including the removed
+  `local-only` — clamps back to `local-preferred`). It travels to the
   pane as `HERDR_LOCAL_PREFERENCE`, where the Worklog pi extension turns it
   into the `X-Local-Preference` request header and records the response route
   headers in `.worklog/local-route.log` — see [Per-turn local preference and
   route log](#per-turn-local-preference-x-local-preference-and-route-log-wl-0mvljtv03000kiqz).
   An **explicitly persisted** value wins for every dispatch; when the key is
-  absent, `low`-priority candidates are dispatched `local-preferred` while every
-  other priority keeps the deployment default
-  (WL-0MVNUIW77000VYAX).
+  absent, `low`-priority candidates and the deployment default both resolve
+  `local-preferred` (WL-0MVNUIW77000VYAX, flipped in WL-0MXNWTM1O000V03P);
+  scheduled/background work keeps the `remote-ok` fallback unless the operator
+  persists a setting.
 
   > **`local-only` was removed** (WL-0MVSI1RX2005O9NE). It is not a deprecated
   > alias and is not normalised onto `local-preferred`: a settings file still
-  > holding it loads as `remote-ok` with
+  > holding it loads as the clamped default (`local-preferred`) with
   > `downtimeLocalPreferenceExplicit: false` (so the low-priority rule applies
   > again) and the key is dropped on the next save. Rewrite the setting to
   > `local-preferred` to keep local-first behaviour.
@@ -1833,27 +1834,30 @@ fallback decision instead of a silent ~120 s proxy-side wait.
 | response | `X-Local-Route` | The route the proxy took (e.g. `local`, `remote:<provider>`) |
 | response | `X-Local-Fallback-Reason` | Why the request left the local route (e.g. `queue-full`, `stall_after_reasoning`) |
 
-- **Policy knob.** `downtimeLocalPreference` (default `remote-ok` since
-  WL-0MVNUHWH500196K1; `local-preferred` is the explicit per-deployment opt-in)
-  governs downtime-dispatched panes. Scheduled-prompt panes and headless
-  background dispatches default to `remote-ok` (unattended work never queues
-  local capacity) and inherit an explicit knob — so a `local-preferred`
-  deployment also makes scheduled work local-preferred. Interactive panes carry
+- **Policy knob.** `downtimeLocalPreference` (default `local-preferred` since
+  WL-0MXNWTM1O000V03P; it was `remote-ok` after WL-0MVNUHWH500196K1, now the
+  explicit per-deployment opt-out) governs downtime-dispatched panes.
+  Scheduled-prompt panes and headless background dispatches default to
+  `remote-ok` (unattended work never queues local capacity) and inherit an
+  explicit knob — so a `local-preferred` deployment also makes scheduled work
+  local-preferred. Interactive panes carry
   no preference unless the operator exports `HERDR_LOCAL_PREFERENCE`
   themselves.
 - **Removed value (WL-0MVSI1RX2005O9NE).** `local-only` is no longer accepted on
   any input surface (the setting, `--local-preference`, or the pane env). It is
-  **not** aliased to `local-preferred`: reads clamp it to `remote-ok` and drop
-  its explicitness, and `send-to-pi.sh` warns and drops it. Migration is a
-  one-line settings edit — `downtimeLocalPreference: 'local-preferred'`.
+  **not** aliased to `local-preferred`: reads clamp it to the current default
+  and drop its explicitness, and `send-to-pi.sh` warns and drops it. Migration
+  is a one-line settings edit — `downtimeLocalPreference: 'local-preferred'`.
 - **Precedence (WL-0MVNUIW77000VYAX).** Explicit persisted setting > priority
   rule > deployment default. When the operator persists a valid
   `downtimeLocalPreference`, it is forwarded for every dispatch regardless of
   priority. When the key is absent, a **`low`-priority** candidate is
   dispatched `local-preferred` (cheap work absorbs local contention instead of
-  consuming remote capacity); `medium`/`high`/`critical` and scheduled prompts
-  (no work item, therefore no priority) keep the deployment default
-  `remote-ok`. The resolution happens once in `dispatchClaimedTier`, so the
+  consuming remote capacity); `medium`/`high`/`critical` keep the deployment
+  default `local-preferred`, while scheduled prompts (no work item, therefore
+  no priority) keep `BACKGROUND_LOCAL_PREFERENCE` `remote-ok` unless the
+  operator persisted a setting. The resolution happens once in
+  `dispatchClaimedTier`, so the
   coordination offer, registered-root sweep, own-backlog fallback,
   audit-batch continuation, critical-first/normal scan and the legacy tier
   chain all agree.

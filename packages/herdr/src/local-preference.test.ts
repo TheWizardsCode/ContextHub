@@ -8,12 +8,12 @@
  * Worklog pi extension turns into the request header and records in the
  * route log.
  *
- * Policy defaults: downtime panes default to `remote-ok` (never queue
- * local capacity the operator may need — unattended work goes remote when
- * the local slot is contended) and background/scheduled work also defaults
- * to `remote-ok`. `local-preferred` is the explicit per-deployment opt-in.
- * `local-only` was removed in WL-0MVSI1RX2005O9NE and is NOT an alias —
- * it is rejected like any other invalid value and clamps to `remote-ok`.
+ * Policy defaults (WL-0MXNWTM1O000V03P): downtime panes default to
+ * `local-preferred` (stay local while it fits, defer on contention) and
+ * background/scheduled work defaults to `remote-ok` (never queue local
+ * capacity for unattended work). `local-only` was removed in
+ * WL-0MVSI1RX2005O9NE and is NOT an alias — it is rejected like any other
+ * invalid value and clamps to the default.
  *
  * These specs were authored first (test-first).
  */
@@ -56,9 +56,9 @@ describe('local-preference policy (C4-AC1)', () => {
     expect(m.LOCAL_PREFERENCE_ENV_VAR).toBe('HERDR_LOCAL_PREFERENCE');
   });
 
-  it('defaults downtime panes to remote-ok and background work to remote-ok', async () => {
+  it('defaults downtime panes to local-preferred and background work to remote-ok', async () => {
     const m = await loadModule();
-    expect(m.DOWNTIME_LOCAL_PREFERENCE).toBe('remote-ok');
+    expect(m.DOWNTIME_LOCAL_PREFERENCE).toBe('local-preferred');
     expect(m.BACKGROUND_LOCAL_PREFERENCE).toBe('remote-ok');
   });
 
@@ -75,13 +75,13 @@ describe('local-preference policy (C4-AC1)', () => {
     }
   });
 
-  it('AC1: treats the retired local-only as invalid — clamped to remote-ok, never an alias', async () => {
+  it('AC1: treats the retired local-only as invalid — clamped to the default, never an alias', async () => {
     const { clampDowntimeLocalPreference, isLocalPreference, DOWNTIME_LOCAL_PREFERENCE } = await loadModule();
     expect(isLocalPreference('local-only')).toBe(false);
     // Deliberately NOT mapped onto local-preferred: the retired value resolves
     // to the fail-open default like any other out-of-alphabet input.
     expect(clampDowntimeLocalPreference('local-only')).toBe(DOWNTIME_LOCAL_PREFERENCE);
-    expect(clampDowntimeLocalPreference('local-only')).toBe('remote-ok');
+    expect(clampDowntimeLocalPreference('local-only')).toBe('local-preferred');
   });
 });
 
@@ -134,13 +134,13 @@ describe('dispatch locality precedence (WL-0MVNUIW77000VYAX AC2/AC4/AC5)', () =>
     ).toEqual({ preference: 'local-preferred', reason: 'priority-low' });
     expect(
       resolveDispatchLocalPreferenceDecision('medium', undefined, 'priority-rule'),
-    ).toEqual({ preference: 'remote-ok', reason: 'default' });
+    ).toEqual({ preference: 'local-preferred', reason: 'default' });
     expect(
       resolveDispatchLocalPreferenceDecision('high', undefined, 'priority-rule'),
-    ).toEqual({ preference: 'remote-ok', reason: 'default' });
+    ).toEqual({ preference: 'local-preferred', reason: 'default' });
     expect(
       resolveDispatchLocalPreferenceDecision('critical', undefined, 'priority-rule'),
-    ).toEqual({ preference: 'remote-ok', reason: 'default' });
+    ).toEqual({ preference: 'local-preferred', reason: 'default' });
   });
 
   it('a rule-mode default of local-preferred is left in place (no priority-low reason)', async () => {

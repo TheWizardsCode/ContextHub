@@ -5069,30 +5069,36 @@ request the pane makes.
 | response | `X-Local-Fallback-Reason` | Why the request left the local route |
 
 **Policy knob.** `downtimeLocalPreference` (herdr setting, clamped to the two
-values, default `remote-ok` since WL-0MVNUHWH500196K1; `local-preferred` is the
-explicit per-deployment opt-in) is read live on every tick and threaded
+values, default `local-preferred` since WL-0MXNWTM1O000V03P — it was `remote-ok`
+after WL-0MVNUHWH500196K1; `remote-ok` is now the explicit per-deployment
+opt-out) is read live on every tick and threaded
 through `DowntimeWorkerConfig.config()` → both dispatch paths →
 `dispatchClaimedTier` → `spawnAgentPane` → `buildDowntimePaneArgs` /
 `buildDowntimeSpawnOptions`:
 
 - **Downtime backlog panes** carry the resolved value (see the priority rule
-  below); with no persisted key a `medium`/`high`/`critical` item still
-  forwards `remote-ok` — unattended work goes remote rather than stall on a
-  contended local slot — while a `low`-priority item becomes `local-preferred`.
+  below); with no persisted key a `medium`/`high`/`critical` item and a
+  `low`-priority item both resolve `local-preferred` — the deployment default.
+  Persist `remote-ok` to let unattended backlog go remote instead.
 - **Scheduled-prompt panes** and **headless background dispatches**
   (`spawnBackgroundPi`) default to `remote-ok`: unattended work never queues
   local capacity the operator may need. They also *inherit the knob when it
-  is present* — so an explicit `local-preferred` deployment also makes scheduled
-  work local-preferred. For an unconfigured deployment the knob and the
-  background fallback agree on `remote-ok`.
+  is explicit* — `index.ts` forwards `downtimeLocalPreference` only when the
+  operator persisted it, so an explicit `local-preferred` deployment also makes
+  scheduled work local-preferred while an unconfigured deployment leaves the
+  scheduled pane on the `BACKGROUND_LOCAL_PREFERENCE` (`remote-ok`) fallback.
 - **Interactive panes** carry no preference unless the operator exports
   `HERDR_LOCAL_PREFERENCE` — requests stay byte-identical to today.
 
 > **This deployment's decision (WL-0MX5MQQ9P00220TS).** The host settings file
 > `~/.config/herdr/worklog-plugin.json` persists
-> `"downtimeLocalPreference": "local-preferred"`; the shipped `remote-ok`
-> default and the priority rule above are unchanged in code (the value is an
-> explicit per-deployment opt-in, hot-read every tick — no restart). The reason:
+> `"downtimeLocalPreference": "local-preferred"`. When that decision was taken
+> the shipped default was still `remote-ok` and the priority rule above was
+> unchanged in code; WL-0MXNWTM1O000V03P has since flipped the shipped default
+> to `local-preferred`, so an unconfigured deployment now resolves the same
+> value (with `localPreferenceReason: default`/`priority-low` instead of
+> `operator-setting`). The persisted key remains valid and hot-read every tick
+> — no restart. The reason:
 > unattended downtime backlog should use this box's local capacity
 > deliberately rather than occupy remote capacity by default. Two consequences
 > are accepted with the choice. First, a contended local slot now **defers**
@@ -5145,23 +5151,26 @@ highest first:
    dispatched `local-preferred` (cheap work absorbs contention on the local slot
    instead of consuming remote capacity); `medium`, `high`, `critical` and an
    absent/unknown priority resolve to the deployment default
-   `DOWNTIME_LOCAL_PREFERENCE` (`remote-ok`).
-3. **Deployment default.** `remote-ok`, also used when no priority exists (a
-   scheduled prompt has no work item).
+   `DOWNTIME_LOCAL_PREFERENCE` (`local-preferred`).
+3. **Deployment default.** `local-preferred` (WL-0MXNWTM1O000V03P), also used
+   when no priority exists (a scheduled prompt has no work item — but the
+   scheduled path resolves against `BACKGROUND_LOCAL_PREFERENCE` `remote-ok`
+   when no explicit setting is persisted).
 
 Explicitness is a **derived, never-persisted** signal: `loadSettings` reports
 `downtimeLocalPreferenceExplicit` `true` only when the settings file holds a
 valid two-value preference (an absent key, a missing file and out-of-alphabet
 values are not explicit). The persisted alphabet is
-`local-preferred | remote-ok`, the setting's `remote-ok` default is unchanged,
-and the `X-Local-Preference` wire contract emits the same two values — the
-rule only chooses between them.
+`local-preferred | remote-ok`, the setting's default is `local-preferred`, and
+the `X-Local-Preference` wire contract emits the same two values — the rule
+only chooses between them.
 
 > **`local-only` removed (WL-0MVSI1RX2005O9NE).** The retired value is not a
 > deprecated alias: it is rejected on every input surface. A settings file
-> still holding `local-only` loads as `downtimeLocalPreference: 'remote-ok'`
-> with `downtimeLocalPreferenceExplicit: false` (the low-priority rule applies
-> again) and a save round-trip drops the key; `send-to-pi.sh` warns and drops
+> still holding `local-only` loads as the clamped default
+> (`downtimeLocalPreference: 'local-preferred'`) with
+> `downtimeLocalPreferenceExplicit: false` (the dispatch rule applies again)
+> and a save round-trip drops the key; `send-to-pi.sh` warns and drops
 > `--local-preference local-only` while still exiting successfully (fail-open).
 > Migration: rewrite the setting to `local-preferred`.
 
@@ -5182,12 +5191,16 @@ marker readers ignore unknown/absent fields, so existing logs stay valid. The
 route log's `preference` field therefore shows `local-preferred` for a low-priority
 dispatch and the deployment default for a high-priority one.
 
-> **Default flip (WL-0MVNUHWH500196K1).** The C4-AC1 downtime default of
-> `local-only` (WL-0MVLJTV03000KIQZ) is superseded by `remote-ok`. The
-> trade is deliberate: contended downtime work may now leave the box for a
-> remote (possibly metered) provider rather than silently not run. Persist
-> `local-preferred` where that spend/reach profile is unwanted; the route log
-> makes the actual route visible either way.
+> **Default flips.** The C4-AC1 downtime default of `local-only`
+> (WL-0MVLJTV03000KIQZ) was superseded by `remote-ok` (WL-0MVNUHWH500196K1),
+> and `remote-ok` is in turn superseded by `local-preferred`
+> (WL-0MXNWTM1O000V03P). Contended downtime work now defers (a retryable 429 +
+> `Retry-After`) rather than silently leaving the box for a remote (possibly
+> metered) provider; persist `remote-ok` where deferral is unwanted.
+> Background/scheduled work keeps its `remote-ok` fallback: `index.ts` forwards
+> the knob only when the operator persisted it, so the backlog default flip
+> does not drag scheduled panes onto `local-preferred`. The route log makes the
+> actual route visible either way.
 
 **Transport.** `send-to-pi.sh --local-preference <local-preferred|remote-ok>`
 injects the value into the pane process (`exec env

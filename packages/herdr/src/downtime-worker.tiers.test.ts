@@ -412,10 +412,12 @@ describe('dispatch scheduled-prompts tier', () => {
   });
 
   it('AC4: a scheduled prompt inherits the settings-default preference (remote-ok)', async () => {
-    // `index.ts` supplies `loadSettings().downtimeLocalPreference`, so with
-    // no key persisted the settings default reaches the scheduled pane
-    // (WL-0MVNUHWH500196K1 AC4).
-    expect(defaultSettings.downtimeLocalPreference).toBe('remote-ok');
+    // WL-0MXNWTM1O000V03P flipped the BACKLOG deployment default to
+    // `local-preferred`, but scheduled/background work keeps `remote-ok`:
+    // `index.ts` forwards the setting ONLY when it is explicit, so an
+    // unconfigured deployment leaves the scheduled pane on the background
+    // default (WL-0MVNUHWH500196K1 AC4).
+    expect(defaultSettings.downtimeLocalPreference).toBe('local-preferred');
     const deps = makeDeps({
       getDueScheduledPrompt: vi.fn().mockResolvedValue(duePrompt),
     });
@@ -423,7 +425,9 @@ describe('dispatch scheduled-prompts tier', () => {
     await dispatchDowntimeWork(deps, {
       model: 'plan',
       cwd: '/repo',
-      localPreference: defaultSettings.downtimeLocalPreference,
+      // Non-explicit deployments forward nothing (index.ts), so the scheduled
+      // path falls back to BACKGROUND_LOCAL_PREFERENCE.
+      localPreference: undefined,
     });
 
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
@@ -1505,12 +1509,12 @@ describe('legacy tier chain locality resolution (WL-0MVNUIW77000VYAX AC4)', () =
 
     expect(deps.spawnAgentPane).toHaveBeenCalledWith(
       expect.stringContaining('/skill:plan WL-PLAN-NOP'),
-      expect.objectContaining({ localPreference: 'remote-ok' }),
+      expect.objectContaining({ localPreference: 'local-preferred' }),
     );
     expect(deps.recordDispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         itemId: 'WL-PLAN-NOP',
-        localPreference: 'remote-ok',
+        localPreference: 'local-preferred',
         localPreferenceReason: 'default',
       }),
     );

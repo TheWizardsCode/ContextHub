@@ -2301,7 +2301,17 @@ export async function main(): Promise<void> {
         // Per-turn locality preference (slice C4 AC1), forwarded to every
         // dispatched pane as `HERDR_LOCAL_PREFERENCE`. The extension turns it
         // into the `X-Local-Preference` header and records the route log.
-        localPreference: s.downtimeLocalPreference,
+        //
+        // WL-0MXNWTM1O000V03P: forward the value ONLY when the operator
+        // persisted it. With no persisted key the dispatch boundary resolves
+        // against its own default (downtime backlog → DOWNTIME_LOCAL_PREFERENCE
+        // `local-preferred`, scheduled/background → BACKGROUND_LOCAL_PREFERENCE
+        // `remote-ok`). Forwarding the non-explicit default here would drag
+        // scheduled/background panes onto the backlog default and break the
+        // background policy (unattended work never queues local capacity).
+        ...(s.downtimeLocalPreferenceExplicit
+          ? { localPreference: s.downtimeLocalPreference }
+          : {}),
         // Locality precedence (WL-0MVNUIW77000VYAX AC2/AC4): an explicitly
         // persisted `downtimeLocalPreference` is the operator's policy and
         // wins for every dispatch; when the key is absent the dispatch

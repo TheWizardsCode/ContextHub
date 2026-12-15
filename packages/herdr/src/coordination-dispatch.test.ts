@@ -3617,12 +3617,12 @@ describe('own-backlog fallback — leader selection contract (WL-0MUZPBQQ3001DAM
   );
 
   it(
-    'AC4: an own-backlog dispatch forwards the settings-default preference (remote-ok) to the pane',
+    'AC4: an own-backlog dispatch forwards the deployment-default preference (local-preferred) to the pane',
     async () => {
-      // `index.ts` supplies `loadSettings().downtimeLocalPreference`, so with
-      // no key persisted the settings default reaches the own-backlog pane
-      // (WL-0MVNUHWH500196K1 AC4).
-      expect(defaultSettings.downtimeLocalPreference).toBe('remote-ok');
+      // WL-0MXNWTM1O000V03P flipped the deployment default: with no key
+      // persisted the backlog dispatch resolves `local-preferred` (previously
+      // `remote-ok`, WL-0MVNUHWH500196K1 AC4).
+      expect(defaultSettings.downtimeLocalPreference).toBe('local-preferred');
       const getHerdrListHead = rankedOwnRoot([eligibleBacklog('WL-BACKLOG-PREF')]);
       const deps = makeCoordinationDeps({ getHerdrListHead });
 
@@ -3638,7 +3638,7 @@ describe('own-backlog fallback — leader selection contract (WL-0MUZPBQQ3001DAM
       expect(outcome.candidate?.id).toBe('WL-BACKLOG-PREF');
       expect(deps.spawnAgentPane).toHaveBeenCalledWith(
         expect.stringContaining('/skill:implement WL-BACKLOG-PREF'),
-        expect.objectContaining({ localPreference: 'remote-ok' }),
+        expect.objectContaining({ localPreference: 'local-preferred' }),
       );
     },
   );
@@ -4019,7 +4019,7 @@ describe('audit-batch coordination continuation (parent AC4/AC6e/f)', () => {
     expect(ownBacklogFlag(third)).toBe(true);
   });
 
-  it('AC4: every audit-batch continuation pane carries the settings-default preference (remote-ok)', async () => {
+  it('AC4: every audit-batch continuation pane carries the settings-default preference (local-preferred)', async () => {
     // Two ranked audits beyond the sprint view keep the batch armed
     // (depth >= threshold); the first seed comes from the coordination offer.
     const tail = [auditHead('WL-AUD-2P', 1), auditHead('WL-AUD-3P', 2)];
@@ -4067,7 +4067,7 @@ describe('audit-batch coordination continuation (parent AC4/AC6e/f)', () => {
     const spawnCalls = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls;
     expect(spawnCalls).toHaveLength(2);
     for (const call of spawnCalls) {
-      expect((call[1] as { localPreference?: string }).localPreference).toBe('remote-ok');
+      expect((call[1] as { localPreference?: string }).localPreference).toBe('local-preferred');
     }
   });
 
@@ -4301,7 +4301,7 @@ describe('priority-aware locality preference at every dispatch path (WL-0MVNUIW7
     expect(deps.recordDispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         itemId: 'WL-AUD-PREF-2',
-        localPreference: 'remote-ok',
+        localPreference: 'local-preferred',
         localPreferenceReason: 'default',
       }),
     );

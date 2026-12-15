@@ -648,7 +648,7 @@ describe('downtimeLocalPreferenceExplicit — derived explicitness (WL-0MVNUIW77
       const path = tempSettingsPath();
       writeFileSync(path, JSON.stringify({ downtimeLocalPreference: value }), 'utf-8');
       const settings = loadSettings(path);
-      expect(settings.downtimeLocalPreference).toBe('remote-ok');
+      expect(settings.downtimeLocalPreference).toBe('local-preferred');
       expect(settings.downtimeLocalPreferenceExplicit).toBe(false);
     }
   });
@@ -675,19 +675,19 @@ describe('downtimeLocalPreferenceExplicit — derived explicitness (WL-0MVNUIW77
     const reread = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
     expect('downtimeLocalPreference' in reread).toBe(false);
     expect('downtimeLocalPreferenceExplicit' in reread).toBe(false);
-    expect(loadSettings(path).downtimeLocalPreference).toBe('remote-ok');
+    expect(loadSettings(path).downtimeLocalPreference).toBe('local-preferred');
     expect(loadSettings(path).downtimeLocalPreferenceExplicit).toBe(false);
 
     // Re-reading is stable: loading and re-saving preserves the signal.
     expect(loadSettings(path).downtimeLocalPreferenceExplicit).toBe(false);
   });
 
-  it('AC3: a persisted local-only is not explicit, clamps to remote-ok and is dropped on save', () => {
+  it('AC3: a persisted local-only is not explicit, clamps to the default and is dropped on save', () => {
     const path = tempSettingsPath();
     writeFileSync(path, JSON.stringify({ downtimeLocalPreference: 'local-only' }), 'utf-8');
 
     const loaded = loadSettings(path);
-    expect(loaded.downtimeLocalPreference).toBe('remote-ok');
+    expect(loaded.downtimeLocalPreference).toBe('local-preferred');
     expect(loaded.downtimeLocalPreferenceExplicit).toBe(false);
 
     // A save round-trip leaves the key absent: nothing is persisted for a
@@ -695,7 +695,7 @@ describe('downtimeLocalPreferenceExplicit — derived explicitness (WL-0MVNUIW77
     saveSettings(path, loaded);
     const raw = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
     expect('downtimeLocalPreference' in raw).toBe(false);
-    expect(loadSettings(path).downtimeLocalPreference).toBe('remote-ok');
+    expect(loadSettings(path).downtimeLocalPreference).toBe('local-preferred');
   });
 });
 
