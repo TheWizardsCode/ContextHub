@@ -64,6 +64,33 @@ describe('finishedSessionPaneIds', () => {
     expect([...ids]).toEqual(['p:1']);
   });
 
+  // Tolerant marker placement (WL-0MXP8VWB1004QOFR / parent AC1): the
+  // documented skill closing `<work-item-id>: <one-line summary>` may follow
+  // the marker line. Committed RED as `it.fails(...)`; implementation child
+  // WL-0MXP8W67C002WS2P flips it to plain `it(...)` once the shared predicate
+  // accepts that placement (this file consumes `hasEndSessionMarker` via it).
+  it.fails(
+    'flags a pane whose marker line is followed by the documented closing summary (AC1 tolerant)',
+    () => {
+      const reader: FinalAssistantTextReader = () =>
+        'Work complete.\n\n</end_session>\n\nWL-1: finished the task';
+      const ids = finishedSessionPaneIds(
+        [paneRecord('p:1', implementLabel('WL-1'), { agentStatus: 'idle', sessionPath: '/s.p1' })],
+        reader,
+      );
+      expect(ids.has('p:1')).toBe(true);
+    },
+  );
+
+  it('does NOT flag an idle pane whose text has no marker (fail-open unchanged)', () => {
+    const reader: FinalAssistantTextReader = () => 'Work complete, awaiting review.';
+    const ids = finishedSessionPaneIds(
+      [paneRecord('p:1', implementLabel('WL-1'), { agentStatus: 'idle', sessionPath: '/s.p1' })],
+      reader,
+    );
+    expect(ids.size).toBe(0);
+  });
+
   it('flags `exited` without reading the session file, but NOT `done` (WL-0MX7YDJUT006W9YI)', () => {
     // `exited` = the process is genuinely gone → finished. `done` = "ready for
     // input" (a completed turn; the session may continue) and is what a

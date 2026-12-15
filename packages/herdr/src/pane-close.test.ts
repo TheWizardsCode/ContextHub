@@ -22,7 +22,12 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SessionSample, CloseDecision, CloseReasonSnapshot } from './pane-close';
-import { classifySession, extractFinalAssistantText } from './pane-close';
+import {
+  classifySession,
+  extractFinalAssistantText,
+  hasEndSessionMarker,
+  isSessionFinished,
+} from './pane-close';
 
 // ── Fixture helpers ───────────────────────────────────────────────────
 
@@ -78,6 +83,80 @@ describe('classifySession — marker detection (AC1, AC2)', () => {
     }));
     expect(result).toMatchObject({ close: false, reasonCode: 'active' });
   });
+});
+
+// ── Tolerant marker detection tests (WL-0MXP8VWB1004QOFR / parent AC1) ──
+// The documented skill closing line is `<work-item-id>: <one-line summary>`
+// after the marker. New tolerant expectations are committed RED as
+// `it.fails(...)`; implementation child WL-0MXP8W67C002WS2P flips them to
+// plain `it(...)` once `hasEndSessionMarker` accepts that placement.
+// Existing strict-placement tests above (marker quoted mid-message, marker
+// followed by non-closing prose on the same line) stay green unchanged.
+
+const CLOSING_SUMMARY = 'WL-0MXP8VWB1004QOFR: implemented tolerant marker detection';
+
+describe('hasEndSessionMarker — tolerant marker placement (parent AC1)', () => {
+  it('accepts the marker as the last line of the final assistant message', () => {
+    expect(hasEndSessionMarker('All done here.\n\n</end_session>')).toBe(true);
+    expect(hasEndSessionMarker('All done here.\n\n</end_session>\n\n')).toBe(true);
+  });
+
+  it.fails(
+    'accepts the marker followed by the documented closing <work-item-id>: <summary> line',
+    () => {
+      expect(
+        hasEndSessionMarker(
+          `## Summary\n\nWork complete.\n\n</end_session>\n\n${CLOSING_SUMMARY}`,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it('does NOT accept a marker quoted mid-sentence or mid-line', () => {
+    expect(hasEndSessionMarker('I wrote the report (see </end_session> example) and saved it.')).toBe(false);
+    expect(hasEndSessionMarker('Done</end_session> please review my work')).toBe(false);
+  });
+
+  it('does NOT accept text with no marker (fail-open unchanged)', () => {
+    expect(hasEndSessionMarker('I am still working on this task...')).toBe(false);
+    expect(hasEndSessionMarker('')).toBe(false);
+    expect(hasEndSessionMarker(undefined)).toBe(false);
+  });
+});
+
+describe('isSessionFinished — tolerant marker placement (parent AC1)', () => {
+  it('treats the marker as the last line as finished', () => {
+    expect(isSessionFinished({ lastAssistantText: 'All done.\n\n</end_session>' })).toBe(true);
+  });
+
+  it.fails(
+    'treats the marker followed by the documented closing summary line as finished',
+    () => {
+      expect(
+        isSessionFinished({
+          lastAssistantText: `Work complete.\n\n</end_session>\n\n${CLOSING_SUMMARY}`,
+          agentStatus: 'idle',
+        }),
+      ).toBe(true);
+    },
+  );
+
+  it('does NOT treat a marker-less live session as finished (fail-open)', () => {
+    expect(isSessionFinished({ lastAssistantText: 'still working', agentStatus: 'working' })).toBe(false);
+    expect(isSessionFinished({ lastAssistantText: '', agentStatus: 'idle' })).toBe(false);
+  });
+});
+
+describe('classifySession — tolerant marker placement (parent AC1)', () => {
+  it.fails(
+    'closes with reason `marker` when the documented closing summary line follows the marker',
+    () => {
+      const result = classifySession(sample({
+        lastAssistantText: `Work complete.\n\n</end_session>\n\n${CLOSING_SUMMARY}`,
+      }));
+      expect(result).toMatchObject({ close: true, reasonCode: 'marker' });
+    },
+  );
 });
 
 describe('classifySession — live agent, below threshold (AC3, parent)', () => {
