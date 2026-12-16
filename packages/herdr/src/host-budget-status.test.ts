@@ -50,6 +50,9 @@ import {
   readHostBudgetStatus,
   summariseHostBudget,
 } from './host-budget-status.js';
+import { finishedSessionPaneIds } from './host-dispatch-budget.finished-sessions.js';
+import { liveBudgetPanesFromRecords } from './host-dispatch-budget.live-panes.js';
+import type { HerdrPaneRecord } from './pane-discovery.js';
 
 /** Deterministic clock: 2026-11-03T12:00:00.000Z. */
 const NOW = Date.parse('2026-11-03T12:00:00.000Z');
@@ -676,4 +679,99 @@ describe('readHostBudgetStatus — one read-only reader (AC5)', () => {
       expect(budgetConfigPath(dir)).toContain(HOST_BUDGET_CONFIG_FILE);
     });
   });
+});
+
+// ── Marker-finished panes leave the header count ───────────────────────
+// (WL-0MXP8W0Q5004MTSW / parent AC4). The header quotes the same live-pane
+// projection the worker feeds it; a marker-finished idle pane must not count
+// in `implement n/max · audit n/max`. The tolerant marker placement expectation
+// is committed RED as `it.fails(...)` (repo TDD pattern used by
+// WL-0MXP8VWB1004QOFR); implementation child WL-0MXP8W67C002WS2P flips it.
+
+const TOLERANT_FINISHED_TEXT =
+  '## Summary\n\nWork complete.\n\n</end_session>\n\nWL-FIN: finished the task';
+
+function budgetPaneRecord(
+  paneId: string,
+  kind: 'implement' | 'audit',
+  itemId: string,
+  agentStatus: string,
+  sessionPath: string,
+): HerdrPaneRecord {
+  return {
+    paneId,
+    label:
+      kind === 'implement'
+        ? `Downtime triggered implement Do it - ${itemId}`
+        : `Downtime triggered audit Audit it - ${itemId}`,
+    agent: 'pi',
+    agentStatus,
+    agentSession: { agent: 'pi', kind: 'path', value: sessionPath },
+  };
+}
+
+describe('readHostBudgetStatus — marker-finished idle panes are not counted (parent AC4)', () => {
+  it('still counts a genuinely live idle pane', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { implement: 1, audit: 1 });
+      writeBudgetLedger(dir, []);
+      const records = [
+        budgetPaneRecord('pane-live', 'implement', 'WL-LIVE', 'idle', '/sessions/live.jsonl'),
+      ];
+      const finished = finishedSessionPaneIds(records, () => 'Still working on it…');
+      const livePanes = liveBudgetPanesFromRecords(records, finished);
+
+      const status = readHostBudgetStatus({ dir, livePanes, now: NOW, env: cleanEnv });
+      expect(status).toEqual({ implement: { live: 1, max: 1 }, audit: { live: 0, max: 1 } });
+      expect(hostBudgetStatusText(status)).toBe('[budget: implement 1/1 · audit 0/1]');
+    });
+  });
+
+  it('excludes an idle pane finished with the marker as the last line', async () => {
+    await withMachineDir((dir) => {
+      writeCaps(dir, { implement: 1, audit: 1 });
+      writeBudgetLedger(dir, []);
+      const records = [
+        budgetPaneRecord('pane-fin', 'implement', 'WL-FIN', 'idle', '/sessions/fin.jsonl'),
+      ];
+      const finished = finishedSessionPaneIds(records, () => 'All done.\n\n</end_session>');
+      const livePanes = liveBudgetPanesFromRecords(records, finished);
+
+      const status = readHostBudgetStatus({ dir, livePanes, now: NOW, env: cleanEnv });
+      expect(status).toEqual({ implement: { live: 0, max: 1 }, audit: { live: 0, max: 1 } });
+      expect(hostBudgetStatusText(status)).toBe('[budget: implement 0/1 · audit 0/1]');
+    });
+  });
+
+  it.fails(
+    'excludes marker-finished idle implement and audit panes whose final message has a trailing closing summary',
+    async () => {
+      await withMachineDir((dir) => {
+        writeCaps(dir, { implement: 1, audit: 1 });
+        writeBudgetLedger(dir, []);
+        const records = [
+          budgetPaneRecord(
+            'pane-fin-impl',
+            'implement',
+            'WL-IMPL',
+            'idle',
+            '/sessions/fin-impl.jsonl',
+          ),
+          budgetPaneRecord(
+            'pane-fin-audit',
+            'audit',
+            'WL-AUD',
+            'idle',
+            '/sessions/fin-audit.jsonl',
+          ),
+        ];
+        const finished = finishedSessionPaneIds(records, () => TOLERANT_FINISHED_TEXT);
+        const livePanes = liveBudgetPanesFromRecords(records, finished);
+
+        const status = readHostBudgetStatus({ dir, livePanes, now: NOW, env: cleanEnv });
+        expect(status).toEqual({ implement: { live: 0, max: 1 }, audit: { live: 0, max: 1 } });
+        expect(hostBudgetStatusText(status)).toBe('[budget: implement 0/1 · audit 0/1]');
+      });
+    },
+  );
 });

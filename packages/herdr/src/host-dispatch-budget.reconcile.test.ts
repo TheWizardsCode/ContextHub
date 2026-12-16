@@ -27,6 +27,10 @@ import {
   HOST_BUDGET_RECONCILE_INTERVAL_MS,
   reconcileBudgetLedger,
 } from './host-dispatch-budget.reconcile.js';
+import { readBudgetAuditTrail } from './host-dispatch-budget.audit.js';
+import { finishedSessionPaneIds } from './host-dispatch-budget.finished-sessions.js';
+import { liveBudgetPanesFromRecords } from './host-dispatch-budget.live-panes.js';
+import type { HerdrPaneRecord } from './pane-discovery.js';
 import { budgetLedgerPath, readBudget } from './host-dispatch-budget.js';
 import {
   makeBudgetEntry,
@@ -353,4 +357,99 @@ describe('the worker tick runs the reconciliation at a bounded cadence (AC1)', (
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+// ── Finished-session release through the reconcile pass ────────────────
+// (WL-0MXP8W0Q5004MTSW / parent AC3). Mirrors `reconcileHostBudgetPass`: the
+// finished set is derived from the raw pane records via the shared
+// `finishedSessionPaneIds`, the live feed excludes those panes, and the raw
+// presence set keeps the still-open pane out of the sweep. The tolerant marker
+// placement expectations are committed RED as `it.fails(...)` (repo TDD
+// pattern used by WL-0MXP8VWB1004QOFR); implementation child
+// WL-0MXP8W67C002WS2P flips them to plain `it(...)`.
+
+const TOLERANT_FINISHED_TEXT =
+  '## Summary\n\nWork complete.\n\n</end_session>\n\nWL-FIN: finished the task';
+
+function reconcilePaneRecord(
+  paneId: string,
+  itemId: string,
+  agentStatus: string,
+  sessionPath: string,
+): HerdrPaneRecord {
+  return {
+    paneId,
+    label: implementPane(itemId),
+    agent: 'pi',
+    agentStatus,
+    agentSession: { agent: 'pi', kind: 'path', value: sessionPath },
+  };
+}
+
+function reconcileFromRecords(
+  dir: string,
+  records: readonly HerdrPaneRecord[],
+  readFinalText: (sessionPath: string) => string,
+) {
+  const finishedPaneIds = finishedSessionPaneIds(records, readFinalText);
+  const livePanes = liveBudgetPanesFromRecords(records, finishedPaneIds);
+  const presentPaneIds = new Set(records.map((record) => record.paneId));
+  return reconcileBudgetLedger(livePanes, { dir, now: NOW }, finishedPaneIds, presentPaneIds);
+}
+
+describe('finished-session release — marker-finished panes (parent AC3)', () => {
+  it('releases a marker-finished entry at `session-finished` and never a genuinely live pane', async () => {
+    await withMachineDir((dir) => {
+      writeBudgetLedger(dir, [
+        makeBudgetEntry({ itemId: 'WL-FIN', paneId: 'p:fin' }),
+        makeBudgetEntry({ itemId: 'WL-LIVE', paneId: 'p:live' }),
+      ]);
+      const records = [
+        reconcilePaneRecord('p:fin', 'WL-FIN', 'idle', '/sessions/fin.jsonl'),
+        reconcilePaneRecord('p:live', 'WL-LIVE', 'working', '/sessions/live.jsonl'),
+      ];
+      const outcome = reconcileFromRecords(dir, records, (sessionPath) =>
+        sessionPath === '/sessions/fin.jsonl'
+          ? 'All done.\n\n</end_session>'
+          : 'Still working on it…',
+      );
+
+      expect(outcome).toMatchObject({ ran: true, swept: 0, released: 1, failures: [] });
+      expect(readBudgetLedger(dir)?.entries.map((entry) => entry.itemId)).toEqual(['WL-LIVE']);
+      // The release trail names the `session-finished` reason for the finished
+      // entry, not the live one.
+      const releaseLines = readBudgetAuditTrail(dir).filter((line) => line.op === 'release');
+      expect(releaseLines).toHaveLength(1);
+      expect(releaseLines[0]).toMatchObject({
+        itemId: 'WL-FIN',
+        paneId: 'p:fin',
+        reason: 'session-finished',
+      });
+    });
+  });
+
+  it.fails(
+    'releases a pane entry finished by the marker plus a trailing closing summary, keeping a live pane',
+    async () => {
+      await withMachineDir((dir) => {
+        writeBudgetLedger(dir, [
+          makeBudgetEntry({ itemId: 'WL-FIN', paneId: 'p:fin' }),
+          makeBudgetEntry({ itemId: 'WL-LIVE', paneId: 'p:live' }),
+        ]);
+        const records = [
+          reconcilePaneRecord('p:fin', 'WL-FIN', 'idle', '/sessions/fin.jsonl'),
+          reconcilePaneRecord('p:live', 'WL-LIVE', 'working', '/sessions/live.jsonl'),
+        ];
+        const outcome = reconcileFromRecords(dir, records, (sessionPath) =>
+          sessionPath === '/sessions/fin.jsonl' ? TOLERANT_FINISHED_TEXT : 'Still working on it…',
+        );
+
+        expect(outcome.released, 'tolerant marker pane entry released').toBe(1);
+        expect(readBudgetLedger(dir)?.entries.map((entry) => entry.itemId)).toEqual(['WL-LIVE']);
+        expect(readBudgetAuditTrail(dir).filter((line) => line.op === 'release')).toMatchObject([
+          { itemId: 'WL-FIN', paneId: 'p:fin', reason: 'session-finished' },
+        ]);
+      });
+    },
+  );
 });

@@ -56,6 +56,9 @@
  * real time, and the whole file runs in well under a second.
  */
 
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -125,12 +128,18 @@ import {
   type HostBudgetLivePane,
 } from './host-dispatch-budget.js';
 import {
+  maybeRunAuditLeaseRenewPass,
   resetAuditLeaseRenewEpisodes,
   runAuditLeaseRenewPass,
   type AuditLeaseRenewEpisode,
 } from './downtime-worker.audit-lease-renew.js';
+import type {
+  OrchestratorConfig,
+  OrchestratorContext,
+} from './downtime-worker.orchestrator-dispatch.js';
 import { finishedSessionPaneIds } from './host-dispatch-budget.finished-sessions.js';
 import { liveBudgetPaneIdsFromRecords } from './host-dispatch-budget.live-panes.js';
+import type { HerdrPaneRecord } from './pane-discovery.js';
 import { runReaper, type PaneStatus, type ReaperDeps } from './pane-close-reaper.js';
 
 // ── The shipped lease contract, as the stub models it ────────────────
@@ -1658,6 +1667,139 @@ describe('terminal paths stop renewal then release the lease (F5 WL-0MXMH6LZG006
     });
     expect(h.renewCount()).toBe(1);
   });
+});
+
+// ── maybeRunAuditLeaseRenewPass: finished panes stop renewal ───────────
+// (WL-0MXP8W0Q5004MTSW / parent AC3). The tick pass re-reads the trusted pane
+// projection: a marker-finished pane must leave it so the sweep stops renewing
+// its lease, while a genuinely live pane keeps its renewal. The tolerant marker
+// placement expectation is committed RED as `it.fails(...)` (repo TDD pattern
+// used by WL-0MXP8VWB1004QOFR); implementation child WL-0MXP8W67C002WS2P flips
+// it to plain `it(...)`.
+
+describe('maybeRunAuditLeaseRenewPass — finished panes stop renewal (parent AC3)', () => {
+  const interval = DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS;
+  // A work-item-ID-shaped id (`paneItemIdFromLabel` accepts `<PREFIX>-<TOKEN>`),
+  // so the pane label decodes for finished-session detection.
+  const ITEM = 'WL-RENEW';
+  const tolerantFinishedText = `Audit complete.\n\n</end_session>\n\n${ITEM}: audit finished`;
+
+  function writeSessionLog(dir: string, name: string, finalText: string): string {
+    const path = join(dir, name);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', content: [{ type: 'text', text: finalText }] },
+      }) + '\n',
+      'utf-8',
+    );
+    return path;
+  }
+
+  function auditPaneRecord(
+    paneId: string,
+    itemId: string,
+    agentStatus: string,
+    sessionPath: string,
+  ): HerdrPaneRecord {
+    return {
+      paneId,
+      label: `Downtime triggered audit Audit it - ${itemId}`,
+      agent: 'pi',
+      agentStatus,
+      agentSession: { agent: 'pi', kind: 'path', value: sessionPath },
+    };
+  }
+
+  /** Minimal orchestrator context for the cadence-gated renewal pass. */
+  function makeRefreshContext(
+    records: readonly HerdrPaneRecord[],
+    auditLeaseClient: LeaseStub['client'],
+  ): OrchestratorContext {
+    return {
+      opts: {
+        deps: makeDeps({
+          auditLeaseClient,
+          getRunningDowntimePanes: vi.fn().mockResolvedValue({
+            ok: true,
+            count: records.length,
+            records,
+          }),
+        }),
+      },
+      auditLeaseRenewal: { lastPassAt: 0, episodes: new Map() },
+    } as unknown as OrchestratorContext;
+  }
+
+  it('keeps renewing a genuinely live audit pane whose text has no marker', async () => {
+    const dir = tempDirs.make('wl-audit-renew-live-');
+    seedAuditEntry(dir, ITEM, WINDOW_START);
+    const session = writeSessionLog(dir, 'live.jsonl', 'Audit still running…');
+    const stub = makeLeaseStub();
+    const ctx = makeRefreshContext(
+      [auditPaneRecord(RENEW_PANE, ITEM, 'working', session)],
+      stub.client,
+    );
+
+    maybeRunAuditLeaseRenewPass(
+      ctx,
+      { cwd: dir } as unknown as OrchestratorConfig,
+      WINDOW_START + interval,
+      () => {},
+    );
+
+    await vi.waitFor(() =>
+      expect(stub.renews).toEqual([auditLeaseSessionId(ITEM)]),
+    );
+  });
+
+  it('stops renewing a marker-finished audit pane when the marker is the last line', async () => {
+    const dir = tempDirs.make('wl-audit-renew-marker-');
+    seedAuditEntry(dir, ITEM, WINDOW_START);
+    const session = writeSessionLog(dir, 'finished.jsonl', 'Audit complete.\n\n</end_session>');
+    const stub = makeLeaseStub();
+    const ctx = makeRefreshContext(
+      [auditPaneRecord(RENEW_PANE, ITEM, 'idle', session)],
+      stub.client,
+    );
+
+    maybeRunAuditLeaseRenewPass(
+      ctx,
+      { cwd: dir } as unknown as OrchestratorConfig,
+      WINDOW_START + interval,
+      () => {},
+    );
+    // Flush the fire-and-forget pass (it reads the pane list, then settles).
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(stub.renews).toEqual([]);
+  });
+
+  it.fails(
+    'stops renewing an audit pane finished by the marker plus a trailing closing summary',
+    async () => {
+      const dir = tempDirs.make('wl-audit-renew-tolerant-');
+      seedAuditEntry(dir, ITEM, WINDOW_START);
+      const session = writeSessionLog(dir, 'finished.jsonl', tolerantFinishedText);
+      const stub = makeLeaseStub();
+      const ctx = makeRefreshContext(
+        [auditPaneRecord(RENEW_PANE, ITEM, 'idle', session)],
+        stub.client,
+      );
+
+      maybeRunAuditLeaseRenewPass(
+        ctx,
+        { cwd: dir } as unknown as OrchestratorConfig,
+        WINDOW_START + interval,
+        () => {},
+      );
+      // Flush the fire-and-forget pass (it reads the pane list, then settles).
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(stub.renews).toEqual([]);
+    },
+  );
 });
 
 // Every temp dir in this file is owned by the module-level tracker; sweep any

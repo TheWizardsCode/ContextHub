@@ -30,6 +30,7 @@ import {
   liveBudgetPaneIdsFromRecords,
   liveBudgetPanesFromRecords,
 } from './host-dispatch-budget.live-panes.js';
+import { finishedSessionPaneIds } from './host-dispatch-budget.finished-sessions.js';
 import type { HerdrPaneRecord } from './pane-discovery.js';
 import {
   makeBudgetEntry,
@@ -341,4 +342,85 @@ describe('liveBudgetPaneIdsFromRecords — the ledger join key', () => {
     ]);
     expect([...live]).toEqual(['p:blank']);
   });
+});
+
+// ── Tolerant marker placement: finished panes leave the live projection ──
+// (WL-0MXP8W0Q5004MTSW / parent AC2). The documented skill closing line
+// `<work-item-id>: <one-line summary>` may follow the `</end_session>` marker.
+// The new tolerant expectations are committed RED as `it.fails(...)` (the repo
+// TDD pattern used by WL-0MXP8VWB1004QOFR): implementation child
+// WL-0MXP8W67C002WS2P flips them to plain `it(...)` once `hasEndSessionMarker`
+// accepts that placement.
+
+const TOLERANT_FINISHED_TEXT =
+  '## Summary\n\nWork complete.\n\n</end_session>\n\nWL-FIN: finished the task';
+
+/** A dispatch-labeled record carrying a session log path for the marker read. */
+function markerPane(
+  paneId: string,
+  agentStatus: string,
+  itemId: string,
+): HerdrPaneRecord {
+  return record({
+    paneId,
+    agentStatus,
+    label: implementLabel(itemId),
+    agentSession: { agent: 'pi', kind: 'path', value: `/sessions/${paneId}.jsonl` },
+  });
+}
+
+describe('tolerant marker-finished panes leave the live projection (parent AC2)', () => {
+  it('excludes idle and working panes finished with the marker as the last line', () => {
+    const records = [
+      markerPane('p:idle', 'idle', 'WL-IDLE'),
+      markerPane('p:work', 'working', 'WL-WORK'),
+    ];
+    const finished = finishedSessionPaneIds(records, () => 'All done.\n\n</end_session>');
+
+    expect(finished.size).toBe(2);
+    expect(liveBudgetPanesFromRecords(records, finished)).toEqual([]);
+    expect([...liveBudgetPaneIdsFromRecords(records, finished)]).toEqual([]);
+  });
+
+  it('never excludes a genuinely live pane that has no marker', () => {
+    const records = [
+      markerPane('p:idle', 'idle', 'WL-IDLE'),
+      markerPane('p:work', 'working', 'WL-WORK'),
+    ];
+    const finished = finishedSessionPaneIds(records, () => 'Still working on it…');
+
+    expect(finished.size).toBe(0);
+    expect(liveBudgetPanesFromRecords(records, finished).map((pane) => pane.paneId)).toEqual([
+      'p:idle',
+      'p:work',
+    ]);
+    expect([...liveBudgetPaneIdsFromRecords(records, finished)].sort()).toEqual([
+      'p:idle',
+      'p:work',
+    ]);
+  });
+
+  it.fails(
+    'excludes an idle pane whose final message has the marker plus a trailing closing summary',
+    () => {
+      const records = [markerPane('p:idle', 'idle', 'WL-IDLE')];
+      const finished = finishedSessionPaneIds(records, () => TOLERANT_FINISHED_TEXT);
+
+      expect(finished.has('p:idle')).toBe(true);
+      expect(liveBudgetPanesFromRecords(records, finished)).toEqual([]);
+      expect([...liveBudgetPaneIdsFromRecords(records, finished)]).toEqual([]);
+    },
+  );
+
+  it.fails(
+    'excludes a working pane whose final message has the marker plus a trailing closing summary',
+    () => {
+      const records = [markerPane('p:work', 'working', 'WL-WORK')];
+      const finished = finishedSessionPaneIds(records, () => TOLERANT_FINISHED_TEXT);
+
+      expect(finished.has('p:work')).toBe(true);
+      expect(liveBudgetPanesFromRecords(records, finished)).toEqual([]);
+      expect([...liveBudgetPaneIdsFromRecords(records, finished)]).toEqual([]);
+    },
+  );
 });
