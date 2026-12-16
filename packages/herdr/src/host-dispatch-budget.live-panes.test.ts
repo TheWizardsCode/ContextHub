@@ -347,9 +347,9 @@ describe('liveBudgetPaneIdsFromRecords — the ledger join key', () => {
 // ── Tolerant marker placement: finished panes leave the live projection ──
 // (WL-0MXP8W0Q5004MTSW / parent AC2). The documented skill closing line
 // `<work-item-id>: <one-line summary>` may follow the `</end_session>` marker.
-// The new tolerant expectations are committed RED as `it.fails(...)` (the repo
+// The new tolerant expectations were committed RED as `it.fails(...)` (the repo
 // TDD pattern used by WL-0MXP8VWB1004QOFR): implementation child
-// WL-0MXP8W67C002WS2P flips them to plain `it(...)` once `hasEndSessionMarker`
+// WL-0MXP8W67C002WS2P flipped them to plain `it(...)` once `hasEndSessionMarker`
 // accepts that placement.
 
 const TOLERANT_FINISHED_TEXT =
@@ -400,7 +400,7 @@ describe('tolerant marker-finished panes leave the live projection (parent AC2)'
     ]);
   });
 
-  it.fails(
+  it(
     'excludes an idle pane whose final message has the marker plus a trailing closing summary',
     () => {
       const records = [markerPane('p:idle', 'idle', 'WL-IDLE')];
@@ -412,7 +412,7 @@ describe('tolerant marker-finished panes leave the live projection (parent AC2)'
     },
   );
 
-  it.fails(
+  it(
     'excludes a working pane whose final message has the marker plus a trailing closing summary',
     () => {
       const records = [markerPane('p:work', 'working', 'WL-WORK')];

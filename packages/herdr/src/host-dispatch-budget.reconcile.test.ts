@@ -364,9 +364,9 @@ describe('the worker tick runs the reconciliation at a bounded cadence (AC1)', (
 // finished set is derived from the raw pane records via the shared
 // `finishedSessionPaneIds`, the live feed excludes those panes, and the raw
 // presence set keeps the still-open pane out of the sweep. The tolerant marker
-// placement expectations are committed RED as `it.fails(...)` (repo TDD
+// placement expectations were committed RED as `it.fails(...)` (repo TDD
 // pattern used by WL-0MXP8VWB1004QOFR); implementation child
-// WL-0MXP8W67C002WS2P flips them to plain `it(...)`.
+// WL-0MXP8W67C002WS2P flipped them to plain `it(...)`.
 
 const TOLERANT_FINISHED_TEXT =
   '## Summary\n\nWork complete.\n\n</end_session>\n\nWL-FIN: finished the task';
@@ -428,7 +428,7 @@ describe('finished-session release — marker-finished panes (parent AC3)', () =
     });
   });
 
-  it.fails(
+  it(
     'releases a pane entry finished by the marker plus a trailing closing summary, keeping a live pane',
     async () => {
       await withMachineDir((dir) => {

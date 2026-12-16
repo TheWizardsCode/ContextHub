@@ -179,12 +179,33 @@ export function extractFinalAssistantText(
 }
 
 /**
- * Check whether a string ends with the `</end_session>` marker after
- * `.rstrip()`-ing trailing whitespace. The explicit end-of-session contract
- * (WL-0MWJVY6NR001E0FS).
+ * A documented closing `<work-item-id>: <one-line summary>` line
+ * (e.g. `WL-FIN: finished the task`).
+ */
+const CLOSING_SUMMARY_LINE = /^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+:\s+\S/;
+
+/**
+ * Check whether a string contains the `</end_session>` marker as its final
+ * line, either as the last content (after `.rstrip()`-ing trailing
+ * whitespace) or immediately followed by the documented closing
+ * `<work-item-id>: <one-line summary>` line. The explicit end-of-session
+ * contract (WL-0MWJVY6NR001E0FS) made tolerant of that trailing summary
+ * (WL-0MXP8W67C002WS2P).
+ *
+ * A marker quoted mid-sentence or mid-line is NOT accepted (fail-open).
  */
 export function hasEndSessionMarker(text: string | undefined): boolean {
-  return typeof text === 'string' && text.trimEnd().endsWith('</end_session>');
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trimEnd();
+  if (trimmed.endsWith('</end_session>')) return true;
+  const lines = trimmed.split(/\r?\n/);
+  let last = lines.length - 1;
+  while (last >= 0 && lines[last].trim() === '') last--;
+  if (last < 0) return false;
+  if (!CLOSING_SUMMARY_LINE.test(lines[last].trim())) return false;
+  let prev = last - 1;
+  while (prev >= 0 && lines[prev].trim() === '') prev--;
+  return prev >= 0 && lines[prev].trim() === '</end_session>';
 }
 
 /**

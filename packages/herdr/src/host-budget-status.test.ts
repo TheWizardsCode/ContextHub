@@ -685,8 +685,8 @@ describe('readHostBudgetStatus — one read-only reader (AC5)', () => {
 // (WL-0MXP8W0Q5004MTSW / parent AC4). The header quotes the same live-pane
 // projection the worker feeds it; a marker-finished idle pane must not count
 // in `implement n/max · audit n/max`. The tolerant marker placement expectation
-// is committed RED as `it.fails(...)` (repo TDD pattern used by
-// WL-0MXP8VWB1004QOFR); implementation child WL-0MXP8W67C002WS2P flips it.
+// was committed RED as `it.fails(...)` (repo TDD pattern used by
+// WL-0MXP8VWB1004QOFR); implementation child WL-0MXP8W67C002WS2P flipped it.
 
 const TOLERANT_FINISHED_TEXT =
   '## Summary\n\nWork complete.\n\n</end_session>\n\nWL-FIN: finished the task';
@@ -743,7 +743,7 @@ describe('readHostBudgetStatus — marker-finished idle panes are not counted (p
     });
   });
 
-  it.fails(
+  it(
     'excludes marker-finished idle implement and audit panes whose final message has a trailing closing summary',
     async () => {
       await withMachineDir((dir) => {

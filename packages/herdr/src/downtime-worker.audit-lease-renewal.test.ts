@@ -1673,8 +1673,8 @@ describe('terminal paths stop renewal then release the lease (F5 WL-0MXMH6LZG006
 // (WL-0MXP8W0Q5004MTSW / parent AC3). The tick pass re-reads the trusted pane
 // projection: a marker-finished pane must leave it so the sweep stops renewing
 // its lease, while a genuinely live pane keeps its renewal. The tolerant marker
-// placement expectation is committed RED as `it.fails(...)` (repo TDD pattern
-// used by WL-0MXP8VWB1004QOFR); implementation child WL-0MXP8W67C002WS2P flips
+// placement expectation was committed RED as `it.fails(...)` (repo TDD pattern
+// used by WL-0MXP8VWB1004QOFR); implementation child WL-0MXP8W67C002WS2P flipped
 // it to plain `it(...)`.
 
 describe('maybeRunAuditLeaseRenewPass — finished panes stop renewal (parent AC3)', () => {
@@ -1776,7 +1776,7 @@ describe('maybeRunAuditLeaseRenewPass — finished panes stop renewal (parent AC
     expect(stub.renews).toEqual([]);
   });
 
-  it.fails(
+  it(
     'stops renewing an audit pane finished by the marker plus a trailing closing summary',
     async () => {
       const dir = tempDirs.make('wl-audit-renew-tolerant-');
