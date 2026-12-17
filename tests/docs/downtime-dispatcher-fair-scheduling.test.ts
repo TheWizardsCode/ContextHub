@@ -94,22 +94,48 @@ describe('downtime-dispatcher documents the enforced fair-scheduling rule', () =
   it('states that the WHOLE admissible candidate set is rotated, not just the first choice', () => {
     expect(flatDoc).toContain('Enforced rule: rotate the whole admissible candidate set');
     expect(flatDoc).toContain('orders the **entire** entry list');
-    expect(flatDoc).toContain('Unknown/new roots first');
+    expect(flatDoc).toContain('fair-share/deficit allocator');
+    expect(flatDoc).toContain('Highest accrued credit first');
+    expect(flatDoc).toContain('lowest served count in the sliding window');
     expect(flatDoc).toContain('least-recently-DISPATCHED root first');
     // The fall-through defect the rule fixes.
     expect(flatDoc).toContain('cannot leave the fall-through in raw file order');
   });
 
+  it('documents the fair-share allocator, held-demand entry shape and selectedRoot semantics', () => {
+    expect(flatDoc).toContain('FAIR_SHARE_WINDOW_SIZE = 64');
+    expect(flatDoc).toContain('downtime-round-robin-by-root.json');
+    expect(flatDoc).toContain('schema v2');
+    // Held-demand denominator shape and TTL.
+    expect(flatDoc).toContain('heldReason');
+    expect(flatDoc).toContain('DEFAULT_HELD_DEMAND_TTL_MS');
+    expect(flatDoc).toContain('denominator');
+    // New selectedRoot semantics: the served root on a dispatch.
+    expect(flatDoc).toContain('the first **admissible** root');
+    expect(flatDoc).toContain('the fair-share selection');
+    // Observability tokens.
+    expect(flatDoc).toContain('fairness-run-exceeded');
+    expect(flatDoc).toContain('fairness-violation');
+    // Cross-link to the live validation item.
+    expect(flatDoc).toContain('WL-0MXPECF61005TST7');
+  });
+
   it('states the twice-in-succession bound and its condition', () => {
     expect(flatDoc).toContain('The twice-in-succession bound');
     expect(flatDoc).toContain('dispatched **twice in succession** is deferred behind its peers');
-    expect(flatDoc).toContain(
+    // The bound applies while any peer has an admissible offer, at any
+    // free-slot count; the old surplus-capacity precondition is stated as
+    // removed, never as the live condition.
+    expect(flatDoc).toContain('any peer root has an admissible offer');
+    expect(flatDoc).toContain('at **any** free-slot count');
+    expect(flatDoc).toContain('removed the old `freeSlots > 1` / `surplusCapacity` precondition');
+    expect(flatDoc).not.toContain(
       'a peer root has an admissible offer and surplus capacity exists',
     );
     // Ordering only, never a gate: the bound must not read as a new hold.
     expect(flatDoc).toContain('This is an **ordering** rule, never a gate');
     // The exemption must be explicit: held peers do not arm the bound.
-    expect(flatDoc).toContain('If every peer is held');
+    expect(flatDoc).toContain('if every peer is held');
   });
 
   it('states that a selected-but-held root is never charged, and why', () => {

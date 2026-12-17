@@ -7019,49 +7019,81 @@ through.
 > check-in, so the next cycle serves the next offer in the file. The cursor module
 > (`downtime-round-robin-by-root.ts`) is LIVE on the dispatch path (the per-tier
 > second ranking `sortEntriesByRoundRobin` is deleted — WL-0MWFIZ8H5005FVNN):
-> `selectLeastRecentlyServed` orders the offers (pure read, no write) and
-> `advanceRoundRobinCursor` charges the dispatching root on every consumed
-> offer (`dispatched` / `spawn-failed` / `marker-write-failed`), never at
-> selection. The historical description below is retained for the record,
-> updated to the dispatch-driven charge.
+> `selectFairShareRoot` orders the offers (pure read, no write; the fair-share
+> allocator replaced the least-recently-served selection —
+> WL-0MXPE8EC90057W3N) and `advanceRoundRobinCursor` charges the dispatching
+> root on every consumed offer (`dispatched` / `spawn-failed` /
+> `marker-write-failed`), never at selection. The historical description below
+> is retained for the record, updated to the dispatch-driven charge.
 
-**Enforced rule: rotate the whole admissible candidate set
-(WL-0MWKY1839000JM5O).** The leader does not rotate only the tick's first choice
-and then fall through in coordination-file order. `orderCoordinationEntriesForDispatch`
+**Enforced rule: rotate the whole admissible candidate set, fair-share ordered
+(WL-0MWKY1839000JM5O; fair-share allocator WL-0MXPE8EC90057W3N, parent
+R3/AC4/AC5).** The leader does not rotate only the tick's first choice and then
+fall through in coordination-file order. `orderCoordinationEntriesForDispatch`
 (`downtime-worker.fairness.ts`) orders the **entire** entry list from
-`orderRootsLeastRecentlyServed` — the whole-set form of the cursor read:
+`orderRootsFairShare` — the fair-share/deficit allocator over the cursor state:
 
-- **Unknown/new roots first** — a project with no dispatch history is never
-  penalised; ties are broken alphabetically.
-- Then **least-recently-DISPATCHED root first** (global cross-project
-  round-robin); ties alphabetical.
+- **Highest accrued credit first** (`fairShareCredit`): the even share of the
+  last `FAIR_SHARE_WINDOW_SIZE = 64` consumed dispatches
+  (`history.length ÷ candidateRootCount`) minus the root's own served count in
+  that window. Every dispatch to a peer raises the even share while a skipped
+  root's count stays put, so a skipped root accrues credit; equivalently, the
+  root with the **lowest served count in the sliding window** is served next.
+  This deficit accounting is what keeps a root from exceeding its fair share
+  over a sequence of dispatches.
+- Then **least-recently-DISPATCHED root first** (unknown/new roots have no
+  `lastServed` and sort first, so a project with no dispatch history is never
+  penalised); ties alphabetical.
 - **Stable within a root** — entries of one root keep their coordination-file
   order, and entries with no candidate root stay last.
+
+The cursor file (`downtime-round-robin-by-root.json`) is schema v2:
+`{ "version": 2, "roots": { "<root>": { "lastServed" } }, "history": [ { "root", "at" } ] }`.
+`lastServed` is the legacy per-root timestamp field kept readable for the
+transition; a v1 flat `{ "<root>": ISO-8601 }` file is migrated on read.
+`history` is the bounded sliding window that drives the allocator; `advanceRoot`
+appends to it (dropping the oldest entry past 64) in the SAME critical section
+as `lastServed` and the run ledger, so the allocator, the run ledger and the
+dispatch log cannot drift. Fail-open: a missing/unreadable/corrupt cursor
+degrades to empty state (all roots tie on served count and sort alphabetically)
+and never blocks dispatch. The registered-root sweep orders the registry inside
+the merged candidate universe (offer roots ∪ registered roots) with
+`orderRootsFairShare`, so its credit accounting uses the same active roots as
+the offer path. `orderRootsLeastRecentlyServed` / `selectLeastRecentlyServed`
+remain exported for backwards compatibility but are no longer on the dispatch
+path.
 
 A root that is selected but whose offers are all held therefore cannot leave the
 fall-through in raw file order: the next candidate is always the next admissible
 root, not whichever entry happens to sit next in the file. Since
 WL-0MXPE7FAE006263S, a **retained held-demand entry** (see *Held-demand
 retention* under the coordination file) is included in `eligibleOfferRoots` and
-in `orderRootsLeastRecentlyServed`, so held demand stays in the rotation and in
-the fairness denominator rather than looking like no demand; its empty `offers`
-keep it undispatched, and the decision row records `candidateRootCount`,
-`heldRoots` and `heldReason` so gate holds are distinguishable from
-`no-candidate` (no demand).
+in `orderRootsFairShare`, so held demand stays in the rotation and in the
+fairness denominator rather than looking like no demand. A retained held-demand
+entry has the shape `offers: []`, `workItemId: ""`, a stable `heldReason`
+(`review-queue-hold` / `non-terminal-cooldown` / `attempt-budget-exhausted` /
+`in-flight-hold`), the dispatch `windowSize` that produced the hold and an
+absolute `heldUntil` TTL (24 h from first becoming held,
+`DEFAULT_HELD_DEMAND_TTL_MS`); past `heldUntil` the next check-in or
+`pruneDeadEntries` reverts it to removal. While retained it is a denominator
+member only — its empty `offers` keep it undispatched — and the decision row
+records `candidateRootCount`, `heldRoots` and `heldReason` so gate holds are
+distinguishable from `no-candidate` (no demand).
 
-**The twice-in-succession bound.** While **a peer root has an admissible offer
-and surplus capacity exists** — i.e. while any peer root is active with an
-admissible offer that can take the slot — a root that has already
-dispatched **twice in succession** is deferred behind its peers
-(`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`). This is an **ordering**
-rule, never a gate: it moves a ceiling root to the end of the candidate order so
-the next genuinely admissible peer dispatches first. The bound is no longer
-disabled by a single free slot (WL-0MXPE6KG6009F689, parent AC1/AC2): it applies
-at **any** free-slot count, including the normal `freeSlots = 1` band, so a
-peer's admissible offer is enough. If every peer is held, the order is returned
-unchanged and the ceiling root still dispatches — the run is recorded, and the
-decision row carries an explicit `fairness-run-exceeded` reason token instead of
-silently exceeding the bound.
+**The twice-in-succession bound.** While **any peer root has an admissible
+offer** — an active peer root whose offer passes every gate and can take the
+slot — a root that has already dispatched **twice in succession** is deferred
+behind its peers (`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`). This
+is an **ordering** rule, never a gate: it moves a ceiling root to the end of the
+candidate order so the next genuinely admissible peer dispatches first. The
+bound applies at **any** free-slot count, including the normal `freeSlots = 1`
+band (WL-0MXPE6KG6009F689 removed the old `freeSlots > 1` / `surplusCapacity`
+precondition): a peer's admissible offer is enough, because a single free slot
+is one the peer can take. **Held-peer exception:** if every peer is held (no
+admissible offer — each is gate-refused), the order is returned unchanged and
+the ceiling root still dispatches; the run is recorded, and the decision row
+carries an explicit `fairness-run-exceeded` reason token instead of silently
+exceeding the bound.
 The run length is read from the **machine-scoped run ledger**
 (`~/.herdr/downtime/downtime-run-by-root.json`), not from the leader's own
 decision log, so a leadership hand-off between roots cannot reset it
@@ -7074,8 +7106,8 @@ ledger (WL-0MWT54AR8005LMKN). The registered-root sweep uses the same ordered
 candidate list and the same deferral helper, so the two paths cannot drift.
 
 **A selected-but-held root is never charged.** Selection
-(`selectLeastRecentlyServed` / `orderRootsLeastRecentlyServed`) is a **pure
-read**: it takes no coordination lock and writes nothing, so a tick that selects
+(`selectFairShareRoot` / `orderRootsFairShare`) is a **pure read**: it takes no
+coordination lock and writes nothing, so a tick that selects
 a root and consumes nothing leaves `downtime-round-robin-by-root.json`
 **byte-identical**. Only a **consumed offer** charges the dispatching root, via
 `advanceRoundRobinCursor` and the shared `isConsumedDispatchOutcome` predicate
@@ -7105,7 +7137,7 @@ night's per-project distribution is auditable from
 | Field | On a dispatch | On `no-dispatch` |
 |---|---|---|
 | `outcome` | `dispatched` | `no-dispatch` |
-| `selectedRoot` | the root `selectLeastRecentlyServed` put first | the same selection (`null` when no candidate root existed) |
+| `selectedRoot` | the first **admissible** root — the root that actually proved admissible and served, i.e. equal to `dispatchingRoot` (parent AC5, WL-0MXPE8EC90057W3N: never a permanently held oldest root; an explicit registered-root sweep override still wins) | the fair-share selection (`null` when no candidate root existed) |
 | `dispatchingRoot` | the root whose offer was consumed | **absent** (never fabricated) |
 | `consecutiveRunLength` | the dispatching root's run length INCLUDING this dispatch (`1` = the previous dispatch went to a different root) | absent |
 | `candidateRootCount` / `heldRoots` / `heldReason` | present only when a retained held-demand root exists (WL-0MXPE7FAE006263S) | same |
@@ -7114,7 +7146,8 @@ A successful dispatch is written as a non-refusal **observation**
 (`blocking: false`, so the header token and the starvation tracker are
 untouched) and is **never rate-limited** — every slot must be recorded. The
 registered-root sweep records the same fields, with `selectedRoot` being the
-sweep's own least-recently-served root rather than the offer-list selection.
+sweep's own fair-share selection over the merged candidate universe (offer
+roots ∪ registered roots) rather than the offer-list selection.
 
 **Worked example: auditing a night from the decision log alone.** The fairness
 fields are sufficient to reconstruct a night's per-root distribution without
@@ -7147,14 +7180,15 @@ Three facts make the audit trustworthy:
   reflected in `consecutiveRunLength` only counts actual dispatches (row 5 is
   `beta`'s second run because the intervening hold at row 4 served nobody).
 - **The bound is self-evident in the data.** No row records a
-  `consecutiveRunLength` above `2`, which is the enforced ceiling; the row 3
-  `selectedRoot`/`dispatchingRoot` switch is the deferral taking effect after
-  `alpha` reached two.
+  `consecutiveRunLength` above `2`, which is the enforced ceiling; the root
+  switch from `alpha` (row 2) to `beta` (row 3) is the deferral taking effect
+  after `alpha` reached two.
 - **A held root is visible and uncharged.** Row 4 selects `/p/alpha` yet
   dispatches nothing, so no cursor charge and no `dispatchingRoot` were
   fabricated; the reason names the gate that held it. A root that appears only
-  in `selectedRoot` rows was selected but never served — the open question the
-  metric answers.
+  in `selectedRoot` rows was selected but never served — because a successful
+  dispatch now records the served root as `selectedRoot` (AC5), a permanently
+  held root can appear in `selectedRoot` only on `no-dispatch` rows.
 
 Count from the log alone; there is no need to read the round-robin cursor file
 or re-run the dispatcher.
@@ -7200,8 +7234,9 @@ synthetic decision rows for both pass and breach cases.
 **Re-measuring concentration after a fix (WL-0MWKY1KL8009PS7K, parent AC5).**
 The enforced rule is verified in two ways: deterministically by the four-root
 fairness-invariant test, and empirically by re-measuring the live dispatch logs
-over a comparable window. The counting rules below are the empirical contract —
-state them with any result so it can be reproduced.
+over a comparable window. The live post-fix re-measurement under the fair-share
+allocator is tracked by **WL-0MXPECF61005TST7**. The counting rules below are
+the empirical contract — state them with any result so it can be reproduced.
 
 *Counting rules.*
 
@@ -7218,12 +7253,18 @@ state them with any result so it can be reproduced.
 - **Regime check.** The rows must be produced by the fixed code. The live
   marker is the fairness fields in `.worklog/downtime-coordination.log`: a
   decision entry carrying `selectedRoot` proves a build that includes the
-  fairness accounting and therefore the whole-set rotation. **No `selectedRoot`
+  fairness accounting and therefore the whole-set rotation. The fair-share
+  allocator is additionally identified by the cursor's v2 `history` field and by
+  successful-dispatch rows whose `selectedRoot` equals `dispatchingRoot` (never
+  a pinned unserved root). **No `selectedRoot`
   in the window ⇒ the measurement is inconclusive, not a pass** — the running
   worker predates the fix.
 - **Even share.** `total dispatches in the window ÷ number of projects with at
   least one dispatch` (projects with an admissible offer that got served).
-  Threshold: **no project above twice its even share**.
+  Threshold: **no project above twice its even share**. This is the measurement
+  denominator; the allocator's own runtime denominator (`candidateRootCount`)
+  additionally includes retained held-demand roots, which stay in the rotation
+  and accrue credit without being dispatched.
 - **Consecutive run.** Merge every project's rows chronologically and take the
   longest maximal same-project sequence. Threshold: **no run longer than 2**
   (`RUN_LENGTH_CEILING`) — the bound the code enforces while **a peer root has
@@ -7497,10 +7538,10 @@ the offer in the coordination file:
 | `host-budget-*` / `audit-budget-*` refusal | no | no |
 | non-dispatchable offer dropped in the filter chain (`removeOffer`, offer stayed in the entry) | no | no |
 
-Selection (`selectLeastRecentlyServed`) takes no coordination lock and writes
-nothing, so a tick that selects a root and consumes nothing leaves the cursor
-file **byte-identical** — a root is never parked behind the rotation for an
-empty turn. Because the old selection-time charge also charged a root that
+Selection (`selectFairShareRoot` / `orderRootsFairShare`) takes no coordination
+lock and writes nothing, so a tick that selects a root and consumes nothing
+leaves the cursor file **byte-identical** — a root is never parked behind the
+rotation for an empty turn. Because the old selection-time charge also charged a root that
 dispatched from a **non-front** slot, restoring the charge at consumption is
 what keeps the rotation honest in both directions.
 
@@ -7530,14 +7571,15 @@ bound is the intended mechanism; **no gate was relaxed, reordered or duplicated
 to buy fairness**, and the override-precedence regression tests stay green
 (WL-0MWKY1CIJ00462ZD).
 
-**Fail-open:** a missing, corrupt, or unreadable cursor degrades to
-file order (the pre-refactor behaviour) — the cursor never blocks
-dispatch. Lock contention during cursor WRITES also degrades gracefully
-(selection is a lock-free read; WL-0MWFIZ8H5005FVNN).
+**Fail-open:** a missing, corrupt, or unreadable cursor degrades to empty
+state — all roots tie on served count and sort alphabetically — and the cursor
+never blocks dispatch. Lock contention during cursor WRITES also degrades
+gracefully (selection is a lock-free read; WL-0MWFIZ8H5005FVNN).
 
-**Cursor persistence across restarts:** the cursor is written to disk
-whenever an offer is consumed, so a leader restart picks up the most-recently
-served root from the persisted file. No cursor state is lost.
+**Cursor persistence across restarts:** the cursor (last-served timestamps plus
+the bounded fair-share `history` window) is written to disk whenever an offer
+is consumed, so a leader restart picks up the most-recently served root and the
+fair-share window from the persisted file. No cursor state is lost.
 
 **Critical override (global pre-tier) — retired by WL-0MTK1ILM2009QYB2, kept as
 history; per-root "critical first" survives via the Herdr ranking:** the critical
