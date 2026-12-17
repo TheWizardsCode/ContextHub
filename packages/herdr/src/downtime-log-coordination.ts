@@ -289,6 +289,21 @@ export interface CoordinationLogEntry {
    */
   consecutiveRunLength?: number;
   /**
+   * Held-demand denominator evidence (WL-0MXPE7FAE006263S AC2/AC3): the
+   * candidate-root count in the fairness denominator (admissible + held
+   * demand), each held root's stable reason/window/TTL and a flat `heldReason`
+   * convenience field for the first held root. Absent when no root is held —
+   * additive/optional, every earlier entry shape is unchanged.
+   */
+  candidateRootCount?: number;
+  heldRoots?: Array<{
+    root: string;
+    heldReason: string;
+    windowSize?: number;
+    heldUntil?: string;
+  }>;
+  heldReason?: string;
+  /**
    * Tick outcome token (WL-0MWKY141H002LULI, AC3): `dispatched` on a
    * successful dispatch decision, `no-dispatch` on a refusal. Older entries
    * (and non-decision records) omit it; `operation` and `reason` continue to

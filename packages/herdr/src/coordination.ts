@@ -62,6 +62,9 @@ export const COORDINATION_FILE = 'downtime-coordination.json';
 /** Exclusive lock file name used to serialize read-modify-write cycles. */
 export const COORDINATION_LOCK_FILE = 'downtime-coordination.lock';
 
+/** Bounded TTL of a retained held-demand entry before it reverts to removal (WL-0MXPE7FAE006263S, R2). */
+export const DEFAULT_HELD_DEMAND_TTL_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Current coordination file format version.
  *
@@ -147,6 +150,21 @@ export interface CoordinationEntry {
    * ignores the key entirely.
    */
   capabilities?: CoordinationCapability[];
+  /**
+   * Held-demand retention (WL-0MXPE7FAE006263S, R2): an entry whose root has
+   * real demand but no currently-offerable item is RETAINED as a
+   * denominator-only candidate instead of being removed on check-in. Such an
+   * entry advertises NO offers (`offers: []`, `workItemId: ''`), carries the
+   * stable hold reason that stopped its offers, the dispatch window size and
+   * an absolute `heldUntil` TTL after which it reverts to removal. Additive
+   * and optional — absent on every normal offer entry and ignored by older
+   * readers.
+   */
+  heldReason?: string;
+  /** Held-demand retention: the dispatch window size that produced the hold. */
+  windowSize?: number;
+  /** Held-demand retention: ISO-8601 deadline after which the entry is removed. */
+  heldUntil?: string;
 }
 
 /**
@@ -343,6 +361,19 @@ export function readCoordinationFile(worklogDir: string): CoordinationData | nul
         : typeof entry.directory === 'string' ? entry.directory : '';
       const rawWorkItemId = typeof entry.workItemId === 'string' ? entry.workItemId : '';
       const capabilities = parseCapabilities(entry.capabilities);
+      const heldReason =
+        typeof entry.heldReason === 'string' && entry.heldReason.length > 0
+          ? entry.heldReason
+          : undefined;
+      const windowSize =
+        typeof entry.windowSize === 'number' && Number.isFinite(entry.windowSize) && entry.windowSize >= 0
+          ? entry.windowSize
+          : undefined;
+      const heldUntil =
+        typeof entry.heldUntil === 'string' && entry.heldUntil.length > 0
+          ? entry.heldUntil
+          : undefined;
+      const explicitEmptyOffers = Array.isArray(entry.offers) && entry.offers.length === 0;
       const base = {
         instanceId: entry.instanceId,
         workItemId: rawWorkItemId,
@@ -351,6 +382,10 @@ export function readCoordinationFile(worklogDir: string): CoordinationData | nul
         assignedAt: typeof entry.assignedAt === 'string' ? entry.assignedAt : new Date(0).toISOString(),
         lastUpdated: typeof entry.lastUpdated === 'string' ? entry.lastUpdated : new Date(0).toISOString(),
         ...(capabilities !== undefined ? { capabilities } : {}),
+        ...(explicitEmptyOffers ? { offers: [] } : {}),
+        ...(heldReason !== undefined ? { heldReason } : {}),
+        ...(windowSize !== undefined ? { windowSize } : {}),
+        ...(heldUntil !== undefined ? { heldUntil } : {}),
       } as CoordinationEntry;
       if (Array.isArray(entry.offers) && entry.offers.length > 0) {
         // v2: parse the bounded offer payload (re-bounded fail-safe) and
@@ -924,8 +959,10 @@ export function pruneDeadEntries(
         continue;
       }
       const updatedMs = Date.parse(entry.lastUpdated);
-      if (Number.isFinite(updatedMs) && nowMs - updatedMs <= staleWindowMs) {
-        keep.push(entry); // verified-live within the window
+      const heldUntilMs = typeof entry.heldUntil === 'string' ? Date.parse(entry.heldUntil) : NaN;
+      const heldExpired = Number.isFinite(heldUntilMs) && nowMs > heldUntilMs;
+      if (!heldExpired && Number.isFinite(updatedMs) && nowMs - updatedMs <= staleWindowMs) {
+        keep.push(entry); // verified-live within the window (and not past its held TTL)
       } else {
         pruned.push({
           instanceId: entry.instanceId,

@@ -2369,6 +2369,19 @@ bucket (`implement` / `audit` / `prep`), so at most three offers per entry;
 - **No schema-level change elsewhere.** The file still holds ONE entry per
   instance, one lock and one atomic tmp+rename write (the v2 payload is
   nested, so `instanceId`-keyed lease/liveness logic is untouched).
+- **Held-demand retention (WL-0MXPE7FAE006263S, R2).** A root whose demand
+  exists but is held at check-in by a gate (`review-queue-hold`,
+  `non-terminal-cooldown`, `attempt-budget-exhausted`, `in-flight-hold`) is
+  **retained** instead of having its entry removed: it carries
+  `offers: []`, `workItemId: ""`, the stable `heldReason`, the dispatch
+  `windowSize` and an absolute `heldUntil` TTL (24 h from first becoming
+  held). While retained it is a **fairness-denominator member**, never an
+  offer — the leader skips it for dispatch, reports the gate hold as the
+  terminal reason (never `no-candidate`) and lists it in the decision row's
+  `heldRoots` / `heldReason` evidence. Its owner refreshes `lastUpdated` on
+  each check-in; once `heldUntil` passes the next check-in (or leader
+  `pruneDeadEntries`) reverts to the pre-feature removal. Genuine no-demand
+  (`empty-window`/`noCandidate`) still removes the entry.
 - **Capability advertisement (fleet version skew, WL-0MWJE9MIR005SBQK).** Each
   check-in also advertises an additive `capabilities` array; a modern pane
   advertises `["audit-lease"]` so the leader knows it can acquire the proxy
@@ -7008,7 +7021,14 @@ and then fall through in coordination-file order. `orderCoordinationEntriesForDi
 
 A root that is selected but whose offers are all held therefore cannot leave the
 fall-through in raw file order: the next candidate is always the next admissible
-root, not whichever entry happens to sit next in the file.
+root, not whichever entry happens to sit next in the file. Since
+WL-0MXPE7FAE006263S, a **retained held-demand entry** (see *Held-demand
+retention* under the coordination file) is included in `eligibleOfferRoots` and
+in `orderRootsLeastRecentlyServed`, so held demand stays in the rotation and in
+the fairness denominator rather than looking like no demand; its empty `offers`
+keep it undispatched, and the decision row records `candidateRootCount`,
+`heldRoots` and `heldReason` so gate holds are distinguishable from
+`no-candidate` (no demand).
 
 **The twice-in-succession bound.** While **a peer root has an admissible offer
 and surplus capacity exists** (`freeSlots > 1`), a root that has already
@@ -7065,6 +7085,7 @@ night's per-project distribution is auditable from
 | `selectedRoot` | the root `selectLeastRecentlyServed` put first | the same selection (`null` when no candidate root existed) |
 | `dispatchingRoot` | the root whose offer was consumed | **absent** (never fabricated) |
 | `consecutiveRunLength` | the dispatching root's run length INCLUDING this dispatch (`1` = the previous dispatch went to a different root) | absent |
+| `candidateRootCount` / `heldRoots` / `heldReason` | present only when a retained held-demand root exists (WL-0MXPE7FAE006263S) | same |
 
 A successful dispatch is written as a non-refusal **observation**
 (`blocking: false`, so the header token and the starvation tracker are

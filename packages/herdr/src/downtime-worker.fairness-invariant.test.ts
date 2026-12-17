@@ -818,7 +818,7 @@ describe('fairness regression — ceiling applies with an active peer, not only 
 });
 
 describe('fairness regression — held-demand roots stay in rotation (parent AC3, R2)', () => {
-  it.fails(
+  it(
     'retains a held-demand entry on check-in with heldReason and a bounded TTL and counts it in the fairness denominator',
     async () => {
       // /repo/held has real demand — a non-critical implement whose review

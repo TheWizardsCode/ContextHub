@@ -20,7 +20,7 @@
 import { resolveSprintViewWindow } from './browse-window.js';
 import { hasAuditLeaseCapability, removeOffer, type CoordinationEntry } from './coordination.js';
 import type { DowntimeLogEntry } from './downtime-log.js';
-import { orderCoordinationEntriesForDispatch } from './downtime-worker.fairness.js';
+import { heldEntryTerminalHold, orderCoordinationEntriesForDispatch } from './downtime-worker.fairness.js';
 import {
   advanceRoundRobinCursor,
   isConsumedDispatchOutcome,
@@ -512,7 +512,7 @@ async function dispatchFromCoordinationGated(
   for (const entry of orderedEntries) {
     if (entry.instanceId.length === 0) continue;
     const offers = entryOffers(entry);
-    if (offers.length === 0) continue;
+    if (offers.length === 0) { const h = heldEntryTerminalHold(entry); reviewHold ||= h.review; cooldownHold ||= h.cooldown; budgetHold ||= h.budget; inFlightHold ||= h.inFlight; continue; }
     const worklogRoot = entry.worklogRoot ?? entry.directory;
     // Rejections are per OFFER but the SUCCESS outcome describes one entry's
     // decision, so only THIS entry's slice rides along with a dispatch: a peer

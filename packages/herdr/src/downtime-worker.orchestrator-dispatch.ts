@@ -41,10 +41,7 @@ import {
 } from './downtime-worker.constants.js';
 import { dispatchFromCoordination } from './downtime-worker.coordination-leader.js';
 import { computeMostImportantItem } from './downtime-worker.coordination.js';
-import {
-  dispatchDecisionFairness,
-  selectedRootForTick,
-} from './downtime-worker.fairness.js';
+import { dispatchDecisionFairness, heldDemandFairnessFields, selectedRootForTick } from './downtime-worker.fairness.js';
 import { hasPeerOffer, readCoordinationFile, upsertLeader } from './coordination.js';
 import { countFreeUnownedSlots } from './downtime-worker.idle.js';
 import { dispatchDowntimeWork } from './downtime-worker.dispatch.js';
@@ -695,8 +692,7 @@ export async function performDispatch(
       // `prefill-gate`/`prefill-cap` pacing.
       const reservationRefused = outcome.reservation?.admit === false;
       // A refusal consumed nothing: selected root only (legacy direct mode is unchanged).
-      const fairness =
-        ctx.opts.coordinationDir !== undefined ? { selectedRoot: tickSelectedRoot } : {};
+      const fairness = ctx.opts.coordinationDir !== undefined ? { selectedRoot: tickSelectedRoot, ...heldDemandFairnessFields(coordinationEntries) } : {};
       const baseFields: DecisionEntryFields = {
         ...dispatchBaseFields,
         ...admission.capacity,
@@ -746,6 +742,7 @@ export async function performDispatch(
               selectedRootOverride: outcome.selectedRoot,
               dispatchingRoot: outcome.attemptedRoot,
               dispatched: true,
+              entries: coordinationEntries,
             })
           : {};
       void recordDecision(

@@ -82,17 +82,102 @@ export interface FairnessDecisionEvidence {
   dispatchingRoot?: string;
   /** The dispatching root's run length including this dispatch (`>= 1`). */
   consecutiveRunLength?: number;
+  /**
+   * Held-demand fairness evidence (WL-0MXPE7FAE006263S AC2/AC3): the number of
+   * candidate roots in the fairness denominator (admissible offers PLUS
+   * retained held-demand entries), the held roots with their stable reason,
+   * and a flat `heldReason` convenience for the first held root. Absent when
+   * no root is held, so every earlier evidence shape is unchanged.
+   */
+  candidateRootCount?: number;
+  heldRoots?: HeldRootEvidence[];
+  heldReason?: string;
+}
+
+/** One retained held-demand root as the fairness evidence records it. */
+export interface HeldRootEvidence {
+  root: string;
+  heldReason: string;
+  windowSize?: number;
+  heldUntil?: string;
+}
+
+/** True when an entry is a retained held-demand denominator entry (no offers). */
+export function isHeldDemandEntry(entry: CoordinationEntry): boolean {
+  return typeof entry.heldReason === 'string' && entry.heldReason.trim().length > 0;
+}
+
+/** Terminal-hold flags a retained held-demand entry contributes to a tick. */
+export interface HeldEntryTerminalHold {
+  review: boolean;
+  cooldown: boolean;
+  budget: boolean;
+  inFlight: boolean;
+}
+
+/** Map a retained held-demand entry's `heldReason` onto the terminal hold flags. */
+export function heldEntryTerminalHold(entry: CoordinationEntry): HeldEntryTerminalHold {
+  const reason = typeof entry.heldReason === 'string' ? entry.heldReason : '';
+  return {
+    review: reason === 'review-queue-hold',
+    cooldown: reason === 'non-terminal-cooldown',
+    budget: reason === 'attempt-budget-exhausted',
+    inFlight: reason === 'in-flight-hold' || reason === 'in-flight-pane',
+  };
+}
+
+/** The retained held-demand roots of an entry snapshot, in snapshot order. */
+export function heldRootEvidence(entries: readonly CoordinationEntry[]): HeldRootEvidence[] {
+  return entries
+    .filter((entry) => entry.instanceId.length > 0 && isHeldDemandEntry(entry))
+    .map((entry) => ({
+      root: entry.worklogRoot ?? entry.directory,
+      heldReason: entry.heldReason as string,
+      ...(typeof entry.windowSize === 'number' && Number.isFinite(entry.windowSize)
+        ? { windowSize: entry.windowSize }
+        : {}),
+      ...(typeof entry.heldUntil === 'string' && entry.heldUntil.length > 0
+        ? { heldUntil: entry.heldUntil }
+        : {}),
+    }));
+}
+
+/**
+ * Fairness evidence distinguishing HELD DEMAND from NO DEMAND
+ * (WL-0MXPE7FAE006263S AC2/AC3): when the snapshot contains retained
+ * held-demand entries, report them (with their stable gate-hold reason) and
+ * the full denominator count — admissible roots PLUS held roots. Returns `{}`
+ * when no root is held so every pre-feature decision-entry shape stays
+ * byte-identical.
+ */
+export function heldDemandFairnessFields(
+  entries: readonly CoordinationEntry[],
+): Pick<FairnessDecisionEvidence, 'candidateRootCount' | 'heldRoots' | 'heldReason'> {
+  const heldRoots = heldRootEvidence(entries);
+  if (heldRoots.length === 0) return {};
+  return {
+    candidateRootCount: eligibleOfferRoots(entries).length,
+    heldRoots,
+    heldReason: heldRoots[0].heldReason,
+  };
 }
 
 /**
  * The roots the OFFER path can select this tick: one per live instance entry
- * that still advertises at least one offer. Same filter the leader applies
- * before its `selectLeastRecentlyServed` call, so the orchestrator derives the
- * identical selection from its own snapshot.
+ * that still advertises at least one offer OR is a retained held-demand entry.
+ * Held-demand roots are denominator members, not offers (their `offers` stay
+ * empty), so they count in the fairness rotation without ever being
+ * dispatched. Same filter the leader applies before its
+ * `selectLeastRecentlyServed` call, so the orchestrator derives the identical
+ * selection from its own snapshot.
  */
 export function eligibleOfferRoots(entries: readonly CoordinationEntry[]): string[] {
   return entries
-    .filter((entry) => entry.instanceId.length > 0 && entryOffers(entry).length > 0)
+    .filter(
+      (entry) =>
+        entry.instanceId.length > 0 &&
+        (entryOffers(entry).length > 0 || isHeldDemandEntry(entry)),
+    )
     .map((entry) => entry.worklogRoot ?? entry.directory);
 }
 
@@ -342,6 +427,8 @@ export async function dispatchDecisionFairness(input: {
   selectedRootOverride?: string | null;
   dispatchingRoot?: string;
   dispatched: boolean;
+  /** The tick's coordination-entry snapshot, for held-demand evidence. */
+  entries?: readonly CoordinationEntry[];
 }): Promise<FairnessDecisionEvidence> {
   const {
     coordinationDir,
@@ -351,12 +438,15 @@ export async function dispatchDecisionFairness(input: {
     dispatchingRoot,
     dispatched,
   } = input;
+  const heldEvidence =
+    input.entries !== undefined ? heldDemandFairnessFields(input.entries) : {};
   if (!dispatched || dispatchingRoot === undefined) {
-    return { selectedRoot: selectedRootOverride ?? tickSelectedRoot };
+    return { selectedRoot: selectedRootOverride ?? tickSelectedRoot, ...heldEvidence };
   }
   return {
     selectedRoot: selectedRootOverride ?? tickSelectedRoot ?? dispatchingRoot,
     dispatchingRoot,
     consecutiveRunLength: await recordedRunLength(coordinationDir, countingCwd, dispatchingRoot),
+    ...heldEvidence,
   };
 }
