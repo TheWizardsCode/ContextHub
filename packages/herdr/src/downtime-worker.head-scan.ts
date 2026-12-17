@@ -43,7 +43,7 @@
  * `dependencyLookup` is LAST (before `no-candidate`).
  */
 
-import { orderRootsLeastRecentlyServed } from './downtime-round-robin-by-root.js';
+import { orderRootsFairShare } from './downtime-round-robin-by-root.js';
 import {
   advanceRoundRobinCursor,
   isConsumedDispatchOutcome,
@@ -235,6 +235,12 @@ export interface RegisteredRootSweepOptions extends HeadScanOptions {
   coordinationDir: string;
   /** Resolved `downtimeWorklogRoots` registry; absent/empty ⇒ no sweep (AC6). */
   registeredRoots?: readonly string[];
+  /**
+   * The merged fair-share candidate universe (offer roots PLUS registered
+   * roots, WL-0MXPE8EC90057W3N R5/AC6). The sweep orders the registry inside
+   * this universe so registered roots accrue/share credit alongside offers.
+   */
+  candidateRoots?: readonly string[];
   /** The live sprint-view window (`browseItemCount`) bounding each head read. */
   browseItemCount?: number;
   /** The leader's OWN root freeze state (avoids a duplicate read for it). */
@@ -554,7 +560,13 @@ export async function dispatchFromRegisteredRoots(
   // cardinality, including one, and a ceiling root that dispatches carries the
   // `fairness-run-exceeded` token. Fail-open: an absent/corrupt ledger means no
   // deferral, exactly today's ordering.
-  const selection = orderRootsLeastRecentlyServed(opts.coordinationDir, roots);
+  // Fair-share ordering (WL-0MXPE8EC90057W3N R3/R5): the registry is ordered
+  // inside the merged candidate universe (offer roots ∪ registered roots) so
+  // its credit accounting includes the same active roots as the offer path.
+  const registeredSet = new Set(roots);
+  const universe = [...new Set([...(opts.candidateRoots ?? []), ...roots])];
+  const orderedUniverse = orderRootsFairShare(opts.coordinationDir, universe);
+  const selection = orderedUniverse.filter((root) => registeredSet.has(root));
   const first = selection[0] ?? null;
   const previousRun =
     selection.length > 0 ? await readPreviousDispatchRun(opts.coordinationDir, opts.cwd) : null;

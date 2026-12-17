@@ -20,7 +20,7 @@
 import { resolveSprintViewWindow } from './browse-window.js';
 import { hasAuditLeaseCapability, removeOffer, type CoordinationEntry } from './coordination.js';
 import type { DowntimeLogEntry } from './downtime-log.js';
-import { heldEntryTerminalHold, orderCoordinationEntriesForDispatchWithCeiling, withRunExceeded } from './downtime-worker.fairness.js';
+import { eligibleOfferRoots, heldEntryTerminalHold, orderCoordinationEntriesForDispatchWithCeiling, withRunExceeded } from './downtime-worker.fairness.js';
 import {
   advanceRoundRobinCursor,
   isConsumedDispatchOutcome,
@@ -479,7 +479,7 @@ async function dispatchFromCoordinationGated(
   const { entries: orderedEntries, ceilingRoot } = await orderCoordinationEntriesForDispatchWithCeiling(entries, {
     coordinationDir: opts.coordinationDir,
     // Fallback only (ledger absent/unreadable): the leader's OWN rotated log.
-    countingCwd: opts.cwd,
+    countingCwd: opts.cwd, registeredRoots: opts.registeredRoots,
   });
 
   let fetchAttempts = 0;
@@ -920,7 +920,7 @@ async function dispatchFromCoordinationGated(
     deps,
     {
       ...scanOptions,
-      coordinationDir: opts.coordinationDir,
+      coordinationDir: opts.coordinationDir, candidateRoots: eligibleOfferRoots(entries),
       ...(opts.registeredRoots !== undefined ? { registeredRoots: opts.registeredRoots } : {}),
       ...(opts.browseItemCount !== undefined ? { browseItemCount: opts.browseItemCount } : {}),
       frozen,

@@ -702,7 +702,8 @@ describe('deferRunLengthCeilingRoot — pure ordering rule', () => {
 //   - WL-0MXPE7FAE006263S (R2, parent AC3) → held-demand retention +
 //     fairness-denominator inclusion;
 //   - WL-0MXPE8EC90057W3N (R3, parent AC4/AC5) → the four-root share bound and
-//     the `selectedRoot` attribution.
+//     the `selectedRoot` attribution — LANDED: both cases were flipped from
+//     `it.fails(` to `it(`.
 //
 // No production code changes in this item.
 
@@ -874,7 +875,7 @@ describe('fairness regression — held-demand roots stay in rotation (parent AC3
 });
 
 describe('fairness regression — four-root interleaved share bound (parent AC4, R3)', () => {
-  it.fails(
+  it(
     'keeps every root within twice its even share over an interleaved admissible/held dispatch sequence',
     async () => {
       // Four roots, 11 ticks. On ticks 0–4 roots A, C and D are held by the
@@ -937,7 +938,7 @@ describe('fairness regression — four-root interleaved share bound (parent AC4,
 });
 
 describe('fairness regression — selectedRoot names the first admissible root (parent AC5, R3)', () => {
-  it.fails(
+  it(
     'does not pin selectedRoot to a held root that never dispatches',
     async () => {
       // /repo/a is the oldest (due) root but its implement offer is held by

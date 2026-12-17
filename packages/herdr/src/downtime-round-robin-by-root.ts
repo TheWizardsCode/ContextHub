@@ -9,9 +9,24 @@
  * `worklogRoot` (project) so that `dispatchFromCoordination` can select the
  * least-recently-served project in global cross-project round-robin order.
  *
- * File format (JSON): `{ "<worklogRoot>": <ISO-8601 timestamp>, ... }`
+ * File format (schema v2, WL-0MXPE8EC90057W3N):
  *
- * - Each entry maps a `worklogRoot` to the UTC timestamp of its last dispatch.
+ * ```json
+ * {
+ *   "version": 2,
+ *   "roots": { "<worklogRoot>": { "lastServed": "<ISO-8601>" } },
+ *   "history": [ { "root": "<worklogRoot>", "at": "<ISO-8601>" } ]
+ * }
+ * ```
+ *
+ * - `roots[root].lastServed` is the legacy per-root timestamp field, kept
+ *   readable for the transition (a v1 flat `{ root: ISO-8601 }` file is
+ *   migrated on read; `loadRoundRobinCursor` still exposes the flat map).
+ * - `history` is the bounded sliding window of consumed dispatches
+ *   (`FAIR_SHARE_WINDOW_SIZE`). The fair-share allocator derives per-root
+ *   served counts from it; a root that is skipped while peers dispatch keeps a
+ *   lower count and therefore accrues credit (`fairShareCredit`). Old entries
+ *   slide out of the window as new dispatches arrive.
  * - New / unknown roots sort first (never penalised).
  * - Missing file, empty file, or corrupt JSON → empty state (fail-open).
  * - Writes use atomic tmp+rename (same pattern as `coordination.ts`).
@@ -22,19 +37,21 @@
  *   (`downtime-run-by-root.json`), so a consumed dispatch advances both files
  *   under ONE lock acquisition and the two can never drift
  *   (WL-0MWT54AR8005LMKN).
- * - Selection (`selectLeastRecentlyServed`, `orderRootsLeastRecentlyServed`)
- *   is a **pure read**: it takes no coordination lock and writes nothing. Only
- *   a *consumed offer* charges the cursor, via `advanceRoot`; a root that is
- *   selected but dispatches nothing is never charged (WL-0MWFIZ8H5005FVNN).
- * - The ORDERED candidate list (WL-0MWKY1839000JM5O) is the whole-set form of
- *   selection: least-recently-served first, unknown roots first, ties
- *   alphabetical. The leader orders its entire entry list from it, so a
- *   selected-but-fully-held root no longer leaves fall-through in raw
- *   coordination-file order.
+ * - Selection (`selectLeastRecentlyServed`, `orderRootsLeastRecentlyServed`,
+ *   `selectFairShareRoot`, `orderRootsFairShare`) is a **pure read**: it takes
+ *   no coordination lock and writes nothing. Only a *consumed offer* charges
+ *   the cursor, via `advanceRoot`; a root that is selected but dispatches
+ *   nothing is never charged (WL-0MWFIZ8H5005FVNN).
+ * - The fair-share ORDERED candidate list (WL-0MXPE8EC90057W3N, parent R3)
+ *   replaces the least-recently-served ordering on the dispatch path: lowest
+ *   served count in the sliding window first (highest accrued credit), then
+ *   least-recently-served, then alphabetical. The legacy whole-set form
+ *   (`orderRootsLeastRecentlyServed`, WL-0MWKY1839000JM5O) remains exported
+ *   for backwards compatibility.
  *
  * Fail-open by contract: a missing or unreadable cursor file degrades to
- * "no history" — entries are ordered in the original file order, which is the
- * pre-refactor behaviour. The cursor never blocks dispatch.
+ * "no history" — all roots tie on served count and sort alphabetically. The
+ * cursor never blocks dispatch.
  */
 
 import * as fs from 'node:fs';
@@ -47,15 +64,44 @@ import { writeDispatchRunLocked } from './downtime-run-ledger.js';
 /** Round-robin cursor file name (inside the coordination directory). */
 export const ROUND_ROBIN_BY_ROOT_FILE_NAME = 'downtime-round-robin-by-root.json';
 
+/**
+ * Sliding-window size (number of consumed dispatches) for fair-share
+ * accounting: per-root served counts are derived from the last N dispatches.
+ */
+export const FAIR_SHARE_WINDOW_SIZE = 64;
+
 // ── Types ──────────────────────────────────────────────────────────────
 
 /**
- * Shape of the round-robin cursor file: `{ worklogRoot → ISO-8601 timestamp }`.
+ * Legacy flat view of the round-robin cursor: `{ worklogRoot → ISO-8601 }`.
  * Absence of a key means that root has never been dispatched (new/unknown
- * roots sort first).
+ * roots sort first). Kept as the read/write API for backwards compatibility;
+ * the on-disk schema is {@link FairShareCursorState}.
  */
 export interface RoundRobinByRootData {
   [worklogRoot: string]: string;
+}
+
+/** Per-root fair-share state: the legacy timestamp field (transition-readable). */
+export interface FairShareRootState {
+  /** UTC timestamp of the root's last consumed dispatch (ISO-8601). */
+  lastServed?: string;
+}
+
+/** One consumed dispatch in the sliding-window history. */
+export interface FairShareHistoryEntry {
+  root: string;
+  at: string;
+}
+
+/**
+ * On-disk cursor schema v2 (WL-0MXPE8EC90057W3N): the legacy per-root
+ * timestamp plus a bounded sliding-window history for fair-share accounting.
+ */
+export interface FairShareCursorState {
+  version: 2;
+  roots: Record<string, FairShareRootState>;
+  history: FairShareHistoryEntry[];
 }
 
 // ── Path resolution ────────────────────────────────────────────────────
@@ -67,68 +113,137 @@ function cursorFilePath(coordinationDir: string): string {
 
 // ── Load / Save ────────────────────────────────────────────────────────
 
+/** Empty v2 cursor state. */
+function emptyFairShareState(): FairShareCursorState {
+  return { version: 2, roots: {}, history: [] };
+}
+
+/** True when `value` is a non-empty ISO-8601 timestamp parseable to a date. */
+function isIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    Number.isFinite(new Date(value).getTime())
+  );
+}
+
 /**
- * Load the round-robin cursor state from disk.
- *
- * **Fail-open:** missing file, empty file, or corrupt JSON → returns an
- * empty object (no history). The caller treats this as "all roots equally
- * recent" and falls back to file-order selection.
- *
- * @param coordinationDir — The coordination directory (machine dir).
- * @returns The parsed cursor data, or `{}` on any failure.
+ * Parse an on-disk cursor payload into v2 state, migrating the legacy v1 flat
+ * `{ root: ISO-8601 }` map on read (its timestamp becomes `lastServed`).
+ * Malformed entries are dropped; a malformed payload resolves empty state.
  */
-export function loadRoundRobinCursor(coordinationDir: string): RoundRobinByRootData {
-  try {
-    const fp = cursorFilePath(coordinationDir);
-    const content = fs.readFileSync(fp, 'utf-8');
-    if (!content.trim()) return {};
-    const parsed = JSON.parse(content) as unknown;
-    if (typeof parsed !== 'object' || parsed === null) return {};
-    // Validate: every key must be a string, every value an ISO-8601 string.
-    const data = parsed as Record<string, unknown>;
-    const result: RoundRobinByRootData = {};
-    for (const [key, value] of Object.entries(data)) {
-      if (typeof key === 'string' && key.length > 0 && typeof value === 'string') {
-        // Basic ISO-8601 validation: must parse to a finite date.
-        const ts = new Date(value).getTime();
-        if (Number.isFinite(ts)) {
-          result[key] = value;
+function normaliseFairShareState(parsed: unknown): FairShareCursorState {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return emptyFairShareState();
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.version === 2 &&
+    typeof obj.roots === 'object' &&
+    obj.roots !== null &&
+    !Array.isArray(obj.roots)
+  ) {
+    const roots: Record<string, FairShareRootState> = {};
+    for (const [key, value] of Object.entries(obj.roots as Record<string, unknown>)) {
+      if (key.length === 0 || typeof value !== 'object' || value === null) continue;
+      const lastServed = (value as Record<string, unknown>).lastServed;
+      roots[key] = isIsoTimestamp(lastServed) ? { lastServed } : {};
+    }
+    const history: FairShareHistoryEntry[] = [];
+    if (Array.isArray(obj.history)) {
+      for (const item of obj.history) {
+        if (typeof item !== 'object' || item === null) continue;
+        const record = item as Record<string, unknown>;
+        if (typeof record.root === 'string' && record.root.length > 0 && isIsoTimestamp(record.at)) {
+          history.push({ root: record.root, at: record.at });
         }
       }
     }
-    return result;
+    return {
+      version: 2,
+      roots,
+      history: history.slice(-FAIR_SHARE_WINDOW_SIZE),
+    };
+  }
+  // Legacy v1 flat map (`{ root: ISO-8601 }`) → migrate in memory.
+  const roots: Record<string, FairShareRootState> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (key.length > 0 && isIsoTimestamp(value)) {
+      roots[key] = { lastServed: value };
+    }
+  }
+  return { version: 2, roots, history: [] };
+}
+
+/**
+ * Load the fair-share cursor state (schema v2) from disk, migrating a legacy
+ * v1 flat cursor on read.
+ *
+ * **Fail-open:** missing file, empty file, or corrupt JSON → empty state.
+ * Never throws.
+ */
+export function loadFairShareState(coordinationDir: string): FairShareCursorState {
+  try {
+    const content = fs.readFileSync(cursorFilePath(coordinationDir), 'utf-8');
+    if (!content.trim()) return emptyFairShareState();
+    return normaliseFairShareState(JSON.parse(content) as unknown);
   } catch {
     // Missing, unreadable, corrupt → fail-open: no history.
-    return {};
+    return emptyFairShareState();
   }
 }
 
 /**
- * Atomically write the round-robin cursor state to disk.
- *
- * Uses tmp+rename for atomicity (same pattern as `coordination.ts`): a
- * concurrent write can never observe a partially-written JSON, and a crash
- * between the tmp write and the rename leaves the previous file intact.
- *
- * **Fail-open:** I/O failure is silently tolerated — the cursor state is
- * lost for this cycle but dispatch is not blocked.
- *
- * @param coordinationDir — The coordination directory.
- * @param data — The cursor state to persist.
+ * Atomically write the fair-share cursor state (v2) to disk.
+ * **Fail-open:** I/O failure is silently tolerated; dispatch is not blocked.
  */
-export function saveRoundRobinCursor(
+export function saveFairShareState(
   coordinationDir: string,
-  data: RoundRobinByRootData,
+  state: FairShareCursorState,
 ): void {
   try {
     const fp = cursorFilePath(coordinationDir);
     const tmpPath = `${fp}.tmp`;
     fs.mkdirSync(coordinationDir, { recursive: true });
-    fs.writeFileSync(tmpPath, JSON.stringify(data), 'utf-8');
+    fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf-8');
     fs.renameSync(tmpPath, fp);
   } catch {
     // I/O failure — fail-open, dispatch continues.
   }
+}
+
+/**
+ * Load the legacy flat cursor view (`{ root: ISO-8601 }`) from either the v2
+ * schema (`roots[root].lastServed`) or a legacy v1 flat file. The legacy
+ * timestamp field stays readable for the transition.
+ *
+ * **Fail-open:** missing file, empty file, or corrupt JSON → `{}`.
+ */
+export function loadRoundRobinCursor(coordinationDir: string): RoundRobinByRootData {
+  const state = loadFairShareState(coordinationDir);
+  const result: RoundRobinByRootData = {};
+  for (const [root, entry] of Object.entries(state.roots)) {
+    if (isIsoTimestamp(entry.lastServed)) result[root] = entry.lastServed;
+  }
+  return result;
+}
+
+/**
+ * Write the legacy flat cursor map (seeds/tests) as v2 state. Any prior
+ * history is replaced (the flat map carries only last-served timestamps).
+ * **Fail-open:** I/O failure is silently tolerated.
+ */
+export function saveRoundRobinCursor(
+  coordinationDir: string,
+  data: RoundRobinByRootData,
+): void {
+  const state = emptyFairShareState();
+  for (const [root, value] of Object.entries(data)) {
+    if (root.length > 0 && isIsoTimestamp(value)) {
+      state.roots[root] = { lastServed: value };
+    }
+  }
+  saveFairShareState(coordinationDir, state);
 }
 
 // ── Locking ────────────────────────────────────────────────────────────
@@ -166,6 +281,89 @@ export function selectLeastRecentlyServed(
   _now: number = Date.now(),
 ): string | null {
   return orderRootsLeastRecentlyServed(coordinationDir, roots)[0] ?? null;
+}
+
+/**
+ * The fair-share credit a root has accrued in the sliding window
+ * (WL-0MXPE8EC90057W3N): the even share of window dispatches minus the root's
+ * own served count. Every tick where another root is served raises the window
+ * total while this root's count stays put, so a skipped root accrues credit;
+ * the admissible root with the highest credit is served next. Pure and total.
+ */
+export function fairShareCredit(
+  state: FairShareCursorState,
+  root: string,
+  candidateRoots: readonly string[],
+): number {
+  const candidates = new Set(candidateRoots.filter((candidate) => candidate.length > 0));
+  const denominator = Math.max(1, candidates.size);
+  const evenShare = state.history.length / denominator;
+  let served = 0;
+  for (const entry of state.history) {
+    if (entry.root === root) served += 1;
+  }
+  return evenShare - served;
+}
+
+/**
+ * Order candidate roots by the fair-share / deficit allocator
+ * (WL-0MXPE8EC90057W3N, parent R3): highest accrued credit first (equivalently,
+ * lowest served count in the sliding window), then least-recently-served
+ * (unknown roots first), then alphabetical. Pure function over loaded state.
+ */
+export function orderRootsFromFairShareState(
+  state: FairShareCursorState,
+  roots: readonly string[],
+): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
+    if (root.length === 0 || seen.has(root)) continue;
+    seen.add(root);
+    unique.push(root);
+  }
+  if (unique.length === 0) return [];
+
+  const servedCount = new Map<string, number>();
+  for (const entry of state.history) {
+    servedCount.set(entry.root, (servedCount.get(entry.root) ?? 0) + 1);
+  }
+  const lastServedMs = (root: string): number => {
+    const iso = state.roots[root]?.lastServed;
+    if (!isIsoTimestamp(iso)) return Number.NEGATIVE_INFINITY;
+    return new Date(iso).getTime();
+  };
+
+  return unique.sort((a, b) => {
+    // Highest credit first == lowest served count in the sliding window.
+    const countDiff = (servedCount.get(a) ?? 0) - (servedCount.get(b) ?? 0);
+    if (countDiff !== 0) return countDiff;
+    const timeA = lastServedMs(a);
+    const timeB = lastServedMs(b);
+    if (timeA !== timeB) return timeA < timeB ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
+/**
+ * Order candidate roots by the fair-share allocator (pure read, fail-open).
+ * Replaces `orderRootsLeastRecentlyServed` on the dispatch path
+ * (WL-0MXPE8EC90057W3N).
+ */
+export function orderRootsFairShare(
+  coordinationDir: string,
+  roots: readonly string[],
+): string[] {
+  if (roots.length === 0) return [];
+  return orderRootsFromFairShareState(loadFairShareState(coordinationDir), roots);
+}
+
+/** Select the first fair-share candidate root, or `null` when none exist. */
+export function selectFairShareRoot(
+  coordinationDir: string,
+  roots: readonly string[],
+): string | null {
+  return orderRootsFairShare(coordinationDir, roots)[0] ?? null;
 }
 
 /**
@@ -278,9 +476,16 @@ export function advanceRoot(
   }
 
   try {
-    const data = loadRoundRobinCursor(coordinationDir);
-    data[root] = new Date(now).toISOString();
-    saveRoundRobinCursor(coordinationDir, data);
+    const at = new Date(now).toISOString();
+    const state = loadFairShareState(coordinationDir);
+    // Legacy timestamp field (kept readable for the transition) plus the
+    // bounded sliding-window history that drives fair-share ordering.
+    state.roots[root] = { ...(state.roots[root] ?? {}), lastServed: at };
+    state.history.push({ root, at });
+    if (state.history.length > FAIR_SHARE_WINDOW_SIZE) {
+      state.history = state.history.slice(-FAIR_SHARE_WINDOW_SIZE);
+    }
+    saveFairShareState(coordinationDir, state);
     // Same critical section: the machine-scoped consecutive-run ledger
     // (WL-0MWT3Z9M9002Z9BF, revised by WL-0MWT54AR8005LMKN). No extra lock.
     writeDispatchRunLocked(coordinationDir, root, now);

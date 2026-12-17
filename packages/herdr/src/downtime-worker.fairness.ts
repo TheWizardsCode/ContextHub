@@ -8,9 +8,9 @@
  *
  * Every dispatch decision records
  *
- *  - `selectedRoot` — the root `selectLeastRecentlyServed` put first this tick
- *    (absent/null only when there was no candidate root at all, never
- *    fabricated);
+ *  - `selectedRoot` — the first ADMISSIBLE root (on a successful dispatch
+ *    that is the served root; the fair-share selection on a refusal; absent/
+ *    null only when there was no candidate root at all, never fabricated);
  *  - `dispatchingRoot` — the root whose offer was actually consumed (absent on
  *    a `no-dispatch` decision);
  *  - `consecutiveRunLength` — the dispatching root's run length INCLUDING this
@@ -63,7 +63,10 @@ import {
   type CoordinationLogEntry,
 } from './downtime-log-coordination.js';
 import { readCurrentDispatchRun } from './downtime-run-ledger.js';
-import { selectLeastRecentlyServed, orderRootsLeastRecentlyServed } from './downtime-round-robin-by-root.js';
+import {
+  orderRootsFairShare,
+  selectFairShareRoot,
+} from './downtime-round-robin-by-root.js';
 import { entryOffers } from './downtime-worker.offer-selection.js';
 
 /**
@@ -168,7 +171,7 @@ export function heldDemandFairnessFields(
  * Held-demand roots are denominator members, not offers (their `offers` stay
  * empty), so they count in the fairness rotation without ever being
  * dispatched. Same filter the leader applies before its
- * `selectLeastRecentlyServed` call, so the orchestrator derives the identical
+ * fair-share selection call, so the orchestrator derives the identical
  * selection from its own snapshot.
  */
 export function eligibleOfferRoots(entries: readonly CoordinationEntry[]): string[] {
@@ -182,14 +185,15 @@ export function eligibleOfferRoots(entries: readonly CoordinationEntry[]): strin
 }
 
 /**
- * The root `selectLeastRecentlyServed` puts first for this tick's offer list.
- * Pure read via the unchanged round-robin cursor (never charges it).
+ * The root the fair-share allocator puts first for this tick's offer list.
+ * Pure read (never charges the cursor); replaces the least-recently-served
+ * selection on the dispatch path (WL-0MXPE8EC90057W3N, parent R3).
  */
 export function selectedRootForTick(
   coordinationDir: string,
   entries: readonly CoordinationEntry[],
 ): string | null {
-  return selectLeastRecentlyServed(coordinationDir, eligibleOfferRoots(entries));
+  return selectFairShareRoot(coordinationDir, eligibleOfferRoots(entries));
 }
 
 /**
@@ -417,8 +421,9 @@ export function deferRunLengthCeilingRoot(
  * report the root at/over the run-length ceiling, if any.
  *
  * The whole admissible candidate set is rotated, not just the tick's first
- * choice: entries follow {@link orderRootsLeastRecentlyServed} (unknown roots
- * first, least-recently-served first, ties alphabetical), so a
+ * choice: entries follow the fair-share allocator (highest accrued credit /
+ * lowest served count in the sliding window first, then least-recently-served,
+ * ties alphabetical), so a
  * selected-but-fully-held root no longer leaves fall-through in raw
  * coordination-file order. The parent AC1 run-length bound then defers a root
  * that already dispatched twice in succession behind its peers at ANY
@@ -435,9 +440,23 @@ export function deferRunLengthCeilingRoot(
  */
 export async function orderCoordinationEntriesForDispatchWithCeiling(
   entries: readonly CoordinationEntry[],
-  opts: { coordinationDir: string; countingCwd: string; surplusCapacity?: boolean },
+  opts: {
+    coordinationDir: string;
+    countingCwd: string;
+    surplusCapacity?: boolean;
+    /**
+     * Registered-root registry merged into the fair-share universe (R5 /
+     * AC6, WL-0MXPE8EC90057W3N): they participate in ordering/credit
+     * accounting without inventing offer entries. Best-effort merge — the
+     * offers-win rung precedence is unchanged (existing sweep contract).
+     */
+    registeredRoots?: readonly string[];
+  },
 ): Promise<{ entries: CoordinationEntry[]; ceilingRoot: string | null }> {
-  const roots = orderRootsLeastRecentlyServed(opts.coordinationDir, eligibleOfferRoots(entries));
+  const roots = orderRootsFairShare(opts.coordinationDir, [
+    ...eligibleOfferRoots(entries),
+    ...(opts.registeredRoots ?? []).map((root) => root.trim()).filter((root) => root.length > 0),
+  ]);
   const previousRun =
     roots.length > 0
       ? await readPreviousDispatchRun(opts.coordinationDir, opts.countingCwd)
@@ -512,7 +531,10 @@ export async function dispatchDecisionFairness(input: {
     return { selectedRoot: selectedRootOverride ?? tickSelectedRoot, ...heldEvidence };
   }
   return {
-    selectedRoot: selectedRootOverride ?? tickSelectedRoot ?? dispatchingRoot,
+    // Parent AC5 / R3 (WL-0MXPE8EC90057W3N): a successful dispatch records the
+    // root that actually proved ADMISSIBLE and served (never a permanently
+    // held oldest root); an explicit sweep override still wins.
+    selectedRoot: selectedRootOverride ?? dispatchingRoot ?? tickSelectedRoot,
     dispatchingRoot,
     consecutiveRunLength: await recordedRunLength(coordinationDir, countingCwd, dispatchingRoot),
     ...heldEvidence,

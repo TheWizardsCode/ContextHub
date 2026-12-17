@@ -847,11 +847,10 @@ export interface DowntimeDispatchOutcome {
    */
   attemptedRoot?: string;
   /**
-   * Per-project fairness selection override (WL-0MWKY141H002LULI AC3): the
-   * root the REGISTERED-ROOT SWEEP put first, whose candidate universe is the
-   * registry rather than the offer list. Offered-path outcomes omit it and the
-   * orchestrator derives the selection from its own offer snapshot. Additive
-   * and optional.
+   * Per-project fairness selection override (WL-0MXPE8EC90057W3N AC5):
+   * the root the REGISTERED-ROOT SWEEP put first (registry candidate
+   * universe). Offer-path outcomes omit it — a successful dispatch records
+   * the admissible serving root as `selectedRoot`. Additive and optional.
    */
   selectedRoot?: string | null;
 

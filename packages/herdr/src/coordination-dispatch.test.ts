@@ -798,7 +798,14 @@ describe('dispatchFromCoordination', () => {
     const reloaded = loadRoundRobinCursor(testDir);
     expect(reloaded['/roots/contexthub']).toBe('2026-09-02T00:00:00.000Z');
     const raw = readFileSync(join(testDir, ROUND_ROBIN_BY_ROOT_FILE_NAME), 'utf-8');
-    expect(JSON.parse(raw)['/roots/contexthub']).toBe('2026-09-02T00:00:00.000Z');
+    // Schema v2 (WL-0MXPE8EC90057W3N): the legacy timestamp lives at
+    // `roots[root].lastServed` and stays readable through the flat loader.
+    const parsed = JSON.parse(raw) as {
+      version: number;
+      roots: Record<string, { lastServed?: string }>;
+    };
+    expect(parsed.version).toBe(2);
+    expect(parsed.roots['/roots/contexthub'].lastServed).toBe('2026-09-02T00:00:00.000Z');
   });
 });
 

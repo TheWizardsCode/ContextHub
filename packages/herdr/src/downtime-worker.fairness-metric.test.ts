@@ -432,11 +432,13 @@ describe('run length is recorded to the machine-scoped run ledger', () => {
 
     const cursor = JSON.parse(
       readFileSync(join(coordinationDir, ROUND_ROBIN_BY_ROOT_FILE_NAME), 'utf-8'),
-    ) as Record<string, string>;
-    expect(Object.keys(cursor)).toEqual(['/repo/a']);
+    ) as { version: number; roots: Record<string, { lastServed?: string }> };
+    // Schema v2 (WL-0MXPE8EC90057W3N): per-root state lives under `roots`.
+    expect(cursor.version).toBe(2);
+    expect(Object.keys(cursor.roots)).toEqual(['/repo/a']);
     expect(readCurrentDispatchRun(coordinationDir)).toEqual({ root: '/repo/a', length: 1 });
     // The ledger key IS the cursor key (the `worklogRoot` project identity).
-    expect(readCurrentDispatchRun(coordinationDir)!.root).toBe(Object.keys(cursor)[0]);
+    expect(readCurrentDispatchRun(coordinationDir)!.root).toBe(Object.keys(cursor.roots)[0]);
   });
 });
 
@@ -494,10 +496,10 @@ describe('recorded run length — decision-log fallback chain', () => {
   });
 });
 
-// ── 5. Unchanged on-disk cursor format ─────────────────────────────────
+// ── 5. On-disk cursor schema v2 (WL-0MXPE8EC90057W3N) ──────────────────
 
-describe('round-robin cursor format is unchanged', () => {
-  it('still writes a flat { root: ISO-8601 } map; run state lives in a separate record', async () => {
+describe('round-robin cursor schema v2: lastServed + sliding-window history', () => {
+  it('writes v2 cursor state; run state stays in its separate record', async () => {
     seedCursor({ '/repo/a': '2026-01-01T00:00:00.000Z' });
     const outcome = await dispatchTick(makeDeps(), [makeEntry('inst-a', 'WL-A', '/repo/a')]);
     expect(outcome.dispatched).toBe(true);
@@ -505,14 +507,18 @@ describe('round-robin cursor format is unchanged', () => {
     await recordOutcomeDecision(outcome, '/repo/a');
 
     const raw = readFileSync(join(coordinationDir, ROUND_ROBIN_BY_ROOT_FILE_NAME), 'utf-8');
-    const data = JSON.parse(raw) as Record<string, unknown>;
-    for (const [key, value] of Object.entries(data)) {
-      expect(typeof key).toBe('string');
-      expect(typeof value).toBe('string');
-      expect(Number.isNaN(Date.parse(value as string))).toBe(false);
-    }
-    // The cursor file stays a flat { root: ISO-8601 } map — no run state in it.
-    expect(Object.keys(data)).toEqual(['/repo/a']);
+    const data = JSON.parse(raw) as {
+      version: number;
+      roots: Record<string, { lastServed?: string }>;
+      history: { root: string; at: string }[];
+    };
+    expect(data.version).toBe(2);
+    // The legacy timestamp field stays readable for the transition.
+    expect(Object.keys(data.roots)).toEqual(['/repo/a']);
+    expect(Number.isNaN(Date.parse(data.roots['/repo/a'].lastServed ?? ''))).toBe(false);
+    // Sliding-window history records the consumed dispatch.
+    expect(data.history).toHaveLength(1);
+    expect(data.history[0].root).toBe('/repo/a');
     // The run state is a SEPARATE single record, never mixed into the cursor.
     expect(existsSync(join(coordinationDir, RUN_LEDGER_FILE_NAME))).toBe(true);
     const ledger = JSON.parse(
