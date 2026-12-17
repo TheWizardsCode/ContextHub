@@ -1305,10 +1305,19 @@ export class SqlitePersistentStore {
       let effectiveParent: string | null = item.parentId ?? null;
 
       // Walk up the ancestor chain; if any ancestor is completed/deleted,
-      // promote this item to root level.
+      // promote this item to root level. Cycle-safe: a corrupt parent chain
+      // (e.g. a self-parented row leaked into the store, WL-0MXRJ6VVT004BVS9)
+      // must never spin the selection pipeline forever — a cycle is promoted
+      // to root level, deterministically, so the item stays visible.
       if (effectiveParent) {
         let cursor: string | null = effectiveParent;
+        const seen = new Set<string>();
         while (cursor) {
+          if (seen.has(cursor)) {
+            effectiveParent = null;
+            break;
+          }
+          seen.add(cursor);
           const parent = itemMap.get(cursor);
           if (!parent) break;
           if (parent.status === 'completed' || parent.status === 'deleted') {
@@ -1371,9 +1380,18 @@ export class SqlitePersistentStore {
     for (const item of items) {
       let effectiveParent: string | null = item.parentId ?? null;
 
+      // Cycle-safe ancestor walk (WL-0MXRJ6VVT004BVS9): a corrupt parent
+      // cycle must never spin the selection pipeline forever; promote the
+      // item to root level and continue deterministically.
       if (effectiveParent) {
         let cursor: string | null = effectiveParent;
+        const seen = new Set<string>();
         while (cursor) {
+          if (seen.has(cursor)) {
+            effectiveParent = null;
+            break;
+          }
+          seen.add(cursor);
           const parent = itemMap.get(cursor);
           if (!parent) break;
           if (parent.status === 'completed' || parent.status === 'deleted') {

@@ -258,15 +258,21 @@ export function getNonClosedChildren(
 }
 
 /**
- * Get all descendants (children, grandchildren, etc.) of a work item
+ * Get all descendants (children, grandchildren, etc.) of a work item.
+ *
+ * Cycle-safe (WL-0MXRJ6VVT004BVS9): a corrupt parent cycle must never spin
+ * this traversal forever. A `seen` set deduplicates each item and stops the
+ * descent at any repeated id, so a cyclic store yields a bounded list.
  */
-export function getDescendants(ctx: WorklogDatabaseContext, parentId: string): WorkItem[] {
+export function getDescendants(ctx: WorklogDatabaseContext, parentId: string, seen: Set<string> = new Set([parentId])): WorkItem[] {
   const descendants: WorkItem[] = [];
   const children = getChildren(ctx, parentId);
 
   for (const child of children) {
+    if (seen.has(child.id)) continue;
+    seen.add(child.id);
     descendants.push(child);
-    descendants.push(...getDescendants(ctx, child.id));
+    descendants.push(...getDescendants(ctx, child.id, seen));
   }
 
   return descendants;
