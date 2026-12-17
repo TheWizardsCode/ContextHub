@@ -482,3 +482,208 @@ describe('dispatcher claim identity (WL-0MW55V82X009JYRV)', () => {
     expect(written).not.toBe(AGENT_ASSIGNEE);
   });
 });
+
+// ── Claim release on every terminal outcome (WL-0MXRJ6TI3007W4YV) ─────
+//
+// The audit claim CASes on the empty assignee, so a leftover dispatcher-family
+// claim (`Audit (D)`, `Implement (D)`, legacy `dispatcher`) on a
+// completed/in_review item refuses every later claim as `stale` — forever, as
+// the in-progress-only hydrator and the stale-claim reaper skip completed
+// items. Two fixes are pinned here: the rollback clears the claim identity the
+// tier actually WROTE (not the legacy configured literal), and the audit claim
+// path self-heals an orphaned dispatcher-family claim.
+
+describe('audit claim self-heal + rollback claim identity (WL-0MXRJ6TI3007W4YV)', () => {
+  beforeEach(() => {
+    resetExecFileAsync();
+    resetWorklogDir();
+  });
+
+  afterEach(() => {
+    resetExecFileAsync();
+    resetWorklogDir();
+  });
+
+  it('audit claim heals a leftover dispatcher-family claim: show → release (CAS) → retry claim', async () => {
+    const recorded: string[][] = [];
+    let updates = 0;
+    setExecFileAsync((async (_b: string, args: string[]) => {
+      recorded.push(args);
+      if (args.includes('show')) {
+        return {
+          stdout: JSON.stringify({
+            success: true,
+            workItem: { id: 'WL-AUD', status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
+          }),
+        };
+      }
+      if (args.includes('update')) {
+        updates += 1;
+        if (updates === 1) {
+          throw new Error(
+            '{"success":false,"error":"stale","message":"Conditional update skipped"}',
+          );
+        }
+        return { stdout: '{"success":true}' };
+      }
+      throw new Error('unexpected command');
+    }) as any);
+
+    const result = await claimWorkItem('WL-AUD', 'Audit (D)', {
+      status: 'completed',
+      stage: 'in_review',
+    });
+
+    expect(result.success).toBe(true);
+    const commands = recorded.map((a) => (a.includes('show') ? 'show' : 'update'));
+    expect(commands).toEqual(['update', 'show', 'update', 'update']);
+
+    // The release is CAS-guarded on the value OBSERVED (never a blind clear).
+    const release = recorded[2];
+    expect(release[release.indexOf('--assignee') + 1]).toBe('');
+    expect(release[release.indexOf('--if-assignee') + 1]).toBe('Audit (D)');
+    expect(release[release.indexOf('--if-status') + 1]).toBe('completed');
+    expect(release[release.indexOf('--if-stage') + 1]).toBe('in_review');
+    // The retried claim is the normal status-neutral empty-assignee CAS.
+    const retry = recorded[3];
+    expect(retry[retry.indexOf('--assignee') + 1]).toBe('Audit (D)');
+    expect(retry[retry.indexOf('--if-assignee') + 1]).toBe('');
+    expect(retry).not.toContain('--status');
+    expect(retry).not.toContain('--stage');
+  });
+
+  it('does NOT heal a genuine non-dispatcher hold (producer Map) — reports stale', async () => {
+    const recorded: string[][] = [];
+    setExecFileAsync((async (_b: string, args: string[]) => {
+      recorded.push(args);
+      if (args.includes('show')) {
+        return {
+          stdout: JSON.stringify({
+            success: true,
+            workItem: { id: 'WL-AUD', status: 'completed', stage: 'in_review', assignee: 'Map' },
+          }),
+        };
+      }
+      throw new Error('{"success":false,"error":"stale","message":"Conditional update skipped"}');
+    }) as any);
+
+    const result = await claimWorkItem('WL-AUD', 'Audit (D)', {
+      status: 'completed',
+      stage: 'in_review',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.stale).toBe(true);
+    // Only the failed claim and the read were issued — no release write.
+    expect(recorded.map((a) => (a.includes('show') ? 'show' : 'update'))).toEqual([
+      'update',
+      'show',
+    ]);
+  });
+
+  it('does NOT heal when the item left completed/in_review (state moved on)', async () => {
+    const recorded: string[][] = [];
+    setExecFileAsync((async (_b: string, args: string[]) => {
+      recorded.push(args);
+      if (args.includes('show')) {
+        return {
+          stdout: JSON.stringify({
+            success: true,
+            workItem: { id: 'WL-AUD', status: 'open', stage: 'plan_complete', assignee: 'Audit (D)' },
+          }),
+        };
+      }
+      throw new Error('{"success":false,"error":"stale","message":"Conditional update skipped"}');
+    }) as any);
+
+    const result = await claimWorkItem('WL-AUD', 'Audit (D)', {
+      status: 'completed',
+      stage: 'in_review',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.stale).toBe(true);
+    expect(recorded.map((a) => (a.includes('show') ? 'show' : 'update'))).toEqual([
+      'update',
+      'show',
+    ]);
+  });
+
+  it('fails closed (stale) when the heal release itself is refused', async () => {
+    const recorded: string[][] = [];
+    let updates = 0;
+    setExecFileAsync((async (_b: string, args: string[]) => {
+      recorded.push(args);
+      if (args.includes('show')) {
+        return {
+          stdout: JSON.stringify({
+            success: true,
+            workItem: { id: 'WL-AUD', status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
+          }),
+        };
+      }
+      updates += 1;
+      throw new Error('{"success":false,"error":"stale","message":"Conditional update skipped"}');
+    }) as any);
+
+    const result = await claimWorkItem('WL-AUD', 'Audit (D)', {
+      status: 'completed',
+      stage: 'in_review',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.stale).toBe(true);
+    // The failed claim, the read and the refused release — no blind retry.
+    expect(updates).toBe(2);
+  });
+
+  it('non-audit tiers never trigger the audit self-heal on a stale claim', async () => {
+    const recorded: string[][] = [];
+    setExecFileAsync((async (_b: string, args: string[]) => {
+      recorded.push(args);
+      throw new Error('{"success":false,"error":"stale","message":"Conditional update skipped"}');
+    }) as any);
+
+    const result = await claimWorkItem('WL-IMP', 'Implement (D)', {
+      status: 'open',
+      stage: 'plan_complete',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.stale).toBe(true);
+    expect(recorded).toHaveLength(1);
+  });
+
+  it('deps.rollbackClaim clears the tier claim identity carried on the rollback expectation', async () => {
+    const mockFn = vi.fn().mockResolvedValue({ stdout: '{"success":true}', stderr: '' });
+    setExecFileAsync(mockFn as any);
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    const ok = await deps.rollbackClaim(
+      'WL-AUD',
+      { status: 'completed', stage: 'in_review', assignee: dispatcherClaimFor('audit') },
+      '/repo',
+    );
+
+    expect(ok).toBe(true);
+    const callArgs = mockFn.mock.calls[0][1] as string[];
+    expect(callArgs[callArgs.indexOf('--assignee') + 1]).toBe('');
+    // The CAS guard matches the claim the tier WROTE (`Audit (D)`), not the
+    // legacy `dispatcher` literal — otherwise the clear is stale and the
+    // claim is stranded forever.
+    expect(callArgs[callArgs.indexOf('--if-assignee') + 1]).toBe('Audit (D)');
+    expect(callArgs).not.toContain('--status');
+    expect(callArgs).not.toContain('--stage');
+  });
+
+  it('deps.rollbackClaim falls back to the configured assignee when no claim identity is carried', async () => {
+    const mockFn = vi.fn().mockResolvedValue({ stdout: '{"success":true}', stderr: '' });
+    setExecFileAsync(mockFn as any);
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    await deps.rollbackClaim('WL-AUD', { status: 'completed', stage: 'in_review' }, '/repo');
+
+    const callArgs = mockFn.mock.calls[0][1] as string[];
+    expect(callArgs[callArgs.indexOf('--if-assignee') + 1]).toBe(DISPATCHER_ASSIGNEE);
+  });
+});

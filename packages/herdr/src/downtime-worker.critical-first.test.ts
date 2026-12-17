@@ -576,7 +576,7 @@ describe('dispatch critical-first tier', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-CRIT-I',
-      { status: 'open', stage: 'idea' },
+      { status: 'open', stage: 'idea', assignee: 'Intake (D)' },
       '/repo',
       undefined,
       'intake',
@@ -618,7 +618,7 @@ describe('dispatch critical-first tier', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-CRIT-R',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',
@@ -646,7 +646,7 @@ describe('dispatch critical-first tier', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-CRIT-P',
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
       undefined,
       'implement',
@@ -772,7 +772,7 @@ describe('dispatch critical-first tier', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-CRIT-R',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',
@@ -846,7 +846,7 @@ describe('dispatch critical-first tier', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-BLOCKER',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',
@@ -1191,7 +1191,7 @@ describe('needsProducerReview exclusion', () => {
       // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
       expect(deps.claimItem).toHaveBeenCalledWith(
         'B-PLAN',
-        { status: 'blocked', stage: 'intake_complete' },
+        { status: 'blocked', stage: 'intake_complete', assignee: 'Plan (D)' },
         '/repo',
         undefined,
         'plan',
@@ -1298,7 +1298,7 @@ describe('review-queue depth gate (WL-0MT2UQWOR007CYY9)', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'IMP-CRIT',
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
       undefined,
       'implement',
@@ -1335,7 +1335,7 @@ describe('review-queue depth gate (WL-0MT2UQWOR007CYY9)', () => {
     // Observable contract: claimItem boundary CAS call — sole channel proving claim args (incl. gate counts where asserted)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'IMP-MED',
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
       undefined,
       'implement',

@@ -63,7 +63,7 @@ describe('dispatch audit tier', () => {
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-AUD',
-      { status: 'completed', stage: 'in_review' },
+      { status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
       '/repo',
       undefined,
       'audit',
@@ -197,7 +197,7 @@ describe('audit tier interim freshness re-check (WL-0MT8KSTOE00871E7)', () => {
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-PLN',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',
@@ -296,7 +296,7 @@ describe('audit tier interim freshness re-check (WL-0MT8KSTOE00871E7)', () => {
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-AUD',
-      { status: 'completed', stage: 'in_review' },
+      { status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
       '/repo',
       undefined,
       'audit',
@@ -1020,7 +1020,7 @@ describe('dispatch audit trail', () => {
     // Observable contract: rollbackClaim boundary dep — sole channel proving the rollback CAS args
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       'WL-ABC',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
     );
   });
@@ -1042,7 +1042,7 @@ describe('dispatch audit trail', () => {
     // Observable contract: rollbackClaim boundary dep — sole channel proving the rollback CAS args
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       'WL-ABC',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
     );
   });
@@ -1249,7 +1249,7 @@ describe('dispatch CAS claim race', () => {
     // Observable contract: rollbackClaim boundary dep — sole channel proving the rollback CAS args
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       'WL-ABC',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
     );
   });
@@ -1273,10 +1273,11 @@ describe('dispatch CAS claim race', () => {
     // Observable contract: rollbackClaim boundary dep — sole channel proving the rollback CAS args
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       'WL-AUD',
-      { status: 'completed', stage: 'in_review' },
+      { status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
       '/repo',
     );
   });
+
 
   it('marker-write-failed recovery: claim → failure → rollback → re-selection next idle period (AC1/AC4)', async () => {
     // A tiny in-memory item store: the claim flips it to in_progress, the

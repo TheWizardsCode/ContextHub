@@ -3642,6 +3642,24 @@ Every OTHER tier keeps the legacy status-flip claim
 (`--status in_progress` + the tier's status/stage CAS), and its rollback
 keeps the legacy status restore guarded by `--if-status in_progress`.
 
+**Rollback carries the claim the tier actually WROTE, and the audit claim
+self-heals a leftover dispatcher-family claim (WL-0MXRJ6TI3007W4YV).**
+`TIER_EXPECTED[kind].assignee` is `dispatcherClaimFor(kind)` (`Audit (D)`,
+`Implement (D)`, …), so every rollback expectation carries the exact claim
+identity the dispatch stored. The guarded clear (`--if-assignee <claimed>`)
+then matches the assignee and the claim is released on every terminal
+outcome — including the audit `spawn-failed` path that skips the failure
+trace because a fresh audit was recorded during the interim. A rollback
+carrying the legacy `dispatcher` literal instead is stale and strands the
+claim. As the backstop for a claim already orphaned (a pane that died before
+the skill session claimed, or an older release), the audit claim path
+self-heals: when its `--if-assignee ""` CAS is refused `stale`, it reads the
+item (`wl show <id>`) and, ONLY if the item is still `completed`/`in_review`
+and carries a dispatcher-FAMILY assignee, releases that orphan (CAS on the
+observed value) and retries the claim. Any other assignee (`Map`, a human, an
+agent identity) is a genuine hold and is never touched; a state change means
+the item moved on and the claim still reports `stale`.
+
 ### Dispatcher claim identity (WL-0MW51OB1Y0073TLG)
 
 *(Claim family: WL-0MXL32NYG009SOTL.)* The downtime dispatcher claims every item

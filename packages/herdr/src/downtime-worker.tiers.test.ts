@@ -78,7 +78,7 @@ describe('dispatch implement tier', () => {
     // Observable contract: claimItem boundary CAS call
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-IMP',
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
       undefined,
       'implement',
@@ -238,7 +238,7 @@ describe('dispatch code-freeze gate', () => {
     // Observable contract: claimItem boundary CAS call
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-PLAN',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',

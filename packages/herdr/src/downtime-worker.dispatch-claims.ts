@@ -289,7 +289,7 @@ export async function dispatchClaimedTier(
   // claim aborts as stale (`claim-failed`) and the item is never dispatched.
   const claimStatus = candidate.status === 'blocked' ? 'blocked' : expected.status;
   const claimExpected: DowntimeClaimExpected = retiredStage
-    ? { status: claimStatus, stage: candidate.stage }
+    ? { status: claimStatus, stage: candidate.stage, assignee: expected.assignee }
     : { ...expected, status: claimStatus };
   // The claim's assignee is the skill-derived dispatcher claim for this tier
   // (`Implement (D)`, …), so the worklist shows WHICH skill is running
@@ -412,8 +412,7 @@ export async function dispatchClaimedTier(
   // AUDIT with a held proxy lease; every terminal path releases the shared GPU.
   let leaseHeld = false;
   if (typeof deps.admitHostDispatch === 'function') {
-    let admission: Awaited<ReturnType<NonNullable<DowntimeDispatchDeps['admitHostDispatch']>>> | null =
-      null;
+    let admission: Awaited<ReturnType<NonNullable<DowntimeDispatchDeps['admitHostDispatch']>>> | null = null;
     try {
       admission = await deps.admitHostDispatch({
         itemId: candidate.id,
@@ -674,6 +673,7 @@ export async function dispatchClaimedTier(
         const fresh = await deps.hasFreshAudit(candidate.id, opts.cwd);
         if (fresh) {
           sinkFromDeps(deps)(`Downtime spawn-failed skip: fresh audit recorded during interim (item ${candidate.id})`);
+          await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd); // WL-0MXRJ6TI3007W4YV
           // Skip the failure trace — the pane was dispatched against a stale
           // candidate; do NOT log as a failure.
           return {

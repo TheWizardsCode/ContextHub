@@ -1804,9 +1804,14 @@ export function createDowntimeDeps(
       // status/stage restore and ALSO clears this claim's assignee
       // (WL-0MV85WD400091OZ6), so a failed dispatch never leaves a non-empty
       // assignee (a scheduling hold) behind.
+      // Claim-identity threading (WL-0MXRJ6TI3007W4YV): the dispatch's
+      // rollback carries the ACTUAL claim identity it wrote
+      // (`original.assignee` — `Audit (D)`, `Implement (D)`, …), so the
+      // guarded clear matches the stored assignee. A caller that carries no
+      // claim identity falls back to the configured legacy assignee.
       return rollbackClaimWorkItem(
         itemId,
-        { ...original, assignee },
+        { ...original, assignee: original.assignee ?? assignee },
         cwd,
       );
     },

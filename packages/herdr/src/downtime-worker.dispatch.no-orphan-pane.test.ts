@@ -112,7 +112,7 @@ describe('no orphaned placeholder pane — admission refusal (WL-0MW5JE0SZ0057K3
     // The claim is still rolled back so the item is re-selectable.
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       IMPLEMENT_CANDIDATE.id,
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
     );
   });
@@ -140,7 +140,7 @@ describe('no orphaned placeholder pane — admission refusal (WL-0MW5JE0SZ0057K3
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       AUDIT_CANDIDATE.id,
-      { status: 'completed', stage: 'in_review' },
+      { status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
       '/repo',
     );
   });
@@ -243,7 +243,7 @@ describe('no orphaned placeholder pane — pre-spawn aborts (WL-0MW5JE0SZ0057K30
     // (the pre-fix version never claimed on this path).
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       IMPLEMENT_CANDIDATE.id,
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
     );
     expect(deps.releaseHostDispatch).toHaveBeenCalledWith(
@@ -312,7 +312,7 @@ describe('no orphaned placeholder pane — pre-placement aborts (WL-0MW5JE0SZ005
     // The claim is rolled back so the item is re-selectable next idle period.
     expect(deps.rollbackClaim).toHaveBeenCalledWith(
       IMPLEMENT_CANDIDATE.id,
-      { status: 'open', stage: 'plan_complete' },
+      { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' },
       '/repo',
     );
   });

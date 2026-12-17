@@ -641,3 +641,56 @@ describe('scheduled dispatch — initial-terminal removal without a spawn-suppli
     expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
   });
 });
+
+// ── Claim release on every terminal outcome (WL-0MXRJ6TI3007W4YV) ──────
+//
+// The spawn-failed path that skips the failure trace (a fresh audit was
+// recorded during the interim) used to return WITHOUT rolling the won claim
+// back, stranding `Audit (D)` on a completed/in_review item forever. Every
+// terminal outcome after a won claim must release it, and the rollback must
+// carry the ACTUAL tier claim identity so the `--if-assignee` CAS matches.
+
+describe('dispatchClaimedTier — a won claim is released on every terminal outcome (WL-0MXRJ6TI3007W4YV)', () => {
+  it('spawn-failed + fresh interim audit still rolls the audit claim back', async () => {
+    const deps = makeDeps({
+      spawnAgentPane: vi.fn().mockResolvedValue({ ok: false, error: 'ENOENT' }),
+      hasFreshAudit: vi.fn().mockResolvedValue(true),
+    });
+
+    const outcome = await dispatchClaimedTier(
+      deps,
+      'audit',
+      { id: 'WL-AUD', title: 'Audit me', stage: 'audit', status: 'completed' },
+      { model: 'plan', cwd: '/repo' },
+    );
+
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('spawn-failed');
+    // The failure trace is skipped (the audit was fresh) — not the rollback.
+    expect(deps.recordDispatchFailure).not.toHaveBeenCalled();
+    expect(deps.rollbackClaim).toHaveBeenCalledWith(
+      'WL-AUD',
+      { status: 'completed', stage: 'in_review', assignee: 'Audit (D)' },
+      '/repo',
+    );
+  });
+
+  it('rollback expectations carry the tier claim identity, not the legacy literal', async () => {
+    const deps = makeDeps({
+      spawnAgentPane: vi.fn().mockResolvedValue({ ok: false, error: 'ENOENT' }),
+    });
+
+    await dispatchClaimedTier(
+      deps,
+      'risk-effort',
+      { id: 'WL-CRIT', title: 'Assess me', stage: 'plan_complete', status: 'open' },
+      { model: 'plan', cwd: '/repo' },
+    );
+
+    expect(deps.rollbackClaim).toHaveBeenCalledWith(
+      'WL-CRIT',
+      { status: 'open', stage: 'plan_complete', assignee: 'Risk-effort (D)' },
+      '/repo',
+    );
+  });
+});

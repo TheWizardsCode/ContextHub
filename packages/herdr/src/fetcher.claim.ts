@@ -11,8 +11,10 @@
  * caches and the critical-child root substitution stay in their own leaves.
  *
  * Leaf module: it imports only concrete siblings (`./fetcher.cli.js` for the
- * `wl` spawn and `./fetcher.types.js` for the `ClaimResult` shape) plus the
- * `node:path` builtin; it never imports the `./fetcher.js` barrel (parent AC4).
+ * `wl` spawn, `./fetcher.types.js` for the `ClaimResult` shape and
+ * `./assignee-identities.js` for the dispatcher claim-family predicate) plus
+ * the `node:path` builtin; it never imports the `./fetcher.js` barrel (parent
+ * AC4).
  *
  * Moved verbatim out of `fetcher.ts` (parent WL-0MVGKH47T007GKN1; extraction
  * WL-0MW08VY7W009DK5W). No behaviour change: the 3 s claim timeout, the
@@ -24,6 +26,7 @@
 import { join } from 'node:path';
 import { runWl } from './fetcher.cli.js';
 import type { ClaimResult } from './fetcher.types.js';
+import { isDispatcherAssignee } from './assignee-identities.js';
 
 
 // ── Work-item claiming ────────────────────────────────────────────────
@@ -61,6 +64,112 @@ function parseStartOnNotReached(message: string): { startOn?: string } | null {
     }
   }
   return {};
+}
+
+/**
+ * Whether a `wl` CLI failure message reports a lost compare-and-swap race
+ * (`{"success":false,"error":"stale"}` on stderr, surfaced by `runWl`).
+ */
+function isStaleClaimMessage(message: string): boolean {
+  return (
+    message.includes('"error":"stale"') ||
+    message.includes('"error": "stale"') ||
+    message.includes("'stale'") ||
+    message.includes('Conditional update skipped')
+  );
+}
+
+/**
+ * Self-heal an audit-tier claim whose CAS was refused by a LEFTOVER
+ * dispatcher-family claim (WL-0MXRJ6TI3007W4YV).
+ *
+ * The audit claim CASes on the EMPTY assignee (`--if-assignee ""`), so a
+ * stranded `Audit (D)` / `Implement (D)` / legacy `dispatcher` claim on a
+ * `completed`/`in_review` item makes every future audit claim fail `stale` —
+ * permanently, because the in-progress-only hydrator and the 24 h stale-claim
+ * reaper both ignore completed items. A dispatcher-family assignee is never a
+ * producer hold (see `assignee-identities.ts`), so on a completed/in_review
+ * item it can only be an orphan of a dispatch that never released it.
+ *
+ * The heal reads the item's current state and, ONLY when it is still
+ * `completed`/`in_review` and carries a dispatcher-family assignee, releases
+ * that claim (CAS-guarded on the value observed, so a concurrent assignee
+ * change is never clobbered) and re-runs the normal empty-assignee claim CAS.
+ * Two panes racing the same heal cannot both win: the second release (or the
+ * second claim) is stale. Any other assignee — the producer sentinel `Map`, a
+ * human, an agent identity — is a genuine hold and is never touched; any
+ * other state means the item is no longer this tier's to claim.
+ *
+ * Best-effort and fail-closed: an unreadable `wl show`, a wrong state, a
+ * non-family assignee or a failed release resolves `false`, and the caller
+ * reports the original `stale` result unchanged.
+ */
+async function reclaimStaleAuditDispatcherClaim(
+  id: string,
+  claimAssignee: string,
+  expected: { status?: string; stage?: string },
+  dirOverride?: string,
+): Promise<boolean> {
+  if (expected.status === undefined || expected.stage === undefined) return false;
+  let item: { status?: unknown; stage?: unknown; assignee?: unknown };
+  try {
+    const out = await runWl(['show', id], true, CLAIM_TIMEOUT_MS, dirOverride);
+    const parsed = JSON.parse(out) as { workItem?: unknown };
+    if (!parsed || typeof parsed.workItem !== 'object' || parsed.workItem === null) {
+      return false;
+    }
+    item = parsed.workItem as { status?: unknown; stage?: unknown; assignee?: unknown };
+  } catch {
+    return false;
+  }
+  if (item.status !== expected.status || item.stage !== expected.stage) return false;
+  const observed = typeof item.assignee === 'string' ? item.assignee.trim() : '';
+  if (observed.length === 0 || !isDispatcherAssignee(observed)) return false;
+  // Release the orphaned dispatcher claim, CAS-guarded on the observed value.
+  try {
+    await runWl(
+      [
+        'update',
+        id,
+        '--assignee',
+        '',
+        '--if-status',
+        expected.status,
+        '--if-stage',
+        expected.stage,
+        '--if-assignee',
+        observed,
+      ],
+      true,
+      CLAIM_TIMEOUT_MS,
+      dirOverride,
+    );
+  } catch {
+    return false;
+  }
+  // Re-run the normal claim CAS against the now-empty assignee.
+  try {
+    await runWl(
+      [
+        'update',
+        id,
+        '--assignee',
+        claimAssignee,
+        '--if-status',
+        expected.status,
+        '--if-stage',
+        expected.stage,
+        '--if-assignee',
+        '',
+      ],
+      true,
+      CLAIM_TIMEOUT_MS,
+      dirOverride,
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -155,8 +264,27 @@ export async function claimWorkItem(
     // Passing the root resolves the update against the item's own database;
     // absent/undefined keeps the historical module-override behavior.
     const dirOverride = worklogRoot !== undefined ? join(worklogRoot, '.worklog') : undefined;
-    await runWl(args, true, CLAIM_TIMEOUT_MS, dirOverride);
-    return { success: true };
+    try {
+      await runWl(args, true, CLAIM_TIMEOUT_MS, dirOverride);
+      return { success: true };
+    } catch (err: any) {
+      // Audit-tier stale-claim self-heal (WL-0MXRJ6TI3007W4YV): a leftover
+      // dispatcher-family claim on the completed/in_review item refuses the
+      // empty-assignee CAS forever. Release the orphan and retry the claim
+      // once; any other stale cause falls straight through to the
+      // classification below.
+      if (!isAuditTier) throw err;
+      const message = err?.message ?? String(err);
+      if (!isStaleClaimMessage(message)) throw err;
+      const healed = await reclaimStaleAuditDispatcherClaim(
+        id,
+        assignee,
+        expected as { status?: string; stage?: string },
+        dirOverride,
+      );
+      if (healed) return { success: true };
+      throw err;
+    }
   } catch (err: any) {
     const message = err.message ?? String(err);
     // startOn claim-guard refusal (WL-0MWMGEUT10056MUI): the wl CLI refuses a
@@ -177,11 +305,7 @@ export async function claimWorkItem(
     }
     // Lost CAS race: the wl CLI exits non-zero with `{"success":false,
     // "error":"stale", ...}` on stderr (runWl surfaces stderr first).
-    const stale =
-      message.includes('"error":"stale"') ||
-      message.includes('"error": "stale"') ||
-      message.includes("'stale'") ||
-      message.includes('Conditional update skipped');
+    const stale = isStaleClaimMessage(message);
     return { success: false, stale, error: message };
   }
 }

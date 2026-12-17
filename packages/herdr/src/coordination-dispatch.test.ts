@@ -294,7 +294,7 @@ describe('dispatchFromCoordination', () => {
     // CAS guard = the item's actual retired stage (race-safe) + migration.
     const claimArgs = claimItem.mock.calls[0];
     expect(claimArgs[0]).toBe('WL-RETIRED');
-    expect(claimArgs[1]).toEqual({ status: 'open', stage: 'in_progress' });
+    expect(claimArgs[1]).toEqual({ status: 'open', stage: 'in_progress', assignee: 'Risk-effort (D)' });
     expect(claimArgs[3]).toBe('plan_complete');
     const spawnCall = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
     expect(spawnCall).toContain('/skill:effort-and-risk WL-RETIRED');
