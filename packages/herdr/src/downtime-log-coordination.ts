@@ -325,6 +325,19 @@ export interface CoordinationLogEntry {
     agentStatus: string;
     stage: string;
   }>;
+  /**
+   * Periodic fairness self-check evidence (WL-0MXPE9D5Y001G1F1, parent
+   * WL-0MXPCY08O002C0EQ R6/AC7): recorded on every `fairness-violation`
+   * decision row — which documented threshold was breached, the offending
+   * root(s), a one-line numeric summary, and the evaluated window's
+   * dispatch count and start. Additive/optional — every earlier entry shape
+   * is unchanged.
+   */
+  fairnessThreshold?: string;
+  fairnessRoots?: string[];
+  fairnessDetail?: string;
+  fairnessDispatches?: number;
+  fairnessWindowStart?: string;
   at?: string;
 }
 

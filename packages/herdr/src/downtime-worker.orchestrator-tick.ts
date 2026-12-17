@@ -12,7 +12,6 @@
  *
  * Parent: WL-0MVF3F9A7000HKP7 (decompose the `downtime-worker.ts` god class).
  */
-
 import { getEntry, hasPeerOffer, pruneDeadEntries, readCoordinationFile, upsertLeader } from './coordination.js';
 import { appendCoordinationLogEntry, coordinationLogPolicyFromConfig } from './downtime-log.js';
 import { logPrunedEntries } from './downtime-log-coordination.js';
@@ -49,6 +48,7 @@ import {
 import { paneCloseReaperDue } from './pane-close-scheduler.js';
 import { maybeRunBudgetReconcilePass } from './downtime-worker.budget-reconcile.js';
 import { maybeRunAuditLeaseRenewPass } from './downtime-worker.audit-lease-renew.js';
+import { maybeRunFairnessSelfCheckPass } from './downtime-worker.fairness-selfcheck.js';
 import { capacityWithBranchEvidence } from './downtime-worker.branch-evidence.js';
 import {
   admitDispatch,
@@ -61,7 +61,6 @@ import {
 } from './downtime-worker.orchestrator-dispatch.js';
 import type { OrchestratorTickResult } from './downtime-worker.orchestrator-dispatch.js';
 import type { LlamaSlot, LlamaStatus } from './downtime-worker.types.js';
-
 // ── Tick phases ────────────────────────────────────────────────────────
 
 /**
@@ -438,6 +437,7 @@ export function runPaneMaintenance(
   maybeRunBudgetReconcilePass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   // Audit-lease renewal sweep (WL-0MXMH5WB10025E19 AC1): fire-and-forget + cadence-bounded, like the reconcile pass.
   maybeRunAuditLeaseRenewPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
+  maybeRunFairnessSelfCheckPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps)); // WL-0MXPE9D5Y001G1F1: periodic fairness self-check (parent AC7)
   if (paneCloseReaperDue(cfg.paneClose, ctx.lastPaneCloseReaperAt, tickNow)) {
     ctx.lastPaneCloseReaperAt = tickNow;
     const paneClose = cfg.paneClose!;

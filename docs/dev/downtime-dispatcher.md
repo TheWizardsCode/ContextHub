@@ -161,6 +161,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.coordination-leader.ts` | Leader-side coordination dispatch (per-offer iteration), own-head fallback, check-in | `dispatchFromCoordination`, `runCoordinationCheckIn` |
 | `downtime-worker.offer-selection.ts` | The leader's drain-aware tie-break over one entry's ADMISSIBLE offers (pure ordering arithmetic — never a gate, never a cross-root ranking) | `entryOffers`, `drainAwareRank`, `orderAdmissibleOffers` |
 | `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open) and the fairness decision evidence | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness` |
+| `downtime-worker.fairness-selfcheck.ts` | Periodic fairness SELF-CHECK (WL-0MXPE9D5Y001G1F1, parent WL-0MXPCY08O002C0EQ R6/AC7): read-only evaluation of the decision log against the three documented thresholds (even share > 2×, `consecutiveRunLength > 2`, selection-override ratio), emitting one non-blocking `fairness-violation` record per breach — cadence-gated inside the leader's pane-maintenance path | `evaluateFairnessSelfCheck`, `runFairnessSelfCheckPass`, `maybeRunFairnessSelfCheckPass`, `FAIRNESS_VIOLATION_REASON` |
 | `downtime-run-ledger.ts` | Machine-scoped consecutive-run ledger (`~/.herdr/downtime/downtime-run-by-root.json`, one `{ root, runLength, at }` record written INSIDE the round-robin charge critical section on every consumed outcome) — the leadership-independent run-length source that replaced the per-leader decision-log tail (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN) | `writeDispatchRunLocked`, `readCurrentDispatchRun`, `loadDispatchRun`, `RUN_LEDGER_FILE_NAME` |
 | `downtime-worker.terminal-reason.ts` | The neutral terminal-reason precedence chain for a tick that dispatched nothing, attaching the audit rung's clarity evidence | `resolveTerminalOutcome` |
 | `downtime-worker.audit-budget-clarity.ts` | The audit rung's decision-log clarity projection: the head read's advertised buckets plus the non-audit holds recorded OUTSIDE `offerRejections` (pure — never a gate, ranking or verdict) | `collectAuditBudgetClarity` |
@@ -7157,6 +7158,44 @@ Three facts make the audit trustworthy:
 
 Count from the log alone; there is no need to read the round-robin cursor file
 or re-run the dispatcher.
+
+**Periodic fairness self-check (WL-0MXPE9D5Y001G1F1, parent
+WL-0MXPCY08O002C0EQ R6/AC7).** The metric above *records* the evidence;
+the self-check *checks* it. `downtime-worker.fairness-selfcheck.ts` reads the
+EXISTING decision rows (read-only, `readCoordinationLogAllEntries`) and
+applies the three documented thresholds over a sliding
+**6-hour evaluation window** (`DEFAULT_FAIRNESS_SELFCHECK_WINDOW_MS`):
+
+| Threshold (`fairnessThreshold`) | Breach condition | Offending `fairnessRoots` |
+|---|---|---|
+| `even-share` | a root's dispatch count exceeds **2× the even share** (total dispatches ÷ active roots in the window) — the parent RCA's documented "twice the even share" (2026-12-15: 39 of 65 over 4 roots, limit 32.5) | the breaching root(s), most-offending first |
+| `run-length` | any dispatch row with **`consecutiveRunLength > 2`** (`RUN_LENGTH_CEILING`) | the root(s) over the ceiling |
+| `selection-override` | the **`selectedRoot != dispatchingRoot`** ratio exceeds 50% on at least 8 selection-carrying dispatch rows (the sample floor keeps a one-tick fall-through from alerting) | the roots that dispatched instead of the selected root |
+
+A dispatch row is a `kind: "decision"` row carrying a non-empty
+`dispatchingRoot`; rows whose `at` falls outside the window are ignored
+(a missing/unparseable `at` counts as in-window, so evidence is never
+silently dropped), and non-decision rows and `no-dispatch` refusals are not
+dispatch evidence. On a breach the pass emits **one `fairness-violation`
+decision record per breached threshold** through the existing decision
+writer, naming the threshold (`fairnessThreshold`), the offending roots
+(`fairnessRoots`), a one-line numeric summary (`fairnessDetail`), the
+window's dispatch count (`fairnessDispatches`) and window start
+(`fairnessWindowStart`). The record is an **observation, not a refusal**
+(`blocking: false` — the header blocking token and the starvation tracker
+are untouched) and its identical-reason rate limit is disabled because the
+**cadence is the per-window rate limit**: `maybeRunFairnessSelfCheckPass`
+runs at most once per **30 minutes** (default
+`DEFAULT_FAIRNESS_SELFCHECK_INTERVAL_MS`, override
+`fairnessSelfCheckIntervalMs`) from `runPaneMaintenance` — the leader-only
+periodic maintenance path — fire-and-forget, so no new scheduler process is
+introduced and the single-flight dispatch guard keeps its no-extra-await
+contract. Fail-open end to end: an unreadable log is an empty history (a
+pass), the evaluator is pure and never throws, and the self-check's own
+`fairness-violation` rows carry no `dispatchingRoot`, so they are never
+mistaken for dispatch evidence on the next pass. The thresholds and record
+shape are pinned by `downtime-worker.fairness-selfcheck.test.ts` against
+synthetic decision rows for both pass and breach cases.
 
 **Re-measuring concentration after a fix (WL-0MWKY1KL8009PS7K, parent AC5).**
 The enforced rule is verified in two ways: deterministically by the four-root

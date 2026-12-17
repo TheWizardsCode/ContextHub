@@ -119,6 +119,9 @@ export function buildOrchestratorContext(opts: DowntimeWorkerConfig): Orchestrat
     // Host-budget ledger reconciliation (WL-0MWFJDEY5002FBRE): 0 forces a pass
     // on the first tick, then the bounded cadence takes over.
     lastBudgetReconcileAt: 0,
+    // Periodic fairness self-check (WL-0MXPE9D5Y001G1F1): 0 forces a first-tick
+    // pass, then the 30-minute cadence (the per-window rate limit) takes over.
+    lastFairnessSelfCheckAt: 0,
     // Audit-lease renewal (WL-0MXMH5WB10025E19 AC1): 0 forces a first-tick
     // pass, then the renewal cadence (default 10 min) takes over.
     auditLeaseRenewal: { lastPassAt: 0, episodes: new Map() },

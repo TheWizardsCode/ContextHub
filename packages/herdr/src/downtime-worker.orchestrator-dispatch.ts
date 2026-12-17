@@ -126,6 +126,8 @@ export interface OrchestratorContext {
    * pass on the first tick.
    */
   lastBudgetReconcileAt: number;
+  /** Periodic fairness self-check cadence gate (WL-0MXPE9D5Y001G1F1): 0 forces a first-tick pass. */
+  lastFairnessSelfCheckAt: number;
   /** Audit-lease renewal state (WL-0MXMH5WB10025E19 AC1/AC3/AC5): the cadence gate (0 forces a first-tick pass) and the per-item renewal episodes. */
   auditLeaseRenewal: { lastPassAt: number; episodes: Map<string, AuditLeaseRenewEpisode> };
   cooldownUntil: number | null;

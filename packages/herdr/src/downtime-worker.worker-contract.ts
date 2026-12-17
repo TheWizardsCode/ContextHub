@@ -854,6 +854,7 @@ export interface DowntimeWorkerConfig {
      */
     paneLifecycleIntervalMs?: number;
     auditLeaseRenewIntervalMs?: number; // WL-0MXMH5WB10025E19 AC1: renewal sweep cadence, default 10 min (floored 60 s), inside the 1 h proxy TTL.
+    fairnessSelfCheckIntervalMs?: number; // WL-0MXPE9D5Y001G1F1: fairness self-check cadence, default 30 min (the per-window rate limit for fairness-violation records).
     /**
      * Pane-close reaper scheduling (WL-0MUJL1NAH0042GOS). Optional — when
      * absent the reaper does not run. `enabled` gates the pass, `intervalMs`
@@ -914,7 +915,6 @@ export interface DowntimeWorkerConfig {
    */
   leaderCheckInIntervalMs?: number;
 }
-
 export interface DowntimeWorkerTickResult {
   polled: boolean;
   dispatched: boolean;
