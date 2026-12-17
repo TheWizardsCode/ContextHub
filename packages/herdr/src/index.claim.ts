@@ -15,7 +15,12 @@
  */
 
 import { extractWorkItemId } from './index.pane-capture.js';
-import { claimWorkItem, getExecFileAsync, buildWlArgs } from './fetcher.js';
+import {
+  claimWorkItem,
+  getExecFileAsync,
+  buildWlArgs,
+  buildWlArgsForRoot,
+} from './fetcher.js';
 import {
   INTERACTIVE_PRIORITY_LOOKUP_TIMEOUT_MS,
   resolveInteractiveRequestPriority,
@@ -140,6 +145,10 @@ export async function resolveInteractiveDispatchPriority(
  * reported as `deleted` and is therefore terminal; an `unavailable` (or
  * missing) resolution is NOT trustworthy and fails closed here.
  *
+ * CROSS-ROOT: every call targets the PASSED-IN `cwd` (the offer's own worklog
+ * root) via stateless `buildWlArgsForRoot(cwd, …)` — never the pane's
+ * module-level `_worklogDir` override (WL-0MXRJ6QYE0058SKL).
+ *
  * THROWS on a wl or parse failure — the caller's fail-closed catch converts it
  * into a strike (`{ok:false}`), so a dependency look-up failure never
  * masquerades as an empty frontier (AC5: no silent fall-through).
@@ -147,7 +156,7 @@ export async function resolveInteractiveDispatchPriority(
 async function fetchCriticalBlockers(cwd: string, itemId: string): Promise<CriticalCandidate[]> {
   const { stdout } = await withTransientRetry(() => getExecFileAsync()(
     'wl',
-    buildWlArgs(['dep', 'list', itemId, '--json']),
+    buildWlArgsForRoot(cwd, ['dep', 'list', itemId, '--json']),
     { encoding: 'utf8', timeout: DOWNTIME_WL_TIMEOUT_MS },
   ));
   const blockerRefs = parseDepListBlockersOutput(stdout);
@@ -174,7 +183,7 @@ async function fetchCriticalBlockers(cwd: string, itemId: string): Promise<Criti
     }
     const { stdout: showOut } = await withTransientRetry(() => getExecFileAsync()(
       'wl',
-      buildWlArgs(['show', ref.id, '--json']),
+      buildWlArgsForRoot(cwd, ['show', ref.id, '--json']),
       { encoding: 'utf8', timeout: DOWNTIME_WL_TIMEOUT_MS },
     ));
     const full = parseShownWorkItem(showOut);

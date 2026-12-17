@@ -452,12 +452,12 @@ describe('createDowntimeDeps', () => {
     });
     expect(mockExec).toHaveBeenCalledWith(
       'wl',
-      ['dep', 'list', 'WL-CRIT-CHILD', '--json'],
+      ['--worklog-dir', join('/repo', '.worklog'), 'dep', 'list', 'WL-CRIT-CHILD', '--json'],
       expect.anything(),
     );
     expect(mockExec).toHaveBeenCalledWith(
       'wl',
-      ['show', 'WL-BLOCKER', '--json'],
+      ['--worklog-dir', join('/repo', '.worklog'), 'show', 'WL-BLOCKER', '--json'],
       expect.anything(),
     );
   });
@@ -488,7 +488,8 @@ describe('createDowntimeDeps', () => {
   });
 
   it('getNextCriticalCandidate fails closed to a strike when wl dep list errors (F3 AC5: no silent fall-through)', async () => {
-    const mockExec = vi.fn().mockImplementation((_bin: string, args: string[]) => {
+    const mockExec = vi.fn().mockImplementation((_bin: string, fullArgs: string[]) => {
+      const args = fullArgs[0] === '--worklog-dir' ? fullArgs.slice(2) : fullArgs;
       if (args[0] === 'dep') return Promise.reject(new Error('wl dep boom'));
       return Promise.resolve({
         stdout: JSON.stringify({
