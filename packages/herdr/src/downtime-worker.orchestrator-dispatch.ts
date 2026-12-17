@@ -41,7 +41,7 @@ import {
 } from './downtime-worker.constants.js';
 import { dispatchFromCoordination } from './downtime-worker.coordination-leader.js';
 import { computeMostImportantItem } from './downtime-worker.coordination.js';
-import { dispatchDecisionFairness, heldDemandFairnessFields, selectedRootForTick } from './downtime-worker.fairness.js';
+import { FAIRNESS_RUN_EXCEEDED_TOKEN, dispatchDecisionFairness, heldDemandFairnessFields, selectedRootForTick } from './downtime-worker.fairness.js';
 import { hasPeerOffer, readCoordinationFile, upsertLeader } from './coordination.js';
 import { countFreeUnownedSlots } from './downtime-worker.idle.js';
 import { dispatchDowntimeWork } from './downtime-worker.dispatch.js';
@@ -748,7 +748,7 @@ export async function performDispatch(
       void recordDecision(
         ctx,
         cfg.cwd,
-        'dispatched',
+        outcome.reason === FAIRNESS_RUN_EXCEEDED_TOKEN ? FAIRNESS_RUN_EXCEEDED_TOKEN : 'dispatched',
         {
           ...dispatchBaseFields,
           ...fairness,

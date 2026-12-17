@@ -382,12 +382,11 @@ describe('run-length bound — machine run ledger is the only accounting source 
     expect(prompt).toContain('WL-A');
   });
 
-  it('applies the bound only with surplus capacity: a single free slot keeps the due root first', async () => {
-    // Documents the `requiredFreeSlots = 1` interaction (parent AC3): the bound
-    // is CONDITIONAL on surplus capacity (freeSlots > 1). With a single free
-    // slot `surplusCapacity` is false and the ceiling root is NOT deferred —
-    // `deferRunLengthCeilingRoot` runs only when a peer could actually take the
-    // slot. `docs/dev/downtime-dispatcher.md` states this precondition.
+  it('applies the bound at any free-slot count: a single free slot defers the ceiling root behind an admissible peer', async () => {
+    // WL-0MXPE6KG6009F689 (parent AC1/AC2) inverted the old precondition: the
+    // bound is no longer disabled at a single free slot (`freeSlots > 1`). The
+    // ceiling root IS deferred whenever a peer root has an admissible offer, so
+    // the peer takes the single slot (the free-slot count plays no part).
     seedCursorForDeferral();
     seedRunLedger(testDir, '/repo/a', 2);
     const deps = twoPlanRootDeps();
@@ -408,7 +407,8 @@ describe('run-length bound — machine run ledger is the only accounting source 
 
     expect(outcome.dispatched).toBe(true);
     const prompt = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
-    expect(prompt).toContain('WL-A');
+    expect(prompt).toContain('WL-B');
+    expect(prompt).not.toContain('WL-A');
   });
 
   it('selection stays a pure read: a held tick leaves the cursor file byte-identical', async () => {
@@ -696,7 +696,9 @@ describe('deferRunLengthCeilingRoot — pure ordering rule', () => {
 // fix item lands and flips `it.fails(` → `it(`:
 //
 //   - WL-0MXPE6KG6009F689 (R1, parent AC1/AC2) → the live ceiling bypass and the
-//     ceiling applying at one free slot;
+//     ceiling applying at one free slot — LANDED: these two cases were flipped
+//     from `it.fails(` to `it(` and the contradictory single-slot spec was
+//     inverted with them;
 //   - WL-0MXPE7FAE006263S (R2, parent AC3) → held-demand retention +
 //     fairness-denominator inclusion;
 //   - WL-0MXPE8EC90057W3N (R3, parent AC4/AC5) → the four-root share bound and
@@ -721,16 +723,18 @@ function writeCursor(roots: Record<string, string>): void {
 }
 
 describe('fairness regression — live ceiling bypass at one free slot (parent AC1, R1)', () => {
-  it.fails(
+  it(
     'records an explicit fairness-run-exceeded token instead of silently running the ceiling root a third time',
     async () => {
       // Live case (2026-12-15, window 11:29–12:06 / 16:23–18:51): /repo/a has
       // an always-admissible implement offer; every peer is held — /repo/b by
       // the review-queue depth gate and /repo/c's audit by `audit-slot-min`
       // (an audit pane needs two free slots). The tick runs in the normal
-      // single-free-slot band (`freeSlots = 1`), where the ceiling is disabled
-      // today (`surplusCapacity = freeSlots > 1`), so /repo/a dispatches a
-      // third consecutive time with no signal at all.
+      // single-free-slot band (`freeSlots = 1`), where the old code disabled
+      // the ceiling entirely (`surplusCapacity = freeSlots > 1`), so /repo/a
+      // dispatched a third consecutive time with no signal. Fixed by
+      // WL-0MXPE6KG6009F689: /repo/a still dispatches (no peer is admissible),
+      // but the decision carries the explicit `fairness-run-exceeded` token.
       writeCursor({
         '/repo/a': '2026-01-01T00:00:00.000Z', // due, always admissible
         '/repo/b': '2026-01-02T00:00:00.000Z', // implement held by review-queue-hold
@@ -780,17 +784,16 @@ describe('fairness regression — live ceiling bypass at one free slot (parent A
 });
 
 describe('fairness regression — ceiling applies with an active peer, not only under surplus capacity (parent AC2, R1)', () => {
-  it.fails(
+  it(
     'defers a ceiling root behind an admissible peer at freeSlots = 1',
     async () => {
       // Both roots advertise an admissible prep offer; /repo/a is due (oldest)
       // and has already dispatched twice in succession. `freeSlots = 1` is the
       // normal single-slot band (69 of 96 live dispatches) — the ceiling must
-      // still apply because at least one peer root is active. Today
-      // `surplusCapacity` is false at one free slot, so /repo/a dispatches a
-      // third time. (The earlier spec in this file — "applies the bound only
-      // with surplus capacity" — documents the old conditional behaviour this
-      // fix item inverts.)
+      // still apply because at least one peer root is active. Before
+      // WL-0MXPE6KG6009F689 `surplusCapacity` was false at one free slot and
+      // /repo/a dispatched a third time; the bound now applies at any
+      // free-slot count.
       seedCursorForDeferral();
       seedRunLedger(testDir, '/repo/a', RUN_LENGTH_CEILING);
       const deps = twoPlanRootDeps();

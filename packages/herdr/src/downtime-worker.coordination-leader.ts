@@ -20,7 +20,7 @@
 import { resolveSprintViewWindow } from './browse-window.js';
 import { hasAuditLeaseCapability, removeOffer, type CoordinationEntry } from './coordination.js';
 import type { DowntimeLogEntry } from './downtime-log.js';
-import { heldEntryTerminalHold, orderCoordinationEntriesForDispatch } from './downtime-worker.fairness.js';
+import { heldEntryTerminalHold, orderCoordinationEntriesForDispatchWithCeiling, withRunExceeded } from './downtime-worker.fairness.js';
 import {
   advanceRoundRobinCursor,
   isConsumedDispatchOutcome,
@@ -179,7 +179,7 @@ export type CoordinationLeaderDeps = CoordinationDeps & {
  * The machine-scoped run ledger (`downtime-run-ledger.ts`) is the fairness
  * metric's SINGLE run-length source (decision-log tail: fail-open fallback
  * only). It defers a root that already dispatched twice in succession behind its peers
- * while surplus capacity exists — ordering only, fail-open, no gate touched.
+ * at any free-slot count; no admissible peer ⇒ `fairness-run-exceeded` — ordering only, fail-open, no gate touched.
  *
  * Fail-closed at every boundary: a wl failure fetching an entry resolves
  * `wl-error` only when EVERY entry failed (a fully broken lookup — a
@@ -476,11 +476,10 @@ async function dispatchFromCoordinationGated(
   // Selection is a PURE READ (WL-0MWFIZ8H5005FVNN): the dispatching root is
   // charged only when its offer is CONSUMED below. A stale offer is removed
   // eagerly and dispatch continues to the next offer (WL-0MTMPIQBE001J41P).
-  const orderedEntries = await orderCoordinationEntriesForDispatch(entries, {
+  const { entries: orderedEntries, ceilingRoot } = await orderCoordinationEntriesForDispatchWithCeiling(entries, {
     coordinationDir: opts.coordinationDir,
     // Fallback only (ledger absent/unreadable): the leader's OWN rotated log.
     countingCwd: opts.cwd,
-    surplusCapacity: opts.freeSlots === undefined || opts.freeSlots > 1,
   });
 
   let fetchAttempts = 0;
@@ -721,7 +720,7 @@ async function dispatchFromCoordinationGated(
           advanceRoundRobinCursor(opts.coordinationDir, worklogRoot, now);
         }
         return withOfferRejections(
-          { ...outcome, attemptedRoot: worklogRoot },
+          withRunExceeded({ ...outcome, attemptedRoot: worklogRoot }, worklogRoot, ceilingRoot),
           offerRejections.slice(rejectionsBeforeEntry),
         );
       }

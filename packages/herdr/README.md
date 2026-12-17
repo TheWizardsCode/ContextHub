@@ -530,10 +530,13 @@ dispatches; the other herdr instances coordinate instead of polling:
   least-recently-*dispatched* root (pure read) and only a CONSUMED offer charges
   its root via `advanceRoundRobinCursor`, never at selection
   (WL-0MWFIZ8H5005FVNN). While **a peer root has an admissible offer and
-  surplus capacity exists** (`freeSlots > 1`), a root that has already
+  surplus capacity exists** (any free-slot count — since WL-0MXPE6KG6009F689
+  the bound is never disabled by a single free slot), a root that has already
   dispatched **twice in succession** is deferred behind its peers
   (`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`, machine
-  run-ledger-sourced and fail-open) — an ordering rule only, never a gate; a
+  run-ledger-sourced and fail-open) — an ordering rule only, never a gate; when
+  the ceiling root is the only admissible root it still dispatches and the
+  decision row carries the `fairness-run-exceeded` token. A
   selected-but-held root is never charged. The run length is read from the
   **machine-scoped run ledger** (`~/.herdr/downtime/downtime-run-by-root.json`),
   not the leader's own decision log, so a leadership hand-off between roots
@@ -921,7 +924,7 @@ claim target). The sweep starts at the least-recently-DISPATCHED registry root
 via the `downtime-round-robin-by-root` cursor (selection is a pure read — only
 a sweep CONSUMPTION charges its root, WL-0MWFIZ8H5005FVNN), applies the same
 twice-in-succession deferral as the offer path (a root at the ceiling is
-deferred behind its peers while surplus capacity exists), and visits the rest
+deferred behind its peers at any free-slot count), and visits the rest
 in registry order, so no single root can monopolise the leader. An unreadable/missing root
 is skipped without a strike, and a swept dispatch is recorded with
 `selectionPath: registered-root-sweep` and does **not** hand off leadership.

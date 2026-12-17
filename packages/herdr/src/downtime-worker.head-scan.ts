@@ -49,8 +49,9 @@ import {
   isConsumedDispatchOutcome,
 } from './downtime-worker.selection.js';
 import {
-  deferRunLengthCeilingRoot,
+  applyRunLengthCeiling,
   readPreviousDispatchRun,
+  withRunExceeded,
 } from './downtime-worker.fairness.js';
 import { readOwnHeadWindow } from './downtime-worker.coordination-batch.js';
 import {
@@ -505,9 +506,10 @@ export async function dispatchFromOwnHead(
  *     (WL-0MWFIZ8H5005FVNN). The sweep follows the SAME whole-set candidate
  *     order (unknown roots first, ties alphabetical) and applies the SAME
  *     run-length bound as the leader (WL-0MWKY1839000JM5O): a root that already
- *     dispatched twice in succession with the decision log as evidence is
- *     deferred behind its peers while surplus capacity exists, so the two
- *     paths cannot drift. A root is charged ONLY
+ *     dispatched twice in succession with the machine run ledger as evidence is
+ *     deferred behind its peers at ANY free-slot count (WL-0MXPE6KG6009F689),
+ *     so the two paths cannot drift; when no peer takes the slot the ceiling
+ *     root still runs and the decision carries `fairness-run-exceeded`. A root is charged ONLY
  *     when the sweep CONSUMES one of its items (`dispatched` /
  *     `spawn-failed` / `marker-write-failed`, via the shared
  *     `isConsumedDispatchOutcome` predicate) — a visit that dispatches
@@ -546,19 +548,17 @@ export async function dispatchFromRegisteredRoots(
   // below, WL-0MWFIZ8H5005FVNN). The whole candidate set follows the same
   // ordering, and the parent AC1 run-length bound (the leader's SAME
   // machine-scoped run ledger source) defers a root that already dispatched
-  // twice in succession behind its peers while surplus capacity exists — so the
+  // twice in succession behind its peers at ANY free-slot count — so the
   // sweep and the offer path cannot drift (WL-0MWKY1839000JM5O,
-  // WL-0MWT3Z9M9002Z9BF). Fail-open: an absent/corrupt ledger means no
+  // WL-0MWT3Z9M9002Z9BF, WL-0MXPE6KG6009F689). The ledger is read for EVERY
+  // cardinality, including one, and a ceiling root that dispatches carries the
+  // `fairness-run-exceeded` token. Fail-open: an absent/corrupt ledger means no
   // deferral, exactly today's ordering.
   const selection = orderRootsLeastRecentlyServed(opts.coordinationDir, roots);
   const first = selection[0] ?? null;
   const previousRun =
-    selection.length > 1 ? await readPreviousDispatchRun(opts.coordinationDir, opts.cwd) : null;
-  const ordered = deferRunLengthCeilingRoot(
-    selection,
-    previousRun,
-    base.auditSlotBudget === undefined || base.auditSlotBudget > 1,
-  );
+    selection.length > 0 ? await readPreviousDispatchRun(opts.coordinationDir, opts.cwd) : null;
+  const { ordered, ceilingRoot } = applyRunLengthCeiling(selection, previousRun, true);
   for (const root of ordered) {
     // AC5: a missing/unreadable root resolves `null` (the reader already
     // catches thrown reads and `{ok:false}`) — a skip, never a strike.
@@ -596,7 +596,11 @@ export async function dispatchFromRegisteredRoots(
       // sweep's OWN selection rides the outcome so the orchestrator records
       // `selectedRoot` for the registry candidate universe (the offer-list
       // selection is a different universe and would misattribute a sweep).
-      return isConsumedDispatchOutcome(outcome) ? { ...outcome, selectedRoot: first } : outcome;
+      // A ceiling root that actually dispatches is marked explicitly as
+      // exceeding the run-length bound (WL-0MXPE6KG6009F689).
+      return isConsumedDispatchOutcome(outcome)
+        ? withRunExceeded({ ...outcome, selectedRoot: first }, root, ceilingRoot)
+        : outcome;
     }
   }
   return null;

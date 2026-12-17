@@ -7049,14 +7049,18 @@ keep it undispatched, and the decision row records `candidateRootCount`,
 `no-candidate` (no demand).
 
 **The twice-in-succession bound.** While **a peer root has an admissible offer
-and surplus capacity exists** (`freeSlots > 1`), a root that has already
+and surplus capacity exists** — i.e. while any peer root is active with an
+admissible offer that can take the slot — a root that has already
 dispatched **twice in succession** is deferred behind its peers
 (`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`). This is an **ordering**
 rule, never a gate: it moves a ceiling root to the end of the candidate order so
-the next genuinely admissible peer dispatches first. If every peer is held (or
-capacity has fallen to a single free slot, `requiredFreeSlots = 1` ⇒
-`surplusCapacity = false`), the order is returned unchanged and the ceiling root
-still dispatches — the bound only bites when a peer can actually take the slot.
+the next genuinely admissible peer dispatches first. The bound is no longer
+disabled by a single free slot (WL-0MXPE6KG6009F689, parent AC1/AC2): it applies
+at **any** free-slot count, including the normal `freeSlots = 1` band, so a
+peer's admissible offer is enough. If every peer is held, the order is returned
+unchanged and the ceiling root still dispatches — the run is recorded, and the
+decision row carries an explicit `fairness-run-exceeded` reason token instead of
+silently exceeding the bound.
 The run length is read from the **machine-scoped run ledger**
 (`~/.herdr/downtime/downtime-run-by-root.json`), not from the leader's own
 decision log, so a leadership hand-off between roots cannot reset it
@@ -7183,11 +7187,13 @@ state them with any result so it can be reproduced.
   Threshold: **no project above twice its even share**.
 - **Consecutive run.** Merge every project's rows chronologically and take the
   longest maximal same-project sequence. Threshold: **no run longer than 2**
-  (`RUN_LENGTH_CEILING`) — the bound the code enforces while **two or more roots
-  have an *admissible* offer and surplus capacity exists** (parent
-  WL-0MWKE9VF800101V9 AC1). A longer run is therefore a breach only after the
-  precondition is checked: a run of 3 or more on ticks where every peer offer
-  was refused by a gate is the documented fall-through, so attribute the breach
+  (`RUN_LENGTH_CEILING`) — the bound the code enforces while **a peer root has
+  an admissible offer** at any free-slot count (parent
+  WL-0MWKE9VF800101V9 AC1; WL-0MXPE6KG6009F689 removed the old
+  surplus-capacity precondition). A longer run is therefore a breach only after
+  the precondition is checked: a run of 3 or more on ticks where every peer offer
+  was refused by a gate is the documented fall-through (`fairness-run-exceeded`
+  on the decision row), so attribute the breach
   against the peer check-ins / `no-dispatch` rows before calling it a defect.
   The code enforces the run length from the machine run ledger
   (`downtime-run-by-root.json`), which survives a leadership hand-off and log
