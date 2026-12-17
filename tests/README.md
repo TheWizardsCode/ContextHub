@@ -207,6 +207,22 @@ describe('MyFeature', () => {
 4. **Arrange-Act-Assert** - Structure tests with clear setup, execution, and verification phases
 5. **Test edge cases** - Include tests for error conditions and boundary cases
 
+### Environment isolation (`WL_WORKLOG_DIR`)
+
+Driven agent sessions export `WL_WORKLOG_DIR` pointing at the real store.
+Because the CLI resolves its store as **flag > env > cwd**
+(`src/worklog-paths.ts`), an inherited variable would redirect test-spawned
+`create`/`next` calls away from the test's temp directory and into the live
+store (`WL-0MXPCY8XU005ELFX`).
+
+The shared CLI helper `execAsync` in `tests/cli/cli-helpers.ts` therefore
+scrubs `WL_WORKLOG_DIR` from both execution paths — the subprocess environment
+copy and the in-process `runInProcess` call (temporarily deleting and then
+restoring `process.env.WL_WORKLOG_DIR`). If a test needs a specific store, it
+should either pass `--worklog-dir <path>` explicitly (the flag wins) or use
+`execWithInput` with an explicit `options.env`. The regression guard lives in
+`tests/cli/worklog-dir-env-isolation.test.ts`.
+
 ## Continuous Integration
 
 Tests run automatically on:

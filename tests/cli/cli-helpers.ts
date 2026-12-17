@@ -166,8 +166,29 @@ function _execTracked(
 // binary found at `tests/cli/mock-bin` by prefixing PATH. This allows tests
 // to run fast without invoking the real `git` executable while preserving
 // the same `exec` behaviour (returns { stdout, stderr }).
+//
+// Test isolation: `WL_WORKLOG_DIR` is scrubbed from the environment handed to
+// the CLI on both execution paths (see WL-0MXPCY8XU005ELFX inside the
+// function), so a store pointer exported by an invoking agent session can
+// never redirect test-spawned commands from the test's temp directory into
+// the real store. Use `--worklog-dir` explicitly (flag wins) or
+// `execWithInput` with an explicit `options.env` to target another store.
 export async function execAsync(command: string, options?: childProcess.ExecOptions & { timeout?: number }): Promise<{ stdout: string; stderr: string }> {
   const env = { ...process.env } as Record<string, string | undefined>;
+  // WL-0MXPCY8XU005ELFX: scrub WL_WORKLOG_DIR from the environment the test
+  // harness hands to the CLI. Driven agent sessions export the variable to
+  // point `wl` at the real store; because the CLI precedence is
+  // flag > env > cwd (src/worklog-paths.ts), an inherited value would redirect
+  // test-spawned create/next from the test's temp directory into the real
+  // store. Scrub both execution paths below (subprocess env copy here, and
+  // process.env around the in-process runInProcess call). Tests that need a
+  // specific store pass --worklog-dir explicitly (flag wins) or use
+  // execWithInput with an explicit options.env.
+  //
+  // Scoped to WL_WORKLOG_DIR only; other env-sensitive variables
+  // (e.g. WL_STATE_MAX_FILES/WL_STATE_TTL_MS in src/read-cache.ts) are
+  // intentionally left alone until a leak is observed for them.
+  delete env.WL_WORKLOG_DIR;
   try {
     const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
     const mockBin = path.join(projectRoot, 'tests', 'cli', 'mock-bin');
@@ -205,6 +226,12 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
       return result;
     }
     const originalCwd = process.cwd();
+    // runInProcess re-applies the env override per invocation
+    // (applyWorklogDirOverrideFromArgv reads process.env), so the leak must
+    // also be scrubbed from process.env around the in-process call — and
+    // restored afterwards so the caller's environment is untouched.
+    const originalWorklogDirEnv = process.env.WL_WORKLOG_DIR;
+    delete process.env.WL_WORKLOG_DIR;
     try {
       if (options?.cwd) process.chdir(options.cwd as string);
       const res = await runInProcess(command, options?.timeout ?? 25000);
@@ -218,6 +245,8 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
       }
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
     } finally {
+      if (originalWorklogDirEnv === undefined) delete process.env.WL_WORKLOG_DIR;
+      else process.env.WL_WORKLOG_DIR = originalWorklogDirEnv;
       try { process.chdir(originalCwd); } catch (_) {}
     }
   }
