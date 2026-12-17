@@ -7442,6 +7442,40 @@ for p in "$PROJECTS"/*/; do
 done | sort | uniq -c
 ```
 
+*Recorded measurement — 2026-12-17T13:15:13Z → 2026-12-17T22:20:00Z (NOT a
+pass — inconclusive: the fixed worker is not running; WL-0MXPECF61005TST7).* The
+window starts at the first fairness fix commit `0aa2cf2df` and was captured
+promptly while the live logs still held it. Counts (rows with a `paneId`,
+deduped; project key = `cwd` basename): **14 dispatches, 3 active projects,
+even share 4.67**:
+
+| Project | Dispatches | × even share | Longest run | Kind mix |
+|---|---|---|---|---|
+| ContextHub | 5 | 1.07× | 2 | `intake` 2, `plan` 2, `risk-effort` 1 |
+| SorraAgents | 5 | 1.07× | **5** | `intake` 5 |
+| AI_Hell | 4 | 0.86× | 2 | `intake` 1, `plan` 1, `implement` 1, `audit` 1 |
+
+The even-share threshold is met (max **1.07×**), but the **run-length threshold
+is breached**: the longest consecutive run was **5** (SorraAgents,
+19:36Z→20:54Z) and three decision rows record `consecutiveRunLength > 2`
+(3, 4, 5). `selectedRoot` is pinned to `tce-the-rising` (never dispatched) with
+12 of 14 dispatches (86%) to a different root — the pre-fix signature.
+
+**Regime check: FAIL — the fixed worker has never been loaded.** Every decision
+row in the window (781 rows, 765 `no-dispatch`, 14 `dispatched`) comes from
+leader instance `da34c785-…`, process started **2026-12-15T11:18:07Z**, running
+commit **`2c1a25492`** (committed 2026-12-15T03:42:32Z) — **11 commits behind**
+the first fairness fix `0aa2cf2df` (2026-12-17T13:15:13Z). The last
+`dispatcher-start` record is 2026-12-17T00:44:25Z (commit `27d3a271a`), also
+pre-fix; no dispatcher process has been restarted since the fix landed on `dev`
+(`HEAD` `9e665a6a5`). Because `tsx` keeps the module graph loaded at process
+start ([Running-code freshness](#running-code-freshness--which-commit-is-the-dispatcher-actually-running-wl-0mwwmpdvm009ltqr)),
+the fix has never been live: the breaches above are the **pre-fix code still
+running**, not a regression of the fix. This window proves nothing about the
+fix — it is **inconclusive**, not a pass (the same false-negative the
+2026-11-19 record captured). Restart and re-measurement are tracked by
+**WL-0MXS4XXR6007HG2Q**.
+
 *Attribution of the two length-3 runs (WL-0MWT3Z9M9002Z9BF AC5).* The two runs
 are attributed to the **leadership-hand-off defect now fixed**, not to a
 dispatching defect in the peers:
