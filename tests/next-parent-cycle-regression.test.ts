@@ -40,6 +40,11 @@
  * outside the CLI. No live `.worklog` store is touched: every fixture is a
  * fresh temporary database.
  *
+ * The same fixture is also exercised through the real CLI (`wl worklist
+ * --json` and `wl next --json`) so the regression pins the user-facing
+ * commands, not just the in-process selection functions
+ * (WL-0MXROPJGI008QK0R).
+ *
  * British English throughout.
  */
 
@@ -56,6 +61,8 @@ import {
   createTempDbPath,
   createTempJsonlPath,
 } from './test-utils.js';
+import { writeConfig, writeInitSemaphore } from './cli/cli-helpers.js';
+import { runCliProcess } from './cli/cli-bundle.js';
 
 /**
  * Corrupt one row's `parentId` through raw SQL — the only way to reproduce the
@@ -68,6 +75,33 @@ function forceParentId(dbPath: string, itemId: string, parentId: string | null):
   } finally {
     raw.close();
   }
+}
+
+interface CliSelfParentFixture {
+  /** The `<tempDir>/.worklog` directory passed to the CLI via `--worklog-dir`. */
+  worklogDir: string;
+  normalId: string;
+  selfParentId: string;
+}
+
+/**
+ * Seed a real CLI-readable store containing one ordinary open item and one
+ * self-parented (`parentId === id`) item, the state leaked by the production
+ * incident. `writeConfig`/`writeInitSemaphore` make the directory a fully
+ * initialised worklog the CLI accepts.
+ */
+function seedSelfParentedCliFixture(tempDir: string): CliSelfParentFixture {
+  writeConfig(tempDir, 'Self-Parent Fixture', 'TEST');
+  writeInitSemaphore(tempDir);
+  const worklogDir = path.join(tempDir, '.worklog');
+  const dbPath = path.join(worklogDir, 'worklog.db');
+  const jsonlPath = path.join(worklogDir, 'worklog-data.jsonl');
+  const db = new WorklogDatabase('TEST', dbPath, jsonlPath, true, true);
+  const normal = db.create({ title: 'Normal open item', priority: 'medium', status: 'open' });
+  const selfParent = db.create({ title: 'Self-parented corrupt item', priority: 'low', status: 'open' });
+  forceParentId(dbPath, selfParent.id, selfParent.id);
+  db.close();
+  return { worklogDir, normalId: normal.id, selfParentId: selfParent.id };
 }
 
 interface CycleFixture {
@@ -226,5 +260,49 @@ describe('wl next parent-cycle regression (WL-0MXRJ6VVT004BVS9)', () => {
     expect(new Set(ids).size).toBe(ids.length);
     // A self-parented item must never report itself as its own descendant.
     expect(ids).not.toContain(fixture.selfParentId);
+  });
+
+  // CLI-level regression (WL-0MXROPJGI008QK0R): the incident that emptied the
+  // herdr selection list was `wl worklist` / `wl next` never returning on a
+  // store with a self-parented row. The spawn timeout bounds a reintroduced
+  // busy loop so the test fails cleanly instead of hanging the worker; the
+  // offending item is skipped from selection while the ordinary item remains.
+  const CLI_TIMEOUT_MS = 30_000;
+
+  it('wl worklist --json terminates on a self-parented fixture store and skips the offending item', () => {
+    const cliFixture = seedSelfParentedCliFixture(tempDir);
+    const started = Date.now();
+    const res = runCliProcess(
+      ['--json', '--worklog-dir', cliFixture.worklogDir, 'worklist', '-n', '20'],
+      { cwd: tempDir, encoding: 'utf-8', timeout: CLI_TIMEOUT_MS },
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(res.status, `wl worklist failed: ${res.stderr}`).toBe(0);
+    expect(elapsedMs).toBeLessThan(CLI_TIMEOUT_MS);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    const browseIds = payload.subsets.browse
+      .map((entry: any) => entry.workItem?.id)
+      .filter((id: unknown): id is string => typeof id === 'string');
+    expect(browseIds).toContain(cliFixture.normalId);
+    expect(browseIds).not.toContain(cliFixture.selfParentId);
+  });
+
+  it('wl next --json terminates on a self-parented fixture store and skips the offending item', () => {
+    const cliFixture = seedSelfParentedCliFixture(tempDir);
+    const started = Date.now();
+    const res = runCliProcess(
+      ['--json', '--worklog-dir', cliFixture.worklogDir, 'next'],
+      { cwd: tempDir, encoding: 'utf-8', timeout: CLI_TIMEOUT_MS },
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(res.status, `wl next failed: ${res.stderr}`).toBe(0);
+    expect(elapsedMs).toBeLessThan(CLI_TIMEOUT_MS);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    expect(payload.workItem?.id).toBe(cliFixture.normalId);
+    expect(payload.workItem?.id).not.toBe(cliFixture.selfParentId);
   });
 });
