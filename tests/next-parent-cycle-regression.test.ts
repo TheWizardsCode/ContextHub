@@ -33,6 +33,12 @@
  *    fails the test cleanly instead of hanging the worker (a synchronous
  *    infinite loop cannot be interrupted by an in-process test timeout).
  * 3. `getDescendants` on a cycle member returns a bounded, deduplicated list.
+ * 4. The two remaining parent-chain walks in `database/hierarchy.ts` —
+ *    `cascadePriorityPromote` (ancestor promotion) and `getDepth` (reached from
+ *    `deleteWorkItem`'s deepest-first descendant sort) — terminate on a cyclic
+ *    store (WL-0MXROQ22J004B3A9). `getDepth` needs at least TWO descendants to
+ *    be exercised, because `Array.prototype.sort` skips the comparator for a
+ *    single-element array.
  *
  * The fixture corrupts rows through raw SQL after `db.create(...)`, which is
  * exactly how the production corruption arrived — the public API never
@@ -115,6 +121,11 @@ interface CycleFixture {
   cycleBId: string;
   /** Self-parented AND in-progress — exercises the in-progress subtree walk. */
   inProgressSelfParentId: string;
+  /** Mutual 2-cycle where A is critical and B is low — exercises the priority cascade walk. */
+  criticalCycleAId: string;
+  criticalCycleBId: string;
+  /** Ordinary child attached to cycle member A — gives the cycle a second descendant. */
+  cycleTailId: string;
 }
 
 function buildCycleFixture(tempDir: string, dbPath: string, jsonlPath: string): CycleFixture {
@@ -125,11 +136,17 @@ function buildCycleFixture(tempDir: string, dbPath: string, jsonlPath: string): 
   const cycleA = db.create({ title: 'Cycle A', priority: 'low', status: 'open' });
   const cycleB = db.create({ title: 'Cycle B', priority: 'low', status: 'open' });
   const inProgressSelf = db.create({ title: 'In-progress self-parent', priority: 'low', status: 'in-progress' });
+  const criticalA = db.create({ title: 'Critical cycle A', priority: 'critical', status: 'open' });
+  const criticalB = db.create({ title: 'Critical cycle B', priority: 'low', status: 'open' });
+  const cycleTail = db.create({ title: 'Cycle tail', priority: 'low', status: 'open' });
 
   forceParentId(dbPath, selfParent.id, selfParent.id);
   forceParentId(dbPath, cycleA.id, cycleB.id);
   forceParentId(dbPath, cycleB.id, cycleA.id);
   forceParentId(dbPath, inProgressSelf.id, inProgressSelf.id);
+  forceParentId(dbPath, criticalA.id, criticalB.id);
+  forceParentId(dbPath, criticalB.id, criticalA.id);
+  forceParentId(dbPath, cycleTail.id, cycleA.id);
 
   return {
     db,
@@ -138,6 +155,9 @@ function buildCycleFixture(tempDir: string, dbPath: string, jsonlPath: string): 
     cycleAId: cycleA.id,
     cycleBId: cycleB.id,
     inProgressSelfParentId: inProgressSelf.id,
+    criticalCycleAId: criticalA.id,
+    criticalCycleBId: criticalB.id,
+    cycleTailId: cycleTail.id,
   };
 }
 
@@ -251,6 +271,93 @@ describe('wl next parent-cycle regression (WL-0MXRJ6VVT004BVS9)', () => {
     fixture = buildCycleFixture(tempDir, dbPath, jsonlPath);
     const selection = selectBrowseFeed(fixture.db as any, { count: 2 });
     expect(selection.items.length).toBeGreaterThan(0);
+  });
+
+  /**
+   * Run a small script in a bounded child process so a reintroduced busy loop
+   * in a synchronous traversal fails cleanly instead of hanging the worker.
+   */
+  function runBoundedScript(scriptSource: string, timeoutMs: number = CHILD_TIMEOUT_MS) {
+    const scriptPath = path.join(tempDir, `bounded-${Math.random().toString(36).slice(2)}.mjs`);
+    fs.writeFileSync(scriptPath, scriptSource);
+    return childProcess.spawnSync(process.execPath, ['--import', 'tsx', scriptPath], {
+      encoding: 'utf-8',
+      timeout: timeoutMs,
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+  }
+
+  it('cascadePriorityPromote on a critical mutual-parent cycle terminates and promotes the non-critical ancestor once (WL-0MXROQ22J004B3A9)', () => {
+    fixture = buildCycleFixture(tempDir, dbPath, jsonlPath);
+    const criticalCycleAId = fixture.criticalCycleAId;
+    const criticalCycleBId = fixture.criticalCycleBId;
+    fixture.db.close();
+    fixture = null;
+
+    const sharedDbModule = JSON.stringify(path.resolve(__dirname, '..', 'packages', 'shared', 'src', 'database.ts'));
+    const script = `
+import { WorklogDatabase } from ${sharedDbModule};
+
+const db = new WorklogDatabase('TEST', ${JSON.stringify(dbPath)}, ${JSON.stringify(jsonlPath)}, true, true);
+const started = Date.now();
+const promoted = db.cascadePriorityPromote(${JSON.stringify(criticalCycleAId)});
+const elapsedMs = Date.now() - started;
+const b = db.get(${JSON.stringify(criticalCycleBId)});
+db.close();
+console.log('CASCADE_OK ' + JSON.stringify({ promotedIds: promoted.map((item) => item.id), bPriority: b ? b.priority : null, elapsedMs }));
+process.exit(0);
+`;
+
+    const result = runBoundedScript(script);
+    expect(result.status, `child process failed: ${result.stderr ?? result.signal ?? 'unknown'}`).toBe(0);
+    const match = (result.stdout ?? '').match(/CASCADE_OK (.+)/);
+    expect(match, `missing CASCADE_OK sentinel: ${result.stdout}`).not.toBeNull();
+    const payload = JSON.parse(match![1]);
+    // The non-critical ancestor is promoted exactly once, then the walk stops
+    // at the repeated cycle member instead of spinning.
+    expect(payload.promotedIds).toEqual([criticalCycleBId]);
+    expect(payload.bPriority).toBe('critical');
+    expect(payload.elapsedMs).toBeLessThan(10_000);
+  });
+
+  it('recursive delete on a mutual-parent cycle terminates and removes the whole cyclic subtree (getDepth walk, WL-0MXROQ22J004B3A9)', () => {
+    fixture = buildCycleFixture(tempDir, dbPath, jsonlPath);
+    const cycleAId = fixture.cycleAId;
+    const cycleBId = fixture.cycleBId;
+    const cycleTailId = fixture.cycleTailId;
+    fixture.db.close();
+    fixture = null;
+
+    const sharedDbModule = JSON.stringify(path.resolve(__dirname, '..', 'packages', 'shared', 'src', 'database.ts'));
+    const script = `
+import { WorklogDatabase } from ${sharedDbModule};
+
+const db = new WorklogDatabase('TEST', ${JSON.stringify(dbPath)}, ${JSON.stringify(jsonlPath)}, true, true);
+const started = Date.now();
+const deleted = db.delete(${JSON.stringify(cycleAId)}, true);
+const elapsedMs = Date.now() - started;
+// deleteWorkItem sorts descendants deepest-first through hooks.getDepth; with
+// two descendants the comparator runs on cycle members and must yield a
+// bounded depth instead of looping forever (≥2 descendants needed because
+// Array.prototype.sort skips the comparator for a single element).
+const a = db.get(${JSON.stringify(cycleAId)});
+const b = db.get(${JSON.stringify(cycleBId)});
+const tail = db.get(${JSON.stringify(cycleTailId)});
+db.close();
+console.log('DELETE_OK ' + JSON.stringify({ deleted, aStatus: a ? a.status : null, bStatus: b ? b.status : null, tailStatus: tail ? tail.status : null, elapsedMs }));
+process.exit(0);
+`;
+
+    const result = runBoundedScript(script);
+    expect(result.status, `child process failed: ${result.stderr ?? result.signal ?? 'unknown'}`).toBe(0);
+    const match = (result.stdout ?? '').match(/DELETE_OK (.+)/);
+    expect(match, `missing DELETE_OK sentinel: ${result.stdout}`).not.toBeNull();
+    const payload = JSON.parse(match![1]);
+    expect(payload.deleted).toBe(true);
+    expect(payload.aStatus).toBe('deleted');
+    expect(payload.bStatus).toBe('deleted');
+    expect(payload.tailStatus).toBe('deleted');
+    expect(payload.elapsedMs).toBeLessThan(10_000);
   });
 
   it('getDescendants on a cycle member returns a bounded, deduplicated list', () => {

@@ -107,6 +107,10 @@ export function cascadePriorityDowngrade(
  *
  * A non-critical item, or a critical item without a parent, is a no-op.
  *
+ * Cycle-safe (WL-0MXROQ22J004B3A9): the ancestor walk keeps a `visited` set so
+ * a corrupt parent cycle terminates after promoting each non-critical ancestor
+ * at most once instead of looping forever.
+ *
  * @param itemId - id of the work item that became (or already is) `critical`
  * @returns the promoted ancestors in walk order — direct parent first, then
  *   each successive ancestor up to the root (empty when none was promoted)
@@ -122,8 +126,14 @@ export function cascadePriorityPromote(
   }
 
   const promoted: WorkItem[] = [];
+  const visited = new Set<string>([itemId]);
   let ancestorId: string | null = item.parentId ?? null;
   while (ancestorId) {
+    // Cycle-safe: a corrupt parent chain must not spin forever.
+    if (visited.has(ancestorId)) {
+      break;
+    }
+    visited.add(ancestorId);
     const ancestor: WorkItem | null = get(ctx, ancestorId);
     if (!ancestor) {
       break;
@@ -295,12 +305,21 @@ export function getLeafDescendants(ctx: WorklogDatabaseContext, parentId: string
 
 /**
  * Get the depth of an item in the tree (root = 0)
+ *
+ * Cycle-safe (WL-0MXROQ22J004B3A9): a `visited` set stops the walk at a
+ * repeated ancestor id, so a corrupt parent cycle yields a bounded depth
+ * (measured up to the first repeat) instead of spinning forever.
  */
 export function getDepth(ctx: WorklogDatabaseContext, itemId: string): number {
   let depth = 0;
+  const visited = new Set<string>([itemId]);
   let current = get(ctx, itemId);
 
   while (current && current.parentId) {
+    if (visited.has(current.parentId)) {
+      break;
+    }
+    visited.add(current.parentId);
     depth += 1;
     current = get(ctx, current.parentId);
   }
