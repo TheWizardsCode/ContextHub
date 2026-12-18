@@ -7495,6 +7495,58 @@ fix — it is **inconclusive**, not a pass (the same false-negative the
 2026-11-19 record captured). Restart and re-measurement are tracked by
 **WL-0MXS4XXR6007HG2Q**.
 
+*Recorded measurement — 2026-12-17T23:36:21Z → 2026-12-18T16:20:00Z (NOT a
+pass — thresholds missed; the fixed worker is live; WL-0MXS4XXR6007HG2Q).* The
+dispatcher panes were restarted at 2026-12-17T23:36:21Z onto commit
+**`1c4f93fb2`** (committed 2026-12-17T23:19:18Z), which is a descendant of every
+fairness fix (`0aa2cf2df`, `f9249db07`, `4fd0656ac`, `6e3af6d5a`, `9e665a6a5`).
+The window starts at that restart instant and ends at capture; first dispatch
+2026-12-18T01:01:34Z, last 2026-12-18T16:06:16Z. Counts (rows with a `paneId`,
+deduped; project key = `cwd` basename): **43 dispatches, 4 active projects,
+even share 10.75, 2× limit 21.5**:
+
+| Project | Dispatches | × even share | Longest run | Kind mix |
+|---|---|---|---|---|
+| SorraAgents | 22 | **2.05×** | **7** | `intake` 14, `plan` 7, `audit` 1 |
+| ContextHub | 8 | 0.74× | 2 | `implement` 3, `intake` 3, `plan` 2 |
+| AI_Hell | 8 | 0.74× | 2 | `implement` 4, `plan` 3, `intake` 1 |
+| tce-the-rising | 5 | 0.47× | 1 | `implement` 4, `intake` 1 |
+
+**Both thresholds are missed.** Concentration: SorraAgents 22 exceeds twice its
+even share (limit 21.5) at **2.05×**. Run length: the longest consecutive run
+is **7** (SorraAgents 02:19:15Z→03:09:50Z), with a second run of 6
+(01:14:33Z→01:34:50Z), against a ceiling of 2. That is the stricter reading;
+the allocator's own non-blocking self-check logged **39 `fairness-violation`
+records** across the window (25 `run-length`, 14 `even-share`), confirming the
+fixed self-check is live too. Eleven dispatch rows carry the
+`fairness-run-exceeded` fall-through token (the ceiling root still dispatched
+while every peer offer was gate-refused). The earlier sub-window
+(23:36:21Z→04:27:26Z, recorded on WL-0MXSI72TJ002NNH5) showed the same failure at
+2.96× (SorraAgents 17 of 23) and the same longest run 7; this longer window
+still fails even-share, though only just (22 vs limit 21.5).
+
+**Regime check: PASS — the fixed worker is live.** Every decision row in the
+window (964 leader rows, plus audit-budget-divergence rows) carries
+`sourceCommit` `1c4f93fb2c467dd176b603bcb608cb72624457ca`; the
+`dispatcher-start` records written at 23:36:23–23:36:46Z name the same commit
+with `sourceStale: false`. All 43 enriched dispatch decisions have
+`selectedRoot == dispatchingRoot` (0% selection override); a further 4
+un-enriched `dispatched` marker rows carry `selectedRoot` pinned to
+`tce-the-rising` without a `dispatchingRoot`/`paneId` and are ignored by the
+counting rules. **Accounting identity is exact:** decision `dispatchingRoot`
+counts (SorraAgents 22 / ContextHub 8 / AI_Hell 8 / tce-the-rising 5) match the
+dispatch-log aggregates one-for-one. The maximum recorded
+`consecutiveRunLength` is **8** (first post-restart dispatch, 01:02:44Z): the
+machine run ledger carries a pre-restart SorraAgents run across the restart
+(no reset on start), so the recorded maximum over-counts the in-window run by
+one; the ledger carry-over is tracked by WL-0MXSUU9UE000EH5S.
+
+**Verdict: FAIL (thresholds missed) — not a pass.** Follow-up filed as
+**WL-0MXSI72TJ002NNH5** (*Fairness enforcement gap: post-fix window 2026-12-18
+fails even-share and run-length thresholds*), with child verdicts for the
+even-share bound, run-ledger restart carry-over and no-dispatch attribution
+(WL-0MXSUU5P3002XZNZ and siblings).
+
 *Attribution of the two length-3 runs (WL-0MWT3Z9M9002Z9BF AC5).* The two runs
 are attributed to the **leadership-hand-off defect now fixed**, not to a
 dispatching defect in the peers:
