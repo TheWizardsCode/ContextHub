@@ -104,6 +104,15 @@ suite ran"). Two layers keep this from happening:
    enforced by `tests/cli/fixture-git-env.test.ts`. Mirrors
    `skill/shared/git_sandbox.py::fixture_git_env()`.
 
+**Worklog-store pinning in fixtures (WL-0MXTGZ2ZH003WHSI).** `WL_WORKLOG_DIR`
+is honoured above cwd discovery, so a fixture that creates work items must pin
+its store explicitly (`--worklog-dir <tempDir>/.worklog`) instead of relying on
+cwd or the inherited environment; `tests/cli/cli-helpers.ts::execAsync()` also
+scrubs `WL_WORKLOG_DIR` for the same reason. The implement-tier fixture
+(`packages/herdr/src/implement-tier-blocked-exclusion.test.ts`) pins every
+invocation and carries a regression test that points `WL_WORKLOG_DIR` at a
+sentinel store.
+
 ## Module resolution in a worktree
 
 A worktree has no dependency tree of its own: `implement.py start` materialises
