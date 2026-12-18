@@ -767,8 +767,12 @@ dispatches; the other herdr instances coordinate instead of polling:
   - **A finished session frees its slot without closing its pane
     (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI).** The
     **tick budget reconciliation pass** releases a dispatch's ledger entry
-    when its Pi session is **finished** — the final assistant message ends with
-    the `</end_session>` marker, or the herdr agent status is **`exited`** (the
+    when its Pi session is **finished** — the final assistant message carries
+    the `</end_session>` marker line (as its last content, or immediately
+    followed by the documented closing `<work-item-id>: <one-line summary>`
+    line; see
+    [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#host-wide-dispatch-budget--gate-table-defaults-and-scope)),
+    or the herdr agent status is **`exited`** (the
     process is genuinely gone; `done` is NOT finished — it means "ready for
     input", see below) — on its 60 s cadence and **independently of any
     close** and **independently of `paneCloseEnabled`**. The pane-close reaper
@@ -1745,8 +1749,10 @@ mechanisms cannot diverge:
   flags, activity signals, grace-period status, idle threshold) captured for
   every outcome so a close can be explained from the log alone.
 - `extractFinalAssistantText(entries) → string` — the `.trimEnd()`-ed final
-  assistant text; marker detection requires `</end_session>` at the very end
-  (a marker quoted mid-message does not match)
+  assistant text; marker detection requires `</end_session>` as a line in the
+  final assistant message — either its last content, or immediately followed
+  by the documented closing `<work-item-id>: <one-line summary>` line (a
+  marker quoted mid-line or followed by anything else does not match)
 - `SessionSample` fields: `lastAssistantText`, `agentProcessAlive`, `idleMs`,
   `kind`, `needsProducerReview`, `isInvokingPane`, `childProcessCount`,
   `ageSinceDispatchMs` (optional; age since first dispatch),

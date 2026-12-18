@@ -15,7 +15,9 @@
  * `packages/herdr/src/pane-lifecycle.ts` — no filesystem, no herdr, no wl.
  *
  * Classification outcomes:
- *  - `marker`        — the final assistant message ends with `</end_session>`
+ *  - `marker`        — the final assistant message carries a `</end_session>`
+ *    marker line (as its last content, or immediately followed by the
+ *    documented closing `<work-item-id>: <one-line summary>` line)
  *  - `dead-agent`     — the agent process is gone (crashed / killed) — no close;
  *    operator may need to read final output.
  *  - `idle-threshold` — the agent is alive but idle beyond the threshold
@@ -185,14 +187,16 @@ export function extractFinalAssistantText(
 const CLOSING_SUMMARY_LINE = /^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+:\s+\S/;
 
 /**
- * Check whether a string contains the `</end_session>` marker as its final
- * line, either as the last content (after `.rstrip()`-ing trailing
- * whitespace) or immediately followed by the documented closing
- * `<work-item-id>: <one-line summary>` line. The explicit end-of-session
- * contract (WL-0MWJVY6NR001E0FS) made tolerant of that trailing summary
- * (WL-0MXP8W67C002WS2P).
+ * Check whether a string carries the `</end_session>` marker in its accepted
+ * placement: a line in the final assistant message that is either its last
+ * content (after `.rstrip()`-ing trailing whitespace) or immediately followed
+ * by the documented closing `<work-item-id>: <one-line summary>` line. The
+ * explicit end-of-session contract (WL-0MWJVY6NR001E0FS) made tolerant of that
+ * trailing summary (WL-0MXP8W67C002WS2P; partner contract
+ * `SA-0MXP880D20051J6J`).
  *
- * A marker quoted mid-sentence or mid-line is NOT accepted (fail-open).
+ * A marker quoted mid-sentence or mid-line, or followed by any other text, is
+ * NOT accepted (fail-open).
  */
 export function hasEndSessionMarker(text: string | undefined): boolean {
   if (typeof text !== 'string') return false;
@@ -210,9 +214,11 @@ export function hasEndSessionMarker(text: string | undefined): boolean {
 
 /**
  * True when the pane's Pi session is authoritatively FINISHED
- * (WL-0MWJVY6NR001E0FS): either the final assistant message ends with the
- * `</end_session>` marker, or the herdr agent status is terminal
- * (`done`/`exited`, the shared vocabulary from `pane-discovery.ts`).
+ * (WL-0MWJVY6NR001E0FS): either the final assistant message carries the
+ * `</end_session>` marker in the accepted placement (as its last content, or
+ * immediately followed by the documented closing `<work-item-id>: <one-line
+ * summary>` line — see `hasEndSessionMarker`), or the herdr agent status is
+ * terminal (`done`/`exited`, the shared vocabulary from `pane-discovery.ts`).
  *
  * Fail-safe by construction: a still-working status (`work`/`working`/…), an
  * unknown/empty status, or a missing marker is NOT finished, so a live session
@@ -240,7 +246,8 @@ export function isSessionFinished(
  *  1. Never-close guards (in order: implement, producer-review, invoking-pane, live-children)
  *  2. Grace period — no pane is eligible for close within `gracePeriodMs` of
  *     its first dispatch (parent AC5)
- *  3. Marker at end of final assistant message
+ *  3. Marker in final assistant message in the accepted placement (as its
+ *     last content, or immediately before the closing summary line)
  *  4. Dead agent — the process is gone (no close; operator may need to read
  *     final output).
  *  5. Active-agent signals — recent file modifications or active network

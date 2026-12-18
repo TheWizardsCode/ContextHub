@@ -28,8 +28,11 @@
  * `kind`). It is purely a *budget* signal: a finished pane is never closed.
  *
  * The "finished" definition is the `</end_session>` marker (the authoritative
- * end-of-session contract the skills emit) OR an `exited` herdr status (the
- * process is genuinely gone). `done` is deliberately NOT finished: herdr
+ * end-of-session contract the skills emit) in its accepted placement — a line
+ * in the final assistant message, either as its last content or immediately
+ * followed by the documented closing `<work-item-id>: <one-line summary>`
+ * line (`hasEndSessionMarker`; partner contract `SA-0MXP880D20051J6J`) — OR
+ * an `exited` herdr status (the process is genuinely gone). `done` is deliberately NOT finished: herdr
  * documents it as "ready for input" (a completed turn; the session may
  * continue) and a freshly-spawned dispatch pane transiently reports `done`
  * before pi registers `working`, so treating it as finished wrongly freed a
@@ -74,8 +77,10 @@ export const defaultFinalAssistantTextReader: FinalAssistantTextReader = (sessio
  * panel pane (the worklist TUI, an idle shell) can never own a ledger entry,
  * so it is skipped without a session-file read. Among those, "finished" is:
  *
- *  - the session's final assistant text ends with the `</end_session>` marker
- *    (the authoritative end-of-session contract the skills emit); OR
+ *  - the session's final assistant text carries the `</end_session>` marker
+ *    line (the authoritative end-of-session contract the skills emit), either
+ *    as its last content or immediately followed by the documented closing
+ *    `<work-item-id>: <one-line summary>` line; OR
  *  - the herdr agent status is **`exited`** — the process is genuinely gone.
  *
  * `done` is deliberately NOT treated as finished: herdr documents `done` as

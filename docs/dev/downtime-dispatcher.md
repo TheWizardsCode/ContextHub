@@ -178,7 +178,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed; the bounded audit-lease leak self-heal) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
 | `host-dispatch-budget.repair.ts` | Explicit operator repair of a damaged ledger from the live pane list: decoration-stripping label decode for every dispatcher form, conservative tier fallback, all-or-nothing reconstruction (WL-0MWFJD8ZO000J1R8) | `decodeBudgetPaneLabel`, `planBudgetRepair`, `repairBudgetLedgerFromPanes` |
 | `host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents AND marker-finished panes (given the `finishedSessionPaneIds` set) from the full pane-record set, so a finished session whose pane stays open (including a settled-to-`idle` implement pane) no longer counts against its tier (WL-0MWJVY6NR001E0FS, WL-0MX7YDJUT006W9YI) | `liveBudgetPanesFromRecords` |
-| `host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (the shared `</end_session>` marker in the pane's session file, or an `exited` status — deliberately NOT `done`, which is "ready for input") so the tick reconcile pass can free their budget slot independent of `paneCloseEnabled`; also exports the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `finishedSessionPaneIds`, `defaultFinalAssistantTextReader`, `FinalAssistantTextReader` |
+| `host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (the shared `</end_session>` marker in the pane's session file in its accepted placement — last content or immediately before the documented closing summary line, partner `SA-0MXP880D20051J6J` — or an `exited` status — deliberately NOT `done`, which is "ready for input") so the tick reconcile pass can free their budget slot independent of `paneCloseEnabled`; also exports the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `finishedSessionPaneIds`, `defaultFinalAssistantTextReader`, `FinalAssistantTextReader` |
 | `host-dispatch-budget.reconcile.ts` | The tick reconciliation pass: sweep closed panes (against RAW pane presence, so a transiently-terminal fresh pane is never swept as closed), reap stale, release finished sessions (identity-safe, kind-general — implement and audit), adopt pane-less entries; UNKNOWN read writes nothing (WL-0MWFJDEY5002FBRE, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `reconcileBudgetLedger`, `budgetReconcileDue`, `HOST_BUDGET_RECONCILE_INTERVAL_MS` |
 | `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
 | `host-dispatch-budget.audit-leak-heal.ts` | The bounded, idempotent self-heal for a confirmed leak: release the SAME still-served stale lease, or escalate (fail closed) — never admits a dispatch | `decideAuditLeakHeal`, `performAuditLeakHeal` |
@@ -3307,9 +3307,15 @@ renews `herdr-audit-<itemId>` through
 `POST /llama/local/audit/lease/renew`, and refreshes the ledger entry's
 `heartbeatAt` so the 2 h stale reap cannot drop a live multi-hour audit.
 Renewal stops when the pane stops being live: liveness is re-derived every
-pass, so a closed/finished pane is `pane-not-live` and its lease is left to
-the terminal release path (the sweep never releases it either). A ledger
-entry removed by a release path is never renewed again.
+pass using the same `finishedSessionPaneIds` predicate as the reconcile pass,
+so a closed or marker-finished pane is `pane-not-live` and its lease is left
+to the terminal release path (the sweep never releases it either). A
+marker-finished pane is one whose final assistant message carries the
+`</end_session>` marker line in its accepted placement (last content, or
+immediately followed by the documented closing `<work-item-id>: <one-line
+summary>` line — the same tolerance as the partner contract
+`SA-0MXP880D20051J6J`). A ledger entry removed by a release path is never
+renewed again.
 
 **Cadence.** The default cadence is ten minutes
 (`DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS = 10 * 60_000`), floored at 60 s
@@ -5757,8 +5763,16 @@ ends:
   finished session's entry is released **independently of any close** and
   **independently of `paneCloseEnabled`**. There are two callers, both
   applying the same shared `finishedSessionPaneIds` predicate: the final
-  assistant message ends with the `</end_session>` marker **or** the herdr agent
-  status is **`exited`** (the process is genuinely gone). `done` is deliberately
+  assistant message carries the `</end_session>` marker line **or** the herdr
+  agent status is **`exited`** (the process is genuinely gone). The marker's
+  accepted placement is tolerant of the documented closing line: it appears as
+  a line in the final assistant message — either as its last content (after
+  trailing whitespace is stripped) or immediately followed by the documented
+  closing `<work-item-id>: <one-line summary>` line. A marker quoted
+  mid-sentence or mid-line, or followed by any other text, is not accepted.
+  The partner skill-side contract repair is `SA-0MXP880D20051J6J` in
+  `../SorraAgents`, and ContextHub stays compatible with both placements
+  (WL-0MXP8W67C002WS2P, WL-0MXP8W8HK003DF4M). `done` is deliberately
   NOT treated as finished — herdr documents `done` as "ready for input" (a
   completed turn; the session may continue), and a freshly-spawned dispatch
   pane transiently reports `done` before pi registers `working`, so treating it
@@ -5821,8 +5835,10 @@ projection excludes two things:
 - **terminal agent status** (`done`/`exited`, the shared `isPaneAgentLive`
 definition); and
 - **marker-finished panes** — a pane id in the `finishedSessionPaneIds` set
-(the final assistant message ends with `</end_session>`, or the status is
-`exited`). This is what stops a finished `implement` pane that settled to
+(the final assistant message carries the `</end_session>` marker line in its
+accepted placement — last content or immediately before the documented
+closing summary line, matching the partner contract `SA-0MXP880D20051J6J` —
+or the status is `exited`). This is what stops a finished `implement` pane that settled to
 herdr **`idle`** (pi alive at the prompt) from being re-counted as an
 unreserved live pane after its entry was released (`WL-0MX7YDJUT006W9YI`).
 
@@ -5990,7 +6006,10 @@ freed with `paneCloseEnabled: false` (an operator's deliberate "no
 auto-close" must not also disable budget management). It reads the pane list
 once and, for every confirmed entry whose pane's Pi session is authoritatively
 finished (`finishedSessionPaneIds`: the `</end_session>` marker in the pane's
-session file, or an `exited` status — NOT `done`, see above), calls the
+session file in its accepted placement — the marker line as the final content
+or immediately followed by the documented closing `<work-item-id>: <one-line
+summary>` line, matching the partner contract `SA-0MXP880D20051J6J` — or an
+`exited` status — NOT `done`, see above), calls the
 identity-safe `release` with reason `session-finished`. It runs **before**
 adoption so a finished pane's entry is never re-confirmed onto it; it is a
 no-op on an UNKNOWN pane read, and it never closes a pane. The sweep step is
@@ -7800,8 +7819,11 @@ idempotent:
 
 The reaper classifies each Herdr pane via the shared `classifySession()`
 module (`packages/herdr/src/pane-close.ts`): close when the final assistant
-message ends with `</end_session>`, or (only when the idle threshold is
-positive) when the agent is alive but idle beyond the threshold. It never
+message carries the `</end_session>` marker line in its accepted placement (as
+its last content, or immediately before the documented closing summary line —
+tolerant of both placements, matching the partner contract
+`SA-0MXP880D20051J6J`), or (only when the idle threshold is positive) when the
+agent is alive but idle beyond the threshold. It never
 closes an `implement` pane, an item awaiting producer review, the invoking
 pane, a pane with live children, or a pane still within its grace period. A
 dead agent is **not** closed — the operator may still need to read the final
@@ -7830,8 +7852,9 @@ same rolling-log record — is the cross-run idempotency key.
 
 **Free the budget, keep the pane (WL-0MWJVY6NR001E0FS).** The same pass also
 releases the host dispatch-budget slot of every pane whose session is
-**finished** (`isSessionFinished`: the `</end_session>` marker or a terminal
-`done`/`exited` status), independent of the close decision — so the
+**finished** (`isSessionFinished`: the `</end_session>` marker in its accepted
+placement or a terminal `done`/`exited` status), independent of the close
+decision — so the
 never-closed `implement` pane and the dead-agent-guard `audit` pane stop
 holding their tier. Only the ledger entry is removed; the pane stays open for
 the operator to inspect.
@@ -7984,7 +8007,7 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/downtime-log*.ts` | The downtime-log module family: the barrel (`downtime-log.ts`, re-exports only) over the sibling modules — storage/rotation policy and atomic append (`downtime-log-storage.ts`), host-budget refusal vocabulary (`downtime-log-budget.ts`), coordination/decision log (`downtime-log-coordination.ts`), dispatch log and pane-close entries (`downtime-log-entries.ts`), dispatched-marker readers and suppression decisions (`downtime-log-markers.ts`), recent-dispatches projection and time blocks (`downtime-log-recent.ts`) (full layout: [downtime-log module layout](#downtime-log-module-layout-wl-0mvgkhft4003x6jw)) |
 | `packages/herdr/src/pane-close.ts` | Shared pane-closure classifier (`classifySession`, `extractFinalAssistantText`) and the shared finished-session predicate (`isSessionFinished`, `hasEndSessionMarker`) consumed by the reaper, the finished-session budget release and `pane-triage` (WL-0MUJL1NAH0042GOS, WL-0MWJVY6NR001E0FS) |
 | `packages/herdr/src/host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents AND marker-finished panes (via the `finishedSessionPaneIds` set) from the full pane-record set, so a finished session whose pane stays open no longer counts against its tier (WL-0MWJVY6NR001E0FS, WL-0MX7YDJUT006W9YI) |
-| `packages/herdr/src/host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (`</end_session>` marker or `exited` status; NOT `done`) so the tick reconcile pass frees their budget slot independent of `paneCloseEnabled`; owns the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) |
+| `packages/herdr/src/host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (`</end_session>` marker in its accepted placement — last content or immediately before the documented closing summary line, partner `SA-0MXP880D20051J6J` — or `exited` status; NOT `done`) so the tick reconcile pass frees their budget slot independent of `paneCloseEnabled`; owns the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) |
 | `packages/herdr/src/pane-close-reaper.ts` | Closure reaper orchestration + CLI (`runReaper`, `runReaperCli`, `finishedSessionReleaseIdentity`) — close decisions, the finished-session budget release (an additional, idempotent caller of the tick pass's release; runs only when `paneCloseEnabled`), and the single close block that owns the rolling-log `entryType:'pane-close'` record + audit-lease release (WL-0MWJ7QYX0001KAQX AC1, WL-0MX7TX1VN003O3OM) |
 | `packages/herdr/src/pane-close-scheduler.ts` | Periodic scheduling, settings clamps, enabled guard (`runScheduledPaneClose`) |
 | `packages/herdr/src/pane-close-herdr.ts` | Production `ReaperDeps` over `herdr pane list` + `herdr pane process-info` + pi session logs (activity probes: agent status, recent file modifications, spawned child processes) |
