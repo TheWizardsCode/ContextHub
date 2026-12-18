@@ -41,10 +41,10 @@
  *    single-element array.
  *
  * The fixture corrupts rows through raw SQL after `db.create(...)`, which is
- * exactly how the production corruption arrived — the public API never
- * validated `parentId` against cycles, so a leaked row could only be repaired
- * outside the CLI. No live `.worklog` store is touched: every fixture is a
- * fresh temporary database.
+ * exactly how the production corruption arrived — the write paths now reject
+ * cycle-forming `parentId` assignments (WL-0MXROR52A008O04A), so raw SQL is the
+ * only way to reproduce a corrupted store. No live `.worklog` store is touched:
+ * every fixture is a fresh temporary database.
  *
  * The same fixture is also exercised through the real CLI (`wl worklist
  * --json` and `wl next --json`) so the regression pins the user-facing
@@ -411,5 +411,80 @@ process.exit(0);
     expect(payload.success).toBe(true);
     expect(payload.workItem?.id).toBe(cliFixture.normalId);
     expect(payload.workItem?.id).not.toBe(cliFixture.selfParentId);
+  });
+});
+
+/**
+ * Write-path prevention (WL-0MXROR52A008O04A): the database create/update
+ * paths reject any parent assignment that would place a work item in a parent
+ * cycle, so no caller — CLI flag, plugin or direct database API — can leak the
+ * corrupted rows the suite above tolerates on read. Detaching and legitimate
+ * re-parenting stay unaffected.
+ */
+describe('parent-cycle rejection at the database write path (WL-0MXROR52A008O04A)', () => {
+  let tempDir: string;
+  let dbPath: string;
+  let jsonlPath: string;
+  let db: WorklogDatabase;
+
+  beforeEach(() => {
+    tempDir = createTempDir();
+    dbPath = createTempDbPath(tempDir);
+    jsonlPath = createTempJsonlPath(tempDir);
+    db = new WorklogDatabase('TEST', dbPath, jsonlPath, true, true);
+  });
+
+  afterEach(() => {
+    try {
+      db.close();
+    } catch (_err) {
+      // already closed
+    }
+    cleanupTempDir(tempDir);
+  });
+
+  it('update rejects a self-parent assignment and leaves the item unchanged', () => {
+    const item = db.create({ title: 'Self-parent candidate', priority: 'low', status: 'open' });
+
+    expect(() => db.update(item.id, { parentId: item.id })).toThrow(/parent cycle/i);
+
+    const stored = db.get(item.id)!;
+    expect(stored.parentId ?? null).toBeNull();
+  });
+
+  it('update rejects reparenting an item under its own descendant', () => {
+    const a = db.create({ title: 'A', priority: 'low', status: 'open' });
+    const b = db.create({ title: 'B', priority: 'low', status: 'open', parentId: a.id });
+    const c = db.create({ title: 'C', priority: 'low', status: 'open', parentId: b.id });
+
+    expect(() => db.update(a.id, { parentId: c.id })).toThrow(/parent cycle/i);
+
+    const stored = db.get(a.id)!;
+    expect(stored.parentId ?? null).toBeNull();
+    // The descendant chain itself is untouched.
+    expect(db.get(c.id)!.parentId).toBe(b.id);
+  });
+
+  it('leaves detaching and legitimate re-parenting unaffected', () => {
+    const a = db.create({ title: 'A', priority: 'low', status: 'open' });
+    const b = db.create({ title: 'B', priority: 'low', status: 'open', parentId: a.id });
+    const c = db.create({ title: 'C', priority: 'low', status: 'open', parentId: b.id });
+
+    const detached = db.update(c.id, { parentId: null })!;
+    expect(detached.parentId ?? null).toBeNull();
+
+    const reparented = db.update(c.id, { parentId: a.id })!;
+    expect(reparented.parentId).toBe(a.id);
+  });
+
+  it('create rejects attaching a new item to a parent whose ancestor chain is already cyclic', () => {
+    const corrupt = db.create({ title: 'Corrupt self-parent', priority: 'low', status: 'open' });
+    forceParentId(dbPath, corrupt.id, corrupt.id);
+    const before = db.list({}).length;
+
+    expect(() => db.create({ title: 'New child', priority: 'low', status: 'open', parentId: corrupt.id }))
+      .toThrow(/parent cycle/i);
+
+    expect(db.list({}).length).toBe(before);
   });
 });

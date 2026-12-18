@@ -36,6 +36,7 @@ import { withStoreMutationLock } from '../mutation-lock.js';
 // Shared soft-delete predicate (WL-0MW7S20IC001F3AP): the write-side guard must
 // use the same "soft-deleted" definition as the read paths.
 import { isSoftDeleted } from '@worklog/shared/predicates';
+import { isParentCycleError, PARENT_CYCLE_ERROR_CODE } from '../parent-cycle-error.js';
 
 export default function register(ctx: PluginContext): void {
   const { program, output, utils } = ctx;
@@ -775,44 +776,58 @@ export default function register(ctx: PluginContext): void {
         // downtime worker maps that to an aborted dispatch (no pane, no
         // marker, no success record).
         let item: WorkItem | null = null;
-        if (
-          ifStatusCandidate !== undefined ||
-          ifStageCandidate !== undefined ||
-          ifAssigneeCandidate !== undefined
-        ) {
-          const cas = db.updateIfMatches(normalizedId, updates, {
-            ...(ifStatusCandidate !== undefined
-              ? { status: String(ifStatusCandidate) }
-              : {}),
-            ...(ifStageCandidate !== undefined ? { stage: String(ifStageCandidate) } : {}),
-            ...(ifAssigneeCandidate !== undefined
-              ? { assignee: ifAssigneeCandidate }
-              : {}),
-          }, updateOptions);
-          if (!cas.ok) {
-            if (cas.reason === 'not-found') {
-              const message = `Work item not found: ${normalizedId}`;
-              results.push({ id: normalizedId, success: false, error: message });
-            } else {
-              // Guard mismatch — another process (e.g. another herdr pane)
-              // already claimed or changed the item. Report a distinct error
-              // code so callers can distinguish a lost race from a real CLI
-              // failure.
-              const guards = [
-                ifStatusCandidate !== undefined ? '--if-status' : null,
-                ifStageCandidate !== undefined ? '--if-stage' : null,
-                ifAssigneeCandidate !== undefined ? '--if-assignee' : null,
-              ].filter(Boolean).join('/');
-              const message =
-                `Conditional update skipped: ${normalizedId} no longer matches ` +
-                `${guards} (another process may have claimed it)`;
-              results.push({ id: normalizedId, success: false, error: 'stale', message });
+        try {
+          if (
+            ifStatusCandidate !== undefined ||
+            ifStageCandidate !== undefined ||
+            ifAssigneeCandidate !== undefined
+          ) {
+            const cas = db.updateIfMatches(normalizedId, updates, {
+              ...(ifStatusCandidate !== undefined
+                ? { status: String(ifStatusCandidate) }
+                : {}),
+              ...(ifStageCandidate !== undefined ? { stage: String(ifStageCandidate) } : {}),
+              ...(ifAssigneeCandidate !== undefined
+                ? { assignee: ifAssigneeCandidate }
+                : {}),
+            }, updateOptions);
+            if (!cas.ok) {
+              if (cas.reason === 'not-found') {
+                const message = `Work item not found: ${normalizedId}`;
+                results.push({ id: normalizedId, success: false, error: message });
+              } else {
+                // Guard mismatch — another process (e.g. another herdr pane)
+                // already claimed or changed the item. Report a distinct error
+                // code so callers can distinguish a lost race from a real CLI
+                // failure.
+                const guards = [
+                  ifStatusCandidate !== undefined ? '--if-status' : null,
+                  ifStageCandidate !== undefined ? '--if-stage' : null,
+                  ifAssigneeCandidate !== undefined ? '--if-assignee' : null,
+                ].filter(Boolean).join('/');
+                const message =
+                  `Conditional update skipped: ${normalizedId} no longer matches ` +
+                  `${guards} (another process may have claimed it)`;
+                results.push({ id: normalizedId, success: false, error: 'stale', message });
+              }
+              continue;
             }
-            continue;
+            item = cas.item ?? null;
+          } else {
+            item = db.update(normalizedId, updates, updateOptions);
           }
-          item = cas.item ?? null;
-        } else {
-          item = db.update(normalizedId, updates, updateOptions);
+        } catch (error) {
+          if (!isParentCycleError(error)) {
+            throw error;
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          results.push({
+            id: normalizedId,
+            success: false,
+            error: PARENT_CYCLE_ERROR_CODE,
+            message,
+          });
+          continue;
         }
         if (!item) {
           const message = `Work item not found: ${normalizedId}`;
