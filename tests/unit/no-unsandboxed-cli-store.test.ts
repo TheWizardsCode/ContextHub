@@ -33,17 +33,16 @@
  * in-process information only — no per-spawn `git`/`wl` shelling out — so suite
  * runtime does not regress (AC3).
  *
- * ## RED pin until I2 (AC4)
+ * ## RED pin history (AC4)
  *
- * The corpus spec is RED-pinned with `it.fails` while the central sandbox
- * choke point (I2, `WL-0MXRPB8QK000WMKX`) is absent: against the current code
- * the scan finds many un-sandboxed call sites and the assertion throws, which
- * is exactly what `it.fails` expects, so the tree stays green. I2 flips the two
- * contract flags in `tests/cli/cli-bundle.ts` / `tests/cli/cli-inproc.ts` to
- * `true` (making sandboxing the default for un-declared call sites) and flips
- * `it.fails(` → `it(` here: the assertion then passes. The scanner's own
- * behaviour is proven both ways against fixture trees below, so the guard is
- * never vacuous.
+ * The corpus spec was RED-pinned with `it.fails` while the central sandbox
+ * choke point (I2, `WL-0MXRPB8QK000WMKX`) was absent: the scan then found many
+ * un-sandboxed call sites and the assertion threw, keeping `it.fails` green.
+ * I2 flipped both contract flags in `tests/cli/cli-bundle.ts` /
+ * `tests/cli/cli-inproc.ts` to `true` (making sandboxing the default for
+ * un-declared call sites) and flipped `it.fails(` → `it(` here, so the corpus
+ * assertion now passes. The scanner's own behaviour is proven both ways
+ * against fixture trees below, so the guard is never vacuous.
  */
 
 import { describe, it, expect, afterEach } from 'vitest';
@@ -333,16 +332,14 @@ describe('unsandboxed CLI store guard (WL-0MXRPB1NW007ECTE)', () => {
     expect(declaresBooleanExport(inprocSource, INPROC_DEFAULT_EXPORT)).toBe(true);
   });
 
-  it.fails(
-    'has no CLI invocation without a declared sandbox store (RED-pinned until I2 WL-0MXRPB8QK000WMKX lands the central default)',
+  it(
+    'has no CLI invocation without a declared sandbox store (central default landed by I2 WL-0MXRPB8QK000WMKX)',
     () => {
-      // RED-pinned until I2 flips CLI_STORE_SANDBOX_DEFAULT /
-      // INPROC_STORE_SANDBOX_DEFAULT to true. Against the current code the
-      // scan finds many un-sandboxed call sites and this assertion throws with
-      // the offending file:line list; once I2 lands, flip `it.fails(` → `it(`
-      // and the assertion passes because the choke point covers un-declared
-      // call sites by default.
+      // I2 flipped CLI_STORE_SANDBOX_DEFAULT / INPROC_STORE_SANDBOX_DEFAULT to
+      // true, so the choke point covers un-declared call sites by default and
+      // any remaining offender is a real un-sandboxed fixture call site.
       const defaults = detectDefaultSandbox(repoRoot);
+      expect(defaults).toEqual({ spawn: true, inproc: true });
       const offenders = findOffenders(repoRoot, { defaults });
       expect(offenders, describeOffenders(offenders, defaults)).toEqual([]);
     }

@@ -176,7 +176,27 @@ function _execTracked(
 // test-spawned commands from the test's temp directory into the real store. Use
 // `--worklog-dir` explicitly (flag wins) or `execWithInput` with an explicit
 // `options.env` to target another store.
-export async function execAsync(command: string, options?: childProcess.ExecOptions & { timeout?: number }): Promise<{ stdout: string; stderr: string }> {
+/** Options accepted by `execAsync()`: exec options plus store-sandbox controls. */
+export interface ExecAsyncOptions extends childProcess.ExecOptions {
+  timeout?: number;
+  /** Explicit fixture store (equivalent to `--worklog-dir <path>`). */
+  worklogDir?: string;
+  /** `false` opts out of the default sandbox (audited by the static guard). */
+  sandbox?: boolean | string;
+}
+
+/** Resolve an exec option `cwd` (string or file URL) to a path. */
+function execOptionCwd(cwd: childProcess.ExecOptions['cwd']): string | undefined {
+  if (cwd === undefined) return undefined;
+  if (typeof cwd === 'string') return cwd;
+  try {
+    return fileURLToPath(cwd);
+  } catch {
+    return String(cwd);
+  }
+}
+
+export async function execAsync(command: string, options?: ExecAsyncOptions): Promise<{ stdout: string; stderr: string }> {
   const env = { ...process.env } as Record<string, string | undefined>;
   // WL-0MXPCY8XU005ELFX / WL-0MXRPB56O005N6R3: scrub every store pointer from
   // the environment the test harness hands to the CLI. Driven agent sessions
@@ -227,7 +247,12 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
     // per spawn). The rest of the command line — including any shell quoting
     // the caller relies on — is passed through untouched.
     if (isInitCommand) {
-      const runnable = rewriteCliCommandToBundle(command);
+      const runnable = rewriteCliCommandToBundle(command, {
+        cwd: execOptionCwd(options?.cwd),
+        cwdIsExplicit: options?.cwd !== undefined,
+        worklogDir: options?.worklogDir,
+        sandbox: options?.sandbox,
+      });
       const result = await _execTracked(runnable, execOptions as any);
       return result;
     }
@@ -243,7 +268,12 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
     }
     try {
       if (options?.cwd) process.chdir(options.cwd as string);
-      const res = await runInProcess(command, options?.timeout ?? 25000);
+      const res = await runInProcess(command, options?.timeout ?? 25000, {
+        cwd: execOptionCwd(options?.cwd),
+        cwdIsExplicit: options?.cwd !== undefined,
+        worklogDir: options?.worklogDir,
+        sandbox: options?.sandbox,
+      });
       if (res.exitCode && res.exitCode !== 0) {
         const error: any = new Error(`Command failed: ${command}`);
         error.stdout = res.stdout ?? '';
@@ -276,7 +306,7 @@ export const cliPath = path.join(projectRoot, 'src', 'cli.ts');
 export async function execWithInput(
   command: string,
   input: string,
-  options?: childProcess.ExecOptions
+  options?: childProcess.ExecOptions & { worklogDir?: string; sandbox?: boolean | string }
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   return await new Promise((resolve, reject) => {
     // Ensure the mocked PATH is passed to spawned children so tests that use
@@ -305,13 +335,34 @@ export async function execWithInput(
       // ignore
     }
 
-    const child = childProcess.spawn(rewriteCliCommandToBundle(command), {
-      shell: true,
-      cwd: options?.cwd,
-      env,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
+    // An explicit options.env is the caller's own escape hatch for targeting a
+    // specific store; an explicit store pointer there counts as a declared
+    // sandbox and is pinned with the same --worklog-dir value (flag > env).
+    let envDeclaredWorklogDir: string | undefined;
+    if (options?.env) {
+      for (const name of STORE_POINTER_ENV_VARS) {
+        const value = options.env[name];
+        if (typeof value === 'string' && value.trim() !== '') {
+          envDeclaredWorklogDir = value.trim();
+          break;
+        }
+      }
+    }
+    const child = childProcess.spawn(
+      rewriteCliCommandToBundle(command, {
+        cwd: execOptionCwd(options?.cwd),
+        cwdIsExplicit: options?.cwd !== undefined,
+        worklogDir: options?.worklogDir ?? envDeclaredWorklogDir,
+        sandbox: options?.sandbox,
+      }),
+      {
+        shell: true,
+        cwd: options?.cwd,
+        env,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe']
+      }
+    );
     _trackChild(child);
 
     let stdout = '';

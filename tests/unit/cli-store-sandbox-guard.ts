@@ -96,6 +96,7 @@ export const CENTRAL_HELPER_FILES: ReadonlySet<string> = new Set([
   path.join('tests', 'cli', 'cli-bundle.ts'),
   path.join('tests', 'cli', 'cli-helpers.ts'),
   path.join('tests', 'cli', 'cli-inproc.ts'),
+  path.join('tests', 'cli', 'store-sandbox.ts'),
 ]);
 
 /**
