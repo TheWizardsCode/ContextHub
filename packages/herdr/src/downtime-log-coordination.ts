@@ -85,6 +85,17 @@ export interface CoordinationLogEntry {
   runningPanes?: number | null;
   contentionDepth?: number;
   /**
+   * Per-slot idle-gate evidence (WL-0MXP2AINO005N4UP): the number of slots the
+   * per-slot tracker counts as continuously free for the full idle threshold
+   * (`downtime-worker.orchestrator-tick.ts`), and the resolved number of free
+   * slots the tick required (`requiredFreeSlots`). Recorded on every polled
+   * per-slot decision, so a reader of the log can tell a tick that was waiting
+   * out the 60 s threshold from one whose gate was already open. Additive and
+   * optional: earlier entry shapes are unchanged.
+   */
+  thresholdMetCount?: number;
+  requiredFreeSlots?: number;
+  /**
    * Schema-v2 truthful-capacity evidence (LP-0MVGDUVGE0024YAI): the pool
    * summary, payload version and per-slot lease/phase/ETA detail observed at
    * the poll. All optional so earlier entry shapes are unchanged.
