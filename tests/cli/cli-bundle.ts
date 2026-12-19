@@ -69,6 +69,19 @@ export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 /** The source entry point the bundle is built from. */
 export const cliSourcePath = path.join(repoRoot, 'src', 'cli.ts');
 
+/**
+ * Does the spawn path supply a store sandbox by default?
+ *
+ * Contract flag read by `tests/unit/cli-store-sandbox-guard.ts`
+ * (WL-0MXRPB1NW007ECTE): `runCliProcess()` establishes a sandbox store by
+ * default only once the central choke point (I2, WL-0MXRPB8QK000WMKX) lands,
+ * so this is `false` today. I2 flips it to `true` alongside the sandbox
+ * implementation and the guard's RED pin; while it is `false` the guard treats
+ * every call site without `--worklog-dir` / a `worklogDir` option as an
+ * unsandboxed offender.
+ */
+export const CLI_STORE_SANDBOX_DEFAULT = false;
+
 /** How old (ms) an orphaned sibling bundle directory must be to be swept. */
 const STALE_BUNDLE_MS = 60 * 60 * 1000;
 

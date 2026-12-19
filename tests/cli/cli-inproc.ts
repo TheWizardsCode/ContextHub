@@ -54,6 +54,19 @@ import auditResultCommand from '../../src/commands/audit-result.js';
 import auditWaiveCommand from '../../src/commands/audit-waive.js';
 import completionCommand from '../../src/commands/completion.js';
 
+/**
+ * Does the in-process path supply a store sandbox by default?
+ *
+ * Contract flag read by `tests/unit/cli-store-sandbox-guard.ts`
+ * (WL-0MXRPB1NW007ECTE): `runInProcess()` (and so the in-process half of
+ * `execAsync()`) establishes a sandbox store by default only once the central
+ * choke point (I2, WL-0MXRPB8QK000WMKX) lands, so this is `false` today. I2
+ * flips it to `true` alongside the sandbox implementation and the guard's RED
+ * pin; while it is `false` the guard treats every in-process CLI call site
+ * without `--worklog-dir` / a `worklogDir` option as an unsandboxed offender.
+ */
+export const INPROC_STORE_SANDBOX_DEFAULT = false;
+
 const builtInCommands = [
   initCommand,
   statusCommand,
