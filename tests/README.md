@@ -213,15 +213,30 @@ Driven agent sessions export `WL_WORKLOG_DIR` pointing at the real store.
 Because the CLI resolves its store as **flag > env > cwd**
 (`src/worklog-paths.ts`), an inherited variable would redirect test-spawned
 `create`/`next` calls away from the test's temp directory and into the live
-store (`WL-0MXPCY8XU005ELFX`).
+store (`WL-0MXPCY8XU005ELFX`, incident `WL-0MXRPAUFW008TVN0`).
 
-The shared CLI helper `execAsync` in `tests/cli/cli-helpers.ts` therefore
-scrubs `WL_WORKLOG_DIR` from both execution paths — the subprocess environment
-copy and the in-process `runInProcess` call (temporarily deleting and then
-restoring `process.env.WL_WORKLOG_DIR`). If a test needs a specific store, it
-should either pass `--worklog-dir <path>` explicitly (the flag wins) or use
-`execWithInput` with an explicit `options.env`. The regression guard lives in
-`tests/cli/worklog-dir-env-isolation.test.ts`.
+The store pointer is scrubbed at two independent layers, mirroring the
+`GIT_*` repository-override precedent (`WL-0MVWRR4GD001M9LA`):
+
+1. **Suite-wide** (`tests/setup-tests.ts`): every entry in the store-pointer
+   set is deleted once, before any test file runs, so even a direct
+   `vitest run` / `npm test` from a driven session is hermetic.
+2. **Per invocation** (`tests/cli/cli-helpers.ts` and `tests/cli/git-helpers.ts`):
+   `execAsync` scrubs the set from both execution paths (the subprocess
+   environment copy and the in-process `runInProcess` call, temporarily
+   deleting and then restoring `process.env`), `execWithInput` scrubs the
+   ambient environment of every command it spawns, and `fixtureGitEnv()`
+   scrubs the same list from every fixture git environment.
+
+The shared TypeScript list `STORE_POINTER_ENV_VARS`
+(`tests/cli/store-pointer-env.ts`, re-exported by `git-helpers.ts`) mirrors the
+agent-framework constant `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`
+— currently the sole entry `WL_WORKLOG_DIR` (recorded assumption); a future
+entry must be added to it and to `tests/setup-tests.ts` together. If a test
+needs a specific store, it should either pass `--worklog-dir <path>` explicitly
+(the flag wins) or use `execWithInput` with an explicit `options.env`. The
+regression guards live in `tests/cli/worklog-dir-env-isolation.test.ts` and
+`tests/cli/store-pointer-leak.test.ts`.
 
 ## Continuous Integration
 

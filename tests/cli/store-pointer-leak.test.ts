@@ -35,18 +35,19 @@
  *       process, so a pointer set *after* the setup ran (or by the enclosing
  *       gate) still cannot leak.
  *
- * `STORE_POINTER_ENV_VARS` currently has the sole entry `WL_WORKLOG_DIR`
- * (recorded assumption — the agent-framework constant is also a single entry).
- * A future entry must be added to this list too, forcing both scrub layers to
- * cover it.
+ * The store-pointer set is the shared repo-side constant
+ * `tests/cli/git-helpers.ts::STORE_POINTER_ENV_VARS`, which mirrors the
+ * agent-framework constant `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`
+ * (sole entry `WL_WORKLOG_DIR` today — recorded assumption, the agent-framework
+ * constant is also a single entry). Extending it extends both scrub layers at
+ * once.
  *
- * ## RED pins
+ * ## Pin history
  *
- * This item is the test-first slice of the epic: the sibling implementation
- * item (I1, WL-0MXRPB56O005N6R3 "Suite-wide store-pointer scrub in test
- * harness") lands the scrub. Every spec below is RED-pinned with `it.fails`
- * so the tree stays green while the scrub is absent; I1 flips `it.fails(` → `it(`
- * as it lands each layer. Each pin documents which half makes it go green.
+ * The test-first slice (WL-0MXRPAUFW008TVN0) pinned every spec with `it.fails`
+ * so the tree stayed green while the scrub was absent; the implementation slice
+ * (I1, WL-0MXRPB56O005N6R3 "Suite-wide store-pointer scrub in test harness")
+ * flipped them to `it(` as it landed each layer.
  */
 
 import { describe, it, expect, afterEach } from 'vitest';
@@ -54,18 +55,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { execWithInput, writeConfig, writeInitSemaphore, cliPath } from './cli-helpers.js';
-import { fixtureGitEnv } from './git-helpers.js';
+import { fixtureGitEnv, STORE_POINTER_ENV_VARS } from './git-helpers.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SETUP_PATH = path.join(repoRoot, 'tests', 'setup-tests.ts');
-
-/**
- * The store-pointer set both scrub layers must cover. Mirrors the
- * agent-framework constant `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`
- * (sole entry `WL_WORKLOG_DIR` today). Extend here together with both layers.
- */
-const STORE_POINTER_ENV_VARS: readonly string[] = ['WL_WORKLOG_DIR'];
 
 /** Drop `//` and block comments so prose mentioning a variable is not matched. */
 function stripComments(source: string): string {
@@ -131,11 +125,11 @@ describe('store-pointer leak regression (WL-0MXRPAUFW008TVN0)', () => {
   }
 
   describe('layer (a): vitest setup (tests/setup-tests.ts)', () => {
-    it.fails(
+    it(
       'deletes every store-pointer variable before any test file runs',
       () => {
-        // RED-pinned until I1 (WL-0MXRPB56O005N6R3) adds the store-pointer
-        // scrub to tests/setup-tests.ts alongside the GIT_* overrides.
+        // Landed by I1 (WL-0MXRPB56O005N6R3): tests/setup-tests.ts scrubs the
+        // store-pointer list alongside the GIT_* overrides.
         const code = stripComments(fs.readFileSync(SETUP_PATH, 'utf8'));
         // The setup scrub mechanism exists today (the GIT_* override loop).
         expect(code).toMatch(/delete\s+process\.env/);
@@ -147,11 +141,11 @@ describe('store-pointer leak regression (WL-0MXRPAUFW008TVN0)', () => {
   });
 
   describe('layer (b): per-invocation helper scrub', () => {
-    it.fails(
+    it(
       'cli-helpers execWithInput scrubs WL_WORKLOG_DIR from the spawned environment',
       async () => {
-        // RED-pinned until I1 extends the cli-helpers env plumbing: execAsync
-        // already scrubs (WL-0MXPCY8XU005ELFX), execWithInput does not yet.
+        // Landed by I1 (WL-0MXRPB56O005N6R3): execAsync already scrubbed
+        // (WL-0MXPCY8XU005ELFX); execWithInput now uses the same list.
         const decoy = makeDecoyStore();
         const previous = process.env.WL_WORKLOG_DIR;
         process.env.WL_WORKLOG_DIR = decoy;
@@ -169,10 +163,11 @@ describe('store-pointer leak regression (WL-0MXRPAUFW008TVN0)', () => {
       },
     );
 
-    it.fails(
+    it(
       'git-helpers fixtureGitEnv scrubs the store-pointer list from the fixture environment',
       () => {
-        // RED-pinned until I1 extends the git-helpers per-invocation scrub list.
+        // Landed by I1 (WL-0MXRPB56O005N6R3): fixtureGitEnv scrubs the shared
+        // store-pointer list.
         const decoy = makeDecoyStore();
         const previous = process.env.WL_WORKLOG_DIR;
         process.env.WL_WORKLOG_DIR = decoy;
@@ -190,13 +185,13 @@ describe('store-pointer leak regression (WL-0MXRPAUFW008TVN0)', () => {
   });
 
   describe('PID 283015 signature: pristine temp cwd with a leaked pointer', () => {
-    it.fails(
+    it(
       'creates its own sandbox store and writes zero rows to the decoy store',
       async () => {
-        // RED-pinned until I1: with the pointer scrubbed per invocation the
-        // bundled CLI resolves cwd discovery (`<cwd>/.worklog`) and never the
-        // decoy. Until then the leaked pointer wins over cwd and the `create`
-        // below writes a DECOY-* row into the decoy store.
+        // With the pointer scrubbed per invocation the bundled CLI resolves cwd
+        // discovery (`<cwd>/.worklog`) and never the decoy: the leaked pointer
+        // would otherwise win over cwd and the `create` below would write a
+        // DECOY-* row into the decoy store.
         const decoyWorklogDir = makeDecoyStore();
         const decoyBefore = snapshotStore(decoyWorklogDir);
 

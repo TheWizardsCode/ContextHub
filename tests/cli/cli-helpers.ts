@@ -8,6 +8,7 @@ import { exportToJsonl } from '../../src/jsonl.js';
 import type { WorkItem, Comment, WorkItemPriority, WorkItemStatus } from '../../src/types.js';
 import { runInProcess } from './cli-inproc.js';
 import { rewriteCliCommandToBundle } from './cli-bundle.js';
+import { STORE_POINTER_ENV_VARS } from './store-pointer-env.js';
 
 // ── Process lifecycle tracking ──────────────────────────────────────────
 // Track spawned child process PIDs so they can be cleaned up on shutdown.
@@ -167,28 +168,33 @@ function _execTracked(
 // to run fast without invoking the real `git` executable while preserving
 // the same `exec` behaviour (returns { stdout, stderr }).
 //
-// Test isolation: `WL_WORKLOG_DIR` is scrubbed from the environment handed to
-// the CLI on both execution paths (see WL-0MXPCY8XU005ELFX inside the
-// function), so a store pointer exported by an invoking agent session can
-// never redirect test-spawned commands from the test's temp directory into
-// the real store. Use `--worklog-dir` explicitly (flag wins) or
-// `execWithInput` with an explicit `options.env` to target another store.
+// Test isolation: every worklog store-pointer variable
+// (`STORE_POINTER_ENV_VARS`, mirroring `skill/shared/store_pointer_env.py`) is
+// scrubbed from the environment handed to the CLI on both execution paths (see
+// WL-0MXPCY8XU005ELFX / WL-0MXRPB56O005N6R3 inside the function), so a store
+// pointer exported by an invoking agent session can never redirect
+// test-spawned commands from the test's temp directory into the real store. Use
+// `--worklog-dir` explicitly (flag wins) or `execWithInput` with an explicit
+// `options.env` to target another store.
 export async function execAsync(command: string, options?: childProcess.ExecOptions & { timeout?: number }): Promise<{ stdout: string; stderr: string }> {
   const env = { ...process.env } as Record<string, string | undefined>;
-  // WL-0MXPCY8XU005ELFX: scrub WL_WORKLOG_DIR from the environment the test
-  // harness hands to the CLI. Driven agent sessions export the variable to
-  // point `wl` at the real store; because the CLI precedence is
-  // flag > env > cwd (src/worklog-paths.ts), an inherited value would redirect
-  // test-spawned create/next from the test's temp directory into the real
-  // store. Scrub both execution paths below (subprocess env copy here, and
-  // process.env around the in-process runInProcess call). Tests that need a
-  // specific store pass --worklog-dir explicitly (flag wins) or use
-  // execWithInput with an explicit options.env.
+  // WL-0MXPCY8XU005ELFX / WL-0MXRPB56O005N6R3: scrub every store pointer from
+  // the environment the test harness hands to the CLI. Driven agent sessions
+  // export WL_WORKLOG_DIR to point `wl` at the real store; because the CLI
+  // precedence is flag > env > cwd (src/worklog-paths.ts), an inherited value
+  // would redirect test-spawned create/next from the test's temp directory into
+  // the real store (the 2026-12-17 incident, WL-0MXRPAUFW008TVN0). Scrub both
+  // execution paths below (subprocess env copy here, and process.env around the
+  // in-process runInProcess call). Tests that need a specific store pass
+  // --worklog-dir explicitly (flag wins) or use execWithInput with an explicit
+  // options.env.
   //
-  // Scoped to WL_WORKLOG_DIR only; other env-sensitive variables
+  // Scoped to STORE_POINTER_ENV_VARS only; other env-sensitive variables
   // (e.g. WL_STATE_MAX_FILES/WL_STATE_TTL_MS in src/read-cache.ts) are
   // intentionally left alone until a leak is observed for them.
-  delete env.WL_WORKLOG_DIR;
+  for (const name of STORE_POINTER_ENV_VARS) {
+    delete env[name];
+  }
   try {
     const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
     const mockBin = path.join(projectRoot, 'tests', 'cli', 'mock-bin');
@@ -230,8 +236,11 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
     // (applyWorklogDirOverrideFromArgv reads process.env), so the leak must
     // also be scrubbed from process.env around the in-process call — and
     // restored afterwards so the caller's environment is untouched.
-    const originalWorklogDirEnv = process.env.WL_WORKLOG_DIR;
-    delete process.env.WL_WORKLOG_DIR;
+    const originalStorePointers: Record<string, string | undefined> = {};
+    for (const name of STORE_POINTER_ENV_VARS) {
+      originalStorePointers[name] = process.env[name];
+      delete process.env[name];
+    }
     try {
       if (options?.cwd) process.chdir(options.cwd as string);
       const res = await runInProcess(command, options?.timeout ?? 25000);
@@ -245,8 +254,11 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
       }
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
     } finally {
-      if (originalWorklogDirEnv === undefined) delete process.env.WL_WORKLOG_DIR;
-      else process.env.WL_WORKLOG_DIR = originalWorklogDirEnv;
+      for (const name of STORE_POINTER_ENV_VARS) {
+        const previous = originalStorePointers[name];
+        if (previous === undefined) delete process.env[name];
+        else process.env[name] = previous;
+      }
       try { process.chdir(originalCwd); } catch (_) {}
     }
   }
@@ -269,7 +281,20 @@ export async function execWithInput(
   return await new Promise((resolve, reject) => {
     // Ensure the mocked PATH is passed to spawned children so tests that use
     // spawn (with shell) pick up the tests/cli/mock-bin git mock as well.
-    const env = { ...(options?.env || process.env) } as Record<string, string | undefined>;
+    // An explicit `options.env` is the caller's own environment and is honoured
+    // (the documented escape hatch for deliberately targeting another store);
+    // the ambient process.env is scrubbed of every store pointer first
+    // (WL-0MXRPB56O005N6R3), so a pointer exported by the invoking agent session
+    // cannot redirect a spawned fixture into the live store.
+    let env: Record<string, string | undefined>;
+    if (options?.env) {
+      env = { ...options.env } as Record<string, string | undefined>;
+    } else {
+      env = { ...process.env } as Record<string, string | undefined>;
+      for (const name of STORE_POINTER_ENV_VARS) {
+        delete env[name];
+      }
+    }
     try {
       const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
       const mockBin = path.join(projectRoot, 'tests', 'cli', 'mock-bin');

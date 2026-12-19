@@ -104,11 +104,18 @@ suite ran"). Two layers keep this from happening:
    enforced by `tests/cli/fixture-git-env.test.ts`. Mirrors
    `skill/shared/git_sandbox.py::fixture_git_env()`.
 
-**Worklog-store pinning in fixtures (WL-0MXTGZ2ZH003WHSI).** `WL_WORKLOG_DIR`
+**Worklog-store pinning in fixtures (WL-0MXTGZ2ZH003WHSI, WL-0MXRPB56O005N6R3).** `WL_WORKLOG_DIR`
 is honoured above cwd discovery, so a fixture that creates work items must pin
 its store explicitly (`--worklog-dir <tempDir>/.worklog`) instead of relying on
-cwd or the inherited environment; `tests/cli/cli-helpers.ts::execAsync()` also
-scrubs `WL_WORKLOG_DIR` for the same reason. The implement-tier fixture
+cwd or the inherited environment. The store-pointer set
+(`STORE_POINTER_ENV_VARS`, mirroring the agent-framework
+`skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`) is additionally
+scrubbed at two layers, like the `GIT_*` overrides above: suite-wide in
+`tests/setup-tests.ts` (so a direct `vitest run` from a driven session is
+hermetic, WL-0MXRPAUFW008TVN0) and per invocation in
+`tests/cli/cli-helpers.ts` (`execAsync` on both execution paths, and
+`execWithInput`'s ambient environment) and `tests/cli/git-helpers.ts`
+(`fixtureGitEnv()`). The implement-tier fixture
 (`packages/herdr/src/implement-tier-blocked-exclusion.test.ts`) pins every
 invocation and carries a regression test that points `WL_WORKLOG_DIR` at a
 sentinel store.
