@@ -1,0 +1,2581 @@
+{
+  "files": [
+    [
+      "proxy.log-2026-12-19_00",
+      "2026-12-18 21:59:59",
+      "2026-12-19 00:00:00"
+    ],
+    [
+      "proxy.log.2026-12-18_21",
+      "2026-12-19 00:00:00",
+      "2026-12-19 03:59:54"
+    ],
+    [
+      "proxy.log.2026-12-19_04",
+      "2026-12-19 04:00:01",
+      "2026-12-19 10:00:00"
+    ],
+    [
+      "proxy.log.2026-12-17_21",
+      "2026-12-18 00:00:00",
+      "2026-12-18 03:54:31"
+    ],
+    [
+      "proxy.log.2026-12-18_03",
+      "2026-12-18 03:54:40",
+      "2026-12-18 09:54:39"
+    ],
+    [
+      "proxy.log.2026-12-17_06.gz",
+      "2026-12-17 06:53:16",
+      "2026-12-17 12:53:10"
+    ],
+    [
+      "proxy.log.2026-12-17_00.gz",
+      "2026-12-17 00:53:15",
+      "2026-12-17 06:53:07"
+    ],
+    [
+      "proxy.log.2026-12-17_005308.gz",
+      "2026-12-17 00:32:04",
+      "2026-12-17 00:53:08"
+    ],
+    [
+      "proxy.log.2026-12-16_18.gz",
+      "2026-12-17 00:00:01",
+      "2026-12-17 00:31:58"
+    ],
+    [
+      "proxy.log.2026-12-16_06.gz",
+      "2026-12-16 06:32:02",
+      "2026-12-16 12:32:01"
+    ],
+    [
+      "proxy.log.2026-12-16_00.gz",
+      "2026-12-16 00:31:59",
+      "2026-12-16 06:31:48"
+    ],
+    [
+      "proxy.log.2026-12-16_003155.gz",
+      "2026-12-16 00:00:01",
+      "2026-12-16 00:31:55"
+    ],
+    [
+      "proxy.log.2026-12-15_070746.gz",
+      "2026-12-15 06:31:34",
+      "2026-12-15 07:07:46"
+    ],
+    [
+      "proxy.log.2026-12-15_00.gz",
+      "2026-12-15 00:31:33",
+      "2026-12-15 06:31:27"
+    ],
+    [
+      "proxy.log.2026-12-15_003129.gz",
+      "2026-12-15 00:00:01",
+      "2026-12-15 00:31:29"
+    ]
+  ],
+  "generated_at": "2026-12-19T14:51:52.121946Z",
+  "restarts": [
+    [
+      "2026-12-17 00:53:16",
+      "Logging initialised at /var/log/llama-proxy/proxy.log pid=210335"
+    ],
+    [
+      "2026-12-17 00:53:16",
+      "Large-context routing thresholds: cold=38000 warm=300000 (ctx=655360 slots=2 per_slot_cap=323584 economic_ceiling=300000)"
+    ],
+    [
+      "2026-12-16 00:31:59",
+      "Logging initialised at /var/log/llama-proxy/proxy.log pid=3919997"
+    ],
+    [
+      "2026-12-16 00:31:59",
+      "Large-context routing thresholds: cold=38000 warm=300000 (ctx=655360 slots=2 per_slot_cap=323584 economic_ceiling=300000)"
+    ],
+    [
+      "2026-12-15 00:31:33",
+      "Logging initialised at /var/log/llama-proxy/proxy.log pid=3203228"
+    ],
+    [
+      "2026-12-15 00:31:33",
+      "Large-context routing thresholds: cold=38000 warm=300000 (ctx=655360 slots=2 per_slot_cap=323584 economic_ceiling=300000)"
+    ]
+  ],
+  "windows": {
+    "2026-12-15": {
+      "direct_fallback": {
+        "eta_exceeds_budget_direct|true": 9,
+        "prefill_budget_exceeded|true": 135
+      },
+      "direct_fallback_band": {
+        "eta_exceeds_budget_direct|both": 1,
+        "eta_exceeds_budget_direct|one": 8,
+        "prefill_budget_exceeded|both": 4,
+        "prefill_budget_exceeded|one": 69,
+        "prefill_budget_exceeded|zero": 62
+      },
+      "fallback_gap": {
+        "max": 13.0,
+        "min": 0.0,
+        "n": 612,
+        "p50": 1.0,
+        "p90": 5.0
+      },
+      "fallback_reason_band": {
+        "HTTP|both": 1,
+        "HTTP|one": 3,
+        "HTTP|zero": 2,
+        "ReadTimeout|one": 2,
+        "ReadTimeout|zero": 2,
+        "context_too_large|both": 2,
+        "context_too_large|one": 12,
+        "context_too_large|zero": 1,
+        "eta_exceeds_budget|zero": 4,
+        "fallback_after_queue|zero": 1,
+        "local_admission_guard|both": 25,
+        "local_admission_guard|one": 53,
+        "local_admission_guard|zero": 17,
+        "local_concurrency_limit|both": 6,
+        "local_concurrency_limit|one": 63,
+        "local_concurrency_limit|unknown": 1,
+        "local_concurrency_limit|zero": 271,
+        "local_lease_active|both": 1,
+        "local_lease_active|one": 14,
+        "post_deadline_terminal|both": 2,
+        "post_deadline_terminal|one": 3,
+        "post_deadline_terminal|zero": 5,
+        "provider_budget_exhausted|both": 1,
+        "provider_budget_exhausted|one": 7,
+        "provider_budget_exhausted|zero": 13,
+        "provider_context_exceeded|both": 1,
+        "provider_context_exceeded|one": 4,
+        "resident_prefix_insufficient|both": 15,
+        "resident_prefix_insufficient|one": 22,
+        "resident_prefix_insufficient|zero": 38,
+        "tenant_limit|both": 1,
+        "tenant_limit|one": 11,
+        "tenant_limit|zero": 8,
+        "usage_limit_reset|zero": 1
+      },
+      "fallback_reasons": {
+        "HTTP": 6,
+        "ReadTimeout": 4,
+        "context_too_large": 15,
+        "eta_exceeds_budget": 4,
+        "fallback_after_queue": 1,
+        "local_admission_guard": 95,
+        "local_concurrency_limit": 341,
+        "local_lease_active": 15,
+        "post_deadline_terminal": 10,
+        "provider_budget_exhausted": 21,
+        "provider_context_exceeded": 5,
+        "resident_prefix_insufficient": 75,
+        "tenant_limit": 20,
+        "usage_limit_reset": 1
+      },
+      "fallback_turns_unique": {
+        "HTTP": 6,
+        "ReadTimeout": 4,
+        "context_too_large": 15,
+        "eta_exceeds_budget": 4,
+        "fallback_after_queue": 1,
+        "local_admission_guard": 95,
+        "local_concurrency_limit": 341,
+        "local_lease_active": 15,
+        "post_deadline_terminal": 10,
+        "provider_budget_exhausted": 21,
+        "provider_context_exceeded": 5,
+        "resident_prefix_insufficient": 75,
+        "tenant_limit": 20,
+        "usage_limit_reset": 1
+      },
+      "guard_admit": {
+        "eta_exceeds_budget_direct|true": 618,
+        "inert_admit|false": 36,
+        "inert_admit|true": 256,
+        "within_budget|false": 70
+      },
+      "guard_direct_reject_free_budget": {
+        "25000": 152
+      },
+      "guard_direct_reject_free_busy": {
+        "1": 39,
+        "2": 113
+      },
+      "guard_direct_reject_free_capacity_basis": {
+        "cold": 144,
+        "measured": 8
+      },
+      "guard_direct_reject_free_deadline_budget": {
+        "null": 152
+      },
+      "guard_direct_reject_free_eta": {
+        "max": 43.4,
+        "min": 0.0,
+        "n": 152,
+        "p50": 0.0,
+        "p90": 2.9
+      },
+      "guard_direct_reject_free_gate_occupancy": {
+        "0": 131,
+        "1": 21
+      },
+      "guard_direct_reject_free_inflight": {
+        "0": 131,
+        "1": 21
+      },
+      "guard_direct_reject_free_new_tokens": {
+        "max": 118549,
+        "min": 0,
+        "n": 152,
+        "p50": 37354,
+        "p90": 89310
+      },
+      "guard_direct_reject_free_projected": {
+        "max": 99.5,
+        "min": 0.0,
+        "n": 152,
+        "p50": 0.0,
+        "p90": 30.4
+      },
+      "guard_direct_reject_free_rate_bucket": {
+        "contended": 4,
+        "solitary": 148
+      },
+      "guard_direct_reject_free_reason": {
+        "eta_exceeds_budget_direct": 17,
+        "prefill_budget_exceeded": 135
+      },
+      "guard_reject": {
+        "eta_exceeds_budget_direct|true": 17,
+        "eta_exceeds_budget|false": 11,
+        "prefill_budget_exceeded|false": 42,
+        "prefill_budget_exceeded|true": 135
+      },
+      "guard_reject_budget_tokens": {
+        "25000": 205
+      },
+      "guard_reject_busy_slots": {
+        "0": 42,
+        "1": 39,
+        "2": 124
+      },
+      "guard_reject_capacity_basis": {
+        "cold": 195,
+        "measured": 10
+      },
+      "guard_reject_deadline_budget_tokens": {
+        "null": 205
+      },
+      "guard_reject_gate_occupancy": {
+        "0": 173,
+        "1": 32
+      },
+      "guard_reject_inflight_prefills": {
+        "0": 173,
+        "1": 32
+      },
+      "guard_reject_new_tokens": {
+        "max": 390736,
+        "min": 0,
+        "n": 205,
+        "p50": 39878,
+        "p90": 100354
+      },
+      "guard_reject_rate_bucket": {
+        "contended": 4,
+        "solitary": 201
+      },
+      "guards_total": 1185,
+      "idle_admit": {
+        "routing_idle_admit_refused|prefill_budget_exceeded": 2
+      },
+      "idle_admit_idle_seconds": {
+        "max": 72.4,
+        "min": 67.1,
+        "n": 2,
+        "p50": 67.1,
+        "p90": 72.4
+      },
+      "idle_lease_reuse": 174,
+      "idle_lease_reuse_occ": {
+        "admitted|0|2": 15,
+        "admitted|1|2": 119,
+        "refused|0|2": 2,
+        "refused|1|2": 38
+      },
+      "idle_lease_reuse_outcome": {
+        "admitted|None": 134,
+        "refused|prefill_budget_exceeded": 40
+      },
+      "lines": 69163,
+      "outcomes_raw": {
+        "local_accepted": 840,
+        "local_refused": 75,
+        "remote": 1015
+      },
+      "outcomes_unique_turns": {
+        "local_accepted": 836,
+        "local_refused": 52,
+        "remote": 1005
+      },
+      "prefs": {
+        "deferred|fallback_after_queue": 86,
+        "deferred|local_lease_active": 10,
+        "exhausted|context_too_large": 1,
+        "exhausted|local_concurrency_limit": 15,
+        "exhausted|local_lease_active": 3,
+        "exhausted|resident_prefix_insufficient": 9,
+        "exhausted|tenant_limit": 5,
+        "local|none": 784,
+        "pinned|eta_exceeds_budget": 6,
+        "pinned|eta_exceeds_budget_direct": 8,
+        "pinned|resident_prefix_insufficient": 27,
+        "promoted|deferral_refusals_exhausted": 57,
+        "promoted|too_large": 404,
+        "remote|context_too_large": 19,
+        "remote|local_admission_guard": 144,
+        "remote|local_concurrency_limit": 360,
+        "remote|local_lease_active": 21,
+        "remote|local_provider_cooldown": 14,
+        "remote|none": 5,
+        "remote|post_deadline_terminal": 11,
+        "remote|resident_prefix_insufficient": 34,
+        "remote|tenant_limit": 12
+      },
+      "reserve": {
+        "false|eta_exceeds_budget": 11,
+        "false|prefill_budget_exceeded": 841,
+        "false|prefill_eta_exceeds_deadline": 4,
+        "true|None": 856
+      },
+      "rp_decision_measurement": {
+        "admit|measured": 326,
+        "resident_prefix_insufficient|measured": 36,
+        "resident_prefix_insufficient|unavailable": 77,
+        "tenant_limit|measured": 28
+      },
+      "rp_decisions": {
+        "admit": 326,
+        "resident_prefix_insufficient": 113,
+        "tenant_limit": 28
+      },
+      "rp_insufficient_ratio": {
+        "max": 0.426414,
+        "min": 0.0,
+        "n": 36,
+        "p50": 0.032258,
+        "p90": 0.069444
+      },
+      "rp_measurement": {
+        "measured": 390,
+        "unavailable:no_slot": 77
+      },
+      "rp_min_ratio": {
+        "0.5": 467
+      },
+      "rp_no_slot_cause": {
+        "resident_prefix_insufficient|pool_exhausted": 77
+      },
+      "rp_unmeasured_bands": {},
+      "rp_unmeasured_measurement": {},
+      "rp_unmeasured_source": {},
+      "skip_detail": {
+        "abandoned_slot_drain": {
+          "bands": {
+            "one": 11,
+            "zero": 12
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|measured_last_dispatch": 2,
+            "admit|measured|recorded_prefix": 7,
+            "no_rp|None|None": 14
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|measured_last_dispatch|zero": 2,
+            "measured|recorded_prefix|zero": 7
+          },
+          "tokens": {}
+        },
+        "context_too_large": {
+          "bands": {
+            "both": 4,
+            "one": 16
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 20
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {
+            "max": 490598,
+            "min": 396557,
+            "n": 20,
+            "p50": 477631,
+            "p90": 481850
+          }
+        },
+        "post_deadline_terminal": {
+          "bands": {
+            "both": 6,
+            "one": 4,
+            "zero": 12
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|measured_last_dispatch": 6,
+            "admit|measured|recorded_prefix": 12,
+            "no_rp|None|None": 4
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|measured_last_dispatch|both": 2,
+            "measured|measured_last_dispatch|one": 2,
+            "measured|measured_last_dispatch|zero": 2,
+            "measured|recorded_prefix|both": 4,
+            "measured|recorded_prefix|one": 2,
+            "measured|recorded_prefix|zero": 6
+          },
+          "tokens": {}
+        },
+        "prefill_thrash_cooldown": {
+          "bands": {
+            "both": 1
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 1
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {}
+        },
+        "resident_prefix_insufficient": {
+          "bands": {
+            "both": 17,
+            "one": 24,
+            "zero": 1
+          },
+          "both_free_idle_bands": {
+            "30_60": 2,
+            "ge60": 2,
+            "lt15": 13
+          },
+          "by_rp": {
+            "resident_prefix_insufficient|measured|cross_session": 2,
+            "resident_prefix_insufficient|measured|measured": 15,
+            "resident_prefix_insufficient|measured|recorded_prefix": 1,
+            "resident_prefix_insufficient|measured|routing_credit": 18,
+            "resident_prefix_insufficient|unavailable:no_slot|non_resident": 6
+          },
+          "idle_seconds": {
+            "max": 70.272,
+            "min": 0.0,
+            "n": 42,
+            "p50": 0.0,
+            "p90": 12.269
+          },
+          "rp_band": {
+            "measured|cross_session|one": 1,
+            "measured|cross_session|zero": 1,
+            "measured|measured|both": 3,
+            "measured|measured|one": 12,
+            "measured|recorded_prefix|one": 1,
+            "measured|routing_credit|both": 13,
+            "measured|routing_credit|one": 5,
+            "unavailable:no_slot|non_resident|both": 1,
+            "unavailable:no_slot|non_resident|one": 5
+          },
+          "tokens": {
+            "max": 175522,
+            "min": 44271,
+            "n": 42,
+            "p50": 81724,
+            "p90": 173694
+          }
+        },
+        "tenant_limit": {
+          "bands": {
+            "both": 2,
+            "one": 23,
+            "zero": 3
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "tenant_limit|measured|cross_session": 2,
+            "tenant_limit|measured|measured": 2,
+            "tenant_limit|measured|recorded_prefix": 24
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|one": 2,
+            "measured|measured|one": 1,
+            "measured|measured|zero": 1,
+            "measured|recorded_prefix|both": 2,
+            "measured|recorded_prefix|one": 20,
+            "measured|recorded_prefix|zero": 2
+          },
+          "tokens": {
+            "max": 118951,
+            "min": 41878,
+            "n": 28,
+            "p50": 55823,
+            "p90": 118951
+          }
+        }
+      },
+      "skip_insufficient_paired_bands": {
+        "both": 16,
+        "one": 19,
+        "zero": 1
+      },
+      "skip_insufficient_paired_rp": 36,
+      "skip_insufficient_ratio_counterfactual": {
+        "0.0": 36,
+        "0.1": 3,
+        "0.2": 2,
+        "0.25": 2,
+        "0.3": 2,
+        "0.35": 1,
+        "0.4": 1,
+        "0.45": 0
+      },
+      "skip_join_gap": {
+        "max": 11.0,
+        "min": 0.0,
+        "n": 136,
+        "p50": 2.0,
+        "p90": 6.0
+      },
+      "skip_paired_by_reason": {
+        "abandoned_slot_drain": 9,
+        "post_deadline_terminal": 18,
+        "resident_prefix_insufficient": 42,
+        "tenant_limit": 28
+      },
+      "skip_reason_band": {
+        "abandoned_slot_drain|one": 11,
+        "abandoned_slot_drain|zero": 12,
+        "context_too_large|both": 4,
+        "context_too_large|one": 16,
+        "post_deadline_terminal|both": 6,
+        "post_deadline_terminal|one": 4,
+        "post_deadline_terminal|zero": 12,
+        "prefill_thrash_cooldown|both": 1,
+        "resident_prefix_insufficient|both": 17,
+        "resident_prefix_insufficient|one": 24,
+        "resident_prefix_insufficient|zero": 1,
+        "tenant_limit|both": 2,
+        "tenant_limit|one": 23,
+        "tenant_limit|zero": 3
+      },
+      "skip_reasons": {
+        "abandoned_slot_drain": 23,
+        "context_too_large": 20,
+        "post_deadline_terminal": 22,
+        "prefill_thrash_cooldown": 1,
+        "resident_prefix_insufficient": 42,
+        "tenant_limit": 28
+      },
+      "skip_unpaired_by_reason": {
+        "abandoned_slot_drain": 14,
+        "context_too_large": 20,
+        "post_deadline_terminal": 4,
+        "prefill_thrash_cooldown": 1
+      },
+      "skips_total": 136,
+      "status_active_query": {
+        "false": 847,
+        "true": 11925
+      },
+      "status_available": {
+        "0": 5767,
+        "1": 5216,
+        "2": 1789
+      },
+      "status_idle_seconds": {
+        "max": 300.157,
+        "min": 0.0,
+        "n": 12772,
+        "p50": 0.0,
+        "p90": 8.007
+      },
+      "status_in_flight": {
+        "0": 847,
+        "1": 5367,
+        "2": 6459,
+        "3": 99
+      },
+      "status_snapshots": 12773,
+      "status_stale": {
+        "false": 12772,
+        "true": 1
+      },
+      "status_valid": 12772
+    },
+    "2026-12-16": {
+      "direct_fallback": {
+        "eta_exceeds_budget_direct|true": 20,
+        "prefill_budget_exceeded|true": 163
+      },
+      "direct_fallback_band": {
+        "eta_exceeds_budget_direct|both": 2,
+        "eta_exceeds_budget_direct|one": 16,
+        "eta_exceeds_budget_direct|zero": 2,
+        "prefill_budget_exceeded|both": 15,
+        "prefill_budget_exceeded|one": 89,
+        "prefill_budget_exceeded|zero": 59
+      },
+      "fallback_gap": {
+        "max": 16.0,
+        "min": 0.0,
+        "n": 1514,
+        "p50": 1.0,
+        "p90": 6.0
+      },
+      "fallback_reason_band": {
+        "HTTP|both": 1,
+        "HTTP|zero": 1,
+        "ReadTimeout|one": 3,
+        "ReadTimeout|zero": 2,
+        "context_too_large|both": 44,
+        "context_too_large|one": 29,
+        "context_too_large|zero": 6,
+        "empty_response|one": 1,
+        "empty_response|zero": 1,
+        "finish_reason:error|both": 3,
+        "finish_reason:error|one": 1,
+        "finish_reason:error|zero": 1,
+        "local_admission_guard|both": 30,
+        "local_admission_guard|one": 72,
+        "local_admission_guard|zero": 21,
+        "local_concurrency_limit|both": 23,
+        "local_concurrency_limit|one": 138,
+        "local_concurrency_limit|zero": 318,
+        "local_lease_active|both": 13,
+        "local_lease_active|one": 62,
+        "local_lease_active|zero": 7,
+        "post_deadline_terminal|one": 1,
+        "post_deadline_terminal|zero": 1,
+        "prefill_thrash_cooldown|zero": 2,
+        "provider_budget_exhausted|one": 2,
+        "provider_context_exceeded|both": 10,
+        "provider_context_exceeded|one": 40,
+        "provider_context_exceeded|zero": 20,
+        "resident_prefix_insufficient|both": 201,
+        "resident_prefix_insufficient|one": 382,
+        "resident_prefix_insufficient|zero": 73,
+        "tenant_limit|one": 3,
+        "tenant_limit|zero": 2
+      },
+      "fallback_reasons": {
+        "HTTP": 2,
+        "ReadTimeout": 5,
+        "context_too_large": 79,
+        "empty_response": 2,
+        "finish_reason:error": 5,
+        "local_admission_guard": 123,
+        "local_concurrency_limit": 479,
+        "local_lease_active": 82,
+        "post_deadline_terminal": 2,
+        "prefill_thrash_cooldown": 2,
+        "provider_budget_exhausted": 2,
+        "provider_context_exceeded": 70,
+        "resident_prefix_insufficient": 656,
+        "tenant_limit": 5
+      },
+      "fallback_turns_unique": {
+        "HTTP": 2,
+        "ReadTimeout": 5,
+        "context_too_large": 79,
+        "empty_response": 2,
+        "finish_reason:error": 5,
+        "local_admission_guard": 123,
+        "local_concurrency_limit": 479,
+        "local_lease_active": 82,
+        "post_deadline_terminal": 2,
+        "prefill_thrash_cooldown": 2,
+        "provider_budget_exhausted": 2,
+        "provider_context_exceeded": 70,
+        "resident_prefix_insufficient": 656,
+        "tenant_limit": 5
+      },
+      "guard_admit": {
+        "eta_exceeds_budget_direct|true": 524,
+        "inert_admit|false": 31,
+        "inert_admit|true": 335,
+        "within_budget|false": 34
+      },
+      "guard_direct_reject_free_budget": {
+        "25000": 184
+      },
+      "guard_direct_reject_free_busy": {
+        "0": 1,
+        "1": 112,
+        "2": 71
+      },
+      "guard_direct_reject_free_capacity_basis": {
+        "cold": 172,
+        "measured": 12
+      },
+      "guard_direct_reject_free_deadline_budget": {
+        "null": 184
+      },
+      "guard_direct_reject_free_eta": {
+        "max": 36.2,
+        "min": 0.0,
+        "n": 184,
+        "p50": 0.0,
+        "p90": 10.4
+      },
+      "guard_direct_reject_free_gate_occupancy": {
+        "0": 135,
+        "1": 48,
+        "2": 1
+      },
+      "guard_direct_reject_free_inflight": {
+        "0": 135,
+        "1": 48,
+        "2": 1
+      },
+      "guard_direct_reject_free_new_tokens": {
+        "max": 105878,
+        "min": 532,
+        "n": 184,
+        "p50": 31449,
+        "p90": 51636
+      },
+      "guard_direct_reject_free_projected": {
+        "max": 76.4,
+        "min": 0.0,
+        "n": 184,
+        "p50": 0.0,
+        "p90": 34.0
+      },
+      "guard_direct_reject_free_rate_bucket": {
+        "contended": 14,
+        "solitary": 170
+      },
+      "guard_direct_reject_free_reason": {
+        "eta_exceeds_budget_direct": 21,
+        "prefill_budget_exceeded": 163
+      },
+      "guard_reject": {
+        "eta_exceeds_budget_direct|true": 21,
+        "eta_exceeds_budget|false": 5,
+        "prefill_budget_exceeded|false": 150,
+        "prefill_budget_exceeded|true": 163
+      },
+      "guard_reject_budget_tokens": {
+        "25000": 189,
+        "46153": 150
+      },
+      "guard_reject_busy_slots": {
+        "0": 151,
+        "1": 112,
+        "2": 76
+      },
+      "guard_reject_capacity_basis": {
+        "cold": 325,
+        "measured": 14
+      },
+      "guard_reject_deadline_budget_tokens": {
+        "null": 339
+      },
+      "guard_reject_gate_occupancy": {
+        "0": 285,
+        "1": 53,
+        "2": 1
+      },
+      "guard_reject_inflight_prefills": {
+        "0": 285,
+        "1": 53,
+        "2": 1
+      },
+      "guard_reject_new_tokens": {
+        "max": 371142,
+        "min": 26,
+        "n": 339,
+        "p50": 49244,
+        "p90": 137077
+      },
+      "guard_reject_rate_bucket": {
+        "contended": 14,
+        "solitary": 325
+      },
+      "guards_total": 1263,
+      "idle_admit": {
+        "routing_idle_admit_refused|prefill_budget_exceeded": 48
+      },
+      "idle_admit_idle_seconds": {
+        "max": 438.0,
+        "min": 63.5,
+        "n": 48,
+        "p50": 246.9,
+        "p90": 404.0
+      },
+      "idle_lease_reuse": 183,
+      "idle_lease_reuse_occ": {
+        "admitted|1|2": 81,
+        "refused|1|2": 102
+      },
+      "idle_lease_reuse_outcome": {
+        "admitted|None": 81,
+        "refused|prefill_budget_exceeded": 102
+      },
+      "lines": 81749,
+      "outcomes_raw": {
+        "local_accepted": 786,
+        "local_refused": 213,
+        "remote": 1879
+      },
+      "outcomes_unique_turns": {
+        "local_accepted": 733,
+        "local_refused": 168,
+        "remote": 1864
+      },
+      "prefs": {
+        "deferred|fallback_after_queue": 6,
+        "deferred|local_lease_active": 7,
+        "exhausted|context_too_large": 4,
+        "exhausted|local_concurrency_limit": 69,
+        "exhausted|local_lease_active": 5,
+        "exhausted|local_provider_cooldown": 19,
+        "exhausted|prefill_thrash_cooldown": 1,
+        "exhausted|resident_prefix_insufficient": 37,
+        "exhausted|tenant_limit": 1,
+        "local|none": 639,
+        "pinned|eta_exceeds_budget": 4,
+        "pinned|eta_exceeds_budget_direct": 1,
+        "pinned|local_lease_active": 25,
+        "pinned|local_provider_cooldown": 5,
+        "pinned|post_deadline_terminal": 8,
+        "pinned|prefill_thrash_cooldown": 5,
+        "pinned|resident_prefix_insufficient": 65,
+        "pinned|tenant_limit": 3,
+        "promoted|deferral_refusals_exhausted": 25,
+        "promoted|too_large": 305,
+        "remote|context_too_large": 93,
+        "remote|local_admission_guard": 180,
+        "remote|local_concurrency_limit": 512,
+        "remote|local_lease_active": 87,
+        "remote|local_provider_cooldown": 52,
+        "remote|none": 4,
+        "remote|post_deadline_terminal": 3,
+        "remote|resident_prefix_insufficient": 668,
+        "remote|tenant_limit": 4
+      },
+      "reserve": {
+        "false|eta_exceeds_budget": 188,
+        "false|prefill_budget_exceeded": 541,
+        "false|prefill_eta_exceeds_deadline": 4,
+        "true|None": 165
+      },
+      "rp_decision_measurement": {
+        "admit|measured": 256,
+        "resident_prefix_insufficient|measured": 547,
+        "resident_prefix_insufficient|unavailable": 246,
+        "tenant_limit|measured": 9
+      },
+      "rp_decisions": {
+        "admit": 256,
+        "resident_prefix_insufficient": 793,
+        "tenant_limit": 9
+      },
+      "rp_insufficient_ratio": {
+        "max": 0.49831,
+        "min": 0.0,
+        "n": 547,
+        "p50": 0.086958,
+        "p90": 0.343341
+      },
+      "rp_measurement": {
+        "measured": 812,
+        "unavailable:no_slot": 246
+      },
+      "rp_min_ratio": {
+        "0.5": 1058
+      },
+      "rp_no_slot_cause": {
+        "resident_prefix_insufficient|first_dispatch": 1,
+        "resident_prefix_insufficient|pool_exhausted": 245
+      },
+      "rp_unmeasured_bands": {},
+      "rp_unmeasured_measurement": {},
+      "rp_unmeasured_source": {},
+      "skip_detail": {
+        "abandoned_slot_drain": {
+          "bands": {
+            "one": 7,
+            "zero": 11
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|recorded_prefix": 2,
+            "no_rp|None|None": 16
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|recorded_prefix|zero": 2
+          },
+          "tokens": {}
+        },
+        "context_too_large": {
+          "bands": {
+            "both": 55,
+            "one": 37,
+            "zero": 5
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 97
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {
+            "max": 685964,
+            "min": 300005,
+            "n": 97,
+            "p50": 351523,
+            "p90": 444664
+          }
+        },
+        "post_deadline_terminal": {
+          "bands": {
+            "both": 8,
+            "one": 20,
+            "zero": 5
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|cross_session": 4,
+            "admit|measured|measured_last_dispatch": 4,
+            "admit|measured|recorded_prefix": 23,
+            "no_rp|None|None": 2
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|one": 3,
+            "measured|cross_session|zero": 1,
+            "measured|measured_last_dispatch|one": 4,
+            "measured|recorded_prefix|both": 8,
+            "measured|recorded_prefix|one": 13,
+            "measured|recorded_prefix|zero": 2
+          },
+          "tokens": {}
+        },
+        "prefill_thrash_cooldown": {
+          "bands": {
+            "one": 3,
+            "zero": 6
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|cross_session": 1,
+            "no_rp|None|None": 8
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|zero": 1
+          },
+          "tokens": {}
+        },
+        "resident_prefix_insufficient": {
+          "bands": {
+            "both": 256,
+            "one": 414,
+            "zero": 40
+          },
+          "both_free_idle_bands": {
+            "15_30": 50,
+            "30_60": 31,
+            "ge60": 77,
+            "lt15": 98
+          },
+          "by_rp": {
+            "resident_prefix_insufficient|measured|cross_session": 97,
+            "resident_prefix_insufficient|measured|measured": 245,
+            "resident_prefix_insufficient|measured|measured_last_dispatch": 1,
+            "resident_prefix_insufficient|measured|recorded_prefix": 180,
+            "resident_prefix_insufficient|measured|routing_credit": 24,
+            "resident_prefix_insufficient|unavailable:no_slot|non_resident": 163
+          },
+          "idle_seconds": {
+            "max": 431.894,
+            "min": 0.0,
+            "n": 710,
+            "p50": 0.0,
+            "p90": 63.738
+          },
+          "rp_band": {
+            "measured|cross_session|both": 9,
+            "measured|cross_session|one": 73,
+            "measured|cross_session|zero": 15,
+            "measured|measured_last_dispatch|both": 1,
+            "measured|measured|both": 101,
+            "measured|measured|one": 139,
+            "measured|measured|zero": 5,
+            "measured|recorded_prefix|both": 93,
+            "measured|recorded_prefix|one": 84,
+            "measured|recorded_prefix|zero": 3,
+            "measured|routing_credit|both": 3,
+            "measured|routing_credit|one": 20,
+            "measured|routing_credit|zero": 1,
+            "unavailable:no_slot|non_resident|both": 49,
+            "unavailable:no_slot|non_resident|one": 98,
+            "unavailable:no_slot|non_resident|zero": 16
+          },
+          "tokens": {
+            "max": 297303,
+            "min": 38026,
+            "n": 710,
+            "p50": 116242,
+            "p90": 252030
+          }
+        },
+        "tenant_limit": {
+          "bands": {
+            "both": 1,
+            "one": 5,
+            "zero": 3
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "tenant_limit|measured|cross_session": 5,
+            "tenant_limit|measured|measured": 2,
+            "tenant_limit|measured|recorded_prefix": 2
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|both": 1,
+            "measured|cross_session|one": 2,
+            "measured|cross_session|zero": 2,
+            "measured|measured|one": 1,
+            "measured|measured|zero": 1,
+            "measured|recorded_prefix|one": 2
+          },
+          "tokens": {
+            "max": 60307,
+            "min": 38506,
+            "n": 9,
+            "p50": 42997,
+            "p90": 54917
+          }
+        }
+      },
+      "skip_insufficient_paired_bands": {
+        "both": 207,
+        "one": 316,
+        "zero": 24
+      },
+      "skip_insufficient_paired_rp": 547,
+      "skip_insufficient_ratio_counterfactual": {
+        "0.0": 547,
+        "0.1": 255,
+        "0.2": 194,
+        "0.25": 127,
+        "0.3": 75,
+        "0.35": 54,
+        "0.4": 33,
+        "0.45": 15
+      },
+      "skip_join_gap": {
+        "max": 15.0,
+        "min": 0.0,
+        "n": 876,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "skip_paired_by_reason": {
+        "abandoned_slot_drain": 2,
+        "post_deadline_terminal": 31,
+        "prefill_thrash_cooldown": 1,
+        "resident_prefix_insufficient": 710,
+        "tenant_limit": 9
+      },
+      "skip_reason_band": {
+        "abandoned_slot_drain|one": 7,
+        "abandoned_slot_drain|zero": 11,
+        "context_too_large|both": 55,
+        "context_too_large|one": 37,
+        "context_too_large|zero": 5,
+        "post_deadline_terminal|both": 8,
+        "post_deadline_terminal|one": 20,
+        "post_deadline_terminal|zero": 5,
+        "prefill_thrash_cooldown|one": 3,
+        "prefill_thrash_cooldown|zero": 6,
+        "resident_prefix_insufficient|both": 256,
+        "resident_prefix_insufficient|one": 414,
+        "resident_prefix_insufficient|zero": 40,
+        "tenant_limit|both": 1,
+        "tenant_limit|one": 5,
+        "tenant_limit|zero": 3
+      },
+      "skip_reasons": {
+        "abandoned_slot_drain": 18,
+        "context_too_large": 97,
+        "post_deadline_terminal": 33,
+        "prefill_thrash_cooldown": 9,
+        "resident_prefix_insufficient": 710,
+        "tenant_limit": 9
+      },
+      "skip_unpaired_by_reason": {
+        "abandoned_slot_drain": 16,
+        "context_too_large": 97,
+        "post_deadline_terminal": 2,
+        "prefill_thrash_cooldown": 8
+      },
+      "skips_total": 876,
+      "status_active_query": {
+        "false": 1537,
+        "true": 7876
+      },
+      "status_available": {
+        "0": 3054,
+        "1": 3917,
+        "2": 2442
+      },
+      "status_idle_seconds": {
+        "max": 690.649,
+        "min": 0.0,
+        "n": 9413,
+        "p50": 0.0,
+        "p90": 53.104
+      },
+      "status_in_flight": {
+        "0": 1537,
+        "1": 3996,
+        "2": 3675,
+        "3": 205
+      },
+      "status_snapshots": 9422,
+      "status_stale": {
+        "false": 9413,
+        "true": 9
+      },
+      "status_valid": 9413
+    },
+    "2026-12-17": {
+      "direct_fallback": {
+        "prefill_budget_exceeded|true": 53,
+        "prefill_eta_exceeds_capacity|true": 36,
+        "prefill_eta_exceeds_deadline|true": 1
+      },
+      "direct_fallback_band": {
+        "prefill_budget_exceeded|both": 29,
+        "prefill_budget_exceeded|one": 23,
+        "prefill_budget_exceeded|zero": 1,
+        "prefill_eta_exceeds_capacity|both": 36,
+        "prefill_eta_exceeds_deadline|both": 1
+      },
+      "fallback_gap": {
+        "max": 14.0,
+        "min": 0.0,
+        "n": 200,
+        "p50": 2.0,
+        "p90": 6.0
+      },
+      "fallback_reason_band": {
+        "context_too_large|both": 23,
+        "context_too_large|one": 28,
+        "local_admission_guard|both": 30,
+        "local_admission_guard|one": 7,
+        "provider_budget_exhausted|one": 9,
+        "provider_context_exceeded|both": 55,
+        "provider_context_exceeded|one": 1,
+        "resident_prefix_insufficient|both": 13,
+        "resident_prefix_insufficient|one": 34
+      },
+      "fallback_reasons": {
+        "context_too_large": 51,
+        "local_admission_guard": 37,
+        "provider_budget_exhausted": 9,
+        "provider_context_exceeded": 56,
+        "resident_prefix_insufficient": 47
+      },
+      "fallback_turns_unique": {
+        "context_too_large": 51,
+        "local_admission_guard": 37,
+        "provider_budget_exhausted": 9,
+        "provider_context_exceeded": 56,
+        "resident_prefix_insufficient": 47
+      },
+      "guard_admit": {
+        "eta_exceeds_budget_direct|true": 122,
+        "inert_admit|true": 56
+      },
+      "guard_direct_reject_free_budget": {
+        "25000": 54,
+        "109484": 36
+      },
+      "guard_direct_reject_free_busy": {
+        "0": 48,
+        "1": 41,
+        "2": 1
+      },
+      "guard_direct_reject_free_capacity_basis": {
+        "cold": 89,
+        "measured": 1
+      },
+      "guard_direct_reject_free_deadline_budget": {
+        "null": 90
+      },
+      "guard_direct_reject_free_eta": {
+        "max": 40.8,
+        "min": 0.0,
+        "n": 90,
+        "p50": 0.0,
+        "p90": 0.0
+      },
+      "guard_direct_reject_free_gate_occupancy": {
+        "0": 85,
+        "1": 5
+      },
+      "guard_direct_reject_free_inflight": {
+        "0": 85,
+        "1": 5
+      },
+      "guard_direct_reject_free_new_tokens": {
+        "max": 118771,
+        "min": 24842,
+        "n": 90,
+        "p50": 46686,
+        "p90": 92962
+      },
+      "guard_direct_reject_free_projected": {
+        "max": 184.8,
+        "min": 0.0,
+        "n": 90,
+        "p50": 0.0,
+        "p90": 0.0
+      },
+      "guard_direct_reject_free_rate_bucket": {
+        "cold": 1,
+        "solitary": 89
+      },
+      "guard_direct_reject_free_reason": {
+        "prefill_budget_exceeded": 53,
+        "prefill_eta_exceeds_capacity": 36,
+        "prefill_eta_exceeds_deadline": 1
+      },
+      "guard_reject": {
+        "prefill_budget_exceeded|false": 23,
+        "prefill_budget_exceeded|true": 53,
+        "prefill_eta_exceeds_capacity|true": 36,
+        "prefill_eta_exceeds_deadline|true": 1
+      },
+      "guard_reject_budget_tokens": {
+        "25000": 54,
+        "46153": 19,
+        "109484": 40
+      },
+      "guard_reject_busy_slots": {
+        "0": 71,
+        "1": 41,
+        "2": 1
+      },
+      "guard_reject_capacity_basis": {
+        "cold": 112,
+        "measured": 1
+      },
+      "guard_reject_deadline_budget_tokens": {
+        "null": 113
+      },
+      "guard_reject_gate_occupancy": {
+        "0": 108,
+        "1": 5
+      },
+      "guard_reject_inflight_prefills": {
+        "0": 108,
+        "1": 5
+      },
+      "guard_reject_new_tokens": {
+        "max": 211171,
+        "min": 24842,
+        "n": 113,
+        "p50": 63134,
+        "p90": 144356
+      },
+      "guard_reject_rate_bucket": {
+        "cold": 1,
+        "solitary": 112
+      },
+      "guards_total": 291,
+      "idle_admit": {
+        "routing_idle_admit_refused|prefill_budget_exceeded": 23,
+        "routing_idle_admit|economic_bypass_idle": 21
+      },
+      "idle_admit_idle_seconds": {
+        "max": 3705.8,
+        "min": 104.9,
+        "n": 44,
+        "p50": 392.7,
+        "p90": 1715.9
+      },
+      "idle_lease_reuse": 0,
+      "idle_lease_reuse_occ": {},
+      "idle_lease_reuse_outcome": {},
+      "lines": 24965,
+      "outcomes_raw": {
+        "local_accepted": 178,
+        "local_refused": 29,
+        "remote": 296
+      },
+      "outcomes_unique_turns": {
+        "local_accepted": 178,
+        "local_refused": 5,
+        "remote": 296
+      },
+      "prefs": {
+        "exhausted|resident_prefix_insufficient": 8,
+        "local|none": 160,
+        "pinned|local_provider_cooldown": 1,
+        "pinned|local_route_unavailable": 1,
+        "promoted|too_large": 92,
+        "remote|context_too_large": 51,
+        "remote|local_admission_guard": 90,
+        "remote|local_provider_cooldown": 8,
+        "remote|post_deadline_terminal": 4,
+        "remote|resident_prefix_insufficient": 75
+      },
+      "reserve": {
+        "false|prefill_budget_exceeded": 92,
+        "false|prefill_eta_exceeds_deadline": 4,
+        "true|None": 2
+      },
+      "rp_decision_measurement": {
+        "admit|measured": 84,
+        "large_context_bypass|measured": 4,
+        "resident_prefix_insufficient|measured": 107
+      },
+      "rp_decisions": {
+        "admit": 84,
+        "large_context_bypass": 4,
+        "resident_prefix_insufficient": 107
+      },
+      "rp_insufficient_ratio": {
+        "max": 0.496328,
+        "min": 0.0,
+        "n": 107,
+        "p50": 0.035032,
+        "p90": 0.459186
+      },
+      "rp_measurement": {
+        "measured": 195
+      },
+      "rp_min_ratio": {
+        "0.5": 195
+      },
+      "rp_no_slot_cause": {},
+      "rp_unmeasured_bands": {},
+      "rp_unmeasured_measurement": {},
+      "rp_unmeasured_source": {},
+      "skip_detail": {
+        "abandoned_slot_drain": {
+          "bands": {
+            "one": 3
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 3
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {}
+        },
+        "context_too_large": {
+          "bands": {
+            "both": 23,
+            "one": 28
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 51
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {
+            "max": 452861,
+            "min": 373263,
+            "n": 51,
+            "p50": 428424,
+            "p90": 451211
+          }
+        },
+        "post_deadline_terminal": {
+          "bands": {
+            "both": 21,
+            "one": 5
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|measured_last_dispatch": 9,
+            "no_rp|None|None": 13,
+            "resident_prefix_insufficient|measured|measured": 4
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|measured_last_dispatch|both": 9,
+            "measured|measured|both": 3,
+            "measured|measured|one": 1
+          },
+          "tokens": {}
+        },
+        "resident_prefix_insufficient": {
+          "bands": {
+            "both": 43,
+            "one": 43
+          },
+          "both_free_idle_bands": {
+            "15_30": 3,
+            "30_60": 1,
+            "ge60": 32,
+            "lt15": 7
+          },
+          "by_rp": {
+            "resident_prefix_insufficient|measured|measured": 44,
+            "resident_prefix_insufficient|measured|recorded_prefix": 35,
+            "resident_prefix_insufficient|measured|routing_credit": 7
+          },
+          "idle_seconds": {
+            "max": 3706.399,
+            "min": 0.0,
+            "n": 86,
+            "p50": 0.0,
+            "p90": 396.913
+          },
+          "rp_band": {
+            "measured|measured|both": 17,
+            "measured|measured|one": 27,
+            "measured|recorded_prefix|both": 19,
+            "measured|recorded_prefix|one": 16,
+            "measured|routing_credit|both": 7
+          },
+          "tokens": {
+            "max": 218688,
+            "min": 38348,
+            "n": 86,
+            "p50": 74647,
+            "p90": 215608
+          }
+        }
+      },
+      "skip_insufficient_paired_bands": {
+        "both": 43,
+        "one": 43
+      },
+      "skip_insufficient_paired_rp": 86,
+      "skip_insufficient_ratio_counterfactual": {
+        "0.0": 86,
+        "0.1": 35,
+        "0.2": 16,
+        "0.25": 16,
+        "0.3": 16,
+        "0.35": 16,
+        "0.4": 16,
+        "0.45": 10
+      },
+      "skip_join_gap": {
+        "max": 23.0,
+        "min": 0.0,
+        "n": 166,
+        "p50": 2.0,
+        "p90": 6.0
+      },
+      "skip_paired_by_reason": {
+        "post_deadline_terminal": 13,
+        "resident_prefix_insufficient": 86
+      },
+      "skip_reason_band": {
+        "abandoned_slot_drain|one": 3,
+        "context_too_large|both": 23,
+        "context_too_large|one": 28,
+        "post_deadline_terminal|both": 21,
+        "post_deadline_terminal|one": 5,
+        "resident_prefix_insufficient|both": 43,
+        "resident_prefix_insufficient|one": 43
+      },
+      "skip_reasons": {
+        "abandoned_slot_drain": 3,
+        "context_too_large": 51,
+        "post_deadline_terminal": 26,
+        "resident_prefix_insufficient": 86
+      },
+      "skip_unpaired_by_reason": {
+        "abandoned_slot_drain": 3,
+        "context_too_large": 51,
+        "post_deadline_terminal": 13
+      },
+      "skips_total": 166,
+      "status_active_query": {
+        "false": 4741,
+        "true": 1431
+      },
+      "status_available": {
+        "0": 17,
+        "1": 588,
+        "2": 5567
+      },
+      "status_idle_seconds": {
+        "max": 8733.93,
+        "min": 0.0,
+        "n": 6172,
+        "p50": 542.444,
+        "p90": 5587.576
+      },
+      "status_in_flight": {
+        "0": 4741,
+        "1": 1287,
+        "2": 144
+      },
+      "status_snapshots": 6172,
+      "status_stale": {
+        "false": 6172
+      },
+      "status_valid": 6172
+    },
+    "2026-12-18": {
+      "direct_fallback": {
+        "eta_exceeds_budget_direct|true": 13,
+        "prefill_budget_exceeded|true": 199,
+        "prefill_eta_exceeds_deadline|true": 1
+      },
+      "direct_fallback_band": {
+        "eta_exceeds_budget_direct|both": 3,
+        "eta_exceeds_budget_direct|one": 7,
+        "eta_exceeds_budget_direct|zero": 3,
+        "prefill_budget_exceeded|both": 10,
+        "prefill_budget_exceeded|one": 104,
+        "prefill_budget_exceeded|zero": 85,
+        "prefill_eta_exceeds_deadline|both": 1
+      },
+      "fallback_gap": {
+        "max": 18.0,
+        "min": 0.0,
+        "n": 1004,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "fallback_reason_band": {
+        "context_too_large|both": 6,
+        "context_too_large|one": 16,
+        "context_too_large|zero": 4,
+        "empty_response|zero": 1,
+        "local_admission_guard|both": 27,
+        "local_admission_guard|one": 95,
+        "local_admission_guard|zero": 32,
+        "local_concurrency_limit|both": 7,
+        "local_concurrency_limit|one": 137,
+        "local_concurrency_limit|unknown": 1,
+        "local_concurrency_limit|zero": 363,
+        "local_lease_active|both": 3,
+        "local_lease_active|one": 24,
+        "local_lease_active|zero": 2,
+        "post_deadline_terminal|both": 2,
+        "post_deadline_terminal|one": 7,
+        "post_deadline_terminal|zero": 6,
+        "prefill_thrash_cooldown|zero": 1,
+        "provider_budget_exhausted|one": 1,
+        "provider_budget_exhausted|zero": 1,
+        "provider_context_exceeded|one": 21,
+        "provider_context_exceeded|zero": 12,
+        "resident_prefix_insufficient|both": 35,
+        "resident_prefix_insufficient|one": 156,
+        "resident_prefix_insufficient|zero": 36,
+        "tenant_limit|both": 3,
+        "tenant_limit|one": 3,
+        "tenant_limit|zero": 2,
+        "usage_limit_reset|one": 1
+      },
+      "fallback_reasons": {
+        "context_too_large": 26,
+        "empty_response": 1,
+        "local_admission_guard": 154,
+        "local_concurrency_limit": 508,
+        "local_lease_active": 29,
+        "post_deadline_terminal": 15,
+        "prefill_thrash_cooldown": 1,
+        "provider_budget_exhausted": 2,
+        "provider_context_exceeded": 33,
+        "resident_prefix_insufficient": 227,
+        "tenant_limit": 8,
+        "usage_limit_reset": 1
+      },
+      "fallback_turns_unique": {
+        "context_too_large": 26,
+        "empty_response": 1,
+        "local_admission_guard": 154,
+        "local_concurrency_limit": 508,
+        "local_lease_active": 29,
+        "post_deadline_terminal": 15,
+        "prefill_thrash_cooldown": 1,
+        "provider_budget_exhausted": 2,
+        "provider_context_exceeded": 33,
+        "resident_prefix_insufficient": 227,
+        "tenant_limit": 8,
+        "usage_limit_reset": 1
+      },
+      "guard_admit": {
+        "eta_exceeds_budget_direct|true": 709,
+        "inert_admit|false": 20,
+        "inert_admit|true": 219,
+        "within_budget|false": 43
+      },
+      "guard_direct_reject_free_budget": {
+        "25000": 238
+      },
+      "guard_direct_reject_free_busy": {
+        "1": 138,
+        "2": 100
+      },
+      "guard_direct_reject_free_capacity_basis": {
+        "cold": 215,
+        "measured": 23
+      },
+      "guard_direct_reject_free_deadline_budget": {
+        "null": 238
+      },
+      "guard_direct_reject_free_eta": {
+        "max": 47.0,
+        "min": 0.0,
+        "n": 238,
+        "p50": 0.0,
+        "p90": 10.3
+      },
+      "guard_direct_reject_free_gate_occupancy": {
+        "0": 173,
+        "1": 65
+      },
+      "guard_direct_reject_free_inflight": {
+        "0": 173,
+        "1": 65
+      },
+      "guard_direct_reject_free_new_tokens": {
+        "max": 116286,
+        "min": 0,
+        "n": 238,
+        "p50": 35690,
+        "p90": 83596
+      },
+      "guard_direct_reject_free_projected": {
+        "max": 877.5,
+        "min": 0.0,
+        "n": 238,
+        "p50": 0.0,
+        "p90": 38.0
+      },
+      "guard_direct_reject_free_rate_bucket": {
+        "contended": 9,
+        "solitary": 229
+      },
+      "guard_direct_reject_free_reason": {
+        "eta_exceeds_budget_direct": 35,
+        "prefill_budget_exceeded": 199,
+        "prefill_eta_exceeds_deadline": 4
+      },
+      "guard_reject": {
+        "eta_exceeds_budget_direct|true": 35,
+        "eta_exceeds_budget|false": 9,
+        "prefill_budget_exceeded|false": 107,
+        "prefill_budget_exceeded|true": 199,
+        "prefill_eta_exceeds_deadline|true": 4
+      },
+      "guard_reject_budget_tokens": {
+        "25000": 250,
+        "46153": 104
+      },
+      "guard_reject_busy_slots": {
+        "0": 104,
+        "1": 138,
+        "2": 112
+      },
+      "guard_reject_capacity_basis": {
+        "cold": 323,
+        "measured": 31
+      },
+      "guard_reject_deadline_budget_tokens": {
+        "null": 354
+      },
+      "guard_reject_gate_occupancy": {
+        "0": 279,
+        "1": 75
+      },
+      "guard_reject_inflight_prefills": {
+        "0": 279,
+        "1": 75
+      },
+      "guard_reject_new_tokens": {
+        "max": 401385,
+        "min": 0,
+        "n": 354,
+        "p50": 53766,
+        "p90": 225369
+      },
+      "guard_reject_rate_bucket": {
+        "contended": 9,
+        "solitary": 345
+      },
+      "guards_total": 1345,
+      "idle_admit": {},
+      "idle_admit_idle_seconds": {},
+      "idle_lease_reuse": 167,
+      "idle_lease_reuse_occ": {
+        "admitted|1|2": 63,
+        "refused|1|2": 104
+      },
+      "idle_lease_reuse_outcome": {
+        "admitted|None": 63,
+        "refused|prefill_budget_exceeded": 104
+      },
+      "lines": 63164,
+      "outcomes_raw": {
+        "local_accepted": 870,
+        "local_refused": 225,
+        "remote": 1227
+      },
+      "outcomes_unique_turns": {
+        "local_accepted": 868,
+        "local_refused": 99,
+        "remote": 1226
+      },
+      "prefs": {
+        "deferred|fallback_after_queue": 6,
+        "deferred|local_lease_active": 4,
+        "exhausted|context_too_large": 8,
+        "exhausted|local_concurrency_limit": 34,
+        "exhausted|local_lease_active": 10,
+        "exhausted|local_provider_cooldown": 6,
+        "exhausted|prefill_thrash_cooldown": 1,
+        "exhausted|resident_prefix_insufficient": 23,
+        "local|none": 764,
+        "pinned|eta_exceeds_budget": 6,
+        "pinned|eta_exceeds_budget_direct": 15,
+        "pinned|local_lease_active": 11,
+        "pinned|local_provider_cooldown": 4,
+        "pinned|local_route_unavailable": 1,
+        "pinned|post_deadline_terminal": 5,
+        "pinned|prefill_eta_exceeds_deadline": 2,
+        "pinned|prefill_thrash_cooldown": 1,
+        "pinned|resident_prefix_insufficient": 35,
+        "pinned|tenant_limit": 19,
+        "promoted|deferral_refusals_exhausted": 24,
+        "promoted|too_large": 205,
+        "remote|context_too_large": 26,
+        "remote|local_admission_guard": 214,
+        "remote|local_concurrency_limit": 542,
+        "remote|local_lease_active": 35,
+        "remote|local_provider_cooldown": 29,
+        "remote|none": 1,
+        "remote|post_deadline_terminal": 22,
+        "remote|resident_prefix_insufficient": 215,
+        "remote|tenant_limit": 1
+      },
+      "reserve": {
+        "false|eta_exceeds_budget": 256,
+        "false|prefill_budget_exceeded": 567,
+        "false|prefill_eta_exceeds_deadline": 8,
+        "true|None": 7079
+      },
+      "rp_decision_measurement": {
+        "admit|measured": 365,
+        "admit|unavailable": 1,
+        "resident_prefix_insufficient|measured": 229,
+        "resident_prefix_insufficient|unavailable": 58,
+        "tenant_limit|measured": 27
+      },
+      "rp_decisions": {
+        "admit": 366,
+        "resident_prefix_insufficient": 287,
+        "tenant_limit": 27
+      },
+      "rp_insufficient_ratio": {
+        "max": 0.492535,
+        "min": 0.0,
+        "n": 229,
+        "p50": 0.0,
+        "p90": 0.372884
+      },
+      "rp_measurement": {
+        "measured": 621,
+        "unavailable:no_prior_measurement": 1,
+        "unavailable:no_slot": 58
+      },
+      "rp_min_ratio": {
+        "0.5": 680
+      },
+      "rp_no_slot_cause": {
+        "resident_prefix_insufficient|pool_exhausted": 58
+      },
+      "rp_unmeasured_bands": {},
+      "rp_unmeasured_measurement": {},
+      "rp_unmeasured_source": {},
+      "skip_detail": {
+        "abandoned_slot_drain": {
+          "bands": {
+            "one": 2,
+            "zero": 11
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|measured_last_dispatch": 2,
+            "admit|measured|recorded_prefix": 8,
+            "no_rp|None|None": 3
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|measured_last_dispatch|zero": 2,
+            "measured|recorded_prefix|one": 2,
+            "measured|recorded_prefix|zero": 6
+          },
+          "tokens": {}
+        },
+        "context_too_large": {
+          "bands": {
+            "both": 6,
+            "one": 27,
+            "zero": 1
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 34
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {
+            "max": 429826,
+            "min": 305844,
+            "n": 34,
+            "p50": 392147,
+            "p90": 429826
+          }
+        },
+        "post_deadline_terminal": {
+          "bands": {
+            "both": 31,
+            "one": 39,
+            "zero": 36
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|measured_last_dispatch": 4,
+            "admit|measured|recorded_prefix": 27,
+            "no_rp|None|None": 75
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|measured_last_dispatch|both": 2,
+            "measured|measured_last_dispatch|zero": 2,
+            "measured|recorded_prefix|both": 8,
+            "measured|recorded_prefix|one": 17,
+            "measured|recorded_prefix|zero": 2
+          },
+          "tokens": {}
+        },
+        "prefill_thrash_cooldown": {
+          "bands": {
+            "both": 1,
+            "one": 1,
+            "zero": 2
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|recorded_prefix": 1,
+            "no_rp|None|None": 3
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|recorded_prefix|zero": 1
+          },
+          "tokens": {}
+        },
+        "resident_prefix_insufficient": {
+          "bands": {
+            "both": 40,
+            "one": 182,
+            "zero": 17
+          },
+          "both_free_idle_bands": {
+            "15_30": 3,
+            "30_60": 4,
+            "lt15": 33
+          },
+          "by_rp": {
+            "resident_prefix_insufficient|measured|cross_session": 25,
+            "resident_prefix_insufficient|measured|measured": 138,
+            "resident_prefix_insufficient|measured|recorded_prefix": 66,
+            "resident_prefix_insufficient|unavailable:no_slot|non_resident": 10
+          },
+          "idle_seconds": {
+            "max": 46.475,
+            "min": 0.0,
+            "n": 239,
+            "p50": 0.0,
+            "p90": 2.245
+          },
+          "rp_band": {
+            "measured|cross_session|both": 7,
+            "measured|cross_session|one": 15,
+            "measured|cross_session|zero": 3,
+            "measured|measured|both": 13,
+            "measured|measured|one": 112,
+            "measured|measured|zero": 13,
+            "measured|recorded_prefix|both": 20,
+            "measured|recorded_prefix|one": 46,
+            "unavailable:no_slot|non_resident|one": 9,
+            "unavailable:no_slot|non_resident|zero": 1
+          },
+          "tokens": {
+            "max": 298577,
+            "min": 42375,
+            "n": 239,
+            "p50": 142515,
+            "p90": 217996
+          }
+        },
+        "tenant_limit": {
+          "bands": {
+            "both": 1,
+            "one": 14,
+            "zero": 3
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "tenant_limit|measured|cross_session": 18
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|both": 1,
+            "measured|cross_session|one": 14,
+            "measured|cross_session|zero": 3
+          },
+          "tokens": {
+            "max": 118268,
+            "min": 40324,
+            "n": 18,
+            "p50": 98143,
+            "p90": 100566
+          }
+        }
+      },
+      "skip_insufficient_paired_bands": {
+        "both": 40,
+        "one": 173,
+        "zero": 16
+      },
+      "skip_insufficient_paired_rp": 229,
+      "skip_insufficient_ratio_counterfactual": {
+        "0.0": 229,
+        "0.1": 86,
+        "0.2": 64,
+        "0.25": 55,
+        "0.3": 48,
+        "0.35": 31,
+        "0.4": 17,
+        "0.45": 8
+      },
+      "skip_join_gap": {
+        "max": 19.0,
+        "min": 0.0,
+        "n": 414,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "skip_paired_by_reason": {
+        "abandoned_slot_drain": 10,
+        "post_deadline_terminal": 31,
+        "prefill_thrash_cooldown": 1,
+        "resident_prefix_insufficient": 239,
+        "tenant_limit": 18
+      },
+      "skip_reason_band": {
+        "abandoned_slot_drain|one": 2,
+        "abandoned_slot_drain|zero": 11,
+        "context_too_large|both": 6,
+        "context_too_large|one": 27,
+        "context_too_large|zero": 1,
+        "post_deadline_terminal|both": 31,
+        "post_deadline_terminal|one": 39,
+        "post_deadline_terminal|zero": 36,
+        "prefill_thrash_cooldown|both": 1,
+        "prefill_thrash_cooldown|one": 1,
+        "prefill_thrash_cooldown|zero": 2,
+        "resident_prefix_insufficient|both": 40,
+        "resident_prefix_insufficient|one": 182,
+        "resident_prefix_insufficient|zero": 17,
+        "tenant_limit|both": 1,
+        "tenant_limit|one": 14,
+        "tenant_limit|zero": 3
+      },
+      "skip_reasons": {
+        "abandoned_slot_drain": 13,
+        "context_too_large": 34,
+        "post_deadline_terminal": 106,
+        "prefill_thrash_cooldown": 4,
+        "resident_prefix_insufficient": 239,
+        "tenant_limit": 18
+      },
+      "skip_unpaired_by_reason": {
+        "abandoned_slot_drain": 3,
+        "context_too_large": 34,
+        "post_deadline_terminal": 75,
+        "prefill_thrash_cooldown": 3
+      },
+      "skips_total": 414,
+      "status_active_query": {
+        "false": 872,
+        "true": 4666
+      },
+      "status_available": {
+        "0": 2002,
+        "1": 2452,
+        "2": 1084
+      },
+      "status_idle_seconds": {
+        "max": 296.635,
+        "min": 0.0,
+        "n": 5538,
+        "p50": 0.0,
+        "p90": 15.784
+      },
+      "status_in_flight": {
+        "0": 872,
+        "1": 2463,
+        "2": 2133,
+        "3": 70
+      },
+      "status_snapshots": 5538,
+      "status_stale": {
+        "false": 5538
+      },
+      "status_valid": 5538
+    },
+    "2026-12-19": {
+      "direct_fallback": {
+        "eta_exceeds_budget_direct|true": 10,
+        "prefill_budget_exceeded|true": 215
+      },
+      "direct_fallback_band": {
+        "eta_exceeds_budget_direct|both": 1,
+        "eta_exceeds_budget_direct|one": 7,
+        "eta_exceeds_budget_direct|zero": 2,
+        "prefill_budget_exceeded|both": 38,
+        "prefill_budget_exceeded|one": 114,
+        "prefill_budget_exceeded|zero": 63
+      },
+      "fallback_gap": {
+        "max": 13.0,
+        "min": 0.0,
+        "n": 890,
+        "p50": 1.0,
+        "p90": 6.0
+      },
+      "fallback_reason_band": {
+        "HTTP|both": 1,
+        "HTTP|one": 2,
+        "context_too_large|one": 7,
+        "context_too_large|zero": 1,
+        "empty_response|both": 1,
+        "local_admission_guard|both": 39,
+        "local_admission_guard|one": 90,
+        "local_admission_guard|zero": 12,
+        "local_concurrency_limit|both": 2,
+        "local_concurrency_limit|one": 79,
+        "local_concurrency_limit|zero": 276,
+        "local_lease_active|both": 2,
+        "local_lease_active|one": 16,
+        "local_lease_active|zero": 3,
+        "post_deadline_terminal|both": 4,
+        "post_deadline_terminal|one": 16,
+        "post_deadline_terminal|zero": 1,
+        "provider_budget_exhausted|both": 1,
+        "provider_budget_exhausted|one": 3,
+        "provider_budget_exhausted|zero": 10,
+        "provider_context_exceeded|zero": 6,
+        "resident_prefix_insufficient|both": 64,
+        "resident_prefix_insufficient|one": 202,
+        "resident_prefix_insufficient|zero": 33,
+        "tenant_limit|one": 16,
+        "tenant_limit|zero": 1,
+        "usage_limit_reset|zero": 2
+      },
+      "fallback_reasons": {
+        "HTTP": 3,
+        "context_too_large": 8,
+        "empty_response": 1,
+        "local_admission_guard": 141,
+        "local_concurrency_limit": 357,
+        "local_lease_active": 21,
+        "post_deadline_terminal": 21,
+        "provider_budget_exhausted": 14,
+        "provider_context_exceeded": 6,
+        "resident_prefix_insufficient": 299,
+        "tenant_limit": 17,
+        "usage_limit_reset": 2
+      },
+      "fallback_turns_unique": {
+        "HTTP": 3,
+        "context_too_large": 8,
+        "empty_response": 1,
+        "local_admission_guard": 141,
+        "local_concurrency_limit": 357,
+        "local_lease_active": 21,
+        "post_deadline_terminal": 21,
+        "provider_budget_exhausted": 14,
+        "provider_context_exceeded": 6,
+        "resident_prefix_insufficient": 299,
+        "tenant_limit": 17,
+        "usage_limit_reset": 2
+      },
+      "guard_admit": {
+        "eta_exceeds_budget_direct|true": 452,
+        "inert_admit|false": 15,
+        "inert_admit|true": 203,
+        "within_budget|false": 9
+      },
+      "guard_direct_reject_free_budget": {
+        "25000": 211,
+        "46153": 26
+      },
+      "guard_direct_reject_free_busy": {
+        "0": 26,
+        "1": 137,
+        "2": 74
+      },
+      "guard_direct_reject_free_capacity_basis": {
+        "cold": 225,
+        "measured": 12
+      },
+      "guard_direct_reject_free_deadline_budget": {
+        "null": 237
+      },
+      "guard_direct_reject_free_eta": {
+        "max": 58.3,
+        "min": 0.0,
+        "n": 237,
+        "p50": 0.0,
+        "p90": 0.0
+      },
+      "guard_direct_reject_free_gate_occupancy": {
+        "0": 197,
+        "1": 40
+      },
+      "guard_direct_reject_free_inflight": {
+        "0": 197,
+        "1": 40
+      },
+      "guard_direct_reject_free_new_tokens": {
+        "max": 115477,
+        "min": 0,
+        "n": 237,
+        "p50": 36455,
+        "p90": 61724
+      },
+      "guard_direct_reject_free_projected": {
+        "max": 116.7,
+        "min": 0.0,
+        "n": 237,
+        "p50": 0.0,
+        "p90": 0.0
+      },
+      "guard_direct_reject_free_rate_bucket": {
+        "contended": 6,
+        "solitary": 231
+      },
+      "guard_direct_reject_free_reason": {
+        "eta_exceeds_budget_direct": 22,
+        "prefill_budget_exceeded": 215
+      },
+      "guard_reject": {
+        "eta_exceeds_budget_direct|true": 22,
+        "eta_exceeds_budget|false": 3,
+        "prefill_budget_exceeded|false": 57,
+        "prefill_budget_exceeded|true": 215
+      },
+      "guard_reject_budget_tokens": {
+        "25000": 214,
+        "46153": 83
+      },
+      "guard_reject_busy_slots": {
+        "0": 83,
+        "1": 137,
+        "2": 77
+      },
+      "guard_reject_capacity_basis": {
+        "cold": 282,
+        "measured": 15
+      },
+      "guard_reject_deadline_budget_tokens": {
+        "null": 297
+      },
+      "guard_reject_gate_occupancy": {
+        "0": 254,
+        "1": 43
+      },
+      "guard_reject_inflight_prefills": {
+        "0": 254,
+        "1": 43
+      },
+      "guard_reject_new_tokens": {
+        "max": 293369,
+        "min": 0,
+        "n": 297,
+        "p50": 44399,
+        "p90": 113633
+      },
+      "guard_reject_rate_bucket": {
+        "contended": 6,
+        "solitary": 291
+      },
+      "guards_total": 976,
+      "idle_admit": {
+        "routing_idle_admit_refused|prefill_budget_exceeded": 13
+      },
+      "idle_admit_idle_seconds": {
+        "max": 934.2,
+        "min": 61.2,
+        "n": 13,
+        "p50": 107.9,
+        "p90": 922.6
+      },
+      "idle_lease_reuse": 110,
+      "idle_lease_reuse_occ": {
+        "admitted|1|2": 66,
+        "refused|1|2": 44
+      },
+      "idle_lease_reuse_outcome": {
+        "admitted|None": 66,
+        "refused|prefill_budget_exceeded": 44
+      },
+      "lines": 60969,
+      "outcomes_raw": {
+        "local_accepted": 625,
+        "local_refused": 177,
+        "remote": 1269
+      },
+      "outcomes_unique_turns": {
+        "local_accepted": 623,
+        "local_refused": 77,
+        "remote": 1264
+      },
+      "prefs": {
+        "deferred|fallback_after_queue": 3,
+        "deferred|local_lease_active": 3,
+        "exhausted|context_too_large": 3,
+        "exhausted|local_concurrency_limit": 24,
+        "exhausted|prefill_thrash_cooldown": 1,
+        "exhausted|resident_prefix_insufficient": 36,
+        "exhausted|tenant_limit": 6,
+        "local|local_provider_cooldown": 1,
+        "local|none": 516,
+        "pinned|eta_exceeds_budget": 3,
+        "pinned|eta_exceeds_budget_direct": 7,
+        "pinned|local_lease_active": 5,
+        "pinned|local_provider_cooldown": 7,
+        "pinned|local_route_unavailable": 4,
+        "pinned|post_deadline_terminal": 9,
+        "pinned|prefill_thrash_cooldown": 2,
+        "pinned|resident_prefix_insufficient": 52,
+        "pinned|tenant_limit": 3,
+        "promoted|deferral_refusals_exhausted": 20,
+        "promoted|too_large": 231,
+        "remote|context_too_large": 8,
+        "remote|local_admission_guard": 207,
+        "remote|local_concurrency_limit": 374,
+        "remote|local_lease_active": 22,
+        "remote|local_provider_cooldown": 156,
+        "remote|none": 7,
+        "remote|post_deadline_terminal": 24,
+        "remote|resident_prefix_insufficient": 284,
+        "remote|tenant_limit": 17
+      },
+      "reserve": {
+        "None|None": 791,
+        "false|eta_exceeds_budget": 91,
+        "false|prefill_budget_exceeded": 446,
+        "false|prefill_eta_exceeds_deadline": 11,
+        "true|None": 12
+      },
+      "rp_decision_measurement": {
+        "admit|measured": 384,
+        "resident_prefix_insufficient|measured": 234,
+        "resident_prefix_insufficient|unavailable": 154,
+        "tenant_limit|measured": 28
+      },
+      "rp_decisions": {
+        "admit": 384,
+        "resident_prefix_insufficient": 388,
+        "tenant_limit": 28
+      },
+      "rp_insufficient_ratio": {
+        "max": 0.44944,
+        "min": 0.0,
+        "n": 234,
+        "p50": 0.0,
+        "p90": 0.267047
+      },
+      "rp_measurement": {
+        "measured": 646,
+        "unavailable:no_slot": 154
+      },
+      "rp_min_ratio": {
+        "0.45": 800
+      },
+      "rp_no_slot_cause": {
+        "resident_prefix_insufficient|pool_exhausted": 154
+      },
+      "rp_unmeasured_bands": {},
+      "rp_unmeasured_measurement": {},
+      "rp_unmeasured_source": {},
+      "skip_detail": {
+        "abandoned_slot_drain": {
+          "bands": {
+            "one": 15,
+            "zero": 8
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|recorded_prefix": 10,
+            "no_rp|None|None": 13
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|recorded_prefix|one": 8,
+            "measured|recorded_prefix|zero": 2
+          },
+          "tokens": {}
+        },
+        "context_too_large": {
+          "bands": {
+            "one": 10,
+            "zero": 1
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 11
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {
+            "max": 322422,
+            "min": 301018,
+            "n": 11,
+            "p50": 315995,
+            "p90": 322422
+          }
+        },
+        "post_deadline_terminal": {
+          "bands": {
+            "both": 37,
+            "one": 67,
+            "zero": 8
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "admit|measured|cross_session": 2,
+            "admit|measured|measured_last_dispatch": 27,
+            "admit|measured|recorded_prefix": 19,
+            "no_rp|None|None": 64
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|one": 2,
+            "measured|measured_last_dispatch|both": 15,
+            "measured|measured_last_dispatch|one": 12,
+            "measured|recorded_prefix|both": 10,
+            "measured|recorded_prefix|one": 9
+          },
+          "tokens": {}
+        },
+        "prefill_thrash_cooldown": {
+          "bands": {
+            "both": 1,
+            "one": 4,
+            "zero": 1
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "no_rp|None|None": 6
+          },
+          "idle_seconds": {},
+          "rp_band": {},
+          "tokens": {}
+        },
+        "resident_prefix_insufficient": {
+          "bands": {
+            "both": 87,
+            "one": 222,
+            "zero": 16
+          },
+          "both_free_idle_bands": {
+            "15_30": 10,
+            "30_60": 13,
+            "ge60": 22,
+            "lt15": 42
+          },
+          "by_rp": {
+            "resident_prefix_insufficient|measured|cross_session": 9,
+            "resident_prefix_insufficient|measured|measured": 165,
+            "resident_prefix_insufficient|measured|measured_last_dispatch": 13,
+            "resident_prefix_insufficient|measured|recorded_prefix": 47,
+            "resident_prefix_insufficient|unavailable:no_slot|non_resident": 91
+          },
+          "idle_seconds": {
+            "max": 934.899,
+            "min": 0.0,
+            "n": 325,
+            "p50": 0.0,
+            "p90": 37.301
+          },
+          "rp_band": {
+            "measured|cross_session|both": 1,
+            "measured|cross_session|one": 8,
+            "measured|measured_last_dispatch|both": 12,
+            "measured|measured_last_dispatch|one": 1,
+            "measured|measured|both": 52,
+            "measured|measured|one": 99,
+            "measured|measured|zero": 14,
+            "measured|recorded_prefix|both": 9,
+            "measured|recorded_prefix|one": 38,
+            "unavailable:no_slot|non_resident|both": 13,
+            "unavailable:no_slot|non_resident|one": 76,
+            "unavailable:no_slot|non_resident|zero": 2
+          },
+          "tokens": {
+            "max": 299834,
+            "min": 38996,
+            "n": 325,
+            "p50": 116464,
+            "p90": 261186
+          }
+        },
+        "tenant_limit": {
+          "bands": {
+            "both": 3,
+            "one": 22,
+            "zero": 3
+          },
+          "both_free_idle_bands": {},
+          "by_rp": {
+            "tenant_limit|measured|cross_session": 11,
+            "tenant_limit|measured|measured": 1,
+            "tenant_limit|measured|measured_last_dispatch": 6,
+            "tenant_limit|measured|recorded_prefix": 10
+          },
+          "idle_seconds": {},
+          "rp_band": {
+            "measured|cross_session|both": 1,
+            "measured|cross_session|one": 8,
+            "measured|cross_session|zero": 2,
+            "measured|measured_last_dispatch|one": 5,
+            "measured|measured_last_dispatch|zero": 1,
+            "measured|measured|one": 1,
+            "measured|recorded_prefix|both": 2,
+            "measured|recorded_prefix|one": 8
+          },
+          "tokens": {
+            "max": 104701,
+            "min": 38003,
+            "n": 28,
+            "p50": 68113,
+            "p90": 86339
+          }
+        }
+      },
+      "skip_insufficient_paired_bands": {
+        "both": 74,
+        "one": 146,
+        "zero": 14
+      },
+      "skip_insufficient_paired_rp": 234,
+      "skip_insufficient_ratio_counterfactual": {
+        "0.0": 234,
+        "0.1": 59,
+        "0.2": 36,
+        "0.25": 30,
+        "0.3": 13,
+        "0.35": 10,
+        "0.4": 3,
+        "0.45": 0
+      },
+      "skip_join_gap": {
+        "max": 14.0,
+        "min": 0.0,
+        "n": 505,
+        "p50": 1.0,
+        "p90": 6.0
+      },
+      "skip_paired_by_reason": {
+        "abandoned_slot_drain": 10,
+        "post_deadline_terminal": 48,
+        "resident_prefix_insufficient": 325,
+        "tenant_limit": 28
+      },
+      "skip_reason_band": {
+        "abandoned_slot_drain|one": 15,
+        "abandoned_slot_drain|zero": 8,
+        "context_too_large|one": 10,
+        "context_too_large|zero": 1,
+        "post_deadline_terminal|both": 37,
+        "post_deadline_terminal|one": 67,
+        "post_deadline_terminal|zero": 8,
+        "prefill_thrash_cooldown|both": 1,
+        "prefill_thrash_cooldown|one": 4,
+        "prefill_thrash_cooldown|zero": 1,
+        "resident_prefix_insufficient|both": 87,
+        "resident_prefix_insufficient|one": 222,
+        "resident_prefix_insufficient|zero": 16,
+        "tenant_limit|both": 3,
+        "tenant_limit|one": 22,
+        "tenant_limit|zero": 3
+      },
+      "skip_reasons": {
+        "abandoned_slot_drain": 23,
+        "context_too_large": 11,
+        "post_deadline_terminal": 112,
+        "prefill_thrash_cooldown": 6,
+        "resident_prefix_insufficient": 325,
+        "tenant_limit": 28
+      },
+      "skip_unpaired_by_reason": {
+        "abandoned_slot_drain": 13,
+        "context_too_large": 11,
+        "post_deadline_terminal": 64,
+        "prefill_thrash_cooldown": 6
+      },
+      "skips_total": 505,
+      "status_active_query": {
+        "false": 2584,
+        "true": 8684
+      },
+      "status_available": {
+        "0": 2582,
+        "1": 4548,
+        "2": 4138
+      },
+      "status_idle_seconds": {
+        "max": 934.899,
+        "min": 0.0,
+        "n": 11268,
+        "p50": 0.0,
+        "p90": 208.342
+      },
+      "status_in_flight": {
+        "0": 2584,
+        "1": 5468,
+        "2": 3159,
+        "3": 57
+      },
+      "status_snapshots": 11273,
+      "status_stale": {
+        "false": 11268,
+        "true": 5
+      },
+      "status_valid": 11268
+    }
+  }
+}
