@@ -239,6 +239,7 @@ import {
   updateScheduledPromptLastTriggered,
 } from './scheduled-prompts.js';
 import type { ItemTabAnchor } from './dispatcher-anchor.js';
+import { listLiveWorklistPanes } from './project-workspaces.live-panes.js';
 import {
   buildRunInPaneArgs,
   buildSendToPiArgs,
@@ -680,6 +681,8 @@ export function createDowntimeDeps(
     // leader/instance restarts). Injected (default = real herdr CLI) so tests
     // can stub it without a live herdr session.
     getRunningDowntimePanes: runningPanesResolver,
+    // Live `Work Items` pane discovery for leader-tick registration reconciliation.
+    listWorklistPanes: (cwd: string) => listLiveWorklistPanes(cwd),
     // Herdr list head (WL-0MTK1ILM2009QYB2): canonical ranking via fetcher → smart-selection → grouping.
     // The dispatcher treats this as the single ranking source; remaining safety gates are filters.
     // Callers pass the live sprint-view window (`browseItemCount`, clamped 1–50) so the head
@@ -2371,6 +2374,8 @@ export async function main(): Promise<void> {
         // each tick like the other downtime settings so registry edits apply
         // without a plugin restart. Absent/empty ⇒ no sweep (AC6).
         registeredRoots: s.downtimeWorklogRoots,
+        // Registration reconciliation cadence (WL-0MXH1A2BP002OBCX): re-read live.
+        registrationReconcileMinutes: s.downtimeRegistrationReconcileMinutes,
         // Scheduled pane-close reaper (WL-0MUJL1NAH0042GOS): gated by the
         // `paneCloseEnabled` setting (default on) with a configurable
         // `paneCloseIdleThresholdMinutes` (default 30). The worker only

@@ -611,9 +611,8 @@ export async function performDispatch(
               // the resolved registry is read once per tick from the worker
               // config and forwarded to the leader's sweep. Absent/empty ⇒
               // no sweep (today's behaviour byte-for-byte, AC6).
-              ...(cfg.registeredRoots !== undefined
-                ? { registeredRoots: cfg.registeredRoots }
-                : {}),
+              ...(cfg.registeredRoots !== undefined ? { registeredRoots: cfg.registeredRoots } : {}),
+              ...(cfg.registrationReconcileMinutes !== undefined ? { registrationReconcileMinutes: cfg.registrationReconcileMinutes } : {}),
               auditBatchMax: cfg.auditBatchMax,
               // Continuation budget (parent WL-0MVEDM8OT007WDRS AC1) —
               // consumed by the coordination continuation item.

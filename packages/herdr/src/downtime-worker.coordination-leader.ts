@@ -38,6 +38,7 @@ import {
   type HeadScanBase,
   type HeadScanHolds,
 } from './downtime-worker.head-scan.js';
+import { runLeaderRegistrationReconciliation } from './downtime-worker.registration-reconcile.js';
 import {
   withOfferRejections,
   type CoordinationOfferRejection,
@@ -112,9 +113,8 @@ import type { LocalPreference, LocalPreferenceMode } from './local-preference.js
 export type CoordinationLeaderDeps = CoordinationDeps & {
   /** Re-fetch one offered item in its own worklog root (dispatch-time re-validation). */
   fetchItem?(itemId: string, cwd: string): Promise<DowntimeItemResult>;
+  listWorklistPanes?(cwd: string): Promise<import('./project-workspaces.reconcile.js').LiveWorklistPane[] | null>;
 };
-
-
 /**
  * Leader-only dispatch from the shared coordination OFFER list
  * (WL-0MTK1ILM2009QYB2 "dispatcher == Herdr list head"): the
@@ -222,7 +222,7 @@ export async function dispatchFromCoordination(
     /**
      * Resolved `downtimeWorklogRoots` roots the leader may sweep (WL-0MVR8GDJ3008WY3Y O1): already validated/normalised by `loadSettings`; absent/empty ⇒ no sweep (AC6).
      */
-    registeredRoots?: readonly string[] },
+    registeredRoots?: readonly string[]; registrationReconcileMinutes?: number },
   now: number = Date.now(),
 ): Promise<DowntimeDispatchOutcome> {
   // Depth-aware audit-batch surface (parent WL-0MVEDM8OT007WDRS AC1–AC5):
@@ -906,6 +906,7 @@ async function dispatchFromCoordinationGated(
     }
   }
 
+  const reconciled = await runLeaderRegistrationReconciliation(deps, opts, now);
   // ── Registered-root sweep (parent WL-0MVR8GDJ3008WY3Y O1, AC1–AC6) ──
   // ONLY when the offer list yielded nothing dispatchable. Sweeps the resolved
   // `downtimeWorklogRoots` registry in round-robin order through the SAME
@@ -921,7 +922,7 @@ async function dispatchFromCoordinationGated(
     {
       ...scanOptions,
       coordinationDir: opts.coordinationDir, candidateRoots: eligibleOfferRoots(entries),
-      ...(opts.registeredRoots !== undefined ? { registeredRoots: opts.registeredRoots } : {}),
+      ...(reconciled.registeredRoots !== undefined ? { registeredRoots: reconciled.registeredRoots } : {}),
       ...(opts.browseItemCount !== undefined ? { browseItemCount: opts.browseItemCount } : {}),
       frozen,
     },

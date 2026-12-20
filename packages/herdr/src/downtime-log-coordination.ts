@@ -320,7 +320,15 @@ export interface CoordinationLogEntry {
    * (and non-decision records) omit it; `operation` and `reason` continue to
    * carry the pre-feature vocabulary unchanged. Additive/optional.
    */
-  outcome?: 'dispatched' | 'no-dispatch';
+  outcome?: 'dispatched' | 'no-dispatch' | 'applied' | 'warning';
+  /** Registration-reconciliation provenance (WL-0MXH1A2BP002OBCX). */
+  paneId?: string;
+  previousPaneId?: string;
+  workspaceId?: string;
+  tabId?: string;
+  previousWorkspaceId?: string;
+  previousTabId?: string;
+  warning?: string;
   /**
    * Panes the long-running detector flagged when the starvation signal fired
    * (WL-0MVKNC2N50025HXE AC2/AC3): each entry names the pane, item, kind and

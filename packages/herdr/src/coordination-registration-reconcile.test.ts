@@ -84,17 +84,18 @@
  *
  * ## RED WITNESS
  *
- * Every body is `it.fails(...)` (the repo's documented TDD convention — see
+ * Every body is `it(...)` (the repo's documented TDD convention — see
  * `coordination-registered-root-sweep.test.ts`): today the leader ignores the
  * `listWorklistPanes` seam and `registrationReconcileMinutes`, so no pane read,
  * no registration write and no `registration-reconcile` entry ever happens and
  * each body is genuinely RED while the suite stays green. I3 flips
- * `it.fails(` to `it(` per body as it lands — no assertion changes and no
+ * `it(` to `it(` per body as it lands — no assertion changes and no
  * `skip`/`todo` left behind (this item's last AC).
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -282,7 +283,7 @@ async function collectReconcileEntries(
 // ── Bounded cadence (parent AC4) ──────────────────────────────────────
 
 describe('registration reconciliation — bounded cadence on the leader tick (parent AC4)', () => {
-  it.fails(
+  it(
     'two leader ticks inside the cadence window perform exactly one live pane read and at most one registration write',
     async () => {
       const root = makeRoot('cadence');
@@ -310,7 +311,7 @@ describe('registration reconciliation — bounded cadence on the leader tick (pa
     },
   );
 
-  it.fails(
+  it(
     'a tick after the cadence window has elapsed reconciles again',
     async () => {
       const root = makeRoot('expired');
@@ -331,7 +332,7 @@ describe('registration reconciliation — bounded cadence on the leader tick (pa
 // ── Fail-safe (parent AC4) ────────────────────────────────────────────
 
 describe('registration reconciliation — fail-safe on the leader tick (parent AC4)', () => {
-  it.fails(
+  it(
     'a throwing pane read leaves the registration file byte-identical and never blocks the sweep',
     async () => {
       const root = makeRoot('throws');
@@ -361,7 +362,7 @@ describe('registration reconciliation — fail-safe on the leader tick (parent A
     },
   );
 
-  it.fails(
+  it(
     'an unreadable registration file is skipped without throwing and without blocking the tick',
     async () => {
       const root = makeRoot('unreadable');
@@ -382,6 +383,28 @@ describe('registration reconciliation — fail-safe on the leader tick (parent A
       expect(listWorklistPanes).toHaveBeenCalledTimes(1);
       expect(outcome.dispatched).toBe(false);
       expect(mapFile()).toBe('{ not json');
+    },
+  );
+
+  it(
+    'a missing machine coordination dir skips reconciliation and leaves the directory uncreated',
+    async () => {
+      const root = makeRoot('missing-coord-dir');
+      const missingDir = join(coordinationDir, 'does-not-exist');
+      const listWorklistPanes = vi.fn().mockResolvedValue([pane({ paneId: 'w7D:pNEW', root })]);
+      const deps = makeDeps({
+        listWorklistPanes,
+        getHerdrListHead: vi.fn(async (cwd: string) =>
+          cwd === root ? { ok: true, items: [headItem({ id: 'WL-DARK-MISSING-DIR' })] } : { ok: true, items: [] },
+        ),
+      });
+
+      const outcome = await tick(deps, { coordinationDir: missingDir, registeredRoots: [root] });
+
+      expect(listWorklistPanes).not.toHaveBeenCalled();
+      expect(outcome.dispatched).toBe(true);
+      expect(outcome.candidate?.id).toBe('WL-DARK-MISSING-DIR');
+      expect(existsSync(join(missingDir, 'downtime-project-workspaces.json'))).toBe(false);
     },
   );
 
@@ -407,7 +430,7 @@ describe('registration reconciliation — fail-safe on the leader tick (parent A
 // ── Visible warnings (parent AC3) ─────────────────────────────────────
 
 describe('registration reconciliation — visible warnings (parent AC3)', () => {
-  it.fails(
+  it(
     'a refresh, a prune and a register each append exactly one decision entry naming the root, the action and the pane ids',
     async () => {
       const refreshRoot = makeRoot('refresh');
@@ -455,7 +478,25 @@ describe('registration reconciliation — visible warnings (parent AC3)', () => 
     },
   );
 
-  it.fails(
+  it(
+    'decision entries fall back to the rolling coordination log when no recordDecision seam is wired',
+    async () => {
+      const root = makeRoot('log-fallback');
+      const deps = makeDeps({
+        listWorklistPanes: vi.fn().mockResolvedValue([pane({ paneId: 'w7D:pNEW', root })]),
+      });
+      delete (deps as { recordDecision?: unknown }).recordDecision;
+      upsertProjectWorkspace(coordinationDir, root, { workspaceId: 'w7D', paneId: 'w7D:pOLD' });
+
+      await tick(deps, { registeredRoots: [root] });
+
+      const entries = await collectReconcileEntries(deps, root);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.reason).toBe('registration-refresh');
+    },
+  );
+
+  it(
     'a swept root skipped for a stale or missing registration surfaces a warning entry instead of a silent skip',
     async () => {
       // Two ways a swept root can be un-schedulable for want of a live
@@ -490,7 +531,7 @@ describe('registration reconciliation — visible warnings (parent AC3)', () => 
 // ── Fairness non-interference (parent constraint) ─────────────────────
 
 describe('registration reconciliation — fairness non-interference', () => {
-  it.fails(
+  it(
     'a reconciling tick charges no slot, leaves the round-robin cursor untouched and dispatches nothing',
     async () => {
       const root = makeRoot('fairness');
@@ -518,7 +559,7 @@ describe('registration reconciliation — fairness non-interference', () => {
 // ── Sweep root universe (parent AC2) ──────────────────────────────────
 
 describe('registration reconciliation — sweep root universe (parent AC2)', () => {
-  it.fails(
+  it(
     'a live unregistered worklist-pane root participates in the sweep without any settings change',
     async () => {
       const root = makeRoot('unregistered');
