@@ -2043,7 +2043,10 @@ candidates = offers ∪ sweep(downtimeWorklogRoots) ∪ ownBacklog(opts.cwd)
 The sweep is **strictly additive and ordered**: it runs only when the offer
 list yielded nothing dispatchable, and it runs **before** the leader's own
 out-of-view backlog, so a busy leader root can never starve a registered root
-(AC4). It lives on the **coordination leader path** (`dispatchFromCoordination`)
+(AC4). Since the leader-tick registration reconciliation (WL-0MXH1A2BP002OBCX)
+the sweep rung's root universe is the **union of the configured
+`downtimeWorklogRoots` and the reconciled live worklist-pane roots** — see
+[Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43). It lives on the **coordination leader path** (`dispatchFromCoordination`)
 only — legacy mode (no coordination directory) is unchanged. When no registry
 is configured nothing changes (AC6, below).
 
@@ -2155,6 +2158,107 @@ that is precisely the bug it fixes. Note that the whole-backlog window
 (WL-0MW9XS0XR007K1TH) now lets any path reach deep work; the sweep's distinctive
 job is *cross-root reach* into roots that have no running instance to offer
 work.
+
+### Project-workspace registration reconciliation (WL-0MXH1A2BP002OBCX, child of WL-0MXEYUIK0005XO43)
+
+**The registration file.** The dispatcher learns each root's `Work Items`
+plugin pane through the machine-wide registration map
+`~/.herdr/downtime/downtime-project-workspaces.json` (`byRoot[normalisedRoot]`
+→ `{ workspaceId, paneId?, tabId?, updatedAt? }`). It is **not** write-once at
+pane creation: entries are learned write-through from live plugin-pane matches
+during placement ([*Pane placement: project workspace first*](#pane-placement-project-workspace-first-dispatcher-fallback-wl-0mur5fuwd00024xn)),
+**and** they are continuously reconciled against the live pane list by the
+elected leader, below. A stale `paneId` (a recreated/reopened worklist pane)
+is therefore a transient state, not a permanent dark root.
+
+**Where it runs.** On the **coordination leader tick only**, inside
+`dispatchFromCoordination` (`packages/herdr/src/downtime-worker.registration-reconcile.ts`),
+**before** the registered-root sweep — so the sweep's root universe is already
+refreshed when it composes candidates. The tick wiring is pure: the pure
+planner/applier live in `packages/herdr/src/project-workspaces.reconcile.ts`
+(frozen contract: `project-workspaces.reconcile.test.ts`,
+`coordination-registration-reconcile.test.ts`).
+
+**Cadence.** Default **10 minutes**
+(`DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`), overridable per plugin
+setting `downtimeRegistrationReconcileMinutes` (re-read live each tick,
+clamped to `[0, 1440]` — `0` disables reconciliation; non-finite falls back to
+default, `clampDowntimeRegistrationReconcileMinutes` in `settings.ts`). The
+last pass is recorded in the coordination dir as
+`downtime-registration-reconcile-state.json` (`lastReconcileAt`); a pass
+inside the cadence window is skipped **without** touching the registration
+file. The cadence is **bounded** because each pass enumerates the machine-wide
+`herdr pane list` and reads every candidate pane's process environment — an
+unbounded (per-tick, 10 s) cadence would put that scan on every idle tick of
+every leader.
+
+**Semantics — refresh / prune / register.** The planner compares the durable
+map against the live `Work Items` panes and emits a deterministic action plan
+(one action per normalised root, in **descending normalised-root order** so the
+plan is identical regardless of iteration order):
+
+- **refresh** — the root is registered but the registered `paneId` is not
+  among the live candidates → the registration is re-pointed at the chosen
+  candidate (`upsertProjectWorkspace`, stamping `updatedAt`).
+- **prune** — the root is registered but has **no** live `Work Items` pane →
+  the record is removed (`removeProjectWorkspace`), reason
+  `no-live-worklist-pane`.
+- **register** — a live `Work Items` pane exists for an unregistered root → a
+  record is created for it.
+- **no action** — the registration already points at a live pane for the root.
+
+**Deterministic candidate rule.** When several live panes serve one normalised
+root, the **focused pane wins, then the highest pane id** (ties broken by
+workspace/tab id, descending, so the result is total and stable). This is
+deliberately the **inverse** of the placement resolver's lowest-id ambiguity
+rule: placement wants determinism for anchoring, while reconciliation wants
+the **newest** live pane (pane ids increase with creation).
+
+**Decision-log warning shape.** Every plan action emits one coordination-log
+entry with `operation: 'registration-reconcile'` and the root in
+`worklogRoot`: `refresh` → `outcome: 'applied'`,
+`reason: 'registration-refresh'`, carrying the `previousPaneId` /
+`previousWorkspaceId` / `previousTabId` **and** the new `paneId` /
+`workspaceId` / `tabId`; `register` → `outcome: 'applied'`,
+`reason: 'registration-register'` (no previous fields); `prune` →
+`outcome: 'warning'`, `reason: 'registration-prune'`, `warning:
+'no-live-worklist-pane'`, carrying the removed record's previous ids. After
+the plan, a configured root from `downtimeWorklogRoots` whose registered pane
+is no longer live **and** was not covered by a plan action emits
+`outcome: 'warning'`, `reason: 'registration-stale'` (with `previousPaneId`
+when known) — the operator-visible signal that a registry root's pane needs
+attention. Logging is fail-safe: a logging failure never crashes the tick.
+
+**Fail-safe behaviour.** The planner is pure and never throws: a `null` or
+unreadable registration map yields an empty plan with
+`skipReason: 'registration-unreadable'`; a `null`/unreadable live pane list (a
+failed or throwing `herdr pane list`) yields
+`skipReason: 'live-panes-unreadable'`. In both cases the tick **skips
+reconciliation without writing the registration file**, still stamps the
+cadence bookkeeping (so a failing read is not retried every tick), and moves
+on. The applier writes nothing for an empty plan; any write failure is reported
+as `failed: true` on the result and **never thrown** across the module
+boundary. A missing coordination directory, an unwired `listWorklistPanes`
+seam, or a cadence of `0` are all silent no-ops.
+
+**`updatedAt` vs `reconciledAt` — not a stuck-root signal.** A record's
+`updatedAt` keeps its documented meaning: *the last successful live
+plugin-pane match* (written by placement write-through **and** by refresh /
+register). A map-level `reconciledAt` is stamped separately whenever a
+reconciliation pass writes the map. A `updatedAt` that lags `reconciledAt` is
+**normal** — the root simply had no refresh action — and must not be read as a
+stuck root; the dark-root signals are a root **missing** from the map, a
+`registration-prune`/`registration-stale` warning, or a frozen `updatedAt`
+alongside a pane that is verifiably dead.
+
+**Sweep root universe union.** The tick result feeds the registered-root sweep
+as the **union of the configured `downtimeWorklogRoots` and the roots of the
+reconciled live worklist panes** (configured roots first, trimmed,
+duplicates collapsed). A root with a live `Work Items` pane is therefore
+reachable by the sweep even when the operator never registered it — the sweep
+rung of the candidate universe is no longer strictly the explicit registry.
+See [*Registered-root discovery*](#registered-root-discovery--sweeping-roots-with-no-running-instance-parent-wl-0mvr8gdj3008wy3y-option-o1)
+for the sweep contract itself.
 
 ## Which cross-root mechanism applies when: offers, passive instances, or downtimeWorklogRoots
 
@@ -7977,6 +8081,7 @@ runs one live tick through the production path and prints the entry it wrote.
 | LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee, re-confirmed 2026-12-15 under the current cache (`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`, *Recommendation and follow-ups*); the per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
 | Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
+| Registration reconciliation cadence | **10 min** (`downtimeRegistrationReconcileMinutes`; clamped to 0 – 1440, `0` disables; leader tick only, before the registered-root sweep, WL-0MXH1A2BP002OBCX — see [Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43)) | `DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`, `clampDowntimeRegistrationReconcileMinutes` (`settings.ts`), cadence state `downtime-registration-reconcile-state.json` |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
 | Leader check-in | 4 min (`DEFAULT_LEADER_CHECK_IN_MS`) — leader re-offer + lease renew inside 5-min TTL | `downtime-worker.constants.ts`, `leader-election.ts` |
 | Follower check-in | 5 min (`DEFAULT_COORDINATION_CHECK_IN_MS`, WL-0MTMPSCL8000O45H) — non-leader re-offer | `downtime-worker.constants.ts` |
@@ -8066,6 +8171,8 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
 | `packages/herdr/shared/send-to-pi.sh` | `--anchor <paneId>` \u2192 `herdr pane split --pane <anchor>` (no `pane current` in anchor mode); forwards `--cwd`/`--model`/`AUDIT_PHASE2_PARALLELISM` and injects `HERDR_REQUEST_PRIORITY` from `--request-priority` |
 | `packages/herdr/shared/grid.py` | Grid rebalance around anchor pane |
+| `~/.herdr/downtime/downtime-project-workspaces.json` | The per-root project-workspace registration map `{ byRoot: { "<normalisedRoot>": { workspaceId, paneId?, tabId?, updatedAt? } }, reconciledAt? }` (machine dir) — learned write-through from live plugin-pane matches **and** reconciled on the leader tick at the bounded cadence (WL-0MXH1A2BP002OBCX); `reconciledAt` is map-level so a record's `updatedAt` keeps its "last successful live plugin-pane match" meaning |
+| `~/.herdr/downtime/downtime-registration-reconcile-state.json` | Registration-reconciliation cadence bookkeeping `{ lastReconcileAt }` (machine dir) — bounds the reconcile pass to `downtimeRegistrationReconcileMinutes`; fail-safe, never crashes the leader tick |
 | `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId, initialTerminalPaneId? }` (machine dir; AC4 fallback + scheduled prompts only). The optional capture names the workspace's initial terminal and is dropped once the scheduled-dispatch success path retires it (WL-0MXHFEBNT007UPFW) |
 | ~~`~/.herdr/downtime/downtime-dispatch-tab-anchors.json`~~ | **Retired** (per-prefix map). Item tabs are discovered via `herdr tab list`; a leftover file is no longer read. |
 | `~/.herdr/downtime/downtime-leader.lock` | Leader lock file (machine dir, `O_CREAT\|O_EXCL`) |
@@ -8105,6 +8212,20 @@ likewise re-read live every tick and clamped on load
   continuously, and the coordination list has offers. Check
   `downtime-coordination.log` for check-ins and the dispatches log for the
   last dispatch.
+- **A root's worklist pane was recreated and the root went dark (stale
+  registration):** the registered `paneId` in
+  `~/.herdr/downtime/downtime-project-workspaces.json` no longer exists, so
+  placement/poller checks targeted a dead pane. The elected leader reconciles
+  the map against the live `Work Items` panes every **10 minutes** by default
+  (`downtimeRegistrationReconcileMinutes`, `0` disables) and re-points, prunes
+  or registers automatically — see [Project-workspace registration
+  reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43).
+  Manual check: `herdr pane list` for the root's live `Work Items` pane versus
+  `byRoot[root].paneId` in the map; decision-log entries
+  `operation: 'registration-reconcile'` (`registration-refresh` /
+  `registration-prune` / `registration-stale`) record every transition. A
+  record's `updatedAt` older than the map-level `reconciledAt` is **normal**
+  (no refresh action was due) — not a stuck-root signal.
 - **A worklog root with dispatchable work is never served:** if no herdr
   instance runs in that root it writes no coordination offer, so the offer
   path can never see it. A root that *does* run an instance with dispatch
