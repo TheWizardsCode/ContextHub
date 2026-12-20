@@ -233,7 +233,7 @@ function actionsOf(plan: RegistrationReconciliationPlan) {
 // ── Planner: refresh / prune / register (parent AC1, AC2, AC5) ────────
 
 describe('registration reconciliation — planner (parent AC5(a)–(c))', () => {
-  it.fails(
+  it(
     'AC5(a): a registered root whose paneId is absent from the live list refreshes to the live Work Items pane',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -263,7 +263,7 @@ describe('registration reconciliation — planner (parent AC5(a)–(c))', () => 
     },
   );
 
-  it.fails(
+  it(
     'AC5(b): a registered root with no live Work Items pane is pruned carrying the previous pane id and a warning reason',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -290,7 +290,7 @@ describe('registration reconciliation — planner (parent AC5(a)–(c))', () => 
     },
   );
 
-  it.fails(
+  it(
     'AC5(c): a live Work Items pane whose normalised root has no registration produces a register action',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -309,7 +309,7 @@ describe('registration reconciliation — planner (parent AC5(a)–(c))', () => 
     },
   );
 
-  it.fails(
+  it(
     'an already-correct registration and a pane with no readable root produce NO action',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -326,7 +326,7 @@ describe('registration reconciliation — planner (parent AC5(a)–(c))', () => 
     },
   );
 
-  it.fails(
+  it(
     'root normalisation is shared with the placement resolver: a trailing-slash pane root matches its registration',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -344,12 +344,35 @@ describe('registration reconciliation — planner (parent AC5(a)–(c))', () => 
       expect(result.actions[0]!.paneId).toBe('w7D:pNEW');
     },
   );
+
+  it(
+    'an empty registration map registers a live Work Items pane and ignores other pane labels',
+    async () => {
+      const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
+
+      const result = plan({ byRoot: {} }, [
+        { ...pane({ paneId: 'w7D:pOTHER', root: '/work/other' }), label: 'Terminal' },
+        { ...pane({ paneId: 'w7D:pNEW', tabId: 'w7D:tM' }), label: 'Work Items' },
+      ]);
+
+      expect(result.skipReason).toBeUndefined();
+      expect(result.actions).toEqual([
+        {
+          action: 'register',
+          root: ROOT,
+          workspaceId: 'w7D',
+          paneId: 'w7D:pNEW',
+          tabId: 'w7D:tM',
+        },
+      ]);
+    },
+  );
 });
 
 // ── Planner: deterministic candidate selection ────────────────────────
 
 describe('registration reconciliation — deterministic candidate rule (A2)', () => {
-  it.fails(
+  it(
     'the focused pane wins when one root has several live Work Items panes',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -364,7 +387,7 @@ describe('registration reconciliation — deterministic candidate rule (A2)', ()
     },
   );
 
-  it.fails(
+  it(
     'with no focused pane the highest pane id wins, and the choice is stable across repeated calls',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -391,7 +414,7 @@ describe('registration reconciliation — deterministic candidate rule (A2)', ()
 // ── Planner: purity ───────────────────────────────────────────────────
 
 describe('registration reconciliation — planner purity', () => {
-  it.fails(
+  it(
     'identical inputs return deeply equal plans and the plan carries no clock-derived field',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -419,7 +442,7 @@ describe('registration reconciliation — planner purity', () => {
 // ── Fail-safe (parent AC4) ────────────────────────────────────────────
 
 describe('registration reconciliation — fail-safe planning (parent AC4)', () => {
-  it.fails(
+  it(
     'AC5(d): a null live pane list yields an empty plan with a skip reason and never throws',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -431,7 +454,7 @@ describe('registration reconciliation — fail-safe planning (parent AC4)', () =
     },
   );
 
-  it.fails(
+  it(
     'AC4: a null (unreadable) registration map yields an empty plan with a skip reason and never throws',
     async () => {
       const { planProjectWorkspaceReconciliation: plan } = await loadReconcile();
@@ -445,7 +468,7 @@ describe('registration reconciliation — fail-safe planning (parent AC4)', () =
     },
   );
 
-  it.fails(
+  it(
     'an unreadable registration map or pane list leaves the durable file byte-identical when applied',
     async () => {
       const { planProjectWorkspaceReconciliation: plan, applyProjectWorkspaceReconciliation: apply } =
@@ -475,7 +498,7 @@ describe('registration reconciliation — fail-safe planning (parent AC4)', () =
 // ── Applier (parent AC1/AC2, idempotence) ─────────────────────────────
 
 describe('registration reconciliation — persisted applier', () => {
-  it.fails(
+  it(
     'refresh and register are written through the durable map and a prune removes its root',
     async () => {
       const { planProjectWorkspaceReconciliation: plan, applyProjectWorkspaceReconciliation: apply } =
@@ -516,7 +539,7 @@ describe('registration reconciliation — persisted applier', () => {
     },
   );
 
-  it.fails(
+  it(
     'idempotence: applying an already-correct registration plan writes nothing',
     async () => {
       const { planProjectWorkspaceReconciliation: plan, applyProjectWorkspaceReconciliation: apply } =
@@ -543,7 +566,7 @@ describe('registration reconciliation — persisted applier', () => {
     },
   );
 
-  it.fails(
+  it(
     'a write I/O failure is reported, never thrown (parent AC4)',
     async () => {
       const { planProjectWorkspaceReconciliation: plan, applyProjectWorkspaceReconciliation: apply } =

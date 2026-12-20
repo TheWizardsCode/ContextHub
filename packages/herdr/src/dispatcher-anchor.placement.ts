@@ -27,10 +27,11 @@
  * Moved verbatim out of `dispatcher-anchor.ts` (parent WL-0MVGKHCP9005SJPZ;
  * child WL-0MW0JHD2N004XAOS). No logic, signature or doc-comment change.
  * `resolveProjectWorkspace` and `getItemTabAnchor` are re-exported from the
- * `dispatcher-anchor.js` barrel; `normalizeRoot`, `comparePaneIds`,
- * `resolveItemTab` and the shared `findOrProvisionUnderLock` usage are
- * module-local and deliberately stay out of the barrel, so the public
- * surface is unchanged.
+ * `dispatcher-anchor.js` barrel; `normalizeRoot` is exported from this module
+ * so sibling reconciliation shares the exact rule, while it (like
+ * `comparePaneIds`, `resolveItemTab` and the shared `findOrProvisionUnderLock`
+ * usage) deliberately stays out of the barrel, so the public surface is
+ * unchanged.
  *
  * Layering: imports the contract labels/types from
  * `dispatcher-anchor.contract.js`, the output parser from
@@ -94,7 +95,7 @@ import {
  * slashes (keeping the filesystem root). Used so `HERDR_RESOLVED_CWD` and the
  * candidate worklog root compare equal modulo a trailing separator.
  */
-function normalizeRoot(p: string): string {
+export function normalizeRoot(p: string): string {
   if (p === '') return '';
   const resolved = path.resolve(p);
   return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
