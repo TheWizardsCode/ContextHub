@@ -1,6 +1,11 @@
 import { Command } from 'commander';
 import { createPluginContext, normalizeFieldsArgv } from '../../src/cli-utils.js';
-import { applyWorklogDirOverrideFromArgv, setWorklogDirOverride, getWorklogDirEnvOverride } from '../../src/worklog-paths.js';
+import { applyWorklogDirOverrideFromArgv, setWorklogDirOverride, getWorklogDirOverride, getWorklogDirEnvOverride } from '../../src/worklog-paths.js';
+import {
+  declaredWorklogDirOption,
+  isSandboxOptOut,
+  resolveStoreSandbox,
+} from './store-sandbox.js';
 // Import the shared throttler so the in-process harness can wait for any
 // scheduled GitHub tasks to drain when a parse timeout occurs. Accessing the
 // instance here is a pragmatic test-harness-only measure to avoid closing
@@ -59,13 +64,12 @@ import completionCommand from '../../src/commands/completion.js';
  *
  * Contract flag read by `tests/unit/cli-store-sandbox-guard.ts`
  * (WL-0MXRPB1NW007ECTE): `runInProcess()` (and so the in-process half of
- * `execAsync()`) establishes a sandbox store by default only once the central
- * choke point (I2, WL-0MXRPB8QK000WMKX) lands, so this is `false` today. I2
- * flips it to `true` alongside the sandbox implementation and the guard's RED
- * pin; while it is `false` the guard treats every in-process CLI call site
- * without `--worklog-dir` / a `worklogDir` option as an unsandboxed offender.
+ * `execAsync()`) establishes an explicit fixture store by default via
+ * `setWorklogDirOverride()` (the central choke point,
+ * WL-0MXRPB8QK000WMKX), so un-declared call sites are covered unless they opt
+ * out via the auditable `OPT_OUT_FILES` list.
  */
-export const INPROC_STORE_SANDBOX_DEFAULT = false;
+export const INPROC_STORE_SANDBOX_DEFAULT = true;
 
 const builtInCommands = [
   initCommand,
@@ -280,7 +284,22 @@ function splitShellArgs(cmd: string): string[] {
   return res;
 }
 
-export async function runInProcess(commandLine: string, timeoutMs: number = 15000): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
+export interface RunInProcessOptions {
+  /** Explicit cwd the invocation is being run for, when any. */
+  cwd?: string;
+  /** Whether `cwd` was explicitly passed by the caller. */
+  cwdIsExplicit?: boolean;
+  /** Explicit fixture store (equivalent to `--worklog-dir <path>`). */
+  worklogDir?: string;
+  /** `false` opts out of the default sandbox (audited by the static guard). */
+  sandbox?: boolean | string;
+}
+
+export async function runInProcess(
+  commandLine: string,
+  timeoutMs: number = 15000,
+  options: RunInProcessOptions = {},
+): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   inprocHarnessStats.calls += 1;
   const profile = startInprocProfile(commandLine);
   /** Monotonic clock for the current phase (0 when profiling is off). */
@@ -302,6 +321,22 @@ export async function runInProcess(commandLine: string, timeoutMs: number = 1500
   const normalizedArgs = normalizeFieldsArgv(args);
   mark('argv', phaseStart);
   profile?.setArgs(normalizedArgs);
+
+  // Central store choke point (WL-0MXRPB8QK000WMKX): establish/validate the
+  // fixture's store before any command code resolves paths. A would-be escape
+  // fails loudly here instead of mutating the wrong store.
+  const sandbox = resolveStoreSandbox({
+    args: normalizedArgs,
+    cwd: options.cwd,
+    cwdIsExplicit: options.cwdIsExplicit ?? options.cwd !== undefined,
+    worklogDir:
+      options.worklogDir ??
+      declaredWorklogDirOption(options as unknown as Record<string, unknown>),
+    optOut: isSandboxOptOut(options as unknown as Record<string, unknown>),
+  });
+  if (!sandbox.ok) {
+    return { stdout: '', stderr: `${sandbox.diagnostic}\n`, exitCode: 1 };
+  }
 
   phaseStart = markStart();
   // Capture stdout/stderr
@@ -353,9 +388,13 @@ export async function runInProcess(commandLine: string, timeoutMs: number = 1500
 
   // Mirror src/cli.ts: apply --worklog-dir from argv BEFORE creating the
   // plugin context so ctx.dataPath (and -f/--file defaults) reflect the
-  // override (WL-0MSAH26DD001XXST).
+  // override (WL-0MSAH26DD001XXST). Then pin the resolved fixture sandbox (the
+  // choke point), and restore the previous override when the run finishes so
+  // state never leaks between in-process calls.
   phaseStart = markStart();
+  const previousWorklogDirOverride = getWorklogDirOverride();
   applyWorklogDirOverrideFromArgv(normalizedArgs);
+  if (sandbox.worklogDir) setWorklogDirOverride(sandbox.worklogDir);
   mark('worklog_dir_override', phaseStart);
 
   try {
@@ -420,11 +459,15 @@ export async function runInProcess(commandLine: string, timeoutMs: number = 1500
         const name = actionCommand?.name?.() || thisCommand.name?.() || (thisCommand._name ?? '(unknown)');
         const opts = typeof actionCommand?.opts === 'function' ? actionCommand.opts() : (thisCommand.opts ? thisCommand.opts() : {});
         // Mirror src/cli.ts preAction: apply/clear the --worklog-dir override
-        // from commander's parsed options so path resolution stays consistent.
+        // from commander's parsed options so path resolution stays consistent,
+        // keeping the harness-established sandbox when no flag was supplied.
         if (opts && typeof opts === 'object' && 'worklogDir' in opts) {
           if (opts.worklogDir) setWorklogDirOverride(opts.worklogDir);
+          else if (sandbox.worklogDir) setWorklogDirOverride(sandbox.worklogDir);
           // Mirror the WL_WORKLOG_DIR fallback (flag > env > cwd).
           else setWorklogDirOverride(getWorklogDirEnvOverride());
+        } else if (sandbox.worklogDir) {
+          setWorklogDirOverride(sandbox.worklogDir);
         }
         lastActionName = name;
         lastActionOpts = opts || {};
@@ -616,6 +659,8 @@ export async function runInProcess(commandLine: string, timeoutMs: number = 1500
     console.info = origConsoleInfo;
     process.argv = origArgv;
     process.exitCode = origExitCode;
+    // Reset the store override to whatever the caller had before this run.
+    setWorklogDirOverride(previousWorklogDirOverride);
     mark('harness_restore', phaseStart);
     // Publish the record for the profiler once the harness has restored the
     // process globals, so the recorded total covers the whole call.

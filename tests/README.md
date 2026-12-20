@@ -234,9 +234,34 @@ agent-framework constant `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_V
 — currently the sole entry `WL_WORKLOG_DIR` (recorded assumption); a future
 entry must be added to it and to `tests/setup-tests.ts` together. If a test
 needs a specific store, it should either pass `--worklog-dir <path>` explicitly
-(the flag wins) or use `execWithInput` with an explicit `options.env`. The
-regression guards live in `tests/cli/worklog-dir-env-isolation.test.ts` and
-`tests/cli/store-pointer-leak.test.ts`.
+(the flag wins) or use `execWithInput` with an explicit `options.env`.
+
+Both repo-side layers sit under the **runner-side** scrub: the test skill's
+suite-command env builder (`test_runner.subprocess_env_with_scrubbed_overrides`
+→ `run_tests._suite_command_env`) calls
+`skill/shared/store_pointer_env.py::scrub_store_pointers()`
+(SA-0MXPLVKQA000GLNA) on every test subprocess environment. The suite-wide and
+per-invocation scrubs are defence-in-depth for callers that bypass the runner
+(a direct `vitest run` / `npm test` from a driven session).
+
+The pointer scrub is only one of the two leaks. The other is closed by the
+**harness-side store sandbox** (`WL-0MXRPB8QK000WMKX`): `tests/cli/cli-bundle.ts`
+(spawn path) and `tests/cli/cli-inproc.ts` (in-process path) are the central
+choke points that pin every fixture `wl` invocation to a sandbox store via
+`tests/cli/store-sandbox.ts` (`CLI_STORE_SANDBOX_DEFAULT` /
+`INPROC_STORE_SANDBOX_DEFAULT` both `true`), failing loudly when an invocation
+would resolve the repository's real `.worklog` — including a cwd inside a
+managed worktree, where `resolveWorklogDir()`'s deliberate worktree → main-store
+rule applies (product behaviour, unchanged). The auditable `OPT_OUT_FILES` list
+lives in `tests/unit/cli-store-sandbox-guard.ts`; see
+`docs/dev/worktree-isolation.md` § Fixture-sandbox invariant for the full
+contract and diagnostics.
+
+The regression guards live in `tests/cli/worklog-dir-env-isolation.test.ts`,
+`tests/cli/store-pointer-leak.test.ts`,
+`tests/cli/worktree-bundle-store-isolation.test.ts`,
+`tests/cli/cli-store-sandbox.test.ts` and
+`tests/unit/no-unsandboxed-cli-store.test.ts`.
 
 ## Continuous Integration
 

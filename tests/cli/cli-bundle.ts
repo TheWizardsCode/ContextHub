@@ -60,6 +60,13 @@ import { spawnSync, type SpawnSyncOptions } from 'child_process';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { resolveTsxBin } from '../test-utils.js';
+import {
+  declaredWorklogDirOption,
+  isSandboxOptOut,
+  quoteShellArg,
+  resolveStoreSandbox,
+  scrubStorePointers,
+} from './store-sandbox.js';
 
 const require = createRequire(import.meta.url);
 
@@ -73,14 +80,12 @@ export const cliSourcePath = path.join(repoRoot, 'src', 'cli.ts');
  * Does the spawn path supply a store sandbox by default?
  *
  * Contract flag read by `tests/unit/cli-store-sandbox-guard.ts`
- * (WL-0MXRPB1NW007ECTE): `runCliProcess()` establishes a sandbox store by
- * default only once the central choke point (I2, WL-0MXRPB8QK000WMKX) lands,
- * so this is `false` today. I2 flips it to `true` alongside the sandbox
- * implementation and the guard's RED pin; while it is `false` the guard treats
- * every call site without `--worklog-dir` / a `worklogDir` option as an
- * unsandboxed offender.
+ * (WL-0MXRPB1NW007ECTE): `runCliProcess()` and
+ * `rewriteCliCommandToBundle()` establish an explicit fixture store by default
+ * (the central choke point, WL-0MXRPB8QK000WMKX), so un-declared call sites are
+ * covered unless they opt out via the auditable `OPT_OUT_FILES` list.
  */
-export const CLI_STORE_SANDBOX_DEFAULT = false;
+export const CLI_STORE_SANDBOX_DEFAULT = true;
 
 /** How old (ms) an orphaned sibling bundle directory must be to be swept. */
 const STALE_BUNDLE_MS = 60 * 60 * 1000;
@@ -220,20 +225,68 @@ export function isBundled(): boolean {
   return buildBundle() !== null;
 }
 
+/** Options accepted by `runCliProcess()` (spawn options + sandbox controls). */
+export interface RunCliProcessOptions extends SpawnSyncOptions {
+  /** Explicit fixture store (equivalent to `--worklog-dir <path>`). */
+  worklogDir?: string;
+  /** `false` opts out of the default sandbox (audited by the static guard). */
+  sandbox?: boolean | string;
+}
+
+/** Resolve a `SpawnSyncOptions.cwd` value (string or file URL) to a path. */
+function optionCwd(cwd: SpawnSyncOptions['cwd']): string | undefined {
+  if (cwd === undefined) return undefined;
+  if (typeof cwd === 'string') return cwd;
+  try {
+    return fileURLToPath(cwd);
+  } catch {
+    return String(cwd);
+  }
+}
+
 /**
  * Drop-in replacement for `spawnSync(process.execPath, [tsxBin, cliPath, ...])`.
- * Runs the CLI with `args` in a real subprocess.
+ * Runs the CLI with `args` in a real subprocess, pinned to the fixture's store
+ * sandbox (`--worklog-dir`) unless the caller declared one itself or opted out.
+ *
+ * A resolution that would escape the declared sandbox — including the
+ * managed-worktree → main-checkout rule — fails loudly with a diagnostic
+ * naming the resolved store path and call site, without spawning.
  */
 export function runCliProcess(
   args: string[],
-  options: SpawnSyncOptions = {}
+  options: RunCliProcessOptions = {}
 ): { status: number | null; stdout: string; stderr: string } {
+  const {
+    worklogDir: declaredWorklogDir,
+    sandbox: sandboxOption,
+    ...spawnOptions
+  } = options;
+  const cwd = optionCwd(spawnOptions.cwd);
+  const decision = resolveStoreSandbox({
+    args,
+    cwd,
+    cwdIsExplicit: spawnOptions.cwd !== undefined,
+    worklogDir:
+      declaredWorklogDir ??
+      declaredWorklogDirOption({ worklogDir: declaredWorklogDir, sandbox: sandboxOption }),
+    optOut: isSandboxOptOut({ sandbox: sandboxOption }),
+  });
+  if (!decision.ok) {
+    return { status: 1, stdout: '', stderr: `${decision.diagnostic}\n` };
+  }
+
+  const finalArgs =
+    decision.inject && decision.worklogDir
+      ? ['--worklog-dir', decision.worklogDir, ...args]
+      : args;
   const [executable, script] = cliInvocation();
-  const res = spawnSync(executable, [script, ...args], {
+  const res = spawnSync(executable, [script, ...finalArgs], {
     encoding: 'utf-8',
     timeout: 60_000,
     maxBuffer: 20 * 1024 * 1024,
-    ...options,
+    ...spawnOptions,
+    env: scrubStorePointers(spawnOptions.env ?? process.env),
   });
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
 }
@@ -244,16 +297,49 @@ export function runCliProcess(
  *
  * Callers that build a command string (e.g. `execAsync`'s `init` path) keep
  * their quoting and argument text verbatim; only the `tsx <entry>` prefix is
- * replaced. When the bundle is unavailable the command is returned unchanged
- * so the original tsx path still works.
+ * replaced and, when the caller did not declare a store, the resolved
+ * `--worklog-dir <sandbox>` is injected. When the bundle is unavailable the
+ * original tsx path still runs with the same sandbox rules (fail-soft).
  */
-export function rewriteCliCommandToBundle(command: string): string {
-  const entry = buildBundle();
-  if (!entry) return command;
+export interface RewriteCliOptions {
+  /** cwd the shell command will run in (for sandbox resolution). */
+  cwd?: string;
+  /** Whether `cwd` was explicitly passed by the caller. */
+  cwdIsExplicit?: boolean;
+  /** Explicit fixture store (equivalent to `--worklog-dir <path>`). */
+  worklogDir?: string;
+  /** `false` opts out of the default sandbox (audited by the static guard). */
+  sandbox?: boolean | string;
+}
 
+export function rewriteCliCommandToBundle(
+  command: string,
+  options: RewriteCliOptions = {}
+): string {
   const escapedSource = cliSourcePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // `tsx <entry>` — optionally preceded by a path to a tsx binary.
   const tsxPrefix = new RegExp(`^(\\s*)(?:\\S*tsx\\s+)?${escapedSource}`);
-  if (!tsxPrefix.test(command)) return command;
-  return command.replace(tsxPrefix, `$1${process.execPath} ${entry}`);
+  const match = command.match(tsxPrefix);
+  if (!match) return command;
+
+  const decision = resolveStoreSandbox({
+    command,
+    cwd: options.cwd,
+    cwdIsExplicit: options.cwdIsExplicit ?? options.cwd !== undefined,
+    worklogDir:
+      options.worklogDir ??
+      declaredWorklogDirOption({ worklogDir: options.worklogDir, sandbox: options.sandbox }),
+    optOut: isSandboxOptOut({ sandbox: options.sandbox }),
+  });
+  if (!decision.ok) {
+    throw new Error(decision.diagnostic);
+  }
+
+  const entry = buildBundle();
+  let replacement = entry ? `${match[1]}${process.execPath} ${entry}` : match[0];
+  if (decision.inject && decision.worklogDir) {
+    replacement += ` --worklog-dir ${quoteShellArg(decision.worklogDir)}`;
+  }
+  if (!entry && !decision.inject) return command;
+  return command.replace(tsxPrefix, () => replacement);
 }

@@ -104,21 +104,114 @@ suite ran"). Two layers keep this from happening:
    enforced by `tests/cli/fixture-git-env.test.ts`. Mirrors
    `skill/shared/git_sandbox.py::fixture_git_env()`.
 
-**Worklog-store pinning in fixtures (WL-0MXTGZ2ZH003WHSI, WL-0MXRPB56O005N6R3).** `WL_WORKLOG_DIR`
-is honoured above cwd discovery, so a fixture that creates work items must pin
-its store explicitly (`--worklog-dir <tempDir>/.worklog`) instead of relying on
-cwd or the inherited environment. The store-pointer set
-(`STORE_POINTER_ENV_VARS`, mirroring the agent-framework
-`skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`) is additionally
-scrubbed at two layers, like the `GIT_*` overrides above: suite-wide in
-`tests/setup-tests.ts` (so a direct `vitest run` from a driven session is
-hermetic, WL-0MXRPAUFW008TVN0) and per invocation in
-`tests/cli/cli-helpers.ts` (`execAsync` on both execution paths, and
-`execWithInput`'s ambient environment) and `tests/cli/git-helpers.ts`
-(`fixtureGitEnv()`). The implement-tier fixture
+### Fixture-sandbox invariant (WL-0MXQU2IW5000PCSD)
+
+A test fixture's `wl` invocation must **never** resolve the enclosing
+repository's real `.worklog` store. Two product behaviours would otherwise make
+that the default:
+
+1. `WL_WORKLOG_DIR` is honoured **above** cwd discovery
+   (`src/worklog-paths.ts::applyWorklogDirOverrideFromArgv`, precedence
+   flag > env > cwd, WL-0MXNREW6F0059ZB0) and a driven agent session exports it
+   (`implement.py drive` child-env injection).
+2. `resolveWorklogDir()` deliberately implements *one store per repo*
+   (SA-0MVE34D9B005TUYJ AC4): a cwd inside a managed worktree
+   (`.worklog/worktrees/<name>`) whose own `.worklog` is the
+   `git worktree add` stub resolves to the **enclosing main checkout's** store
+   (WL-0MXTGZ2ZH003WHSI).
+
+On 2026-12-17 fixtures hit both paths: 297 `TEST-*` rows landed in the live DB
+and a runaway fixture (PID 283015) held the production mutation lock
+(`.worklog/worklog-data.jsonl.lock`) for ~10 hours (WL-0MXQU2IW5000PCSD). The
+harness now guarantees the invariant at every CLI entry point.
+
+**Product resolution is unchanged.** `resolveWorklogDir()`'s worktree →
+main-store rule is deliberate product behaviour (one store per repo; two
+independent mutation locks would clobber each other), not a bug, and `wl` still
+honours `WL_WORKLOG_DIR` above cwd discovery for normal use. The fix is
+entirely harness-side: tests pin their own store, and product resolution is not
+weakened.
+
+**Central choke point (WL-0MXRPB8QK000WMKX).** `tests/cli/store-sandbox.ts`
+holds the shared resolution and validation (`resolveStoreSandbox()`). The two
+harness entry points are the only places that establish a fixture's store:
+
+- `tests/cli/cli-bundle.ts` — the bundled spawn path (`runCliProcess()` /
+  `rewriteCliCommandToBundle()`), exporting the contract flag
+  `CLI_STORE_SANDBOX_DEFAULT = true`; and
+- `tests/cli/cli-inproc.ts` — the in-process path routed by `execAsync()`,
+  exporting `INPROC_STORE_SANDBOX_DEFAULT = true`.
+
+While a flag is `true`, an invocation that declares no store is pinned to a
+sandbox automatically: a safe temp fixture cwd's `.worklog`, otherwise the
+shared temporary store created once per worker process
+(`sharedTempSandboxStore()`, preserving the bundled-CLI speed-up). An explicit
+declaration wins and is validated — `--worklog-dir <path>` in argv, or a
+`worklogDir` / `sandbox` option. An implicit cwd inside the checkout (the
+vitest worker root) falls back to the shared temporary store rather than
+inspecting the production store.
+
+**Opt-out list.** `tests/unit/cli-store-sandbox-guard.ts` scans every watched
+CLI invocation call site under `tests/` (`runCliProcess()`,
+`rewriteCliCommandToBundle()`, in-process `execAsync()`) with the TypeScript
+compiler API (syntax only — no program, no per-spawn `git`/`wl` shelling out). A
+call site is sandboxed when it declares `--worklog-dir` or a
+`worklogDir` / `sandbox` option, or when the matching central default flag is
+`true`. The only exemptions without a declaration are the entries in the
+auditable `OPT_OUT_FILES` map — today the four cross-repo suites
+(`tests/cross-repo-dep-edges.test.ts`, `tests/cross-repo-gating.test.ts`,
+`tests/cross-repo-isolation.test.ts`, `tests/cross-repo-project-add.test.ts`)
+that build real local git checkouts and run the CLI in each consumer checkout
+via cwd, each with a recorded reason; adding one is a visible diff. An explicit
+`sandbox: false` outside that list is always an offender.
+
+**Fail loudly, not silently.** When an invocation would declare or resolve the
+enclosing repository's real `.worklog`, or an explicit cwd would resolve the
+main checkout store across a managed-worktree stub, the harness refuses with a
+diagnostic naming the resolved store path, the declared store, the cwd and the
+fixture call site (`file:line`) instead of mutating it.
+
+**Two-layer `WL_WORKLOG_DIR` scrub and the runner-side scrub
+(WL-0MXRPAUFW008TVN0, WL-0MXRPB56O005N6R3).** The store-pointer set is the
+shared TypeScript constant `STORE_POINTER_ENV_VARS`
+(`tests/cli/store-pointer-env.ts`, re-exported by `tests/cli/git-helpers.ts`),
+currently the sole entry `WL_WORKLOG_DIR`, mirroring the agent-framework
+constant `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`. Like the
+`GIT_*` overrides above, it is scrubbed at two repo-side layers:
+
+1. *Suite-wide:* `tests/setup-tests.ts` deletes every entry once, before any
+   test file runs, so even a direct `vitest run` / `npm test` from a driven
+   session is hermetic.
+2. *Per invocation:* `tests/cli/cli-helpers.ts` scrubs the set from both
+   `execAsync()` execution paths (the subprocess environment copy and the
+   in-process `runInProcess` call, temporarily deleting and restoring
+   `process.env`) and from `execWithInput()`'s ambient environment;
+   `tests/cli/git-helpers.ts::fixtureGitEnv()` scrubs the same list from every
+   fixture git environment; `tests/cli/store-sandbox.ts::scrubStorePointers()`
+   copies an environment with the set removed.
+
+These repo-side layers sit **under** the runner-side scrub: the agent
+framework's test runner builds the suite subprocess environment with
+`skill/shared/store_pointer_env.py::scrub_store_pointers()`
+(SA-0MXPLVKQA000GLNA, called from
+`test_runner.subprocess_env_with_scrubbed_overrides` /
+`run_tests._suite_command_env`). The runner-side scrub covers suite commands
+launched through the test skill; the two repo-side layers are defence-in-depth
+for callers that bypass the runner (a direct `vitest run` / `npm test` from a
+driven session, or a fixture invoked outside the suite command). A future
+pointer must be added to the agent-framework set and to
+`tests/cli/store-pointer-env.ts` and `tests/setup-tests.ts` together.
+
+The implement-tier fixture
 (`packages/herdr/src/implement-tier-blocked-exclusion.test.ts`) pins every
 invocation and carries a regression test that points `WL_WORKLOG_DIR` at a
-sentinel store.
+sentinel store. The regression suites are `tests/cli/store-pointer-leak.test.ts`
+(both scrub layers and the sentinel store),
+`tests/cli/worktree-bundle-store-isolation.test.ts` (bundled CLI from a
+worktree cwd leaves the main checkout's `worklog.db` row count and
+`worklog-data.jsonl.lock` untouched), `tests/cli/cli-store-sandbox.test.ts`
+(resolver, diagnostics and opt-out) and the guard
+`tests/unit/no-unsandboxed-cli-store.test.ts`.
 
 ## Module resolution in a worktree
 
@@ -373,6 +466,10 @@ propagation).
 | Temp-worktree branch handling, target validation, hook guards, `GIT_DIR` leak | `tests/sync-worktree.test.ts` |
 | Rewrite/force-push against a real polluted remote | `tests/rewrite-and-force-push.test.ts` |
 | Hermetic fixture git env (fixtureGitEnv) + no non-hermetic fixtures invariant | `tests/cli/fixture-git-env.test.ts` |
+| Store-pointer scrub at both repo-side layers (suite-wide + per invocation) | `tests/cli/store-pointer-leak.test.ts` |
+| Worktree-cwd bundled CLI leaves the main checkout DB and lock untouched | `tests/cli/worktree-bundle-store-isolation.test.ts` |
+| Store-sandbox resolution, fail-loud diagnostics and opt-out | `tests/cli/cli-store-sandbox.test.ts` |
+| Guard: no unsandboxed CLI store in fixtures | `tests/unit/no-unsandboxed-cli-store.test.ts` |
 | Sync-family layering, size ceiling and frozen barrel surface | `tests/sync/split-guard.test.ts` |
 | Race-tolerant repo-wide walker (concurrent worktree churn) | `tests/unit/repo-file-walk.test.ts` |
 | Icons repo-wide import guard (uses the walker) | `tests/unit/icons.test.ts` |

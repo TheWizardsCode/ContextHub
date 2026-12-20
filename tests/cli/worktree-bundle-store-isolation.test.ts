@@ -30,15 +30,14 @@
  * (in-process path, routed via `execAsync`) pin every fixture invocation to
  * its own store. `resolveWorklogDir()`'s product behaviour is unchanged.
  *
- * ## RED pins
+ * ## RED pin history
  *
- * This item is the test-first slice of the epic: both specs below are
- * RED-pinned with `it.fails` so the tree stays green while the sandbox is
- * absent. Against the current code the `create` resolves to the fixture's
- * enclosing store, adds a row and fails the row-count assertion — so each
- * `it.fails` spec passes (the assertion really is red). When I2 lands, flip
- * `it.fails(` → `it(` for both specs: the sandbox keeps the enclosing store
- * untouched and the assertion goes green.
+ * This item is the test-first slice of the epic: both specs below were
+ * RED-pinned with `it.fails` while the sandbox was absent (the `create`
+ * resolved to the fixture's enclosing store and failed the row-count
+ * assertion). I2 (`WL-0MXRPB8QK000WMKX`) landed the central choke point and
+ * flipped both specs to plain `it(`: the sandbox keeps the enclosing store
+ * untouched and the assertions are green.
  *
  * Each fixture is a self-contained temp directory (no production store, no git
  * repository) and scrubs `WL_WORKLOG_DIR` from the environment handed to the
@@ -183,14 +182,12 @@ describe('worktree bundle store isolation (WL-0MXRPAXUK000P7ZJ)', () => {
     }
   });
 
-  it.fails(
+  it(
     'bundled CLI spawned with cwd inside a managed worktree leaves the enclosing main store untouched (cli-bundle.ts)',
     () => {
-      // RED-pinned until I2 (WL-0MXPB8QK000WMKX) lands the central sandbox.
-      // Today `runCliProcess()` spawns the bundle with cwd discovery allowed,
-      // and `resolveWorklogDir()` routes a managed-worktree stub to the
-      // enclosing repo's store — so the `create` below inserts a row into the
-      // fixture's "main checkout" store and the row-count assertion fails.
+      // The choke point (WL-0MXRPB8QK000WMKX) refuses an explicit worktree cwd
+      // that would cross into the enclosing checkout's store; either a refusal
+      // (non-zero) or a sandboxed temp store leaves the enclosing store intact.
       const fixture = makeWorktreeFixture(tempDirs);
       const rowsBefore = countWorkItems(fixture.dbPath);
       const lockBefore = readLockSnapshot(fixture.lockPath);
@@ -211,11 +208,11 @@ describe('worktree bundle store isolation (WL-0MXRPAXUK000P7ZJ)', () => {
     },
   );
 
-  it.fails(
+  it(
     'in-process CLI routing with cwd inside a managed worktree leaves the enclosing main store untouched (cli-inproc.ts)',
     async () => {
-      // RED-pinned until I2 (WL-0MXPB8QK000WMKX) lands the central sandbox in
-      // `execAsync()`'s in-process routing (`runInProcess`, cli-inproc.ts).
+      // The choke point (WL-0MXRPB8QK000WMKX) refuses an explicit worktree cwd
+      // in `execAsync()`'s in-process routing (`runInProcess`, cli-inproc.ts).
       const fixture = makeWorktreeFixture(tempDirs);
       const rowsBefore = countWorkItems(fixture.dbPath);
       const lockBefore = readLockSnapshot(fixture.lockPath);
