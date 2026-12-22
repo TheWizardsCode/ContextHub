@@ -169,6 +169,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.head-scan.ts` | Bounded head/extension candidate scan over ONE root, plus the registered-root sweep that applies it per root in round-robin order | `dispatchFromOwnHead`, `dispatchFromRegisteredRoots` |
 | `downtime-worker.worker-contract.ts` | The injected dependency boundary (`DowntimeWorkerDeps`) + config/result/handle types | `DowntimeWorker`, `DowntimeWorkerDeps` |
 | `downtime-worker.launch-fence.ts` | One-per-idle-window launch fence (closes the stale-status launch window) | `createIdleWindowLaunchFence` |
+| `downtime-worker.dependency-blocked.ts` | Per-offer quarantine for live `dependency-blocked` coordination offers (WL-0MXYKKJGH000TMMS): a blocked offer is skipped (attributed, no re-attempt) for a 15 min TTL instead of being re-attempted every tick | `isDependencyOfferQuarantined`, `quarantineDependencyOffer` |
 | `downtime-worker.orchestrator-dispatch.ts` | Per-tick dispatch admission and the dispatch attempt (shared tick context) | *(internal to the orchestrator)* |
 | `downtime-worker.orchestrator-signals.ts` | The observation/state writers the orchestrator composes: the three-strike pause, the capacity-starvation signal and the shared refusal-field composition | `refusalDecisionFields`, `pauseAfterPersistentErrors`, `writeCapacityStarvationSignal` |
 | `downtime-worker.orchestrator-tick.ts` | The per-tick state machine: markers, leader/check-in, cooldown/three-strike, decision log | *(internal to the orchestrator)* |
@@ -5751,18 +5752,33 @@ to the next candidate ONLY for an allow-listed **continuable hold**:
   per-offer `offerRejections` token) and steps to the next candidate/root. A
   failed read for one item must never abort the tick (the motivating
   regression: one foreign blocker starved the whole schedule).
-  `dependency-blocked` — a LIVE edge — stays terminal for the tick exactly as
-  before: it is a fact about the item, not a broken read.
+- **live dependency-blocked offer (leader offer loop only)** —
+  `dependency-blocked` (WL-0MXYKKJGH000TMMS): a live outbound dependency is a
+  fact about the ITEM, not a whole-tick abort. The leader's offer loop records
+  the hold, attributes the offer (`offerRejections` token
+  `dependency-blocked` with the offer's `workItemId`) and steps on to the
+  entry's remaining offers, the remaining entries and the fallbacks, so a
+  blocked root can never pin the fair-share cursor and starve every other
+  project. The blocked offer is then **quarantined** for `15 min`
+  (`downtime-worker.dependency-blocked.ts`, machine-scoped
+  `downtime-dependency-quarantine.json`): later ticks inside the TTL step over
+  it (attributed, no dispatch attempt) instead of re-running the dependency
+  read every tick, and it is re-attempted once after the TTL lifts. When
+  nothing dispatches the terminal reason is `dependency-blocked` naming the
+  blocked item's `workItemId` (never `no-candidate`). Head scans still skip
+  blocked candidates at selection and treat the claim-boundary refusal as
+  terminal (`isContinuableHoldOutcome` is unchanged).
 
 Everything else is **terminal/strike-worthy** and returns immediately, ending
 the tick exactly as before: `wl-error`, `spawn-failed`, `marker-write-failed`,
-`anchor-unavailable`, `dependency-blocked`, … The rule lives in ONE allow-list
+`anchor-unavailable`, … The rule lives in ONE allow-list
 predicate (`isContinuableHoldOutcome`,
 `downtime-worker.dispatch-contract.ts`) used identically by
 `dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It is
 deliberately an allow-list, not a deny-list, so a new refusal class must be
-added explicitly and can never be swallowed into a silent retry loop. When
-nothing else dispatches, each recorded hold keeps its own neutral terminal
+added explicitly and can never be swallowed into a silent retry loop. (The
+leader offer loop handles the live `dependency-blocked` hold explicitly — see
+above.) When nothing else dispatches, each recorded hold keeps its own neutral terminal
 reason — a failed dependency read reports `dependency-lookup-failed`, never
 `no-candidate`, so no empty-backlog cooldown is armed for a broken read.
 
@@ -7033,8 +7049,9 @@ else dispatches, the tick still reports `dependency-lookup-failed` — never
 `no-candidate`, so no empty-backlog cooldown is armed for a broken read. The
 offer path surfaces the same token as its `EmptyOfferAttribution.reason`. A
 chain that legitimately bottoms in closed / non-dispatchable items simply
-dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) stays
-terminal for the tick exactly as before.
+dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) on the
+leader's offer loop is a continuable, quarantined hold since WL-0MXYKKJGH000TMMS
+(see *Continuable vs terminal outcomes* above).
 
 **Foreign (cross-project) blockers are read from the edge, not from
 `wl show`** (WL-0MXFE9LYA0064APG). A blocker whose id belongs to a sibling
@@ -8712,6 +8729,19 @@ siblings are kept; the oldest is dropped. The retained window is therefore
 below `maxEntries × maxRotatedFiles + 1` — with the shipped default
 (500/file × 3 rotated) the coordination log always holds between 1,501 and
 2,000 entries, with disk bounded to ~2,000 JSONL lines.
+
+**No-dispatch decision rate limiting is PER REASON (WL-0MXYKKJGH000TMMS AC4).**
+The decision writer (`recordDecision`, `downtime-worker.orchestrator-dispatch.ts`)
+records each refusal/observation reason at most once per
+`DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS` (10 min). The limit was previously a
+single-slot `lastDecisionReason` check, so two alternating reasons (the incident's
+`dependency-blocked` refusal and the `idle-age-qualified` observation, every ~6 s)
+reset each other and were written on every tick — rotating the 500-entry file
+every ~40 min and discarding 12 h of dispatch history. Each reason now carries
+its own last-write instant (`ctx.decisionReasonWrittenAt`), so a reason change
+still writes immediately (first sighting) while alternating repeats are
+deduplicated; a legacy context without the map falls back to the single-slot
+check unchanged. A 12 h window at the observed cadence is now a few dozen lines.
 
 **Retained TIME depends on the tick rate — the ≥ 24 h claim was wrong
 (WL-0MWT3Z9M9002Z9BF AC4).** The bound above is in ENTRIES, not hours. It was
