@@ -48,6 +48,14 @@ export interface CoordinationLogEntry {
   /** Work item id offered at a check-in (or null/absent when emptied). */
   workItemId?: string | null;
   /**
+   * Work item id a terminal refusal is scoped to (WL-0MXZCT8FC001QXYT):
+   * copied from the dispatch outcome's `workItemId` on an item-scoped refusal
+   * (e.g. `dependency-blocked`, `wl-error`, `spawn-failed`) so the watchdog's
+   * decision-log reader can name the offending item. Additive/optional: every
+   * non-item-scoped row is unchanged.
+   */
+  itemId?: string;
+  /**
    * Number of entries removed by a prune operation: `1` on each PER-ENTRY
    * prune record (a tick's tally is its number of `prune` records — one
    * record per pruned entry, never one per tick).
@@ -367,9 +375,10 @@ export interface CoordinationLogEntry {
  * whole current file rotates to `.1` and a fresh current file starts, so the
  * entry that triggers the rotation is never lost). `policy` is optional and
  * defaults to `COORDINATION_LOG_MAX_ENTRIES` ×
- * `COORDINATION_LOG_MAX_ROTATED_FILES` (documented default 500/file × 3
- * rotated). The bound is in ENTRIES; measured at the observed ≈ 207
- * decisions/hour it retains ≈ 6.5–9.7 h, NOT ≥ 24 h (see
+ * `COORDINATION_LOG_MAX_ROTATED_FILES` (documented default 1,000/file × 4
+ * rotated = 5,000 entries). The bound is in ENTRIES; the 12 h stall window fits
+ * at the current 10 s tick cadence even in the worst case (4,320 ticks) and
+ * the measured ≈ 207 decisions/hour spans ≈ 24 h (see
  * `docs/dev/downtime-dispatcher.md` § Retention & rotation). Fail-closed:
  * never throws; a write failure is swallowed (audit logging must never crash
  * the worker).

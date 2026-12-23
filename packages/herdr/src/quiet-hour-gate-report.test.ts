@@ -376,9 +376,9 @@ describe('reduceQuietHourGateReport', () => {
 
   it('records the retention budget that bounds the window', () => {
     const report = reduceQuietHourGateReport({ records: [], dispatches: [] });
-    expect(report.retention.maxEntries).toBe(500);
-    expect(report.retention.maxRotatedFiles).toBe(3);
-    expect(report.retention.retainedEntryBudget).toBe(2000);
+    expect(report.retention.maxEntries).toBe(1000);
+    expect(report.retention.maxRotatedFiles).toBe(4);
+    expect(report.retention.retainedEntryBudget).toBe(5000);
     expect(report.caveats.length).toBeGreaterThan(0);
   });
 });

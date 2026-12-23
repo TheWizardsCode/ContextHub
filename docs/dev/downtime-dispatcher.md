@@ -7479,8 +7479,10 @@ run was **3**, twice (SorraAgents 2026-11-22T21:02Z→21:35Z; Tableau-Card-Engin
 **exactly** on the decision-covered sub-window (03:17Z→10:07Z, 13 dispatches,
 max `consecutiveRunLength` 2): every dispatch has exactly one matching
 `dispatched` decision row. Two measured evidence limits qualify the result: the
-leader's decision log rotates ≈ every 2.2 h at the observed tick rate (466
-decision rows per 2 h 15 m; four 500-line generations ≈ 6.5 h), so the first 40
+leader's decision log rotated ≈ every 2.2 h at the tick rate then (466
+decision rows per 2 h 15 m; four 500-line generations ≈ 6.5 h — since
+WL-0MXZCT8FC001QXYT the default is 1,000 lines × 5 files, ≥ 12 h at tick
+cadence), so the first 40
 dispatches have no decision-log counterpart and the two runs' precondition
 cannot be re-derived; and the run-length read is per-leader (its own log's
 current file), so a leadership hand-off resets it to the fail-open `1`. In the
@@ -7543,9 +7545,9 @@ leader instance `8aed93da-…`, contiguous 09:32Z→17:00Z), so the accounting
 identity is checked across **every** dispatch in the window rather than a
 decision-covered sub-window. The older window could verify only its last 13
 dispatches because its earlier generations had already rotated past the window
-start; at ≈ 6.5–9.7 h of retention (see [Retention &
-rotation](#rolling-log-trimming-retention--rotation)) a window chosen inside
-the retained history verifies completely.
+start; the retained window is now ≥ 12 h at the tick cadence (5,000 entries,
+see [Retention & rotation](#rolling-log-trimming-retention--rotation)) so the
+same evidence window is preserved with margin.
 
 Counts (rows with a `paneId`, deduped; project key = `cwd` basename): **13
 dispatches, 4 active projects, even share 3.25**:
@@ -7716,9 +7718,10 @@ dispatching defect in the peers:
 
 *Evidence retention for a three-day audit (WL-0MWT3Z9M9002Z9BF AC4).* The
 leader's decision log is **not** a three-day store: re-measured at the observed
-tick rate (466 decision rows in 2 h 15 m ⇒ ≈ 207 decisions/h; 500-line cap ×
-4 files ≈ 2,000 rows) it retains only ≈ **6.5–9.7 h**, not the ≥ 24 h the
-retention policy previously claimed. Claims that therefore **cannot** be
+tick rate (466 decision rows in 2 h 15 m ⇒ ≈ 207 decisions/h; 1,000-line cap ×
+5 files ≈ 5,000 rows) it retains ≈ **24 h** at the measured rate, and always
+≥ 12 h at the 10 s tick cadence even at one row per tick — though still not
+the multi-day store the retention policy once claimed. Claims that therefore **cannot** be
 re-derived after rotation: (a) the per-tick peer-admissibility check at the
 moment of a run (used for attribution), and (b) the precise dispatch time of
 any dispatch older than the retained window. The **aggregates an operator MUST
@@ -8093,6 +8096,304 @@ as fallback — they are orphaned and ignored. Guarantees:
   for per-project observability; they are not migrated — stale per-worklog
   coordination files do not imply log migration.
 
+## Watchdog snapshot and fault classifier (WL-0MXZCT4BD0088C25)
+
+The machine-level downtime-dispatch watchdog observes and diagnoses a stalled
+dispatch pipeline. This read-only slice covers **observe → diagnose**: one
+snapshot per run and exactly one classified fault verdict with evidence, in
+human and `--json` form. Remediation (bounded cursor charge, item
+WL-0MXZCT5SA005EBU1), Discord escalation (WL-0MXZCT7360028Q2J), the installer
+and dry-run enablement (WL-0MXZCT9X80089SKP) and the dispatcher decision-log
+heartbeat (WL-0MXZCT8FC001QXYT) are sibling work items.
+
+### Module layout
+
+| Module | Responsibility | Exports |
+|---|---|---|
+| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; remediation mutation allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_READ_ONLY_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_BOOKKEEPING_SEAMS`, `WATCHDOG_NOTIFICATION_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
+| `downtime-watchdog.types.ts` | Pure snapshot/verdict vocabulary + production thresholds | `WatchdogSnapshot`, `WatchdogVerdict`, `WatchdogEvidence`, `WatchdogFaultClass`, `WATCHDOG_STALL_THRESHOLD_MS` (45 min), `WATCHDOG_IDLE_AGE_THRESHOLD_SECONDS` (600 s) |
+| `downtime-watchdog.snapshot.ts` | Read-only snapshot collector + pure parsers, reusing the dispatcher's own parsers | `collectWatchdogSnapshot`, `isReadOnlyWatchdogExecArgv`, `parseDecisionRows`, `parseDispatchLogText`, `parseLeaderLease`, `parseCursorSnapshot` |
+| `downtime-watchdog.classifier.ts` | Pure precedence-ordered fault classifier (no I/O, no clock read) | `classifyWatchdogSnapshot` |
+| `downtime-watchdog.remediation.ts` | Bounded, allow-listed remediation keyed by fault class (only `root-starvation` → cursor charge) + state/log bookkeeping | `remediateWatchdogVerdict`, `WATCHDOG_REMEDIATION_ALLOWLIST`, `parseWatchdogRemediationState`, `WATCHDOG_ACTION_RATE_LIMIT_MS`, `WATCHDOG_MAX_CONSECUTIVE_UNSUCCESSFUL` |
+| `downtime-watchdog.escalation.ts` | Discord episode escalation: `discord.webhook_url` precedence loader, embed builder, episode/reminder/recovery bookkeeping in the shared state file | `escalateWatchdogVerdict`, `resolveDiscordWebhookUrl`, `buildWatchdogEscalationEmbed`, `buildWatchdogAllClearEmbed`, `parseSimpleYaml` |
+| `downtime-watchdog.ts` | Run entry + human/JSON verdict + remediation + escalation renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson`, `formatWatchdogRunHuman`, `formatWatchdogRunJson` |
+| `scripts/downtime-watchdog.ts` | Thin CLI entry under `tsx`; the production `WatchdogDeps` wiring (subprocess/HTTP/state read, cursor charge, state/log writes) | `parseWatchdogCliArgs`, `runWatchdogCli`, `createProductionWatchdogDeps` |
+
+### Snapshot sources
+
+Every source is read through the injected `WatchdogDeps` boundary (`exec`,
+`httpGet`, `readState`); no watchdog module imports a subprocess, network or
+filesystem primitive directly (static scan in
+`downtime-watchdog.safety.test.ts`). Reads are fail-open: a missing or
+unreadable source becomes absent evidence, never a throw.
+
+| Source | Read | Mapped snapshot field |
+|---|---|---|
+| `downtime-leader-lease.json` (machine coordination dir) | `readState` | `leaderLease` (`leaderId`, `root` resolved from the coordination entry, `updatedAt`, `ttlSeconds`, `expiresAt`) |
+| `downtime-coordination.json` | `readState` | `coordinationEntries` (offers, `lastUpdated`, `heldReason`) |
+| check-in rows in each root's `downtime-coordination.log*` | `readState` | `instancesCheckingIn` (plus freshness of coordination entries, 2 × the 5-min check-in cadence) |
+| `downtime-round-robin-by-root.json` | `readState` | `cursorFile` (schema v2, legacy v1 flat map migrated on read) |
+| `dispatch-budget.json` + `budget.json` caps | `readState` | `budget` (`liveByKind`, `caps`) and `implementCap` |
+| every root's `downtime-dispatches.log` | `readState` | `lastDispatchByRoot` (last real dispatch marker), three-strike `errorPause`, `wlErrorCount` |
+| offered-item re-reads `wl --worklog-dir <root>/.worklog show <id> --json` + `dep list <id> --json` | `exec` (cwd = root) | per-offer `gateHolds` (`not-open`, `producer-review`, `scheduling-hold`, `not-started`, `dependency-blocked`, `wl-error`) |
+| `herdr pane list` | `exec` | `panes` (`kind` from the downtime label prefix, `alive` from the shared liveness predicate) |
+| `GET /llama/local/status` | `httpGet` | `proxyStatus` (`llamaServerRunning`, `availableSlots`, `totalSlots`, `capacityHint`, `idleAgeSeconds`) |
+| `GET /llama/local/audit/availability` (via the dispatcher's pinned audit-availability client) | `httpGet` | `auditAvailability` (proxy verdict, `cap`, `live`, `reason`) |
+| host CPU sample (`/proc/loadavg` ÷ `/proc/cpuinfo` cores) | `readState` | `hostCpu` (`load1`, `cores`, `percent`) |
+| current leader's rotated `downtime-coordination.log*` decision history | `readState` | `decisionLogExcerpt` (bounded to the latest 50 rows) + `decisionRowCounts` (full window) |
+| code-freeze marker `<root>/.worklog/code-freeze.json`, `.herdr-downtime-disabled`, quiet-hours flag | `readState` / option | `holds` (`codeFreeze` tri-state, `manualDisable`, `quietHours`) |
+
+Leader-root resolution: the lease `leaderId` is matched to the `instanceId` on
+the newest decision row across roots; that root's current + rotated
+`downtime-coordination.log*` files (numbered siblings `.1`…`.<N>`, newest
+suffix first) are the decision history. If no row matches, the lease's
+resolved root is used; otherwise the merged rows of every inspected root are
+the fallback.
+
+### Opportunity precondition — "not dispatching" is NOT "blocked"
+
+A stall (`stall: true`) is only reported when there is **opportunity**:
+
+- the proxy is reachable, running, idle (`capacityHint: idle`), has at least
+  one free slot and its idle age is at or above the idle-age threshold
+  (600 s);
+- the implement cap is not full (`inFlight < cap`, `cap > 0`);
+- at least one advertised offer is admissible (no gate hold);
+- no hold is active (code freeze frozen/ambiguous, manual disable, quiet
+  hours), no empty-backlog cooldown row (`reason: no-candidate`) is present,
+  and no budget is full (host budget caps, proxy audit availability);
+- the last real dispatch is older than the 45 min stall threshold (or none
+  was ever recorded).
+
+Legitimate states still name their observed fault class
+(`expected-hold`, `proxy-not-idle`, `budget-full`, `audit-budget-saturated`,
+`all-offers-gated`) with `stall: false`, and are never notified. A full
+implement cap with a live pane classifies as `none` with `stall: false`.
+
+### Fault-class decision table (precedence order)
+
+The classifier returns the **first** matching class; every verdict carries the
+class, `stall`, `observedAt`, a one-line `summary` and the `evidence` block.
+
+| # | Fault class | Trigger evidence | `stall` |
+|---|---|---|---|
+| 1 | `no-leader` | no lease, or the lease is expired (explicit `expiresAt` or `updatedAt + ttlSeconds`, default TTL 300 s) | opportunity && overdue |
+| 2 | `instances-down` | no instance checking in (no fresh coordination entry and no recent check-in row) | opportunity && overdue |
+| 3 | `paused-errors` | a three-strike error pause entry (`attempt >= 3` or "pausing dispatch") within the 60 min cooldown window | opportunity && overdue |
+| 4 | `expected-hold` | code freeze `frozen`/`ambiguous`, manual disable marker, or quiet hours | always `false` |
+| 5 | `proxy-unavailable` | `llama_server_running` false / status unreachable / `totalSlots <= 0` | demand && not capped/cooldown && overdue (free slots cannot be measured) |
+| 6 | `proxy-not-idle` | proxy busy / `availableSlots <= 0` / `idleAgeSeconds` below 600 s | always `false` |
+| 7 | `budget-full` | any host-dispatch budget kind with `cap > 0` and `live >= cap` | always `false` |
+| 8 | `audit-budget-saturated` | proxy audit availability `available: false` or `reason: audit-budget-saturated` | always `false` |
+| 9 | `all-offers-gated` | offers exist but none is admissible (every offered item carries a gate hold) | always `false` |
+| 10 | `root-starvation` | opportunity + overdue + ≥ 2 no-dispatch rows pinned on the same `selectedRoot` with a dominant reason token (≥ 2) and no `dispatchingRoot` in the window | `true` |
+| 11 | `wl-error` | `wl` error evidence (dispatch-log error entries or `wl-error` decision rows) | opportunity && overdue |
+| 12 | `unknown-stall` | opportunity + overdue and no earlier class matched | `true` |
+| 13 | `none` | no fault class applies (healthy, legitimately idle, cooldown, implement cap full, or no demand) | `false` |
+
+Dominant tokens use the full-window `decisionRowCounts` when served (so the
+golden livelock's 915 `dependency-blocked` beats 911 `idle-age-qualified`),
+else the excerpt counts; ties break lexicographically. `stuckRoot` is populated
+only for `root-starvation`.
+
+### Verdict evidence fields
+
+| Field | Meaning |
+|---|---|
+| `faultClass`, `stall`, `observedAt`, `summary` | the single classified verdict |
+| `freeSlots`, `totalSlots`, `proxy` | proxy capacity and idle-age reading (with the threshold) |
+| `implementCap` | `{ cap, inFlight, full }` from the host budget ledger |
+| `admissibleOfferCount`, `totalOfferCount`, `gatedOfferCount` | offer/gate tallies |
+| `lastDispatchAt`, `lastDispatchAgeSeconds`, `dispatchOverdue` | most recent real dispatch across roots |
+| `decisionWindowRowCount`, `dispatchRowCount`, `decisionRowCounts` | decision-log window scale |
+| `dominantSelectedRoot`, `dominantSelectedRootCount` | mode `selectedRoot` across no-dispatch rows |
+| `dominantReason`, `dominantReasonCount` | dominant refusal token (e.g. `dependency-blocked`) |
+| `stuckRoot` | the starved root (only on `root-starvation`) |
+| `cursorLastChargedAt` | latest fair-share cursor charge (evidence the cursor never moved) |
+| `inFlightPanes`, `inFlightPaneIds` | live downtime panes |
+| `leaderId`, `leaseValid`, `instancesCheckingIn` | leadership/liveness evidence |
+| `holds`, `activeHolds`, `cooldownActive` | hold/override evidence |
+| `wlErrorCount`, `errorPause`, `auditAvailability`, `budget`, `hostCpu` | optional live evidence |
+
+The golden `root-starvation` fixture (2026-12-21/22 AI_Hell livelock) reports
+`stuckRoot` = the AI_Hell root, `dominantReason` = `dependency-blocked`
+(915 in the full window), `lastDispatchAgeSeconds` = 125220 s and
+`cursorLastChargedAt` = the last history entry before the stall.
+
+### CLI
+
+```bash
+npx tsx scripts/downtime-watchdog.ts [--json]
+```
+
+Options: `--json`, `--coordination-dir <dir>`, `--proxy-url <url>`,
+`--root <path>` (repeatable), `--now <iso>` (deterministic replay),
+`--quiet-hours`, `--dry-run` (default), `--apply`, `--allow-root <path>`
+(repeatable), `--help`. Exit `0` when a verdict is printed (including a
+stall verdict), `2` on argument errors, `1` on an unexpected failure.
+
+Human form prints the verdict line, summary, one indented line per evidence
+field and a remediation block; `--json` prints the `WatchdogVerdict` object
+with an added `remediation` field. The snapshot/classification run is
+strictly read-only: `isReadOnlyWatchdogExecArgv` pins the `exec` command
+allow-list (`herdr pane list`, `wl … show`, `wl … dep list`) and the collector
+never calls the mutation seam (`writeCursor`).
+
+### Bounded cursor remediation (WL-0MXZCT5SA005EBU1)
+
+The remediation surface is keyed by fault class and initially has exactly one
+entry: `root-starvation` → charge the stuck root's fair-share cursor through
+`writeCursor` (production wiring calls `advanceRoot`, which takes the existing
+coordination lock and fails open on contention). Every other fault class is
+report-only. No remediation path closes/kills/restarts a pane, server or
+leader, writes a work item/claim/assignee/`needsProducerReview`/budget ledger
+entry, or performs any git/worktree/stash operation; the safety harness pins
+the remediation allow-list to `['writeCursor']` and keeps the watchdog's own
+state/log writes in a separate bookkeeping seam category.
+
+Gates and bounds:
+
+- **Dry-run default.** A plain run never mutates; remediation runs only with
+  `--apply` (or `dryRun: false`).
+- **Global kill switch.** The presence of
+  `<coordinationDir>/watchdog-disabled` (mirroring the
+  `.herdr-downtime-disabled` convention) skips remediation while diagnosis
+  still runs.
+- **Per-root allow list.** `--allow-root <path>` (repeatable) gates which
+  stuck roots may be charged; the default is empty (fail-closed: no root
+  allowed).
+- **Rate limit and suppression.** At most one action per (fault class, root)
+  per hour (`WATCHDOG_ACTION_RATE_LIMIT_MS`), with a per-episode suppression
+  window. An applied action whose window elapses while the same fault
+  persists counts as unsuccessful.
+- **Two-strike stop.** Two consecutive unsuccessful actions on the same
+  (fault class, root) stop remediation and record an escalation marker in
+  `lastEscalationByClass` for the escalation slice.
+- **Fail-closed preconditions.** Lock contention, unreadable/malformed state,
+  insufficient decision history or a missing `stuckRoot` report and do not
+  act.
+
+State is persisted in `<coordinationDir>/watchdog-state.json` (episodes with
+ids, last action per (fault class, root), escalation markers) and the audit
+trail in `<coordinationDir>/watchdog.log`, bounded to the last
+`WATCHDOG_LOG_MAX_LINES` (500) lines by the production append seam. Both are
+written through the injected `writeState`/`appendLog` bookkeeping seams, never
+directly by watchdog modules.
+
+### Discord episode escalation (WL-0MXZCT7360028Q2J)
+
+The escalation slice turns an actionable stall verdict into a Discord webhook
+message through the injected `postWebhook` notification seam (a separate
+boundary category — never a remediation mutation and never on the remediation
+allow-list). The production wiring in `scripts/downtime-watchdog.ts` posts the
+JSON payload with a timeout; every failure returns `{ok:false}` and never
+throws.
+
+Webhook resolution follows the documented `discord.webhook_url` precedence,
+matching SorraAgents `skill/ship/scripts/discord-notify.js`:
+
+1. `<project>/.worklog/config.private.yaml`
+2. `<project>/.worklog/config.yaml`
+3. `~/.pi/agent/config.yaml`
+
+The first file defining a non-empty `discord.webhook_url` wins; config reads
+go through the `readState` seam. The URL is never logged, persisted or echoed
+in an outcome.
+
+Episode behaviour:
+
+- **One alert per fault episode.** The first actionable stall verdict sends an
+  embed carrying the fault class, evidence (free/total slots, admissible offer
+  count, last dispatch age, stuck root, dominant reason token, in-flight
+  panes), the remediation outcome (`reason` + `detail`, or why no action ran)
+  and the owning work-item id (`WL-0MXYMK2K1005ONZC`).
+- **Daily reminder throttle.** While the same `faultClass|root` episode stays
+  active, repeated runs send nothing within 24 h; the first run at/after
+  `WATCHDOG_ESCALATION_REMINDER_INTERVAL_MS` (24 h) sends one reminder.
+- **One all clear on recovery.** When the verdict returns to `none` while an
+  alerted episode is active, one "all clear" embed is sent and the episode is
+  marked recovered; later healthy runs send nothing.
+- **Legitimate states are silent.** `all-offers-gated`, `budget-full`,
+  `expected-hold`, `proxy-not-idle`, `audit-budget-saturated` and any
+  non-actionable verdict send nothing (no alert, no all clear).
+- **Delivery failure tolerance.** A failed delivery is logged to
+  `watchdog.log`, leaves the episode state unchanged so the next run retries,
+  and never crashes the run or changes the diagnosis exit code.
+- **Shared state.** Escalation bookkeeping (episodes with ids, opened/
+  last-notified/recovered instants, reminder counts, active episode key) lives
+  in the same `watchdog-state.json` under `escalation`, preserving the
+  remediation slice; state files written before this slice parse with empty
+  escalation bookkeeping.
+- **Dry-run default.** A plain run never sends or persists escalation state;
+  escalation runs only with `--apply` (or `dryRun: false`).
+
+### Watchdog cron installer and enablement (WL-0MXZCT9X80089SKP)
+
+`scripts/install-downtime-watchdog.sh` wires the watchdog into cron, modelled
+on `scripts/install-audit-log-hygiene.sh`: one managed crontab entry tagged
+with a stable marker comment (`# managed by install-downtime-watchdog.sh
+(worklog downtime watchdog)`), idempotent on re-run, and never touching
+unrelated crontab lines. The default schedule is hourly (`17 * * * *`) and the
+entry runs `npx tsx scripts/downtime-watchdog.ts --dry-run` (report only),
+appending stdout/stderr to the bounded cron log.
+
+**Install** (idempotent; re-running replaces a stale managed entry):
+
+```bash
+scripts/install-downtime-watchdog.sh
+```
+
+**Dry-run verification** (the watchdog's default mode is read-only; run it
+before enabling and after any change):
+
+```bash
+npx tsx scripts/downtime-watchdog.ts --json --root <worklog-root>
+```
+
+Exit `0` with a verdict (`faultClass`, `summary`, `remediation.reason =
+"dry-run"`, `escalation.reason = "dry-run"`) is a clean dry run. A clean pass
+against live state was recorded on 2026-12-23: verdict `expected-hold`
+(manual-disable hold active, `stall: false`), remediation and escalation both
+`dry-run`, nothing persisted or sent.
+
+**Enablement** (bounded, allow-listed remediation): the default entry is
+dry-run only. To enable remediation, re-run the installer with the extra
+watchdog arguments — the installer rewrites the managed entry in place:
+
+```bash
+WATCHDOG_CRON_ARGS="--apply --allow-root <worklog-root>" scripts/install-downtime-watchdog.sh
+```
+
+The allow list is fail-closed: `--apply` with no `--allow-root` charges no
+root. Re-run with `WATCHDOG_CRON_ARGS="--dry-run"` (or just re-run the
+installer with the default) to return to report-only.
+
+**Global kill switch.** Create `<coordination dir>/watchdog-disabled` (default
+`~/.herdr/downtime/watchdog-disabled`, mirroring the
+`.herdr-downtime-disabled` convention) to skip remediation while diagnosis
+still runs; remove the file to re-enable. The installer `--help` and this
+runbook are the operator-facing references for it.
+
+**Uninstall** (preserves unrelated entries):
+
+```bash
+scripts/install-downtime-watchdog.sh --remove
+```
+
+**Expected log and state locations** (coordination dir defaults to
+`HERDR_COORDINATION_DIR` or `~/.herdr/downtime`):
+
+| Path | Contents |
+|---|---|
+| `<coordination dir>/watchdog-cron.log` | cron stdout/stderr capture; rotated to `.1` by `--rotate-log` once over `WATCHDOG_LOG_MAX_BYTES` (default 5 MiB) |
+| `<coordination dir>/watchdog.log` | watchdog audit trail, bounded to `WATCHDOG_LOG_MAX_LINES` (500) lines |
+| `<coordination dir>/watchdog-state.json` | episodes, last action per (fault class, root), escalation bookkeeping |
+| `<coordination dir>/watchdog-disabled` | global kill-switch marker (presence disables remediation) |
+
+Installer environment overrides (test seams): `CRONTAB`, `HOME`,
+`WATCHDOG_CRON_SCHEDULE`, `WATCHDOG_COORDINATION_DIR`, `WATCHDOG_LOG_FILE`,
+`WATCHDOG_LOG_MAX_BYTES`, `TSX_CMD`, `WATCHDOG_CRON_ARGS`.
+
 ## Timing defaults (canonical)
 
 The original spec (parent AC8) said "30s proxy poll + 4 min continuous idle
@@ -8219,11 +8520,11 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open) |
 | `~/.herdr/downtime/host-id` | Stable machine identity (WL-0MX3LR5JE002Z4PS): one token (a UUID), read/validated at dispatcher start and created once with an exclusive `O_EXCL` write. Written as `hostId` on every decision entry and dispatch marker/enrichment so per-host local slot-seconds are computable from the dispatcher's own logs. Absent/unwritable → the process falls back to `host:<hostname>`, then to no id. Fail-open; never a gate |
 | `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
-| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (500 lines/file × 4 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.3` |
+| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (1,000 lines/file × 5 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.4` |
 | `~/.herdr/downtime/budget.json` | Optional per-kind caps as a map over kinds, e.g. `{ "implement": 2, "audit": 1, "plan": 3 }` (absent → the `implement: 2` / `audit: 1` defaults, every other kind uncapped; `0` disables a kind; `HERDR_HOST_MAX_<KIND>` overrides — the single env vocabulary). **Implement-tier only for admission**: `maxAudit` is **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local figure the divergence log compares against |
 | `~/.herdr/downtime/active-audit` | ~~Host-wide audit serialisation marker~~ **Retired and deleted** (WL-0MVXY0XPF006YUHA F2, WL-0MWF34IEP00221NU): no reader, writer or remover remains; a leftover file is ignored entirely |
 | `<worklog-root>/.worklog/downtime-leader.lock` | Legacy per-worklog lock (orphaned after F6, ignored) |
-| `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (per worklog; rotating, 500 entries/file × 4 files — a **measured** ≈ 6.5–9.7 h at the observed tick rate, NOT ≥ 24 h — see [Retention & rotation](#rolling-log-trimming-retention--rotation)) |
+| `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (item-scoped terminal refusals also carry the item id as `itemId`, WL-0MXZCT8FC001QXYT). Per worklog; rotating, 1,000 entries/file × 5 files = 4,001–5,000 entries — ≥ 12 h at the current 10 s tick cadence, ≈ 24 h at the measured ≈ 207 rows/h — see [Retention & rotation](#rolling-log-trimming-retention--rotation) |
 | `<worklog-root>/.worklog/downtime-dispatches.log` | Dispatched items (per worklog, retained; includes `anchor-unavailable` neutral no-dispatch) |
 | `<worklog-root>/.worklog/local-route.log` | Per-response local-preference route evidence written by the Worklog pi extension (bounded at 2000 lines; `at`/`sessionId`/`preference`/`route`/`fallbackReason`/`model`/`ticket`, WL-0MVLJTV03000KIQZ) |
 | `<worklog-root>/.worklog/pane-close-ledger.jsonl` | Pane-closure reaper per-run diagnostic ledger (one JSONL row per evaluated pane, per worklog, WL-0MUJL1NAH0042GOS) — retained alongside, and NOT a substitute for, the rolling-log `entryType:'pane-close'` record the reaper owns (WL-0MWJ7QYX0001KAQX AC1) |
@@ -8771,16 +9072,19 @@ untouched by the retention work.
 
 **Coordination log (`downtime-coordination.log`) — size-based rotation with
 N kept (WL-0MVKNC28B003UOLX):** the current file holds up to
-`COORDINATION_LOG_MAX_ENTRIES` (default **500**) entries; when the next
+`COORDINATION_LOG_MAX_ENTRIES` (default **1,000**) entries; when the next
 append would exceed that the whole current file rotates to a numbered sibling
 (`downtime-coordination.log.1`, `.2`, … — `.1` is the newest rotated file)
 and a fresh current file starts, so the entry that triggers the rotation is
-never lost. At most `COORDINATION_LOG_MAX_ROTATED_FILES` (default **3**)
+never lost. At most `COORDINATION_LOG_MAX_ROTATED_FILES` (default **4**)
 siblings are kept; the oldest is dropped. The retained window is therefore
 **bounded** by `maxEntries × (1 + maxRotatedFiles)` entries and never falls
 below `maxEntries × maxRotatedFiles + 1` — with the shipped default
-(500/file × 3 rotated) the coordination log always holds between 1,501 and
-2,000 entries, with disk bounded to ~2,000 JSONL lines.
+(1,000/file × 4 rotated) the coordination log always holds between 4,001 and
+5,000 entries, with disk bounded to ~5,000 JSONL lines. This guarantees the
+watchdog's 12 h stall window at the current tick cadence (WL-0MXZCT8FC001QXYT):
+12 h of 10 s ticks is 4,320 rows, which fits inside the 5,000-entry budget even
+at the worst case of one row per tick.
 
 **No-dispatch decision rate limiting is PER REASON (WL-0MXYKKJGH000TMMS AC4).**
 The decision writer (`recordDecision`, `downtime-worker.orchestrator-dispatch.ts`)
@@ -8793,16 +9097,17 @@ every ~40 min and discarding 12 h of dispatch history. Each reason now carries
 its own last-write instant (`ctx.decisionReasonWrittenAt`), so a reason change
 still writes immediately (first sighting) while alternating repeats are
 deduplicated; a legacy context without the map falls back to the single-slot
-check unchanged. A 12 h window at the observed cadence is now a few dozen lines.
+check unchanged. A single repeated refusal reason now writes at most 6 lines/hour (72 per 12 h), so an alternating two-reason tick no longer consumes the window.
 
-**Retained TIME depends on the tick rate — the ≥ 24 h claim was wrong
-(WL-0MWT3Z9M9002Z9BF AC4).** The bound above is in ENTRIES, not hours. It was
-previously documented as "≥ 25 h" at an assumed ≥ 60 decisions/hour; the
-**measured** post-fix rate is ≈ 466 decision rows per 2 h 15 m (≈ 207/h), so the
-retained window is only **≈ 6.5–9.7 h** (500-line generations rotate ≈ every
-2.2 h; 1,501–2,000 rows ÷ ≈ 207/h). It is **not** a three-day store and it is
-**not** reliably ≥ 24 h. To make a multi-day audit possible without raising the
-caps, capture the aggregates while the evidence is live (see the recipe below);
+**Retained TIME depends on the tick rate (WL-0MWT3Z9M9002Z9BF AC4,
+WL-0MXZCT8FC001QXYT).** The bound above is in ENTRIES, not hours. At the
+previous 500/file × 4-file default the measured ≈ 466 decision rows per 2 h
+15 m (≈ 207/h) retained only ≈ 6.5–9.7 h; the shipped 1,000/file × 5-file
+default covers ≥ 12 h even at the worst case of one row per 10 s tick (4,320
+rows) and ≈ 24 h at the measured rate (5,000 rows ÷ ≈ 207/h). It is still
+**not** a three-day store and it is not unbounded. To make a multi-day audit
+possible without raising the caps, capture the aggregates while the evidence
+is live (see the recipe below);
 the machine run ledger (`downtime-run-by-root.json`) and the round-robin cursor
 retain the *current* run and last-dispatch time indefinitely for the run-length
 bound itself, so only the *historical per-tick attribution* is lost to rotation.
@@ -8859,8 +9164,8 @@ The same tally is available programmatically via
 `readCoordinationLogAllEntries(cwd)` + `hourlyReasonTally(entries, { from, to })`.
 
 **Fairness-audit capture recipe (WL-0MWT3Z9M9002Z9BF AC4) — capture before
-rotation.** Because the decision log retains only ≈ 6.5–9.7 h at the measured
-rate, an operator auditing a multi-day window must capture these aggregates
+rotation.** Because the decision log retains ≈ 24 h at the measured rate
+(≥ 12 h at tick cadence), an operator auditing a multi-day window must capture these aggregates
 **while the rows are live** and paste them into the work item (rotation destroys
 the underlying rows, not the captured summary):
 

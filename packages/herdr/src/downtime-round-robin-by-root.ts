@@ -442,6 +442,14 @@ function orderRootsFromCursor(
   return [...unknownRoots, ...knownRoots.map((entry) => entry.root)];
 }
 
+/** Result of one `advanceRoot` charge attempt (WL-0MXZCT5SA005EBU1). */
+export interface AdvanceRootResult {
+  /** True when the charge was written under the coordination lock. */
+  ok: boolean;
+  /** False when the coordination lock was contended (fail-open, no write). */
+  lockAcquired: boolean;
+}
+
 /**
  * Advance the cursor (and the run ledger) for a single root without selecting.
  *
@@ -456,7 +464,10 @@ function orderRootsFromCursor(
  * critical section, so there is no second acquisition and no nested lock.
  *
  * **Fail-open:** if the lock cannot be acquired, both the cursor and the run
- * ledger stay unchanged for this cycle but dispatch is not blocked.
+ * ledger stay unchanged for this cycle but dispatch is not blocked. The return
+ * value reports whether the lock was acquired so callers that need to report
+ * the outcome (the watchdog remediation seam) can distinguish a charge from a
+ * contended no-op (WL-0MXZCT5SA005EBU1).
  *
  * @param coordinationDir — The coordination directory.
  * @param root — The `worklogRoot` that was just dispatched.
@@ -466,13 +477,13 @@ export function advanceRoot(
   coordinationDir: string,
   root: string,
   now: number = Date.now(),
-): void {
-  if (root.length === 0) return;
+): AdvanceRootResult {
+  if (root.length === 0) return { ok: false, lockAcquired: false };
 
   const release = tryAcquireCoordLock(coordinationDir);
   if (release === null) {
     // Lock contention — fail-open, cursor state lost for this cycle.
-    return;
+    return { ok: false, lockAcquired: false };
   }
 
   try {
@@ -489,6 +500,7 @@ export function advanceRoot(
     // Same critical section: the machine-scoped consecutive-run ledger
     // (WL-0MWT3Z9M9002Z9BF, revised by WL-0MWT54AR8005LMKN). No extra lock.
     writeDispatchRunLocked(coordinationDir, root, now);
+    return { ok: true, lockAcquired: true };
   } finally {
     release();
   }

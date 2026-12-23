@@ -64,7 +64,7 @@ function ops(dir: string): string[] {
 beforeAll(() => {
   // The trail shares the coordination-log policy; assert the documented
   // default once so a silent policy drift cannot weaken the bound tests below.
-  expect(resolveCoordinationLogPolicy()).toEqual({ maxEntries: 500, maxRotatedFiles: 3 });
+  expect(resolveCoordinationLogPolicy()).toEqual({ maxEntries: 1000, maxRotatedFiles: 4 });
 });
 
 describe('audit trail path', () => {

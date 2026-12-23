@@ -243,19 +243,23 @@ describe('docs and source record the leadership-independent run-length source', 
     expect(flatDoc).toContain('Run-length source: the machine run ledger');
   });
 
-  it('states the measured retention window, not the retracted ≥ 24 h claim', () => {
+  it('states the retained window that covers the 12 h stall window (WL-0MXZCT8FC001QXYT)', () => {
     const storage = read(STORAGE_SRC).replace(/\s+/g, ' ');
     const coord = read(COORD_LOG_SRC).replace(/\s+/g, ' ');
-    // The source constants document the measured window and the non-claim.
-    expect(storage).toContain('Retained TIME is NOT bounded');
-    expect(storage).toContain('≈ 6.5–9.7 h');
-    expect(coord).toContain('it retains ≈ 6.5–9.7 h, NOT ≥ 24 h');
-    // No stale assumption-driven claim survives in these docblocks.
+    // The source constants document the 5,000-entry default and the 12 h
+    // tick-cadence guarantee, plus the honest non-multi-day limitation.
+    expect(storage).toContain('4,001–5,000 entries');
+    expect(storage).toContain('12 h = 4,320 ticks');
+    expect(storage).toContain('not a multi-day');
+    expect(coord).toContain('documented default 1,000/file × 4');
+    expect(coord).toContain('12 h stall window');
+    // No stale defaults or retracted assumption-driven claims survive.
+    expect(storage).not.toContain('Default: 500');
     expect(storage).not.toContain('carries the 24 h retention');
     expect(storage).not.toContain('≥ 25 h at the observed ≥ 60');
-    expect(coord).not.toContain('≈ ≥ 24 h at the');
-    // The page states the measurement and points at the capture recipe.
-    expect(flatDoc).toContain('the ≥ 24 h claim was wrong');
+    expect(coord).not.toContain('documented default 500/file');
+    // The page states the tick-cadence maths and points at the capture recipe.
+    expect(flatDoc).toContain('12 h of 10 s ticks is 4,320 rows');
     expect(flatDoc).toContain('capture the aggregates while the evidence is live');
   });
 });
