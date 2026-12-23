@@ -7,6 +7,10 @@ CLI invocations) that can become orphaned — surviving beyond the lifecycle of 
 worktree. The process lifecycle module (`src/process-lifecycle.ts`) provides PID tracking,
 timeout enforcement, and cleanup utilities to prevent resource leaks.
 
+> **Source of truth:** the module header comment in `src/process-lifecycle.ts` is the
+> authoritative code-level description of the watchdog contract. This page restates only the
+> values an operator needs; if the two disagree, the module header wins.
+
 ## Architecture
 
 The process lifecycle module is a **singleton** (module-level state) that manages:
@@ -35,7 +39,8 @@ The process lifecycle module is a **singleton** (module-level state) that manage
         │       └─► kills all tracked processes
         │
         └─► Watchdog (every 60s, default timeout 10 min)
-                └─► kills PIDs exceeding timeout threshold
+                ├─► SIGTERM to the tracked PID's process group
+                └─► SIGKILL after the escalation grace (default 1s)
 ```
 
 ## Key Concepts
@@ -47,18 +52,37 @@ the entire process group. This ensures that not just the parent process, but all
 are terminated. If the process group kill fails (EPERM — no permission, or ESRCH — no process
 group), the module falls back to individual `process.kill(pid)`.
 
+Tracked exec children (`createTrackedExec`) are spawned **detached** on POSIX
+(`detached: true`, matching `boundedGitExecAsync`), so each child leads its own process group
+and a negative-PID signal reaches the shell, git, ssh and pack-objects descendants together.
+Windows has no POSIX groups and degrades to `taskkill /T`.
+
+### Settlement on Exit
+
+A tracked exec settles on `exit` with a short `close` grace (100 ms), then destroys
+`stdout`/`stderr` and settles on the exit result. A descendant that inherits and holds the
+stdio pipes can therefore no longer hang the caller past the bounded wait.
+
 ### Worktree Context
 
 The `withinWorktreeContext()` / `contextExec()` API provides a stack-based context for
 transparent PID registration. When a worktree context is active, any command executed via
 `contextExec()` automatically registers its child PID against that worktree.
 
-### Watchdog Timer
+### Watchdog Timer and Bounded Escalation
 
 The watchdog timer runs on a configurable interval (default: 60 seconds) and checks all
 tracked PIDs against a configurable timeout threshold (default: 10 minutes). PIDs that
-exceed the threshold are killed automatically. The timer is `unref()`'d so it does not
-prevent the Node.js process from exiting.
+exceed the threshold are escalated in a bounded sequence: `SIGTERM` to the process group,
+then `SIGKILL` after a configurable grace (third argument to `startWatchdog`, default
+**1 second**). A child killed by the watchdog rejects with the distinct, greppable
+`WatchdogKillError` (error name `WatchdogKillError`, message marker `(watchdog-kill)`)
+instead of a generic exec error, so callers observe the kill as a failure rather than
+hanging on inherited pipes. The watchdog interval and escalation timers are `unref()`'d
+so they never hold the process open.
+
+The check interval and timeout values are unchanged from earlier releases; the escalation
+grace defaults to 1 000 ms (`DEFAULT_WATCHDOG_KILL_GRACE_MS`).
 
 ## Exported Functions
 
@@ -75,7 +99,7 @@ prevent the Node.js process from exiting.
 
 | Function | Description |
 |----------|-------------|
-| `killProcessesForWorktree(worktreePath, signal?)` | Kill all tracked PIDs for a worktree |
+| `killProcessesForWorktree(worktreePath, signal?)` | Kill all tracked PIDs for a worktree and return `{ killed, survivors }` |
 | `killAllTracked(signal?)` | Kill all tracked PIDs across all worktrees |
 
 ### Context Management
@@ -89,7 +113,7 @@ prevent the Node.js process from exiting.
 
 | Function | Description |
 |----------|-------------|
-| `startWatchdog(checkIntervalMs?, timeoutMs?)` | Start/restart the watchdog timer |
+| `startWatchdog(checkIntervalMs?, timeoutMs?, killGraceMs?)` | Start/restart the watchdog timer (default escalation grace: 1 s) |
 | `shutdown()` | Stop the watchdog and clear all tracking state |
 | `getWatchdogInterval()` | Get the current watchdog check interval |
 | `getWatchdogTimeout()` | Get the current watchdog timeout threshold |
@@ -101,6 +125,15 @@ prevent the Node.js process from exiting.
 |----------|-------------|
 | `getTrackedProcesses()` | Get a snapshot of all tracked processes by worktree |
 | `getProcessMeta(pid)` | Get metadata (worktree, timestamp) for a specific PID |
+| `WatchdogKillError` | Error class raised when the watchdog kills a tracked child |
+
+### Survivor Reporting
+
+`killProcessesForWorktree` re-validates each tracked PID, signals it, then verifies with a
+short bounded liveness poll (100 ms) that the tree is gone. Anything still alive is warned
+about by PID and returned in the `survivors` array of `{ killed, survivors }`; the registry
+entries are cleared either way. `wl cleanup-worktree` surfaces a non-empty `survivors` list
+as a failure (`success: false`, non-zero exit code) instead of unconditional success.
 
 ## CLI Integration
 
@@ -143,7 +176,8 @@ The `withTempWorktree()` function in `src/sync.ts` has been enhanced:
 
 2. **Cleanup**: In the `finally` block, `killProcessesForWorktree(worktreePath)` is called
    BEFORE `git worktree remove --force`. This kills all tracked processes for the worktree
-   before the directory is removed.
+   before the directory is removed. Survivors (PIDs still alive after the bounded check)
+   are warned about and returned in the result rather than silently swallowed.
 
 3. **Preservation**: Existing behavior is preserved when no processes are registered
    (no-op, no errors).
