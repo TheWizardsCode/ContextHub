@@ -39,24 +39,26 @@ export const DOWNTIME_LOG_MAX_ENTRIES = 100;
  * smaller single-file bound (`DOWNTIME_LOG_MAX_ENTRIES`); only the
  * coordination/decision log rotates. The bound is in ENTRIES, not hours —
  * the retained TIME depends on the tick rate (see
- * `docs/dev/downtime-dispatcher.md` § Retention & rotation). Default: 500
+ * `docs/dev/downtime-dispatcher.md` § Retention & rotation). Default: 1,000
  * entries per file.
  */
-export const COORDINATION_LOG_MAX_ENTRIES = 500;
+export const COORDINATION_LOG_MAX_ENTRIES = 1_000;
 
 /**
  * Number of rotated coordination-log siblings kept (WL-0MVKNC28B003UOLX
  * AC2). Together with `COORDINATION_LOG_MAX_ENTRIES` the retained window is
  * bounded by `maxEntries × (1 + maxRotatedFiles)` entries and never falls
- * below `maxEntries × maxRotatedFiles + 1` — the documented default (500
- * per file, 3 rotated) therefore always holds 1,501–2,000 entries while
- * bounding disk use to ~2,000 JSONL lines. Retained TIME is NOT bounded to
- * ≥ 24 h: the measured post-fix rate (≈ 207 decision entries/hour; 466 rows
- * in 2 h 15 m) gives ≈ 6.5–9.7 h, so the log is not a multi-day store —
- * capture the aggregates while the evidence is live
+ * below `maxEntries × maxRotatedFiles + 1` — the shipped default (1,000
+ * per file, 4 rotated) therefore always holds 4,001–5,000 entries while
+ * bounding disk use to ~5,000 JSONL lines. Retained TIME still depends on
+ * the tick rate, but the 12 h watchdog stall window is now guaranteed even
+ * at the worst case of one decision row per 10 s tick (WL-0MXZCT8FC001QXYT):
+ * 12 h = 4,320 ticks, which fits inside the 5,000-entry budget (the measured
+ * ≈ 207 decisions/hour rate spans ≈ 24 h). The log is still not a multi-day
+ * store — capture the aggregates while the evidence is live
  * (WL-0MWT3Z9M9002Z9BF AC4).
  */
-export const COORDINATION_LOG_MAX_ROTATED_FILES = 3;
+export const COORDINATION_LOG_MAX_ROTATED_FILES = 4;
 
 /** Floor for the per-file coordination-log cap (clamped, AC2). */
 export const COORDINATION_LOG_MIN_ENTRIES = 10;

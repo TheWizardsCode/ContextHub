@@ -7479,8 +7479,10 @@ run was **3**, twice (SorraAgents 2026-11-22T21:02Z→21:35Z; Tableau-Card-Engin
 **exactly** on the decision-covered sub-window (03:17Z→10:07Z, 13 dispatches,
 max `consecutiveRunLength` 2): every dispatch has exactly one matching
 `dispatched` decision row. Two measured evidence limits qualify the result: the
-leader's decision log rotates ≈ every 2.2 h at the observed tick rate (466
-decision rows per 2 h 15 m; four 500-line generations ≈ 6.5 h), so the first 40
+leader's decision log rotated ≈ every 2.2 h at the tick rate then (466
+decision rows per 2 h 15 m; four 500-line generations ≈ 6.5 h — since
+WL-0MXZCT8FC001QXYT the default is 1,000 lines × 5 files, ≥ 12 h at tick
+cadence), so the first 40
 dispatches have no decision-log counterpart and the two runs' precondition
 cannot be re-derived; and the run-length read is per-leader (its own log's
 current file), so a leadership hand-off resets it to the fail-open `1`. In the
@@ -7543,9 +7545,9 @@ leader instance `8aed93da-…`, contiguous 09:32Z→17:00Z), so the accounting
 identity is checked across **every** dispatch in the window rather than a
 decision-covered sub-window. The older window could verify only its last 13
 dispatches because its earlier generations had already rotated past the window
-start; at ≈ 6.5–9.7 h of retention (see [Retention &
-rotation](#rolling-log-trimming-retention--rotation)) a window chosen inside
-the retained history verifies completely.
+start; the retained window is now ≥ 12 h at the tick cadence (5,000 entries,
+see [Retention & rotation](#rolling-log-trimming-retention--rotation)) so the
+same evidence window is preserved with margin.
 
 Counts (rows with a `paneId`, deduped; project key = `cwd` basename): **13
 dispatches, 4 active projects, even share 3.25**:
@@ -7716,9 +7718,10 @@ dispatching defect in the peers:
 
 *Evidence retention for a three-day audit (WL-0MWT3Z9M9002Z9BF AC4).* The
 leader's decision log is **not** a three-day store: re-measured at the observed
-tick rate (466 decision rows in 2 h 15 m ⇒ ≈ 207 decisions/h; 500-line cap ×
-4 files ≈ 2,000 rows) it retains only ≈ **6.5–9.7 h**, not the ≥ 24 h the
-retention policy previously claimed. Claims that therefore **cannot** be
+tick rate (466 decision rows in 2 h 15 m ⇒ ≈ 207 decisions/h; 1,000-line cap ×
+5 files ≈ 5,000 rows) it retains ≈ **24 h** at the measured rate, and always
+≥ 12 h at the 10 s tick cadence even at one row per tick — though still not
+the multi-day store the retention policy once claimed. Claims that therefore **cannot** be
 re-derived after rotation: (a) the per-tick peer-admissibility check at the
 moment of a run (used for attribution), and (b) the precise dispatch time of
 any dispatch older than the retained window. The **aggregates an operator MUST
@@ -8450,11 +8453,11 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open) |
 | `~/.herdr/downtime/host-id` | Stable machine identity (WL-0MX3LR5JE002Z4PS): one token (a UUID), read/validated at dispatcher start and created once with an exclusive `O_EXCL` write. Written as `hostId` on every decision entry and dispatch marker/enrichment so per-host local slot-seconds are computable from the dispatcher's own logs. Absent/unwritable → the process falls back to `host:<hostname>`, then to no id. Fail-open; never a gate |
 | `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
-| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (500 lines/file × 4 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.3` |
+| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (1,000 lines/file × 5 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.4` |
 | `~/.herdr/downtime/budget.json` | Optional per-kind caps as a map over kinds, e.g. `{ "implement": 2, "audit": 1, "plan": 3 }` (absent → the `implement: 2` / `audit: 1` defaults, every other kind uncapped; `0` disables a kind; `HERDR_HOST_MAX_<KIND>` overrides — the single env vocabulary). **Implement-tier only for admission**: `maxAudit` is **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local figure the divergence log compares against |
 | `~/.herdr/downtime/active-audit` | ~~Host-wide audit serialisation marker~~ **Retired and deleted** (WL-0MVXY0XPF006YUHA F2, WL-0MWF34IEP00221NU): no reader, writer or remover remains; a leftover file is ignored entirely |
 | `<worklog-root>/.worklog/downtime-leader.lock` | Legacy per-worklog lock (orphaned after F6, ignored) |
-| `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (per worklog; rotating, 500 entries/file × 4 files — a **measured** ≈ 6.5–9.7 h at the observed tick rate, NOT ≥ 24 h — see [Retention & rotation](#rolling-log-trimming-retention--rotation)) |
+| `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (item-scoped terminal refusals also carry the item id as `itemId`, WL-0MXZCT8FC001QXYT). Per worklog; rotating, 1,000 entries/file × 5 files = 4,001–5,000 entries — ≥ 12 h at the current 10 s tick cadence, ≈ 24 h at the measured ≈ 207 rows/h — see [Retention & rotation](#rolling-log-trimming-retention--rotation) |
 | `<worklog-root>/.worklog/downtime-dispatches.log` | Dispatched items (per worklog, retained; includes `anchor-unavailable` neutral no-dispatch) |
 | `<worklog-root>/.worklog/local-route.log` | Per-response local-preference route evidence written by the Worklog pi extension (bounded at 2000 lines; `at`/`sessionId`/`preference`/`route`/`fallbackReason`/`model`/`ticket`, WL-0MVLJTV03000KIQZ) |
 | `<worklog-root>/.worklog/pane-close-ledger.jsonl` | Pane-closure reaper per-run diagnostic ledger (one JSONL row per evaluated pane, per worklog, WL-0MUJL1NAH0042GOS) — retained alongside, and NOT a substitute for, the rolling-log `entryType:'pane-close'` record the reaper owns (WL-0MWJ7QYX0001KAQX AC1) |
@@ -9002,16 +9005,19 @@ untouched by the retention work.
 
 **Coordination log (`downtime-coordination.log`) — size-based rotation with
 N kept (WL-0MVKNC28B003UOLX):** the current file holds up to
-`COORDINATION_LOG_MAX_ENTRIES` (default **500**) entries; when the next
+`COORDINATION_LOG_MAX_ENTRIES` (default **1,000**) entries; when the next
 append would exceed that the whole current file rotates to a numbered sibling
 (`downtime-coordination.log.1`, `.2`, … — `.1` is the newest rotated file)
 and a fresh current file starts, so the entry that triggers the rotation is
-never lost. At most `COORDINATION_LOG_MAX_ROTATED_FILES` (default **3**)
+never lost. At most `COORDINATION_LOG_MAX_ROTATED_FILES` (default **4**)
 siblings are kept; the oldest is dropped. The retained window is therefore
 **bounded** by `maxEntries × (1 + maxRotatedFiles)` entries and never falls
 below `maxEntries × maxRotatedFiles + 1` — with the shipped default
-(500/file × 3 rotated) the coordination log always holds between 1,501 and
-2,000 entries, with disk bounded to ~2,000 JSONL lines.
+(1,000/file × 4 rotated) the coordination log always holds between 4,001 and
+5,000 entries, with disk bounded to ~5,000 JSONL lines. This guarantees the
+watchdog's 12 h stall window at the current tick cadence (WL-0MXZCT8FC001QXYT):
+12 h of 10 s ticks is 4,320 rows, which fits inside the 5,000-entry budget even
+at the worst case of one row per tick.
 
 **No-dispatch decision rate limiting is PER REASON (WL-0MXYKKJGH000TMMS AC4).**
 The decision writer (`recordDecision`, `downtime-worker.orchestrator-dispatch.ts`)
@@ -9024,16 +9030,17 @@ every ~40 min and discarding 12 h of dispatch history. Each reason now carries
 its own last-write instant (`ctx.decisionReasonWrittenAt`), so a reason change
 still writes immediately (first sighting) while alternating repeats are
 deduplicated; a legacy context without the map falls back to the single-slot
-check unchanged. A 12 h window at the observed cadence is now a few dozen lines.
+check unchanged. A single repeated refusal reason now writes at most 6 lines/hour (72 per 12 h), so an alternating two-reason tick no longer consumes the window.
 
-**Retained TIME depends on the tick rate — the ≥ 24 h claim was wrong
-(WL-0MWT3Z9M9002Z9BF AC4).** The bound above is in ENTRIES, not hours. It was
-previously documented as "≥ 25 h" at an assumed ≥ 60 decisions/hour; the
-**measured** post-fix rate is ≈ 466 decision rows per 2 h 15 m (≈ 207/h), so the
-retained window is only **≈ 6.5–9.7 h** (500-line generations rotate ≈ every
-2.2 h; 1,501–2,000 rows ÷ ≈ 207/h). It is **not** a three-day store and it is
-**not** reliably ≥ 24 h. To make a multi-day audit possible without raising the
-caps, capture the aggregates while the evidence is live (see the recipe below);
+**Retained TIME depends on the tick rate (WL-0MWT3Z9M9002Z9BF AC4,
+WL-0MXZCT8FC001QXYT).** The bound above is in ENTRIES, not hours. At the
+previous 500/file × 4-file default the measured ≈ 466 decision rows per 2 h
+15 m (≈ 207/h) retained only ≈ 6.5–9.7 h; the shipped 1,000/file × 5-file
+default covers ≥ 12 h even at the worst case of one row per 10 s tick (4,320
+rows) and ≈ 24 h at the measured rate (5,000 rows ÷ ≈ 207/h). It is still
+**not** a three-day store and it is not unbounded. To make a multi-day audit
+possible without raising the caps, capture the aggregates while the evidence
+is live (see the recipe below);
 the machine run ledger (`downtime-run-by-root.json`) and the round-robin cursor
 retain the *current* run and last-dispatch time indefinitely for the run-length
 bound itself, so only the *historical per-tick attribution* is lost to rotation.
@@ -9090,8 +9097,8 @@ The same tally is available programmatically via
 `readCoordinationLogAllEntries(cwd)` + `hourlyReasonTally(entries, { from, to })`.
 
 **Fairness-audit capture recipe (WL-0MWT3Z9M9002Z9BF AC4) — capture before
-rotation.** Because the decision log retains only ≈ 6.5–9.7 h at the measured
-rate, an operator auditing a multi-day window must capture these aggregates
+rotation.** Because the decision log retains ≈ 24 h at the measured rate
+(≥ 12 h at tick cadence), an operator auditing a multi-day window must capture these aggregates
 **while the rows are live** and paste them into the work item (rotation destroys
 the underlying rows, not the captured summary):
 

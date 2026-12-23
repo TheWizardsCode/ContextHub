@@ -51,6 +51,8 @@ import {
   hourlyReasonTally,
 } from './downtime-log.js';
 import type { DowntimeLogEntry, RecentDispatchRow } from './downtime-log.js';
+import { planRollingJsonl } from './downtime-log-storage.js';
+import { DEFAULT_DOWNTIME_POLL_INTERVAL_MS } from './downtime-worker.constants.js';
 
 const tempDirs: string[] = [];
 
@@ -276,10 +278,12 @@ describe('downtime rolling log', () => {
 // whole current file is rotated to `.1` (older siblings shift down, oldest
 // beyond COORDINATION_LOG_MAX_ROTATED_FILES is dropped) and a fresh current
 // file starts — so the entry that triggers the rotation is never lost (AC4).
-// The retained window is maxEntries × (1 + maxRotatedFiles) ENTRIES. That is
-// not a time bound: measured at the observed ≈ 207 decision entries/hour the
-// full log retains ≈ 6.5–9.7 h, NOT reliably ≥ 24 h (WL-0MWT3Z9M9002Z9BF AC4).
-// The tests below pin the ENTRY window and the disk bound (AC2).
+// The retained window is maxEntries × (1 + maxRotatedFiles) ENTRIES. The
+// shipped default (1,000/file × 4 rotated = 4,001–5,000 entries) covers 12 h
+// even at the worst case of one row per 10 s tick (4,320 rows) and ≈ 24 h at
+// the measured ≈ 207 decision entries/hour (WL-0MXZCT8FC001QXYT). The tests
+// below pin the ENTRY window, the disk bound (AC2) and the 12 h tick-cadence
+// retention regression.
 
 describe('coordination-log entry-bounded retention & rotation (WL-0MVKNC28B003UOLX)', () => {
   /** A tiny policy so rotation is exercised without writing 2,000 lines. */
@@ -289,7 +293,7 @@ describe('coordination-log entry-bounded retention & rotation (WL-0MVKNC28B003UO
 
   it('AC1: retains the full 1,501–2,000-entry window after writing > 1,500 decision entries', async () => {
     const cwd = makeTempCwd();
-    const total = 1_600; // the shipped four-file window holds 1,501–2,000 entries
+    const total = 1_600; // well inside the shipped 4,001–5,000-entry window
     for (let i = 0; i < total; i++) {
       await appendCoordinationLogEntry(cwd, {
         kind: 'decision',
@@ -299,17 +303,56 @@ describe('coordination-log entry-bounded retention & rotation (WL-0MVKNC28B003UO
       });
     }
     const all = await readCoordinationLogAllEntries(cwd);
-    // Nothing was dropped: the rotation budget (500 × 4 = 2,000) covers all
-    // 1,600 entries. The log is split across the current file and rotated
-    // siblings (three rotations happened: at writes 501, 1001 and 1501).
+    // Nothing was dropped: the shipped rotation budget (1,000 × 5 = 5,000)
+    // covers all 1,600 entries. The log is split across the current file and
+    // rotated siblings (one rotation happened: at write 1,001).
     expect(all).toHaveLength(total);
-    // The oldest 1,440-entry window is still present after the fact — an
-    // ENTRY-bounded window, not a time claim (the measured rate gives
-    // ≈ 6.5–9.7 h for the full log, NOT ≥ 24 h).
+    // The oldest 1,440-entry slice is still present after the fact within
+    // the shipped 5,000-entry window (12 h at tick cadence; ≈ 24 h at the
+    // measured ≈ 207 rows/h) — still an ENTRY-bounded window.
     const cutoff = START + (total - 1_440) * 60_000;
     const oldestWindow = all.filter((e) => Date.parse(e.at!) >= cutoff);
     expect(oldestWindow).toHaveLength(1_440);
     expect(oldestWindow[0].at).toBe(new Date(cutoff).toISOString());
+  });
+
+  it('regression: default rotation policy retains at least 12 h at the current tick cadence (WL-0MXZCT8FC001QXYT)', () => {
+    const policy = resolveCoordinationLogPolicy();
+    const ticksIn12h = Math.ceil((12 * 60 * 60 * 1000) / DEFAULT_DOWNTIME_POLL_INTERVAL_MS);
+    expect(ticksIn12h).toBe(4_320);
+    // Worst case: one decision row per tick. The retained window must cover
+    // the full 12 h stall window the watchdog reconstructs from
+    // `downtime-coordination.log*`.
+    expect(policy.maxEntries * (1 + policy.maxRotatedFiles)).toBeGreaterThanOrEqual(ticksIn12h);
+
+    // Fold the real rotation policy over 12 h of tick-cadence appends (fake
+    // clock) and verify the oldest row is still present at the end.
+    const start = Date.parse('2026-12-22T00:00:00.000Z');
+    const files = new Map<string, string[]>();
+    for (let i = 0; i < ticksIn12h; i++) {
+      const at = new Date(start + i * DEFAULT_DOWNTIME_POLL_INTERVAL_MS).toISOString();
+      const line = JSON.stringify({ kind: 'decision', operation: 'no-dispatch', reason: 'capacity-saturated', at });
+      const plan = planRollingJsonl(files.get('') ?? [], line, policy);
+      for (const k of plan.shifts) files.set(`.${k + 1}`, files.get(`.${k}`) ?? []);
+      for (const write of plan.writes) files.set(write.suffix, write.lines);
+    }
+    const suffixNumbers = [...files.keys()]
+      .filter((suffix) => suffix !== '')
+      .map((suffix) => Number(suffix.slice(1)))
+      .sort((a, b) => b - a);
+    const retained: string[] = [];
+    for (const n of suffixNumbers) retained.push(...(files.get(`.${n}`) ?? []));
+    retained.push(...(files.get('') ?? []));
+    expect(retained).toHaveLength(ticksIn12h);
+    const oldest = JSON.parse(retained[0]!) as { at: string };
+    expect(Date.parse(oldest.at)).toBe(start);
+    expect(Date.parse(oldest.at)).toBeLessThanOrEqual(
+      Date.parse(new Date(start + 12 * 60 * 60 * 1000).toISOString()) - 1,
+    );
+    const newest = JSON.parse(retained[retained.length - 1]!) as { at: string };
+    expect(Date.parse(newest.at) - Date.parse(oldest.at)).toBe(
+      (ticksIn12h - 1) * DEFAULT_DOWNTIME_POLL_INTERVAL_MS,
+    );
   });
 
   it('AC2: rotates at the per-file cap and keeps at most maxEntries × (1 + maxRotatedFiles) entries', async () => {

@@ -48,6 +48,7 @@ import {
   recordDecision,
   type OrchestratorContext,
 } from './downtime-worker.orchestrator-dispatch.js';
+import { refusalDecisionFields } from './downtime-worker.orchestrator-signals.js';
 import { DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS } from './downtime-worker.constants.js';
 import { createTempDirTracker, makeDeps } from './downtime-worker.fixtures.js';
 import { AUDIT_LEASE_CAPABILITY, type CoordinationEntry } from './coordination.js';
@@ -182,6 +183,13 @@ describe('dependency-blocked livelock — root continuation (AC1/AC3a)', () => {
         }),
       ]),
     );
+    // WL-0MXZCT8FC001QXYT: the terminal refusal ROW carries the item id as
+    // `itemId` (the watchdog's decision-log reader keys on it), while an
+    // unscoped refusal leaves the field absent.
+    const base = { freeSlots: 0, totalSlots: 2, ownerPresent: false, runningPanes: null, contentionDepth: 0 };
+    expect(refusalDecisionFields(outcome, base, {}, false).itemId).toBe('WL-A-BAD');
+    const unscoped = refusalDecisionFields({ dispatched: false, reason: 'no-candidate' }, base, {}, false);
+    expect('itemId' in unscoped).toBe(false);
   });
 });
 

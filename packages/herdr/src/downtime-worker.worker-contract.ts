@@ -833,7 +833,7 @@ export interface DowntimeWorkerConfig {
      * `coordinationLogMaxEntries × (1 + coordinationLogMaxRotatedFiles)`
      * entries and never falls below
      * `coordinationLogMaxEntries × coordinationLogMaxRotatedFiles + 1`.
-     * Defaults (500/file, 3 rotated: always 1,501–2,000 entries; retained TIME depends on the tick rate — measured ≈ 207 decisions/hour gives ≈ 6.5–9.7 h, NOT ≥ 24 h) come from
+     * Defaults (1,000/file, 4 rotated: always 4,001–5,000 entries; 12 h at the 10 s tick cadence fits even at one row/tick = 4,320 rows; measured ≈ 207/hour gives ≈ 24 h) come from
      * `COORDINATION_LOG_MAX_ENTRIES` / `COORDINATION_LOG_MAX_ROTATED_FILES`
      * in `downtime-log.ts`, and values are clamped by
      * `resolveCoordinationLogPolicy` (10–10,000 entries, 0–20 siblings;

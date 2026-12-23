@@ -74,7 +74,8 @@ export const FAIRNESS_VIOLATION_REASON = 'fairness-violation';
 /**
  * Default evaluation window: the last 6 hours of decision rows. Chosen to
  * cover a night's rotation while staying inside the coordination log's
- * measured retention (≈ 6.5–9.7 h at the observed tick rate).
+ * measured retention (≥ 12 h at tick cadence / ≈ 24 h at the observed rate
+ * since WL-0MXZCT8FC001QXYT's 5,000-entry default).
  */
 export const DEFAULT_FAIRNESS_SELFCHECK_WINDOW_MS = 6 * 60 * 60_000;
 
