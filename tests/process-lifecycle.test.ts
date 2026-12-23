@@ -6,6 +6,11 @@
  * vitest's fake timers for deterministic time control.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 // ── Mock process.kill ───────────────────────────────────────────────
 const mockKill = vi.fn<(...args: any[]) => boolean>();
@@ -398,4 +403,270 @@ describe('Edge cases', () => {
     const meta = mod.getProcessMeta(99999);
     expect(meta).toBeNull();
   });
+});
+
+// ── Real-subprocess watchdog tree-kill tests (WL-0MXICVOPW0097ATW) ──
+//
+// These specs drive real short-lived fixture children because the contract is
+// process semantics: a mocked `process.kill` cannot prove a process tree dies
+// or that stdio inherited by a grandchild stops settling the caller's promise.
+//
+// They are RED-pinned with `it.skipIf(isWindows).fails(...)` in the repo's
+// test-first convention (cf. `tests/next-epic-child-readiness.test.ts`): the
+// pinned assertions fail against today's single-SIGTERM, non-group-leader
+// implementation, so the pin passes and the configured suite stays green. The
+// implementation child WL-0MXIGSMRQ003C8UU flips the pins to plain `it(...)`
+// once detached spawn, settle-on-exit, bounded SIGTERM→SIGKILL escalation and
+// survivor reporting land.
+
+const isWindows = process.platform === 'win32';
+const FIXTURES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
+const GRANDCHILD_FIXTURE = path.join(FIXTURES_DIR, 'process-lifecycle-grandchild.mjs');
+const IGNORE_SIGTERM_FIXTURE = path.join(FIXTURES_DIR, 'process-lifecycle-ignore-sigterm.mjs');
+
+/** Import a fresh module instance with the REAL process.kill and real timers. */
+async function realProcessModule() {
+  vi.useRealTimers();
+  process.kill = originalKill;
+  vi.resetModules();
+  return import('../src/process-lifecycle.js');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Poll `predicate` until it returns true or the bounded timeout elapses. */
+async function waitFor(
+  label: string,
+  predicate: () => boolean,
+  timeoutMs: number,
+  intervalMs = 25
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(intervalMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+}
+
+/** Wait for a fixture to write valid JSON and return the parsed value. */
+async function readJsonFile<T>(file: string, timeoutMs: number): Promise<T> {
+  let parsed: T | undefined;
+  await waitFor(`valid JSON in ${file}`, () => {
+    try {
+      const raw = fs.readFileSync(file, 'utf8').trim();
+      if (!raw) return false;
+      parsed = JSON.parse(raw) as T;
+      return true;
+    } catch {
+      return false;
+    }
+  }, timeoutMs);
+  return parsed as T;
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    // EPERM means the process exists but we may not signal it.
+    return err?.code === 'EPERM';
+  }
+}
+
+/** Force-kill a PID (and, where it leads one, its process group). Cleanup only. */
+function forceKill(pid: number | undefined): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  try { process.kill(-pid, 'SIGKILL'); } catch { /* no group */ }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+}
+
+type SettleOutcome =
+  | { settled: true; rejected: boolean }
+  | { settled: false };
+
+/** Race a promise against a bounded timeout, capturing rejection instead of throwing. */
+async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<SettleOutcome> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<SettleOutcome>((resolve) => {
+    timer = setTimeout(() => resolve({ settled: false }), timeoutMs);
+  });
+  const observed: Promise<SettleOutcome> = promise.then(
+    () => ({ settled: true, rejected: false }),
+    () => ({ settled: true, rejected: true })
+  );
+  try {
+    return await Promise.race([observed, timedOut]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+describe('watchdog tree-kill (real subprocesses, WL-0MXICVOPW0097ATW)', () => {
+  const tmpRoots: string[] = [];
+  const cleanupPids: number[] = [];
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    process.kill = originalKill;
+  });
+
+  afterEach(() => {
+    for (const pid of cleanupPids.splice(0)) forceKill(pid);
+    for (const dir of tmpRoots.splice(0)) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  it.skipIf(isWindows).fails(
+    'terminates a child and its grandchild that hold stdout/stderr, rejecting instead of hanging',
+    async () => {
+      const mod = await realProcessModule();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-proc-tree-'));
+      tmpRoots.push(tmp);
+      const readyFile = path.join(tmp, 'ready.json');
+      const worktree = path.join(tmp, 'wt');
+
+      try {
+        const trackedExec = mod.createTrackedExec(worktree);
+        // `exec` replaces the shell with the fixture, so the tracked PID is
+        // the fixture itself (the SIGTERM-ignoring child that spawns the
+        // grandchild holding stdout/stderr).
+        const pending = trackedExec(
+          `exec "${process.execPath}" "${GRANDCHILD_FIXTURE}" "${readyFile}"`
+        );
+        // Avoid unhandled-rejection noise if an assertion throws first.
+        pending.catch(() => {});
+
+        let childPid = 0;
+        await waitFor('the tracked child to register', () => {
+          const pids = mod.getTrackedProcesses()[worktree] ?? [];
+          if (pids.length > 0) { childPid = pids[0]; return true; }
+          return false;
+        }, 5000);
+        cleanupPids.push(childPid);
+
+        const ready = await readJsonFile<{ childPid: number; grandchildPid: number }>(readyFile, 5000);
+        const grandchildPid = ready.grandchildPid;
+        cleanupPids.push(grandchildPid);
+        expect(ready.childPid).toBe(childPid);
+        expect(isAlive(childPid)).toBe(true);
+        expect(isAlive(grandchildPid)).toBe(true);
+
+        // Millisecond-scale watchdog — never the 10-minute default.
+        mod.startWatchdog(25, 100);
+
+        // Bounded: the caller must settle rather than hang on inherited pipes.
+        const outcome = await settleWithin(pending, 10_000);
+        expect(outcome.settled).toBe(true);
+        if (outcome.settled) {
+          expect(outcome.rejected).toBe(true);
+        }
+
+        // No descendant may survive the watchdog.
+        await waitFor('the grandchild to be terminated', () => !isAlive(grandchildPid), 5000);
+        await waitFor('the tracked child to be terminated', () => !isAlive(childPid), 5000);
+        expect(isAlive(grandchildPid)).toBe(false);
+        expect(isAlive(childPid)).toBe(false);
+      } finally {
+        mod.shutdown();
+      }
+    },
+    15_000
+  );
+
+  it.skipIf(isWindows).fails(
+    'escalates SIGTERM to SIGKILL within a bounded time for a child that ignores SIGTERM',
+    async () => {
+      const mod = await realProcessModule();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-proc-escalate-'));
+      tmpRoots.push(tmp);
+      const markerFile = path.join(tmp, 'sigterm.marker');
+      const readyFile = path.join(tmp, 'ready.json');
+      const worktree = path.join(tmp, 'wt');
+
+      // Spawn the fixture directly as its own process-group leader so the
+      // tracked PID is the SIGTERM-ignoring child itself.
+      const child = spawn(
+        process.execPath,
+        [IGNORE_SIGTERM_FIXTURE, markerFile, readyFile],
+        { stdio: 'ignore', detached: !isWindows }
+      );
+      const childPid = child.pid;
+      cleanupPids.push(childPid);
+
+      try {
+        expect(childPid).toBeGreaterThan(0);
+        const ready = await readJsonFile<{ pid: number }>(readyFile, 5000);
+        expect(ready.pid).toBe(childPid);
+        mod.registerProcess(childPid!, worktree);
+
+        mod.startWatchdog(25, 100);
+
+        // The child ignores SIGTERM; only a bounded escalation to SIGKILL can
+        // terminate it. Poll until it is gone within timeout + grace.
+        await waitFor('the SIGTERM-ignoring child to be killed', () => !isAlive(childPid!), 10_000);
+
+        // SIGTERM was delivered (marker written) and ignored before SIGKILL.
+        expect(fs.existsSync(markerFile)).toBe(true);
+        expect(isAlive(childPid!)).toBe(false);
+      } finally {
+        mod.shutdown();
+      }
+    },
+    15_000
+  );
+
+  it.skipIf(isWindows).fails(
+    'killProcessesForWorktree reports a surviving tracked tree instead of silently clearing it',
+    async () => {
+      const mod = await realProcessModule();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-proc-survivor-'));
+      tmpRoots.push(tmp);
+      const markerFile = path.join(tmp, 'sigterm.marker');
+      const readyFile = path.join(tmp, 'ready.json');
+      const worktree = path.join(tmp, 'wt');
+
+      // Spawn the SIGTERM-ignoring fixture directly so the tracked PID is the
+      // fixture itself (no shell indirection).
+      const child = spawn(
+        process.execPath,
+        [IGNORE_SIGTERM_FIXTURE, markerFile, readyFile],
+        { stdio: 'ignore', detached: !isWindows }
+      );
+      const childPid = child.pid;
+      cleanupPids.push(childPid);
+
+      try {
+        expect(childPid).toBeGreaterThan(0);
+        await readJsonFile<{ pid: number }>(readyFile, 5000);
+        mod.registerProcess(childPid!, worktree);
+
+        let reportedFailure = false;
+        try {
+          const result: any = mod.killProcessesForWorktree(worktree);
+          // Additive `{ killed, survivors }` return (implementation child
+          // WL-0MXIGSMRQ003C8UU): a surviving tree must be named.
+          if (result && Array.isArray(result.survivors) && result.survivors.length > 0) {
+            reportedFailure = true;
+          }
+        } catch {
+          reportedFailure = true;
+        }
+
+        // The process really survived SIGTERM (the fixture ignored it and
+        // recorded the delivery in the marker file).
+        await waitFor('the SIGTERM marker file', () => fs.existsSync(markerFile), 5000);
+        expect(isAlive(childPid!)).toBe(true);
+        expect(fs.existsSync(markerFile)).toBe(true);
+        expect(reportedFailure).toBe(true);
+      } finally {
+        mod.shutdown();
+      }
+    },
+    15_000
+  );
 });
