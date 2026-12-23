@@ -37,7 +37,12 @@
 import { join } from 'node:path';
 
 import type { WatchdogDeps, WatchdogMutationSeam } from './downtime-watchdog.deps.js';
-import type { WatchdogFaultClass, WatchdogVerdict } from './downtime-watchdog.types.js';
+import type {
+  WatchdogEscalationEpisodeState,
+  WatchdogEscalationState,
+  WatchdogFaultClass,
+  WatchdogVerdict,
+} from './downtime-watchdog.types.js';
 import { WATCHDOG_STARVATION_MIN_ROWS } from './downtime-watchdog.types.js';
 
 // ── File names and bounds ──────────────────────────────────────────────
@@ -135,6 +140,12 @@ export interface WatchdogRemediationState {
     string,
     { at: string; episodeId: string; root: string }
   >;
+  /**
+   * Discord escalation bookkeeping (WL-0MXZCT7360028Q2J), persisted in the
+   * same state file so episodes and reminders survive across runs. Absent in
+   * state files written before the escalation slice; defaults to empty.
+   */
+  escalation: WatchdogEscalationState;
 }
 
 /** Why a remediation evaluation did or did not act. */
@@ -190,8 +201,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function emptyState(): WatchdogRemediationState {
-  return { version: WATCHDOG_STATE_VERSION, episodes: {}, lastActionByKey: {}, lastEscalationByClass: {} };
+export function createEmptyWatchdogState(): WatchdogRemediationState {
+  return {
+    version: WATCHDOG_STATE_VERSION,
+    episodes: {},
+    lastActionByKey: {},
+    lastEscalationByClass: {},
+    escalation: { episodes: {}, activeKey: null },
+  };
+}
+
+function isValidEscalationEpisode(value: unknown): value is WatchdogEscalationEpisodeState {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.faultClass === 'string' &&
+    (value.root === null || typeof value.root === 'string') &&
+    typeof value.openedAt === 'string' &&
+    typeof value.active === 'boolean' &&
+    typeof value.reminderCount === 'number' &&
+    (value.lastNotifiedAt === undefined || typeof value.lastNotifiedAt === 'string') &&
+    (value.recoveredAt === undefined || typeof value.recoveredAt === 'string') &&
+    (value.closedAt === undefined || typeof value.closedAt === 'string')
+  );
 }
 
 function isValidEpisode(value: unknown): value is WatchdogRemediationEpisodeState {
@@ -273,7 +306,28 @@ export function parseWatchdogRemediationState(
       }
     }
   }
-  return { version: WATCHDOG_STATE_VERSION, episodes, lastActionByKey, lastEscalationByClass };
+  // Escalation bookkeeping is optional for state files written before the
+  // escalation slice; when present it must be well-formed.
+  let escalation: WatchdogEscalationState = { episodes: {}, activeKey: null };
+  if (parsed.escalation !== undefined) {
+    if (!isPlainObject(parsed.escalation)) return null;
+    if (!isPlainObject(parsed.escalation.episodes)) return null;
+    const activeKey = parsed.escalation.activeKey;
+    if (activeKey !== null && typeof activeKey !== 'string') return null;
+    const escalationEpisodes: Record<string, WatchdogEscalationEpisodeState> = {};
+    for (const [key, value] of Object.entries(parsed.escalation.episodes)) {
+      if (!isValidEscalationEpisode(value)) return null;
+      escalationEpisodes[key] = value;
+    }
+    escalation = { episodes: escalationEpisodes, activeKey };
+  }
+  return {
+    version: WATCHDOG_STATE_VERSION,
+    episodes,
+    lastActionByKey,
+    lastEscalationByClass,
+    escalation,
+  };
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -424,7 +478,7 @@ export async function remediateWatchdogVerdict(
   }
   let state: WatchdogRemediationState;
   if (rawState === null) {
-    state = emptyState();
+    state = createEmptyWatchdogState();
   } else {
     const parsed = parseWatchdogRemediationState(rawState);
     if (parsed === null) {

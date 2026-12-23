@@ -312,3 +312,34 @@ export const WATCHDOG_WL_ERROR_REASON = 'wl-error';
 
 /** Minimum repeated rows for root-starvation evidence. */
 export const WATCHDOG_STARVATION_MIN_ROWS = 2;
+
+// ── Escalation bookkeeping (persisted in `watchdog-state.json`) ───────
+
+/**
+ * One Discord escalation episode: opened on the first alert for a fault
+ * episode, closed (and recovered) once dispatch resumes. Persisted in the
+ * shared watchdog state file alongside the remediation bookkeeping
+ * (WL-0MXZCT7360028Q2J).
+ */
+export interface WatchdogEscalationEpisodeState {
+  id: string;
+  faultClass: WatchdogFaultClass;
+  root: string | null;
+  openedAt: string;
+  active: boolean;
+  /** Instant of the last delivered alert or daily reminder. */
+  lastNotifiedAt?: string;
+  reminderCount: number;
+  /** Instant an "all clear" was delivered (episode recovered). */
+  recoveredAt?: string;
+  /** Instant the episode was superseded by a different fault episode. */
+  closedAt?: string;
+}
+
+/** Escalation bookkeeping slice inside `watchdog-state.json`. */
+export interface WatchdogEscalationState {
+  /** Episodes keyed by `${faultClass}|${root ?? '-'}`. */
+  episodes: Record<string, WatchdogEscalationEpisodeState>;
+  /** Key of the currently alerted episode, or null when none is active. */
+  activeKey: string | null;
+}

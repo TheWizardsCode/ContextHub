@@ -4,8 +4,9 @@
  *
  * The machine-level downtime-dispatch watchdog performs EVERY external
  * read/write through this single seam — `herdr` CLI and `wl` invocations,
- * HTTP reads (proxy status, and later the Discord webhook), filesystem
- * state reads, and the one remediation mutation. No production watchdog code
+ * HTTP reads (proxy status, audit availability), Discord webhook delivery
+ * (`postWebhook`, the escalation slice), filesystem state reads, and the one
+ * remediation mutation. No production watchdog code
  * may reach for the child-process, network or filesystem-mutation node
  * modules directly: `downtime-watchdog.safety.test.ts` scans the watchdog
  * module family for bypass imports and pins the remediation allow-list as
@@ -91,8 +92,15 @@ export interface WatchdogDeps {
    * treated as "no data".
    */
   exec(argv: readonly string[], cwd?: string): Promise<WatchdogExecResult>;
-  /** READ seam — one HTTP GET (proxy status now; Discord webhook later). */
+  /** READ seam — one HTTP GET (proxy status and audit availability). */
   httpGet(url: string): Promise<WatchdogHttpResponse>;
+  /**
+   * NOTIFICATION seam — POST one Discord webhook payload (WL-0MXZCT7360028Q2J).
+   * Outbound delivery only: never touches a work item, claim, pane, git or
+   * the dispatcher ledger, so it is NOT a remediation mutation. Failures are
+   * reported as `{ok:false}` and never throw (fire-and-forget semantics).
+   */
+  postWebhook(url: string, body: string): Promise<WatchdogHttpResponse>;
   /**
    * READ seam — read one state file (lease, coordination file, cursor file,
    * decision log, markers). `null` means missing/unreadable; the caller's
@@ -128,6 +136,7 @@ export const WATCHDOG_DEPS_SEAMS = [
   'exec',
   'httpGet',
   'readState',
+  'postWebhook',
   'writeCursor',
   'writeState',
   'appendLog',
@@ -155,6 +164,15 @@ export type WatchdogMutationSeam = (typeof WATCHDOG_MUTATION_SEAMS)[number];
 export const WATCHDOG_BOOKKEEPING_SEAMS = ['writeState', 'appendLog'] as const;
 export type WatchdogBookkeepingSeam = (typeof WATCHDOG_BOOKKEEPING_SEAMS)[number];
 
+/**
+ * NOTIFICATION seams: outbound Discord delivery (the escalation slice,
+ * WL-0MXZCT7360028Q2J). Deliberately NOT remediation mutations (they change
+ * nothing on the machine or in any work item) and NOT bookkeeping (they are
+ * not the watchdog's own state/log).
+ */
+export const WATCHDOG_NOTIFICATION_SEAMS = ['postWebhook'] as const;
+export type WatchdogNotificationSeam = (typeof WATCHDOG_NOTIFICATION_SEAMS)[number];
+
 /** True when `seam` is a remediation mutation seam (state-changing capability). */
 export function isWatchdogMutationSeam(seam: string): seam is WatchdogMutationSeam {
   return (WATCHDOG_MUTATION_SEAMS as readonly string[]).includes(seam);
@@ -168,6 +186,11 @@ export function isWatchdogReadOnlySeam(seam: string): seam is WatchdogReadOnlySe
 /** True when `seam` is a watchdog bookkeeping seam (state/log persistence). */
 export function isWatchdogBookkeepingSeam(seam: string): seam is WatchdogBookkeepingSeam {
   return (WATCHDOG_BOOKKEEPING_SEAMS as readonly string[]).includes(seam);
+}
+
+/** True when `seam` is a watchdog notification seam (outbound Discord delivery). */
+export function isWatchdogNotificationSeam(seam: string): seam is WatchdogNotificationSeam {
+  return (WATCHDOG_NOTIFICATION_SEAMS as readonly string[]).includes(seam);
 }
 
 /**
@@ -220,6 +243,7 @@ export function watchdogDepsSurface(): WatchdogDeps {
     exec: unusable('exec'),
     httpGet: unusable('httpGet'),
     readState: unusable('readState'),
+    postWebhook: unusable('postWebhook'),
     writeCursor: unusable('writeCursor'),
     writeState: unusable('writeState'),
     appendLog: unusable('appendLog'),

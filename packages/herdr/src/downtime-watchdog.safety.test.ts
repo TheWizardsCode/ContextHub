@@ -32,10 +32,12 @@ import {
   WATCHDOG_DEPS_SEAMS,
   WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST,
   WATCHDOG_MUTATION_SEAMS,
+  WATCHDOG_NOTIFICATION_SEAMS,
   WATCHDOG_READ_ONLY_SEAMS,
   checkRemediationAllowlist,
   isWatchdogBookkeepingSeam,
   isWatchdogMutationSeam,
+  isWatchdogNotificationSeam,
   isWatchdogReadOnlySeam,
   watchdogDepsSurface,
 } from './downtime-watchdog.deps.js';
@@ -52,29 +54,38 @@ describe('WatchdogDeps boundary — seam enumeration', () => {
     expect([...surface].sort()).toEqual([...WATCHDOG_DEPS_SEAMS].sort());
   });
 
-  it('every seam is classified exactly once as read-only, mutation or bookkeeping', () => {
+  it('every seam is classified exactly once as read-only, mutation, bookkeeping or notification', () => {
     for (const seam of WATCHDOG_DEPS_SEAMS) {
       const categories = [
         isWatchdogReadOnlySeam(seam),
         isWatchdogMutationSeam(seam),
         isWatchdogBookkeepingSeam(seam),
+        isWatchdogNotificationSeam(seam),
       ].filter(Boolean).length;
       expect(categories, seam).toBe(1);
     }
   });
 
-  it('the read-only, mutation and bookkeeping registries partition the seam set', () => {
+  it('the read-only, mutation, bookkeeping and notification registries partition the seam set', () => {
     expect(
       [
         ...WATCHDOG_READ_ONLY_SEAMS,
         ...WATCHDOG_MUTATION_SEAMS,
         ...WATCHDOG_BOOKKEEPING_SEAMS,
+        ...WATCHDOG_NOTIFICATION_SEAMS,
       ].sort(),
     ).toEqual([...WATCHDOG_DEPS_SEAMS].sort());
   });
 
   it('bookkeeping seams are NOT remediation mutations and are outside the allow-list', () => {
     for (const seam of WATCHDOG_BOOKKEEPING_SEAMS) {
+      expect(isWatchdogMutationSeam(seam), seam).toBe(false);
+      expect(WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST).not.toContain(seam);
+    }
+  });
+
+  it('notification seams are NOT remediation mutations and are outside the allow-list', () => {
+    for (const seam of WATCHDOG_NOTIFICATION_SEAMS) {
       expect(isWatchdogMutationSeam(seam), seam).toBe(false);
       expect(WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST).not.toContain(seam);
     }

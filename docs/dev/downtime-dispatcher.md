@@ -8107,12 +8107,13 @@ heartbeat (WL-0MXZCT8FC001QXYT) are sibling work items.
 
 | Module | Responsibility | Exports |
 |---|---|---|
-| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; remediation mutation allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_READ_ONLY_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_BOOKKEEPING_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
+| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; remediation mutation allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_READ_ONLY_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_BOOKKEEPING_SEAMS`, `WATCHDOG_NOTIFICATION_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
 | `downtime-watchdog.types.ts` | Pure snapshot/verdict vocabulary + production thresholds | `WatchdogSnapshot`, `WatchdogVerdict`, `WatchdogEvidence`, `WatchdogFaultClass`, `WATCHDOG_STALL_THRESHOLD_MS` (45 min), `WATCHDOG_IDLE_AGE_THRESHOLD_SECONDS` (600 s) |
 | `downtime-watchdog.snapshot.ts` | Read-only snapshot collector + pure parsers, reusing the dispatcher's own parsers | `collectWatchdogSnapshot`, `isReadOnlyWatchdogExecArgv`, `parseDecisionRows`, `parseDispatchLogText`, `parseLeaderLease`, `parseCursorSnapshot` |
 | `downtime-watchdog.classifier.ts` | Pure precedence-ordered fault classifier (no I/O, no clock read) | `classifyWatchdogSnapshot` |
 | `downtime-watchdog.remediation.ts` | Bounded, allow-listed remediation keyed by fault class (only `root-starvation` → cursor charge) + state/log bookkeeping | `remediateWatchdogVerdict`, `WATCHDOG_REMEDIATION_ALLOWLIST`, `parseWatchdogRemediationState`, `WATCHDOG_ACTION_RATE_LIMIT_MS`, `WATCHDOG_MAX_CONSECUTIVE_UNSUCCESSFUL` |
-| `downtime-watchdog.ts` | Run entry + human/JSON verdict + remediation renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson`, `formatWatchdogRunHuman`, `formatWatchdogRunJson` |
+| `downtime-watchdog.escalation.ts` | Discord episode escalation: `discord.webhook_url` precedence loader, embed builder, episode/reminder/recovery bookkeeping in the shared state file | `escalateWatchdogVerdict`, `resolveDiscordWebhookUrl`, `buildWatchdogEscalationEmbed`, `buildWatchdogAllClearEmbed`, `parseSimpleYaml` |
+| `downtime-watchdog.ts` | Run entry + human/JSON verdict + remediation + escalation renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson`, `formatWatchdogRunHuman`, `formatWatchdogRunJson` |
 | `scripts/downtime-watchdog.ts` | Thin CLI entry under `tsx`; the production `WatchdogDeps` wiring (subprocess/HTTP/state read, cursor charge, state/log writes) | `parseWatchdogCliArgs`, `runWatchdogCli`, `createProductionWatchdogDeps` |
 
 ### Snapshot sources
@@ -8275,6 +8276,53 @@ trail in `<coordinationDir>/watchdog.log`, bounded to the last
 `WATCHDOG_LOG_MAX_LINES` (500) lines by the production append seam. Both are
 written through the injected `writeState`/`appendLog` bookkeeping seams, never
 directly by watchdog modules.
+
+### Discord episode escalation (WL-0MXZCT7360028Q2J)
+
+The escalation slice turns an actionable stall verdict into a Discord webhook
+message through the injected `postWebhook` notification seam (a separate
+boundary category — never a remediation mutation and never on the remediation
+allow-list). The production wiring in `scripts/downtime-watchdog.ts` posts the
+JSON payload with a timeout; every failure returns `{ok:false}` and never
+throws.
+
+Webhook resolution follows the documented `discord.webhook_url` precedence,
+matching SorraAgents `skill/ship/scripts/discord-notify.js`:
+
+1. `<project>/.worklog/config.private.yaml`
+2. `<project>/.worklog/config.yaml`
+3. `~/.pi/agent/config.yaml`
+
+The first file defining a non-empty `discord.webhook_url` wins; config reads
+go through the `readState` seam. The URL is never logged, persisted or echoed
+in an outcome.
+
+Episode behaviour:
+
+- **One alert per fault episode.** The first actionable stall verdict sends an
+  embed carrying the fault class, evidence (free/total slots, admissible offer
+  count, last dispatch age, stuck root, dominant reason token, in-flight
+  panes), the remediation outcome (`reason` + `detail`, or why no action ran)
+  and the owning work-item id (`WL-0MXYMK2K1005ONZC`).
+- **Daily reminder throttle.** While the same `faultClass|root` episode stays
+  active, repeated runs send nothing within 24 h; the first run at/after
+  `WATCHDOG_ESCALATION_REMINDER_INTERVAL_MS` (24 h) sends one reminder.
+- **One all clear on recovery.** When the verdict returns to `none` while an
+  alerted episode is active, one "all clear" embed is sent and the episode is
+  marked recovered; later healthy runs send nothing.
+- **Legitimate states are silent.** `all-offers-gated`, `budget-full`,
+  `expected-hold`, `proxy-not-idle`, `audit-budget-saturated` and any
+  non-actionable verdict send nothing (no alert, no all clear).
+- **Delivery failure tolerance.** A failed delivery is logged to
+  `watchdog.log`, leaves the episode state unchanged so the next run retries,
+  and never crashes the run or changes the diagnosis exit code.
+- **Shared state.** Escalation bookkeeping (episodes with ids, opened/
+  last-notified/recovered instants, reminder counts, active episode key) lives
+  in the same `watchdog-state.json` under `escalation`, preserving the
+  remediation slice; state files written before this slice parse with empty
+  escalation bookkeeping.
+- **Dry-run default.** A plain run never sends or persists escalation state;
+  escalation runs only with `--apply` (or `dryRun: false`).
 
 ## Timing defaults (canonical)
 

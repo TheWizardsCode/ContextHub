@@ -138,6 +138,8 @@ export interface RecordingWatchdogDeps {
   readonly stateWrites: WatchdogDepsCallRecord[];
   /** The recorded bookkeeping log appends (`appendLog`) — live view. */
   readonly logAppends: WatchdogDepsCallRecord[];
+  /** The recorded outbound Discord webhook posts (`postWebhook`) — live view. */
+  readonly webhookPosts: WatchdogDepsCallRecord[];
   /** Reset the ledger without replacing the deps object. */
   reset(): void;
 }
@@ -165,6 +167,10 @@ export function makeRecordingWatchdogDeps(
     async httpGet(url: string): Promise<WatchdogHttpResponse> {
       record('httpGet', [url]);
       return overrides.httpGet?.(url) ?? { ok: true, status: 200, body: '{}' };
+    },
+    async postWebhook(url: string, body: string): Promise<WatchdogHttpResponse> {
+      record('postWebhook', [url, body]);
+      return overrides.postWebhook?.(url, body) ?? { ok: true, status: 204, body: '' };
     },
     async readState(path: string): Promise<string | null> {
       record('readState', [path]);
@@ -196,6 +202,9 @@ export function makeRecordingWatchdogDeps(
     },
     get logAppends(): WatchdogDepsCallRecord[] {
       return calls.filter((call) => call.seam === 'appendLog');
+    },
+    get webhookPosts(): WatchdogDepsCallRecord[] {
+      return calls.filter((call) => call.seam === 'postWebhook');
     },
     reset() {
       calls.length = 0;

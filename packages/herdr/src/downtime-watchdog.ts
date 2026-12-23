@@ -24,26 +24,37 @@ import {
   remediateWatchdogVerdict,
   type WatchdogRemediationOutcome,
 } from './downtime-watchdog.remediation.js';
+import {
+  escalateWatchdogVerdict,
+  type WatchdogEscalationOutcome,
+} from './downtime-watchdog.escalation.js';
 import { getMachineCoordinationDir } from './machine-coordination.js';
 import type { WatchdogEvidence, WatchdogSnapshot, WatchdogVerdict } from './downtime-watchdog.types.js';
 
 export type { WatchdogCollectOptions } from './downtime-watchdog.snapshot.js';
 export type { WatchdogClassifyOptions } from './downtime-watchdog.classifier.js';
 
-/** One watchdog run result: the read-only snapshot, its verdict and remediation outcome. */
+/** One watchdog run result: snapshot, verdict, remediation and escalation outcomes. */
 export interface WatchdogRunResult {
   snapshot: WatchdogSnapshot;
   verdict: WatchdogVerdict;
   remediation: WatchdogRemediationOutcome;
+  escalation: WatchdogEscalationOutcome;
 }
 
-/** Options for one watchdog run (collect + classify + bounded remediation). */
+/** Options for one watchdog run (collect + classify + remediation + escalation). */
 export interface WatchdogRunOptions extends WatchdogCollectOptions {
   classify?: WatchdogClassifyOptions;
-  /** Default true: report only, never mutate. */
+  /** Default true: report only, never mutate and never send webhooks. */
   dryRun?: boolean;
   /** Per-root allow list; empty allows nothing (fail-closed). */
   allowedRoots?: readonly string[];
+  /** Project root for the Discord webhook config precedence chain. */
+  projectRoot?: string;
+  privateConfigPath?: string;
+  projectConfigPath?: string;
+  globalConfigPath?: string;
+  owningWorkItemId?: string;
 }
 
 /**
@@ -55,7 +66,17 @@ export async function runWatchdog(
   deps: WatchdogDeps,
   options: WatchdogRunOptions = {},
 ): Promise<WatchdogRunResult> {
-  const { classify, dryRun, allowedRoots, ...collectOptions } = options;
+  const {
+    classify,
+    dryRun,
+    allowedRoots,
+    projectRoot,
+    privateConfigPath,
+    projectConfigPath,
+    globalConfigPath,
+    owningWorkItemId,
+    ...collectOptions
+  } = options;
   const snapshot = await collectWatchdogSnapshot(deps, collectOptions);
   const verdict = classifyWatchdogSnapshot(snapshot, classify);
   const coordinationDir =
@@ -68,7 +89,18 @@ export async function runWatchdog(
     dryRun,
     allowedRoots,
   });
-  return { snapshot, verdict, remediation };
+  const escalation = await escalateWatchdogVerdict(deps, verdict, {
+    coordinationDir,
+    now: verdict.observedAt,
+    dryRun,
+    remediation,
+    projectRoot,
+    privateConfigPath,
+    projectConfigPath,
+    globalConfigPath,
+    owningWorkItemId,
+  });
+  return { snapshot, verdict, remediation, escalation };
 }
 
 /** Format the verdict as deterministic JSON (`--json` form). */
@@ -79,10 +111,27 @@ export function formatWatchdogVerdictJson(verdict: WatchdogVerdict): string {
 /** Format one full run (verdict + remediation) as deterministic JSON. */
 export function formatWatchdogRunJson(result: WatchdogRunResult): string {
   return JSON.stringify(
-    { ...result.verdict, remediation: result.remediation },
+    {
+      ...result.verdict,
+      remediation: result.remediation,
+      escalation: result.escalation,
+    },
     null,
     2,
   );
+}
+
+/** Render the escalation outcome as human-readable lines. */
+export function formatWatchdogEscalationHuman(
+  outcome: WatchdogEscalationOutcome,
+): string {
+  const lines: string[] = [];
+  lines.push(`Escalation: ${outcome.reason} (${outcome.faultClass})`);
+  lines.push(`  detail: ${outcome.detail}`);
+  if (outcome.action !== null) lines.push(`  action: ${outcome.action}`);
+  if (outcome.episodeId !== null) lines.push(`  episode: ${outcome.episodeId}`);
+  lines.push(`  delivered: ${String(outcome.delivered)}`);
+  return lines.join('\n');
 }
 
 /** Render the remediation outcome as human-readable lines. */
@@ -100,9 +149,9 @@ export function formatWatchdogRemediationHuman(
   return lines.join('\n');
 }
 
-/** Format one full run (verdict + remediation) as the human report. */
+/** Format one full run (verdict + remediation + escalation) as the human report. */
 export function formatWatchdogRunHuman(result: WatchdogRunResult): string {
-  return `${formatWatchdogVerdictHuman(result.verdict)}\n${formatWatchdogRemediationHuman(result.remediation)}`;
+  return `${formatWatchdogVerdictHuman(result.verdict)}\n${formatWatchdogRemediationHuman(result.remediation)}\n${formatWatchdogEscalationHuman(result.escalation)}`;
 }
 
 /** Render one indented evidence line. */

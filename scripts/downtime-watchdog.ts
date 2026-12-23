@@ -8,11 +8,14 @@
  *
  * Takes ONE read-only snapshot through the injected `WatchdogDeps` boundary,
  * classifies one fault verdict, then evaluates the bounded allow-listed
- * remediation (WL-0MXZCT5SA005EBU1). `--dry-run` is the default; only
- * `--apply` with an explicit `--allow-root` can charge the stuck root's
- * fair-share cursor. The production deps below wire the mutation seam to
- * `advanceRoot` (coordination-lock guarded, fail-open on contention) and the
- * bookkeeping seams to `watchdog-state.json` / bounded `watchdog.log`.
+ * remediation (WL-0MXZCT5SA005EBU1) and the Discord episode escalation
+ * (WL-0MXZCT7360028Q2J). `--dry-run` is the default; only `--apply` with an
+ * explicit `--allow-root` can charge the stuck root's fair-share cursor, and
+ * only a non-dry-run sends the Discord webhook. The production deps below
+ * wire the mutation seam to `advanceRoot` (coordination-lock guarded,
+ * fail-open on contention), the notification seam `postWebhook` to a
+ * fire-and-forget timeout-bounded fetch POST, and the bookkeeping seams to
+ * `watchdog-state.json` / bounded `watchdog.log`.
  *
  * Options:
  *   --json                     emit the verdict + remediation as JSON
@@ -230,6 +233,23 @@ export function createProductionWatchdogDeps(
         const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
         const body = await response.text();
         return { ok: response.ok, status: response.status, body };
+      } catch {
+        return { ok: false, status: 0, body: '' };
+      }
+    },
+    async postWebhook(url: string, body: string): Promise<WatchdogHttpResponse> {
+      // Fire-and-forget Discord webhook delivery: every failure is returned
+      // as `{ok:false}` (never thrown) so the diagnosis exit semantics are
+      // untouched. The URL is never logged by this or any watchdog module.
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const responseBody = await response.text();
+        return { ok: response.ok, status: response.status, body: responseBody };
       } catch {
         return { ok: false, status: 0, body: '' };
       }
