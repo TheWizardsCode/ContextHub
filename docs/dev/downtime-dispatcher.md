@@ -8327,6 +8327,73 @@ Episode behaviour:
 - **Dry-run default.** A plain run never sends or persists escalation state;
   escalation runs only with `--apply` (or `dryRun: false`).
 
+### Watchdog cron installer and enablement (WL-0MXZCT9X80089SKP)
+
+`scripts/install-downtime-watchdog.sh` wires the watchdog into cron, modelled
+on `scripts/install-audit-log-hygiene.sh`: one managed crontab entry tagged
+with a stable marker comment (`# managed by install-downtime-watchdog.sh
+(worklog downtime watchdog)`), idempotent on re-run, and never touching
+unrelated crontab lines. The default schedule is hourly (`17 * * * *`) and the
+entry runs `npx tsx scripts/downtime-watchdog.ts --dry-run` (report only),
+appending stdout/stderr to the bounded cron log.
+
+**Install** (idempotent; re-running replaces a stale managed entry):
+
+```bash
+scripts/install-downtime-watchdog.sh
+```
+
+**Dry-run verification** (the watchdog's default mode is read-only; run it
+before enabling and after any change):
+
+```bash
+npx tsx scripts/downtime-watchdog.ts --json --root <worklog-root>
+```
+
+Exit `0` with a verdict (`faultClass`, `summary`, `remediation.reason =
+"dry-run"`, `escalation.reason = "dry-run"`) is a clean dry run. A clean pass
+against live state was recorded on 2026-12-23: verdict `expected-hold`
+(manual-disable hold active, `stall: false`), remediation and escalation both
+`dry-run`, nothing persisted or sent.
+
+**Enablement** (bounded, allow-listed remediation): the default entry is
+dry-run only. To enable remediation, re-run the installer with the extra
+watchdog arguments — the installer rewrites the managed entry in place:
+
+```bash
+WATCHDOG_CRON_ARGS="--apply --allow-root <worklog-root>" scripts/install-downtime-watchdog.sh
+```
+
+The allow list is fail-closed: `--apply` with no `--allow-root` charges no
+root. Re-run with `WATCHDOG_CRON_ARGS="--dry-run"` (or just re-run the
+installer with the default) to return to report-only.
+
+**Global kill switch.** Create `<coordination dir>/watchdog-disabled` (default
+`~/.herdr/downtime/watchdog-disabled`, mirroring the
+`.herdr-downtime-disabled` convention) to skip remediation while diagnosis
+still runs; remove the file to re-enable. The installer `--help` and this
+runbook are the operator-facing references for it.
+
+**Uninstall** (preserves unrelated entries):
+
+```bash
+scripts/install-downtime-watchdog.sh --remove
+```
+
+**Expected log and state locations** (coordination dir defaults to
+`HERDR_COORDINATION_DIR` or `~/.herdr/downtime`):
+
+| Path | Contents |
+|---|---|
+| `<coordination dir>/watchdog-cron.log` | cron stdout/stderr capture; rotated to `.1` by `--rotate-log` once over `WATCHDOG_LOG_MAX_BYTES` (default 5 MiB) |
+| `<coordination dir>/watchdog.log` | watchdog audit trail, bounded to `WATCHDOG_LOG_MAX_LINES` (500) lines |
+| `<coordination dir>/watchdog-state.json` | episodes, last action per (fault class, root), escalation bookkeeping |
+| `<coordination dir>/watchdog-disabled` | global kill-switch marker (presence disables remediation) |
+
+Installer environment overrides (test seams): `CRONTAB`, `HOME`,
+`WATCHDOG_CRON_SCHEDULE`, `WATCHDOG_COORDINATION_DIR`, `WATCHDOG_LOG_FILE`,
+`WATCHDOG_LOG_MAX_BYTES`, `TSX_CMD`, `WATCHDOG_CRON_ARGS`.
+
 ## Timing defaults (canonical)
 
 The original spec (parent AC8) said "30s proxy poll + 4 min continuous idle
