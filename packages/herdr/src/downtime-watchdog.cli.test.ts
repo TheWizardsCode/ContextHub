@@ -57,6 +57,7 @@ describe('CLI — --json and human output over injected deps', () => {
       observedAt: string;
       summary: string;
       evidence: Record<string, unknown>;
+      remediation: Record<string, unknown>;
     };
     expect(parsed.faultClass).toBe('no-leader');
     expect(parsed.stall).toBe(false);
@@ -68,7 +69,8 @@ describe('CLI — --json and human output over injected deps', () => {
       admissibleOfferCount: 0,
       inFlightPanes: 0,
     });
-    // Strictly read-only end-to-end.
+    expect(parsed.remediation).toMatchObject({ reason: 'dry-run', attempted: false });
+    // Strictly read-only end-to-end (dry-run default).
     expect(recorder.mutations).toEqual([]);
   });
 
@@ -134,7 +136,24 @@ describe('CLI — --json and human output over injected deps', () => {
       roots: ['/p/a', '/p/b'],
       now: NOW,
       quietHours: true,
+      dryRun: true,
+      allowedRoots: [],
     });
+  });
+
+  it('parses --apply and repeatable --allow-root, with --dry-run restoring the default', async () => {
+    const applied = parseWatchdogCliArgs(['--apply', '--allow-root', '/p/a', '--allow-root', '/p/b']);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.options.dryRun).toBe(false);
+    expect(applied.options.allowedRoots).toEqual(['/p/a', '/p/b']);
+
+    const dry = parseWatchdogCliArgs(['--apply', '--dry-run']);
+    expect(dry.ok).toBe(true);
+    if (!dry.ok) return;
+    expect(dry.options.dryRun).toBe(true);
+
+    expect((await runWatchdogCli(['--allow-root'])).exitCode).toBe(2);
   });
 });
 
@@ -159,17 +178,19 @@ describe('verdict rendering — golden root-starvation fixture', () => {
   });
 });
 
-describe('production boundary wiring — read-only slice', () => {
-  it('exposes the four boundary seams and a fail-closed mutation no-op', async () => {
+describe('production boundary wiring — remediation seams', () => {
+  it('exposes all six boundary seams and fails closed when the coordination dir is unusable', async () => {
     const deps = createProductionWatchdogDeps({ timeoutMs: 50 });
     expect(typeof deps.exec).toBe('function');
     expect(typeof deps.httpGet).toBe('function');
     expect(typeof deps.readState).toBe('function');
     expect(typeof deps.writeCursor).toBe('function');
+    expect(typeof deps.writeState).toBe('function');
+    expect(typeof deps.appendLog).toBe('function');
     const result = await deps.writeCursor({
       coordinationDir: '/coord',
       root: '/p/alpha',
-      now: NOW,
+      now: 'not-a-timestamp',
     });
     expect(result).toEqual({ ok: false, lockAcquired: false });
     // readState is fail-open: a missing path resolves null, never throws.

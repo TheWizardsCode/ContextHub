@@ -28,16 +28,21 @@ import { describe, expect, it } from 'vitest';
 
 import { AI_HELL_ROOT } from './__fixtures__/watchdog-golden-corpus.js';
 import {
+  WATCHDOG_BOOKKEEPING_SEAMS,
   WATCHDOG_DEPS_SEAMS,
   WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST,
   WATCHDOG_MUTATION_SEAMS,
   WATCHDOG_READ_ONLY_SEAMS,
   checkRemediationAllowlist,
+  isWatchdogBookkeepingSeam,
   isWatchdogMutationSeam,
   isWatchdogReadOnlySeam,
   watchdogDepsSurface,
 } from './downtime-watchdog.deps.js';
+import { classifyWatchdogSnapshot } from './downtime-watchdog.classifier.js';
 import { loadGoldenRootStarvationFixture, makeRecordingWatchdogDeps } from './downtime-watchdog.fixtures.js';
+import { remediateWatchdogVerdict } from './downtime-watchdog.remediation.js';
+import type { WatchdogSnapshot } from './downtime-watchdog.types.js';
 
 // ── 1. Seam enumeration ────────────────────────────────────────────────
 
@@ -47,14 +52,32 @@ describe('WatchdogDeps boundary — seam enumeration', () => {
     expect([...surface].sort()).toEqual([...WATCHDOG_DEPS_SEAMS].sort());
   });
 
-  it('every seam is classified exactly once as read-only or mutation', () => {
+  it('every seam is classified exactly once as read-only, mutation or bookkeeping', () => {
     for (const seam of WATCHDOG_DEPS_SEAMS) {
-      expect(isWatchdogMutationSeam(seam) !== isWatchdogReadOnlySeam(seam), seam).toBe(true);
+      const categories = [
+        isWatchdogReadOnlySeam(seam),
+        isWatchdogMutationSeam(seam),
+        isWatchdogBookkeepingSeam(seam),
+      ].filter(Boolean).length;
+      expect(categories, seam).toBe(1);
     }
   });
 
-  it('the read-only and mutation registries partition the seam set', () => {
-    expect([...WATCHDOG_READ_ONLY_SEAMS, ...WATCHDOG_MUTATION_SEAMS].sort()).toEqual([...WATCHDOG_DEPS_SEAMS].sort());
+  it('the read-only, mutation and bookkeeping registries partition the seam set', () => {
+    expect(
+      [
+        ...WATCHDOG_READ_ONLY_SEAMS,
+        ...WATCHDOG_MUTATION_SEAMS,
+        ...WATCHDOG_BOOKKEEPING_SEAMS,
+      ].sort(),
+    ).toEqual([...WATCHDOG_DEPS_SEAMS].sort());
+  });
+
+  it('bookkeeping seams are NOT remediation mutations and are outside the allow-list', () => {
+    for (const seam of WATCHDOG_BOOKKEEPING_SEAMS) {
+      expect(isWatchdogMutationSeam(seam), seam).toBe(false);
+      expect(WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST).not.toContain(seam);
+    }
   });
 
   it('the surface object carries no seam beyond the mutation registry', () => {
@@ -182,6 +205,35 @@ describe('no-bypass enforcement (static scan of the watchdog module family)', ()
 });
 
 describe('no-bypass enforcement (runtime simulation through the injected boundary)', () => {
+  it('the real remediation flow on the golden fixture touches exactly ONE allow-listed mutation', async () => {
+    const golden = loadGoldenRootStarvationFixture();
+    const verdict = classifyWatchdogSnapshot(golden as WatchdogSnapshot);
+    const recorder = makeRecordingWatchdogDeps();
+    const outcome = await remediateWatchdogVerdict(recorder.deps, verdict, {
+      coordinationDir: '/coordination/simulated',
+      now: golden.observedAt,
+      dryRun: false,
+      allowedRoots: [AI_HELL_ROOT],
+    });
+    expect(outcome.reason).toBe('applied');
+    expect(outcome.applied).toBe(true);
+    expect(recorder.mutations).toHaveLength(1);
+    expect(recorder.mutations[0]?.seam).toBe('writeCursor');
+    expect(recorder.mutations[0]?.args[0]).toMatchObject({
+      root: AI_HELL_ROOT,
+      now: golden.observedAt,
+    });
+    const allowlist = checkRemediationAllowlist(
+      recorder.mutations.map((call) => call.seam),
+      WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST,
+    );
+    expect(allowlist.ok).toBe(true);
+    // Bookkeeping writes are the watchdog's own state/log, never remediation.
+    expect(recorder.stateWrites).toHaveLength(1);
+    expect(recorder.logAppends).toHaveLength(1);
+    expect(recorder.calls.filter((call) => call.seam === 'exec')).toEqual([]);
+  });
+
   it('the golden root-starvation remediation touches exactly ONE allow-listed mutation', async () => {
     const golden = loadGoldenRootStarvationFixture();
     const recorder = makeRecordingWatchdogDeps();

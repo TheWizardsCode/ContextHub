@@ -6,26 +6,30 @@
  *
  *   npx tsx scripts/downtime-watchdog.ts [--json]
  *
- * Takes ONE read-only snapshot through the injected `WatchdogDeps` boundary
- * and prints exactly one classified fault verdict with evidence, in human or
- * `--json` form. Strictly read-only in this slice: no remediation, no
- * notification, no `wl`/`herdr` mutation — the production deps below wire the
- * boundary's mutation seam to a fail-closed no-op (the bounded cursor
- * remediation item WL-0MXZCT5SA005EBU1 owns that seam).
+ * Takes ONE read-only snapshot through the injected `WatchdogDeps` boundary,
+ * classifies one fault verdict, then evaluates the bounded allow-listed
+ * remediation (WL-0MXZCT5SA005EBU1). `--dry-run` is the default; only
+ * `--apply` with an explicit `--allow-root` can charge the stuck root's
+ * fair-share cursor. The production deps below wire the mutation seam to
+ * `advanceRoot` (coordination-lock guarded, fail-open on contention) and the
+ * bookkeeping seams to `watchdog-state.json` / bounded `watchdog.log`.
  *
  * Options:
- *   --json                     emit the verdict as JSON
+ *   --json                     emit the verdict + remediation as JSON
  *   --coordination-dir <dir>   machine coordination dir (default: HERDR_COORDINATION_DIR or ~/.herdr/downtime)
  *   --proxy-url <url>          llama-proxy base URL (default: settings default)
  *   --root <path>              extra worklog root to inspect (repeatable)
  *   --now <iso>                frozen evaluation instant (deterministic replay)
  *   --quiet-hours              treat quiet-hours/night profile as an active hold
+ *   --dry-run                  report only (default)
+ *   --apply                    enable the allow-listed remediation
+ *   --allow-root <path>        per-root remediation allow list (repeatable; empty = none)
  *   --help                     print usage
  */
 
 import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type {
@@ -36,11 +40,15 @@ import type {
   WatchdogHttpResponse,
 } from '../packages/herdr/src/downtime-watchdog.deps.js';
 import {
+  formatWatchdogRunHuman,
+  formatWatchdogRunJson,
   formatWatchdogVerdictHuman,
   formatWatchdogVerdictJson,
   runWatchdog,
   type WatchdogRunOptions,
 } from '../packages/herdr/src/downtime-watchdog.js';
+import { WATCHDOG_LOG_MAX_LINES } from '../packages/herdr/src/downtime-watchdog.remediation.js';
+import { advanceRoot } from '../packages/herdr/src/downtime-round-robin-by-root.js';
 import type { WatchdogVerdict } from '../packages/herdr/src/downtime-watchdog.types.js';
 
 // ── CLI options ───────────────────────────────────────────────────────
@@ -53,20 +61,25 @@ export interface WatchdogCliOptions {
   roots: string[];
   now?: string;
   quietHours: boolean;
+  dryRun: boolean;
+  allowedRoots: string[];
 }
 
 export const WATCHDOG_CLI_USAGE = `Usage: tsx scripts/downtime-watchdog.ts [options]
 
-Read-only downtime-dispatch watchdog: takes one snapshot and prints one
-classified fault verdict with evidence.
+Downtime-dispatch watchdog: takes one snapshot, prints one classified fault
+verdict with evidence, and evaluates bounded allow-listed remediation.
 
 Options:
-  --json                     emit the verdict as JSON
+  --json                     emit the verdict + remediation as JSON
   --coordination-dir <dir>   machine coordination dir (default: ~/.herdr/downtime)
   --proxy-url <url>          llama-proxy base URL
   --root <path>              extra worklog root to inspect (repeatable)
   --now <iso>                frozen evaluation instant (deterministic replay)
   --quiet-hours              treat quiet-hours/night profile as an active hold
+  --dry-run                  report only (default)
+  --apply                    enable the allow-listed remediation
+  --allow-root <path>        per-root remediation allow list (repeatable; empty = none)
   --help                     print this usage`;
 
 /** Parse CLI arguments (pure; never throws). */
@@ -78,6 +91,8 @@ export function parseWatchdogCliArgs(
     help: false,
     roots: [],
     quietHours: false,
+    dryRun: true,
+    allowedRoots: [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -88,6 +103,21 @@ export function parseWatchdogCliArgs(
       case '--quiet-hours':
         options.quietHours = true;
         break;
+      case '--dry-run':
+        options.dryRun = true;
+        break;
+      case '--apply':
+        options.dryRun = false;
+        break;
+      case '--allow-root': {
+        const value = argv[i + 1];
+        if (value === undefined || value.startsWith('--')) {
+          return { ok: false, error: '--allow-root requires a worklog root path' };
+        }
+        options.allowedRoots.push(value);
+        i += 1;
+        break;
+      }
       case '--help':
       case '-h':
         options.help = true;
@@ -211,9 +241,45 @@ export function createProductionWatchdogDeps(
         return null; // missing/unreadable → absent evidence (fail-open read)
       }
     },
-    async writeCursor(_request: WatchdogCursorChargeRequest): Promise<WatchdogCursorChargeResult> {
-      // Read-only slice: remediation is not wired (WL-0MXZCT5SA005EBU1).
-      return { ok: false, lockAcquired: false };
+    async writeCursor(request: WatchdogCursorChargeRequest): Promise<WatchdogCursorChargeResult> {
+      const nowMs = Date.parse(request.now);
+      if (!Number.isFinite(nowMs)) return { ok: false, lockAcquired: false };
+      try {
+        return advanceRoot(request.coordinationDir, request.root, nowMs);
+      } catch {
+        return { ok: false, lockAcquired: false };
+      }
+    },
+    async writeState(path: string, content: string): Promise<boolean> {
+      try {
+        await mkdir(dirname(path), { recursive: true });
+        const tmp = `${path}.tmp-${process.pid}`;
+        await writeFile(tmp, content, 'utf8');
+        await rename(tmp, path);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async appendLog(path: string, line: string): Promise<boolean> {
+      try {
+        await mkdir(dirname(path), { recursive: true });
+        let existing = '';
+        try {
+          existing = await readFile(path, 'utf8');
+        } catch {
+          existing = '';
+        }
+        const lines = existing.length > 0 ? existing.split('\n').filter((l) => l.length > 0) : [];
+        lines.push(line);
+        const bounded = lines.slice(-WATCHDOG_LOG_MAX_LINES);
+        const tmp = `${path}.tmp-${process.pid}`;
+        await writeFile(tmp, `${bounded.join('\n')}\n`, 'utf8');
+        await rename(tmp, path);
+        return true;
+      } catch {
+        return false;
+      }
     },
   };
 }
@@ -242,6 +308,8 @@ export async function runWatchdogCli(
   const runOptions: WatchdogRunOptions = {
     roots: cli.roots,
     quietHours: cli.quietHours,
+    dryRun: cli.dryRun,
+    allowedRoots: cli.allowedRoots,
   };
   if (cli.coordinationDir !== undefined) runOptions.coordinationDir = cli.coordinationDir;
   if (cli.proxyUrl !== undefined) runOptions.proxyUrl = cli.proxyUrl;
@@ -249,10 +317,10 @@ export async function runWatchdogCli(
 
   try {
     const effectiveDeps = deps ?? createProductionWatchdogDeps();
-    const { verdict } = await runWatchdog(effectiveDeps, runOptions);
+    const result = await runWatchdog(effectiveDeps, runOptions);
     const output = cli.json
-      ? formatWatchdogVerdictJson(verdict)
-      : formatWatchdogVerdictHuman(verdict);
+      ? formatWatchdogRunJson(result)
+      : formatWatchdogRunHuman(result);
     return { exitCode: 0, stdout: `${output}\n`, stderr: '' };
   } catch (error) {
     return {

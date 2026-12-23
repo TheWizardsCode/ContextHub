@@ -8107,12 +8107,13 @@ heartbeat (WL-0MXZCT8FC001QXYT) are sibling work items.
 
 | Module | Responsibility | Exports |
 |---|---|---|
-| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; mutation seam allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
+| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; remediation mutation allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_READ_ONLY_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_BOOKKEEPING_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
 | `downtime-watchdog.types.ts` | Pure snapshot/verdict vocabulary + production thresholds | `WatchdogSnapshot`, `WatchdogVerdict`, `WatchdogEvidence`, `WatchdogFaultClass`, `WATCHDOG_STALL_THRESHOLD_MS` (45 min), `WATCHDOG_IDLE_AGE_THRESHOLD_SECONDS` (600 s) |
 | `downtime-watchdog.snapshot.ts` | Read-only snapshot collector + pure parsers, reusing the dispatcher's own parsers | `collectWatchdogSnapshot`, `isReadOnlyWatchdogExecArgv`, `parseDecisionRows`, `parseDispatchLogText`, `parseLeaderLease`, `parseCursorSnapshot` |
 | `downtime-watchdog.classifier.ts` | Pure precedence-ordered fault classifier (no I/O, no clock read) | `classifyWatchdogSnapshot` |
-| `downtime-watchdog.ts` | Run entry + human/JSON verdict renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson` |
-| `scripts/downtime-watchdog.ts` | Thin CLI entry under `tsx`; the production `WatchdogDeps` wiring (subprocess/HTTP/state read) | `parseWatchdogCliArgs`, `runWatchdogCli`, `createProductionWatchdogDeps` |
+| `downtime-watchdog.remediation.ts` | Bounded, allow-listed remediation keyed by fault class (only `root-starvation` → cursor charge) + state/log bookkeeping | `remediateWatchdogVerdict`, `WATCHDOG_REMEDIATION_ALLOWLIST`, `parseWatchdogRemediationState`, `WATCHDOG_ACTION_RATE_LIMIT_MS`, `WATCHDOG_MAX_CONSECUTIVE_UNSUCCESSFUL` |
+| `downtime-watchdog.ts` | Run entry + human/JSON verdict + remediation renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson`, `formatWatchdogRunHuman`, `formatWatchdogRunJson` |
+| `scripts/downtime-watchdog.ts` | Thin CLI entry under `tsx`; the production `WatchdogDeps` wiring (subprocess/HTTP/state read, cursor charge, state/log writes) | `parseWatchdogCliArgs`, `runWatchdogCli`, `createProductionWatchdogDeps` |
 
 ### Snapshot sources
 
@@ -8223,16 +8224,57 @@ npx tsx scripts/downtime-watchdog.ts [--json]
 
 Options: `--json`, `--coordination-dir <dir>`, `--proxy-url <url>`,
 `--root <path>` (repeatable), `--now <iso>` (deterministic replay),
-`--quiet-hours`, `--help`. Exit `0` when a verdict is printed (including a
+`--quiet-hours`, `--dry-run` (default), `--apply`, `--allow-root <path>`
+(repeatable), `--help`. Exit `0` when a verdict is printed (including a
 stall verdict), `2` on argument errors, `1` on an unexpected failure.
 
-Human form prints the verdict line, summary and one indented line per evidence
-field; `--json` prints the `WatchdogVerdict` object verbatim. The run is
+Human form prints the verdict line, summary, one indented line per evidence
+field and a remediation block; `--json` prints the `WatchdogVerdict` object
+with an added `remediation` field. The snapshot/classification run is
 strictly read-only: `isReadOnlyWatchdogExecArgv` pins the `exec` command
-allow-list (`herdr pane list`, `wl … show`, `wl … dep list`), the collector
-never calls the mutation seam (`writeCursor`), and the production boundary
-wires `writeCursor` to a fail-closed no-op until the bounded remediation item
-lands.
+allow-list (`herdr pane list`, `wl … show`, `wl … dep list`) and the collector
+never calls the mutation seam (`writeCursor`).
+
+### Bounded cursor remediation (WL-0MXZCT5SA005EBU1)
+
+The remediation surface is keyed by fault class and initially has exactly one
+entry: `root-starvation` → charge the stuck root's fair-share cursor through
+`writeCursor` (production wiring calls `advanceRoot`, which takes the existing
+coordination lock and fails open on contention). Every other fault class is
+report-only. No remediation path closes/kills/restarts a pane, server or
+leader, writes a work item/claim/assignee/`needsProducerReview`/budget ledger
+entry, or performs any git/worktree/stash operation; the safety harness pins
+the remediation allow-list to `['writeCursor']` and keeps the watchdog's own
+state/log writes in a separate bookkeeping seam category.
+
+Gates and bounds:
+
+- **Dry-run default.** A plain run never mutates; remediation runs only with
+  `--apply` (or `dryRun: false`).
+- **Global kill switch.** The presence of
+  `<coordinationDir>/watchdog-disabled` (mirroring the
+  `.herdr-downtime-disabled` convention) skips remediation while diagnosis
+  still runs.
+- **Per-root allow list.** `--allow-root <path>` (repeatable) gates which
+  stuck roots may be charged; the default is empty (fail-closed: no root
+  allowed).
+- **Rate limit and suppression.** At most one action per (fault class, root)
+  per hour (`WATCHDOG_ACTION_RATE_LIMIT_MS`), with a per-episode suppression
+  window. An applied action whose window elapses while the same fault
+  persists counts as unsuccessful.
+- **Two-strike stop.** Two consecutive unsuccessful actions on the same
+  (fault class, root) stop remediation and record an escalation marker in
+  `lastEscalationByClass` for the escalation slice.
+- **Fail-closed preconditions.** Lock contention, unreadable/malformed state,
+  insufficient decision history or a missing `stuckRoot` report and do not
+  act.
+
+State is persisted in `<coordinationDir>/watchdog-state.json` (episodes with
+ids, last action per (fault class, root), escalation markers) and the audit
+trail in `<coordinationDir>/watchdog.log`, bounded to the last
+`WATCHDOG_LOG_MAX_LINES` (500) lines by the production append seam. Both are
+written through the injected `writeState`/`appendLog` bookkeeping seams, never
+directly by watchdog modules.
 
 ## Timing defaults (canonical)
 

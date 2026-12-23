@@ -23,6 +23,12 @@
  *     cursor (the `advanceRoot` semantics — coordination-lock guarded,
  *     fail-open on contention). Never a work item, claim, assignee, pane,
  *     worktree, budget entry or leader lease.
+ *   - BOOKKEEPING seams (`writeState`, `appendLog`) — the watchdog's own
+ *     bounded state file (`watchdog-state.json`) and log (`watchdog.log`).
+ *     These are NOT remediation mutations: they never touch the dispatcher,
+ *     a work item, a pane or git. They are kept in a separate registry so
+ *     the remediation allow-list stays exactly `['writeCursor']`
+ *     (WL-0MXZCT5SA005EBU1).
  *
  * Test-first ordering: this module lands BEFORE any production watchdog code
  * exists, so every later watchdog feature is built against the seam rather
@@ -94,17 +100,38 @@ export interface WatchdogDeps {
    */
   readState(path: string): Promise<string | null>;
   /**
-   * MUTATION seam (the ONLY one) — charge the stuck root's fair-share
-   * cursor. Guarded by the coordination lock inside the implementation;
-   * fail-open on contention (`lockAcquired:false`, no state change).
+   * MUTATION seam (the ONLY remediation one) — charge the stuck root's
+   * fair-share cursor. Guarded by the coordination lock inside the
+   * implementation; fail-open on contention (`lockAcquired:false`, no state
+   * change).
    */
   writeCursor(request: WatchdogCursorChargeRequest): Promise<WatchdogCursorChargeResult>;
+  /**
+   * BOOKKEEPING seam — persist the watchdog's own state file
+   * (`watchdog-state.json`). Not a remediation mutation; never touches the
+   * dispatcher, a work item, a pane or git. Returns false when the write
+   * could not be completed (the caller reports it, never throws).
+   */
+  writeState(path: string, content: string): Promise<boolean>;
+  /**
+   * BOOKKEEPING seam — append one line to the bounded watchdog log
+   * (`watchdog.log`). Not a remediation mutation. Returns false when the
+   * append could not be completed (the caller reports it, never throws).
+   */
+  appendLog(path: string, line: string): Promise<boolean>;
 }
 
 // ── Seam registry (the surface the safety tests enumerate) ─────────────
 
 /** Every seam the boundary exposes — the complete method surface. */
-export const WATCHDOG_DEPS_SEAMS = ['exec', 'httpGet', 'readState', 'writeCursor'] as const;
+export const WATCHDOG_DEPS_SEAMS = [
+  'exec',
+  'httpGet',
+  'readState',
+  'writeCursor',
+  'writeState',
+  'appendLog',
+] as const;
 export type WatchdogDepsSeam = (typeof WATCHDOG_DEPS_SEAMS)[number];
 
 /** READ seams: may observe, never mutate. */
@@ -112,15 +139,23 @@ export const WATCHDOG_READ_ONLY_SEAMS = ['exec', 'httpGet', 'readState'] as cons
 export type WatchdogReadOnlySeam = (typeof WATCHDOG_READ_ONLY_SEAMS)[number];
 
 /**
- * MUTATION seams: the complete set of state-changing capabilities the
- * boundary exposes. Growing this list is a REMEDIATION-SURFACE change and
+ * MUTATION seams: the complete set of REMEDIATION state-changing capabilities
+ * the boundary exposes. Growing this list is a REMEDIATION-SURFACE change and
  * must widen `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST` deliberately — the
  * allow-list pinning test fails otherwise.
  */
 export const WATCHDOG_MUTATION_SEAMS = ['writeCursor'] as const;
 export type WatchdogMutationSeam = (typeof WATCHDOG_MUTATION_SEAMS)[number];
 
-/** True when `seam` is a mutation seam (state-changing capability). */
+/**
+ * BOOKKEEPING seams: the watchdog's own state/log persistence. Deliberately
+ * NOT remediation mutations — they cannot touch the dispatcher, a work item,
+ * a pane or git, and they are excluded from the remediation allow-list.
+ */
+export const WATCHDOG_BOOKKEEPING_SEAMS = ['writeState', 'appendLog'] as const;
+export type WatchdogBookkeepingSeam = (typeof WATCHDOG_BOOKKEEPING_SEAMS)[number];
+
+/** True when `seam` is a remediation mutation seam (state-changing capability). */
 export function isWatchdogMutationSeam(seam: string): seam is WatchdogMutationSeam {
   return (WATCHDOG_MUTATION_SEAMS as readonly string[]).includes(seam);
 }
@@ -128,6 +163,11 @@ export function isWatchdogMutationSeam(seam: string): seam is WatchdogMutationSe
 /** True when `seam` is a read-only seam. */
 export function isWatchdogReadOnlySeam(seam: string): seam is WatchdogReadOnlySeam {
   return (WATCHDOG_READ_ONLY_SEAMS as readonly string[]).includes(seam);
+}
+
+/** True when `seam` is a watchdog bookkeeping seam (state/log persistence). */
+export function isWatchdogBookkeepingSeam(seam: string): seam is WatchdogBookkeepingSeam {
+  return (WATCHDOG_BOOKKEEPING_SEAMS as readonly string[]).includes(seam);
 }
 
 /**
@@ -181,5 +221,7 @@ export function watchdogDepsSurface(): WatchdogDeps {
     httpGet: unusable('httpGet'),
     readState: unusable('readState'),
     writeCursor: unusable('writeCursor'),
+    writeState: unusable('writeState'),
+    appendLog: unusable('appendLog'),
   };
 }

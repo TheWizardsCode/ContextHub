@@ -134,6 +134,10 @@ export interface RecordingWatchdogDeps {
   calls: WatchdogDepsCallRecord[];
   /** The recorded calls that hit a mutation seam (`writeCursor`) — live view. */
   readonly mutations: WatchdogDepsCallRecord[];
+  /** The recorded bookkeeping writes (`writeState`) — live view. */
+  readonly stateWrites: WatchdogDepsCallRecord[];
+  /** The recorded bookkeeping log appends (`appendLog`) — live view. */
+  readonly logAppends: WatchdogDepsCallRecord[];
   /** Reset the ledger without replacing the deps object. */
   reset(): void;
 }
@@ -170,14 +174,28 @@ export function makeRecordingWatchdogDeps(
       record('writeCursor', [request]);
       return overrides.writeCursor?.(request) ?? { ok: true, lockAcquired: true };
     },
+    async writeState(path: string, content: string): Promise<boolean> {
+      record('writeState', [path, content]);
+      return overrides.writeState?.(path, content) ?? true;
+    },
+    async appendLog(path: string, line: string): Promise<boolean> {
+      record('appendLog', [path, line]);
+      return overrides.appendLog?.(path, line) ?? true;
+    },
   };
 
   return {
     deps,
     calls,
-    // Live view: `calls` is mutated in place, so filter on read.
+    // Live views: `calls` is mutated in place, so filter on read.
     get mutations(): WatchdogDepsCallRecord[] {
       return calls.filter((call) => call.seam === 'writeCursor');
+    },
+    get stateWrites(): WatchdogDepsCallRecord[] {
+      return calls.filter((call) => call.seam === 'writeState');
+    },
+    get logAppends(): WatchdogDepsCallRecord[] {
+      return calls.filter((call) => call.seam === 'appendLog');
     },
     reset() {
       calls.length = 0;

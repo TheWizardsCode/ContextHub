@@ -7,8 +7,11 @@
  * The renderers produce the human and `--json` forms; both are pure functions
  * of the verdict so the CLI and tests share one formatting contract.
  *
- * Strictly read-only in this slice: no remediation, no notification, no
- * mutation seam call.
+ * The snapshot + classification are strictly read-only. Remediation is
+ * evaluated through the bounded, allow-listed remediation module
+ * (WL-0MXZCT5SA005EBU1): `--dry-run` is the default, so a plain run never
+ * calls the mutation seam; only an explicit `dryRun: false` with an allowed
+ * root can charge the fair-share cursor.
  */
 
 import { classifyWatchdogSnapshot, type WatchdogClassifyOptions } from './downtime-watchdog.classifier.js';
@@ -17,40 +20,89 @@ import {
   type WatchdogCollectOptions,
 } from './downtime-watchdog.snapshot.js';
 import type { WatchdogDeps } from './downtime-watchdog.deps.js';
+import {
+  remediateWatchdogVerdict,
+  type WatchdogRemediationOutcome,
+} from './downtime-watchdog.remediation.js';
+import { getMachineCoordinationDir } from './machine-coordination.js';
 import type { WatchdogEvidence, WatchdogSnapshot, WatchdogVerdict } from './downtime-watchdog.types.js';
 
 export type { WatchdogCollectOptions } from './downtime-watchdog.snapshot.js';
 export type { WatchdogClassifyOptions } from './downtime-watchdog.classifier.js';
 
-/** One watchdog run result: the read-only snapshot and its single verdict. */
+/** One watchdog run result: the read-only snapshot, its verdict and remediation outcome. */
 export interface WatchdogRunResult {
   snapshot: WatchdogSnapshot;
   verdict: WatchdogVerdict;
+  remediation: WatchdogRemediationOutcome;
 }
 
-/** Options for one watchdog run (collect + classify). */
+/** Options for one watchdog run (collect + classify + bounded remediation). */
 export interface WatchdogRunOptions extends WatchdogCollectOptions {
   classify?: WatchdogClassifyOptions;
+  /** Default true: report only, never mutate. */
+  dryRun?: boolean;
+  /** Per-root allow list; empty allows nothing (fail-closed). */
+  allowedRoots?: readonly string[];
 }
 
 /**
  * Run the watchdog once: collect one read-only snapshot through the injected
- * boundary, then classify it. Never mutates (the boundary's mutation seam is
- * not called), never throws on missing/unreadable sources.
+ * boundary, classify it, then evaluate the bounded allow-listed remediation.
+ * Dry-run is the default, so a plain run never calls the mutation seam.
  */
 export async function runWatchdog(
   deps: WatchdogDeps,
   options: WatchdogRunOptions = {},
 ): Promise<WatchdogRunResult> {
-  const { classify, ...collectOptions } = options;
+  const { classify, dryRun, allowedRoots, ...collectOptions } = options;
   const snapshot = await collectWatchdogSnapshot(deps, collectOptions);
   const verdict = classifyWatchdogSnapshot(snapshot, classify);
-  return { snapshot, verdict };
+  const coordinationDir =
+    options.coordinationDir !== undefined
+      ? options.coordinationDir
+      : getMachineCoordinationDir();
+  const remediation = await remediateWatchdogVerdict(deps, verdict, {
+    coordinationDir,
+    now: verdict.observedAt,
+    dryRun,
+    allowedRoots,
+  });
+  return { snapshot, verdict, remediation };
 }
 
 /** Format the verdict as deterministic JSON (`--json` form). */
 export function formatWatchdogVerdictJson(verdict: WatchdogVerdict): string {
   return JSON.stringify(verdict, null, 2);
+}
+
+/** Format one full run (verdict + remediation) as deterministic JSON. */
+export function formatWatchdogRunJson(result: WatchdogRunResult): string {
+  return JSON.stringify(
+    { ...result.verdict, remediation: result.remediation },
+    null,
+    2,
+  );
+}
+
+/** Render the remediation outcome as human-readable lines. */
+export function formatWatchdogRemediationHuman(
+  outcome: WatchdogRemediationOutcome,
+): string {
+  const lines: string[] = [];
+  lines.push(`Remediation: ${outcome.reason} (${outcome.faultClass})`);
+  lines.push(`  detail: ${outcome.detail}`);
+  if (outcome.root !== null) lines.push(`  root: ${outcome.root}`);
+  if (outcome.episodeId !== null) lines.push(`  episode: ${outcome.episodeId}`);
+  lines.push(
+    `  attempted: ${String(outcome.attempted)}, applied: ${String(outcome.applied)}, escalated: ${String(outcome.escalated)}`,
+  );
+  return lines.join('\n');
+}
+
+/** Format one full run (verdict + remediation) as the human report. */
+export function formatWatchdogRunHuman(result: WatchdogRunResult): string {
+  return `${formatWatchdogVerdictHuman(result.verdict)}\n${formatWatchdogRemediationHuman(result.remediation)}`;
 }
 
 /** Render one indented evidence line. */
