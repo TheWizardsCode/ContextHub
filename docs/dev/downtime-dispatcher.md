@@ -8598,6 +8598,39 @@ fields, so the log shape is unchanged for a pre-feature proxy.
  "at":"2026-10-24T02:00:00.000Z"}
 ```
 
+### Decision-log entries: unusable proxy poll (WL-0MXVT6IVJ001J18E)
+
+An unusable or ambiguous proxy poll — the HTTP fetch failed, timed out, got a
+non-ok status, returned invalid JSON, or failed a fail-closed
+`parseLlamaStatus` rule (`total_slots <= 0`, unknown `capacity_hint`, …) — is
+**observable** from the decision log and the worklist header, never silently
+dropped (the 2026-12-19/20 stall: the proxy reported `total_slots: 0` /
+`capacity_hint: "unknown"`, and the tick's `status === null` branch recorded
+nothing for hours).
+
+| Field | Meaning |
+|---|---|
+| `reason` | `proxy-status-unusable` — a stable, distinct token from the post-parse `slots-unavailable` refusal |
+| header token | `proxy-unusable` (`decisionHeaderToken`), shown as `[downtime held: proxy-unusable]` |
+| `proxyFailureClass` | The classified failure: `timeout`, `network-error`, `http-error`, `invalid-json`, `parse-rejected` (or `unknown` for a poller exposing no failure seam) |
+| `httpStatus` | Present for `http-error`: the non-ok HTTP status code |
+
+The entry is written at the decision log's per-reason rate limit (10 min); a
+rate-limited repeat still updates `blockReason` / the header token, and the
+diagnostic sink line (`Downtime dispatch paused: proxy status unusable
+(<class>) …`) is emitted once per decision write so the TUI console shows the
+pause without spamming the ~10 s tick. The branch stays fail-closed: no
+dispatch, and every tracker reset (global idle, per-slot, audit batch, launch
+fence) is preserved. The failure is evidence only — a following usable poll
+takes the normal dispatch path and the reason never sticks.
+
+```json
+{"kind":"decision","operation":"no-dispatch","outcome":"no-dispatch",
+ "reason":"proxy-status-unusable","freeSlots":0,"totalSlots":0,
+ "ownerPresent":false,"runningPanes":null,"contentionDepth":0,
+ "proxyFailureClass":"parse-rejected","at":"2026-12-20T00:05:25.000Z"}
+```
+
 ### Decision-log vocabulary: proxy refusal reasons (WL-0MXAH6GUU001FIXL)
 
 The dispatcher is moving its capacity verdict onto the proxy (parent epic

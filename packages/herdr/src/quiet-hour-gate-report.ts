@@ -282,6 +282,10 @@ export function classifyQuietHourConstraint(reason: string): QuietHourConstraint
     case 'prefill-gate':
     case 'queue-full':
     case 'slots-unavailable':
+    // Unusable PRE-parse poll (WL-0MXVT6IVJ001J18E): the local capacity
+    // signal itself could not be read, so it is a capacity-side stop, not
+    // supply.
+    case 'proxy-status-unusable':
     case 'slot-owned':
     case 'reserved-fallback':
     case 'capacity-starved':
