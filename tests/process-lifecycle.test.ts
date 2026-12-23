@@ -411,13 +411,12 @@ describe('Edge cases', () => {
 // process semantics: a mocked `process.kill` cannot prove a process tree dies
 // or that stdio inherited by a grandchild stops settling the caller's promise.
 //
-// They are RED-pinned with `it.skipIf(isWindows).fails(...)` in the repo's
-// test-first convention (cf. `tests/next-epic-child-readiness.test.ts`): the
-// pinned assertions fail against today's single-SIGTERM, non-group-leader
-// implementation, so the pin passes and the configured suite stays green. The
-// implementation child WL-0MXIGSMRQ003C8UU flips the pins to plain `it(...)`
-// once detached spawn, settle-on-exit, bounded SIGTERM→SIGKILL escalation and
-// survivor reporting land.
+// These were RED-pinned with `it.skipIf(isWindows).fails(...)` in the repo's
+// test-first convention (cf. `tests/next-epic-child-readiness.test.ts`) while
+// the module still sent a single SIGTERM to a non-group leader. The
+// implementation child WL-0MXIGSMRQ003C8UU flipped them to plain `it(...)` now
+// that detached spawn, settle-on-exit, bounded SIGTERM→SIGKILL escalation and
+// survivor reporting have landed.
 
 const isWindows = process.platform === 'win32';
 const FIXTURES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -485,7 +484,7 @@ function forceKill(pid: number | undefined): void {
 }
 
 type SettleOutcome =
-  | { settled: true; rejected: boolean }
+  | { settled: true; rejected: boolean; reason?: unknown }
   | { settled: false };
 
 /** Race a promise against a bounded timeout, capturing rejection instead of throwing. */
@@ -496,7 +495,7 @@ async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promi
   });
   const observed: Promise<SettleOutcome> = promise.then(
     () => ({ settled: true, rejected: false }),
-    () => ({ settled: true, rejected: true })
+    (reason) => ({ settled: true, rejected: true, reason })
   );
   try {
     return await Promise.race([observed, timedOut]);
@@ -521,7 +520,7 @@ describe('watchdog tree-kill (real subprocesses, WL-0MXICVOPW0097ATW)', () => {
     }
   });
 
-  it.skipIf(isWindows).fails(
+  it.skipIf(isWindows)(
     'terminates a child and its grandchild that hold stdout/stderr, rejecting instead of hanging',
     async () => {
       const mod = await realProcessModule();
@@ -564,6 +563,10 @@ describe('watchdog tree-kill (real subprocesses, WL-0MXICVOPW0097ATW)', () => {
         expect(outcome.settled).toBe(true);
         if (outcome.settled) {
           expect(outcome.rejected).toBe(true);
+          // Distinct, greppable watchdog-kill error rather than a silent hang
+          // or a generic exit-code failure.
+          expect(outcome.reason).toBeInstanceOf((mod as any).WatchdogKillError);
+          expect((outcome.reason as Error).message).toMatch(/watchdog/i);
         }
 
         // No descendant may survive the watchdog.
@@ -578,7 +581,7 @@ describe('watchdog tree-kill (real subprocesses, WL-0MXICVOPW0097ATW)', () => {
     15_000
   );
 
-  it.skipIf(isWindows).fails(
+  it.skipIf(isWindows)(
     'escalates SIGTERM to SIGKILL within a bounded time for a child that ignores SIGTERM',
     async () => {
       const mod = await realProcessModule();
@@ -620,7 +623,7 @@ describe('watchdog tree-kill (real subprocesses, WL-0MXICVOPW0097ATW)', () => {
     15_000
   );
 
-  it.skipIf(isWindows).fails(
+  it.skipIf(isWindows)(
     'killProcessesForWorktree reports a surviving tracked tree instead of silently clearing it',
     async () => {
       const mod = await realProcessModule();
@@ -652,6 +655,7 @@ describe('watchdog tree-kill (real subprocesses, WL-0MXICVOPW0097ATW)', () => {
           // WL-0MXIGSMRQ003C8UU): a surviving tree must be named.
           if (result && Array.isArray(result.survivors) && result.survivors.length > 0) {
             reportedFailure = true;
+            expect(result.survivors).toContain(childPid);
           }
         } catch {
           reportedFailure = true;
