@@ -686,8 +686,9 @@ export interface DowntimeWorkerDeps {
    * touching the filesystem. Fail-closed: a throw is swallowed.
    */
   recordDecision?(entry: CoordinationLogEntry, cwd: string): Promise<void>;
+  /** Live `Work Items` pane read for registration reconciliation (WL-0MXH1A2BP002OBCX). */
+  listWorklistPanes?(cwd: string): Promise<import('./project-workspaces.reconcile.js').LiveWorklistPane[] | null>;
 }
-
 /**
  * Per-tick configuration; re-read every tick so settings apply live.
  *
@@ -760,7 +761,7 @@ export interface DowntimeWorkerConfig {
      * `registeredRoots`. Optional for backward compat — absent/empty means no
      * sweep, i.e. today's behaviour byte-for-byte (parent AC6).
      */
-    registeredRoots?: readonly string[];
+    registeredRoots?: readonly string[]; /** Registration reconciliation cadence minutes (default 10; <=0 disables). */ registrationReconcileMinutes?: number;
     /**
      * Depth-aware audit-batch cap (`downtimeAuditBatchMax`, parent
      * WL-0MVEDM8OT007WDRS AC1). Optional for backward compat — defaults to
@@ -920,7 +921,6 @@ export interface DowntimeWorkerTickResult {
   dispatched: boolean;
   idle: boolean;
 }
-
 export interface DowntimeWorker {
   /** One poll + evaluation + possible dispatch. Call from the scheduler task. */
   tick(): Promise<DowntimeWorkerTickResult>;

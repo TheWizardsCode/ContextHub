@@ -147,7 +147,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.prompts.ts` | The prompt a dispatched pane receives (incl. blocked-questions instruction) | `buildDowntimePrompt`, `BLOCKED_QUESTIONS_INSTRUCTION`, `buildDowntimeDispatchComment` |
 | `downtime-worker.dispatch-filter.ts` | The Herdr list-head FILTER pipeline (sequential safety filters; critical-first selector) | `selectCriticalFirstCandidates` |
 | `downtime-worker.dispatch-cpu-gate.ts` | Host-CPU dispatch gate (host-utilisation seam) | `CPU_SATURATED_REASON` |
-| `downtime-worker.dispatch-claims.ts` | The claim → reservation → admission → placement → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
+| `downtime-worker.dispatch-claims.ts` | The claim → admission → placement → reservation → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor), the fail-safe placeholder root-pane cleanup, and the `Dispatcher` workspace's initial-terminal retirement on the scheduled-dispatch success path (repoint-then-close) | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
@@ -169,6 +169,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.head-scan.ts` | Bounded head/extension candidate scan over ONE root, plus the registered-root sweep that applies it per root in round-robin order | `dispatchFromOwnHead`, `dispatchFromRegisteredRoots` |
 | `downtime-worker.worker-contract.ts` | The injected dependency boundary (`DowntimeWorkerDeps`) + config/result/handle types | `DowntimeWorker`, `DowntimeWorkerDeps` |
 | `downtime-worker.launch-fence.ts` | One-per-idle-window launch fence (closes the stale-status launch window) | `createIdleWindowLaunchFence` |
+| `downtime-worker.dependency-blocked.ts` | Per-offer quarantine for live `dependency-blocked` coordination offers (WL-0MXYKKJGH000TMMS): a blocked offer is skipped (attributed, no re-attempt) for a 15 min TTL instead of being re-attempted every tick | `isDependencyOfferQuarantined`, `quarantineDependencyOffer` |
 | `downtime-worker.orchestrator-dispatch.ts` | Per-tick dispatch admission and the dispatch attempt (shared tick context) | *(internal to the orchestrator)* |
 | `downtime-worker.orchestrator-signals.ts` | The observation/state writers the orchestrator composes: the three-strike pause, the capacity-starvation signal and the shared refusal-field composition | `refusalDecisionFields`, `pauseAfterPersistentErrors`, `writeCapacityStarvationSignal` |
 | `downtime-worker.orchestrator-tick.ts` | The per-tick state machine: markers, leader/check-in, cooldown/three-strike, decision log | *(internal to the orchestrator)* |
@@ -2043,7 +2044,10 @@ candidates = offers ∪ sweep(downtimeWorklogRoots) ∪ ownBacklog(opts.cwd)
 The sweep is **strictly additive and ordered**: it runs only when the offer
 list yielded nothing dispatchable, and it runs **before** the leader's own
 out-of-view backlog, so a busy leader root can never starve a registered root
-(AC4). It lives on the **coordination leader path** (`dispatchFromCoordination`)
+(AC4). Since the leader-tick registration reconciliation (WL-0MXH1A2BP002OBCX)
+the sweep rung's root universe is the **union of the configured
+`downtimeWorklogRoots` and the reconciled live worklist-pane roots** — see
+[Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43). It lives on the **coordination leader path** (`dispatchFromCoordination`)
 only — legacy mode (no coordination directory) is unchanged. When no registry
 is configured nothing changes (AC6, below).
 
@@ -2155,6 +2159,107 @@ that is precisely the bug it fixes. Note that the whole-backlog window
 (WL-0MW9XS0XR007K1TH) now lets any path reach deep work; the sweep's distinctive
 job is *cross-root reach* into roots that have no running instance to offer
 work.
+
+### Project-workspace registration reconciliation (WL-0MXH1A2BP002OBCX, child of WL-0MXEYUIK0005XO43)
+
+**The registration file.** The dispatcher learns each root's `Work Items`
+plugin pane through the machine-wide registration map
+`~/.herdr/downtime/downtime-project-workspaces.json` (`byRoot[normalisedRoot]`
+→ `{ workspaceId, paneId?, tabId?, updatedAt? }`). It is **not** write-once at
+pane creation: entries are learned write-through from live plugin-pane matches
+during placement ([*Pane placement: project workspace first*](#pane-placement-project-workspace-first-dispatcher-fallback-wl-0mur5fuwd00024xn)),
+**and** they are continuously reconciled against the live pane list by the
+elected leader, below. A stale `paneId` (a recreated/reopened worklist pane)
+is therefore a transient state, not a permanent dark root.
+
+**Where it runs.** On the **coordination leader tick only**, inside
+`dispatchFromCoordination` (`packages/herdr/src/downtime-worker.registration-reconcile.ts`),
+**before** the registered-root sweep — so the sweep's root universe is already
+refreshed when it composes candidates. The tick wiring is pure: the pure
+planner/applier live in `packages/herdr/src/project-workspaces.reconcile.ts`
+(frozen contract: `project-workspaces.reconcile.test.ts`,
+`coordination-registration-reconcile.test.ts`).
+
+**Cadence.** Default **10 minutes**
+(`DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`), overridable per plugin
+setting `downtimeRegistrationReconcileMinutes` (re-read live each tick,
+clamped to `[0, 1440]` — `0` disables reconciliation; non-finite falls back to
+default, `clampDowntimeRegistrationReconcileMinutes` in `settings.ts`). The
+last pass is recorded in the coordination dir as
+`downtime-registration-reconcile-state.json` (`lastReconcileAt`); a pass
+inside the cadence window is skipped **without** touching the registration
+file. The cadence is **bounded** because each pass enumerates the machine-wide
+`herdr pane list` and reads every candidate pane's process environment — an
+unbounded (per-tick, 10 s) cadence would put that scan on every idle tick of
+every leader.
+
+**Semantics — refresh / prune / register.** The planner compares the durable
+map against the live `Work Items` panes and emits a deterministic action plan
+(one action per normalised root, in **descending normalised-root order** so the
+plan is identical regardless of iteration order):
+
+- **refresh** — the root is registered but the registered `paneId` is not
+  among the live candidates → the registration is re-pointed at the chosen
+  candidate (`upsertProjectWorkspace`, stamping `updatedAt`).
+- **prune** — the root is registered but has **no** live `Work Items` pane →
+  the record is removed (`removeProjectWorkspace`), reason
+  `no-live-worklist-pane`.
+- **register** — a live `Work Items` pane exists for an unregistered root → a
+  record is created for it.
+- **no action** — the registration already points at a live pane for the root.
+
+**Deterministic candidate rule.** When several live panes serve one normalised
+root, the **focused pane wins, then the highest pane id** (ties broken by
+workspace/tab id, descending, so the result is total and stable). This is
+deliberately the **inverse** of the placement resolver's lowest-id ambiguity
+rule: placement wants determinism for anchoring, while reconciliation wants
+the **newest** live pane (pane ids increase with creation).
+
+**Decision-log warning shape.** Every plan action emits one coordination-log
+entry with `operation: 'registration-reconcile'` and the root in
+`worklogRoot`: `refresh` → `outcome: 'applied'`,
+`reason: 'registration-refresh'`, carrying the `previousPaneId` /
+`previousWorkspaceId` / `previousTabId` **and** the new `paneId` /
+`workspaceId` / `tabId`; `register` → `outcome: 'applied'`,
+`reason: 'registration-register'` (no previous fields); `prune` →
+`outcome: 'warning'`, `reason: 'registration-prune'`, `warning:
+'no-live-worklist-pane'`, carrying the removed record's previous ids. After
+the plan, a configured root from `downtimeWorklogRoots` whose registered pane
+is no longer live **and** was not covered by a plan action emits
+`outcome: 'warning'`, `reason: 'registration-stale'` (with `previousPaneId`
+when known) — the operator-visible signal that a registry root's pane needs
+attention. Logging is fail-safe: a logging failure never crashes the tick.
+
+**Fail-safe behaviour.** The planner is pure and never throws: a `null` or
+unreadable registration map yields an empty plan with
+`skipReason: 'registration-unreadable'`; a `null`/unreadable live pane list (a
+failed or throwing `herdr pane list`) yields
+`skipReason: 'live-panes-unreadable'`. In both cases the tick **skips
+reconciliation without writing the registration file**, still stamps the
+cadence bookkeeping (so a failing read is not retried every tick), and moves
+on. The applier writes nothing for an empty plan; any write failure is reported
+as `failed: true` on the result and **never thrown** across the module
+boundary. A missing coordination directory, an unwired `listWorklistPanes`
+seam, or a cadence of `0` are all silent no-ops.
+
+**`updatedAt` vs `reconciledAt` — not a stuck-root signal.** A record's
+`updatedAt` keeps its documented meaning: *the last successful live
+plugin-pane match* (written by placement write-through **and** by refresh /
+register). A map-level `reconciledAt` is stamped separately whenever a
+reconciliation pass writes the map. A `updatedAt` that lags `reconciledAt` is
+**normal** — the root simply had no refresh action — and must not be read as a
+stuck root; the dark-root signals are a root **missing** from the map, a
+`registration-prune`/`registration-stale` warning, or a frozen `updatedAt`
+alongside a pane that is verifiably dead.
+
+**Sweep root universe union.** The tick result feeds the registered-root sweep
+as the **union of the configured `downtimeWorklogRoots` and the roots of the
+reconciled live worklist panes** (configured roots first, trimmed,
+duplicates collapsed). A root with a live `Work Items` pane is therefore
+reachable by the sweep even when the operator never registered it — the sweep
+rung of the candidate universe is no longer strictly the explicit registry.
+See [*Registered-root discovery*](#registered-root-discovery--sweeping-roots-with-no-running-instance-parent-wl-0mvr8gdj3008wy3y-option-o1)
+for the sweep contract itself.
 
 ## Which cross-root mechanism applies when: offers, passive instances, or downtimeWorklogRoots
 
@@ -2855,13 +2960,16 @@ alphabet. The old fixed `"background"` was not a proxy priority at all:
 `parse_priority` silently treated it as `medium`, so the handshake never priced
 the priority it claimed.
 
-**Dispatch gate.** After winning the CAS claim and **before** the success
-marker and the pane spawn, `dispatchClaimedTier` asks for ONE ticket:
+**Dispatch gate.** After winning the CAS claim, passing host-budget admission
+and placement, and **immediately before** the success marker and the pane
+spawn (the order WL-0MXSIH134009QTG6 fixed: a dispatch that an earlier gate
+refuses never mints a ticket at all), `dispatchClaimedTier` asks for ONE
+ticket:
 
 | Reserve outcome | Dispatcher behaviour |
 |---|---|
 | `200` granted | The ticket id is forwarded to the pane (`--reservation-ticket` / `PI_LOCAL_RESERVATION_TICKET`) and the spawn proceeds. The marker records `reservationTicketId` + `reservationGrantedAt`. |
-| `429` refused | **No launch.** The tick defers by the proxy's `retry_after_s`, the CAS claim is rolled back (the item is re-selectable next idle period), and the decision entry records `reason` = the proxy's reason (`reserved-fallback` / `prefill-gate` / `queue-full` / …), `admit: false`, `retryAfterS` and `projectedWaitS`. |
+| `429` refused | **No launch.** The tick defers by the proxy's `retry_after_s`, the CAS claim is rolled back (the item is re-selectable next idle period), the provisioned placeholder root pane is closed, and the decision entry records `reason` = the proxy's reason (`reserved-fallback` / `prefill-gate` / `queue-full` / …), `admit: false`, `retryAfterS` and `projectedWaitS`. |
 | absent (404) / 500 / timeout / malformed | **Fail open** — the dispatch behaves exactly as before this feature: no ticket, no header, no behaviour change. Once per poll, no retry loop (a failed reserve is simply asked again on the next poll cadence). |
 
 **No new polling loop.** The reserve call rides the existing single-flight
@@ -2889,14 +2997,25 @@ does not reach the herdr pane process. The dispatcher therefore forwards the id
 as `--reservation-ticket <id>` (and sets `PI_LOCAL_RESERVATION_TICKET` on the
 spawn's env); `send-to-pi.sh` injects it into the pane process
 (`exec env PI_LOCAL_RESERVATION_TICKET=… bash run-pi-agent.sh …`), where the
-Worklog pi extension (parent slice C4) turns it into the request header.
-Ticket ids are validated token-safe (`[A-Za-z0-9._:-]`); an invalid or absent
-id is ignored (fail-open, the pane still launches).
+Worklog pi extension turns it into the request header on the pane's FIRST
+provider request only — `before_provider_headers` sets `X-Local-Reservation`
+from `PI_LOCAL_RESERVATION_TICKET` once and consumes the in-process ticket so
+later turns never reuse it (WL-0MXSIH134009QTG6; never overrides an explicitly
+set header, fail-open). Ticket ids are validated token-safe
+(`[A-Za-z0-9._:-]`); an invalid or absent id is ignored (fail-open, the pane
+still launches).
 
-**Ticket lifetime.** A ticket is single-use. When it cannot be forwarded (the
-marker or spawn fails) it is dropped — the outcome records
-`reservationReleased: true` with the ticket evidence, and the next idle period
-asks for a fresh one. Tickets are never reused or leaked.
+**Ticket lifetime and the pending-ticket guard.** A ticket is single-use. When
+it cannot be forwarded (the marker or spawn fails) the outcome records
+`reservationReleased: true` with the ticket evidence, and the ticket stays in a
+per-candidate pending ledger for its TTL: the next tick for the SAME candidate
+within that window **reuses the outstanding ticket instead of minting a fresh
+one** (WL-0MXSIH134009QTG6 AC2 — the old claim → reserve → rollback cycle
+minted a fresh 10 s ticket on every retry tick, hundreds of `admit=true`
+grants per hour with zero `local_admission_reserve_claimed` lines on the
+proxy). A successful spawn consumes the ledger entry; once the TTL elapses the
+next idle period asks afresh. Tickets are never reused after a spawn or
+leaked.
 
 **Observability.** Decision entries carry `reservationTicket` (`{ id,
 grantedAt }`), `admit`, `projectedWaitS` and `retryAfterS` alongside the
@@ -2907,9 +3026,14 @@ entries](#decision-log-entries-audit-batch-tokens--metadata-parent-wl-0mvedm8ot0
 grant, 429 refusal, 404/500/timeout/garbage fail-open), the dispatch gate
 (grant → launch with the ticket; refusal → defer, roll back and never spawn;
 fail-open per failure mode; at most one reserve per poll; prefill pacing
-unchanged) and the pane-arg/env forwarding;
-`tests/herdr/send-to-pi.test.ts` pins `--reservation-ticket` →
-`PI_LOCAL_RESERVATION_TICKET` in the pane process.
+unchanged) and the pane-arg/env forwarding, plus the WL-0MXSIH134009QTG6
+ordering and pending-ticket guard (no ticket on a host-budget refusal or
+placement failure; a repeated tick reuses an outstanding ticket instead of
+re-reserving); `tests/herdr/send-to-pi.test.ts`
+pins `--reservation-ticket` → `PI_LOCAL_RESERVATION_TICKET` in the pane
+process; `packages/tui/extensions/local-preference/local-preference.test.ts`
+pins `PI_LOCAL_RESERVATION_TICKET` → `X-Local-Reservation` on the first
+request only (single-use, never overriding an explicit header).
 
 ### Proxy audit availability (shipped wire contract, parent WL-0MW95GBEG005ERHS, child WL-0MWAMS1PW000O3OS)
 
@@ -5647,18 +5771,33 @@ to the next candidate ONLY for an allow-listed **continuable hold**:
   per-offer `offerRejections` token) and steps to the next candidate/root. A
   failed read for one item must never abort the tick (the motivating
   regression: one foreign blocker starved the whole schedule).
-  `dependency-blocked` — a LIVE edge — stays terminal for the tick exactly as
-  before: it is a fact about the item, not a broken read.
+- **live dependency-blocked offer (leader offer loop only)** —
+  `dependency-blocked` (WL-0MXYKKJGH000TMMS): a live outbound dependency is a
+  fact about the ITEM, not a whole-tick abort. The leader's offer loop records
+  the hold, attributes the offer (`offerRejections` token
+  `dependency-blocked` with the offer's `workItemId`) and steps on to the
+  entry's remaining offers, the remaining entries and the fallbacks, so a
+  blocked root can never pin the fair-share cursor and starve every other
+  project. The blocked offer is then **quarantined** for `15 min`
+  (`downtime-worker.dependency-blocked.ts`, machine-scoped
+  `downtime-dependency-quarantine.json`): later ticks inside the TTL step over
+  it (attributed, no dispatch attempt) instead of re-running the dependency
+  read every tick, and it is re-attempted once after the TTL lifts. When
+  nothing dispatches the terminal reason is `dependency-blocked` naming the
+  blocked item's `workItemId` (never `no-candidate`). Head scans still skip
+  blocked candidates at selection and treat the claim-boundary refusal as
+  terminal (`isContinuableHoldOutcome` is unchanged).
 
 Everything else is **terminal/strike-worthy** and returns immediately, ending
 the tick exactly as before: `wl-error`, `spawn-failed`, `marker-write-failed`,
-`anchor-unavailable`, `dependency-blocked`, … The rule lives in ONE allow-list
+`anchor-unavailable`, … The rule lives in ONE allow-list
 predicate (`isContinuableHoldOutcome`,
 `downtime-worker.dispatch-contract.ts`) used identically by
 `dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It is
 deliberately an allow-list, not a deny-list, so a new refusal class must be
-added explicitly and can never be swallowed into a silent retry loop. When
-nothing else dispatches, each recorded hold keeps its own neutral terminal
+added explicitly and can never be swallowed into a silent retry loop. (The
+leader offer loop handles the live `dependency-blocked` hold explicitly — see
+above.) When nothing else dispatches, each recorded hold keeps its own neutral terminal
 reason — a failed dependency read reports `dependency-lookup-failed`, never
 `no-candidate`, so no empty-backlog cooldown is armed for a broken read.
 
@@ -6929,8 +7068,9 @@ else dispatches, the tick still reports `dependency-lookup-failed` — never
 `no-candidate`, so no empty-backlog cooldown is armed for a broken read. The
 offer path surfaces the same token as its `EmptyOfferAttribution.reason`. A
 chain that legitimately bottoms in closed / non-dispatchable items simply
-dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) stays
-terminal for the tick exactly as before.
+dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) on the
+leader's offer loop is a continuable, quarantined hold since WL-0MXYKKJGH000TMMS
+(see *Continuable vs terminal outcomes* above).
 
 **Foreign (cross-project) blockers are read from the edge, not from
 `wl show`** (WL-0MXFE9LYA0064APG). A blocker whose id belongs to a sibling
@@ -7977,6 +8117,7 @@ runs one live tick through the production path and prints the entry it wrote.
 | LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee, re-confirmed 2026-12-15 under the current cache (`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`, *Recommendation and follow-ups*); the per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
 | Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
+| Registration reconciliation cadence | **10 min** (`downtimeRegistrationReconcileMinutes`; clamped to 0 – 1440, `0` disables; leader tick only, before the registered-root sweep, WL-0MXH1A2BP002OBCX — see [Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43)) | `DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`, `clampDowntimeRegistrationReconcileMinutes` (`settings.ts`), cadence state `downtime-registration-reconcile-state.json` |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
 | Leader check-in | 4 min (`DEFAULT_LEADER_CHECK_IN_MS`) — leader re-offer + lease renew inside 5-min TTL | `downtime-worker.constants.ts`, `leader-election.ts` |
 | Follower check-in | 5 min (`DEFAULT_COORDINATION_CHECK_IN_MS`, WL-0MTMPSCL8000O45H) — non-leader re-offer | `downtime-worker.constants.ts` |
@@ -8066,6 +8207,8 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
 | `packages/herdr/shared/send-to-pi.sh` | `--anchor <paneId>` \u2192 `herdr pane split --pane <anchor>` (no `pane current` in anchor mode); forwards `--cwd`/`--model`/`AUDIT_PHASE2_PARALLELISM` and injects `HERDR_REQUEST_PRIORITY` from `--request-priority` |
 | `packages/herdr/shared/grid.py` | Grid rebalance around anchor pane |
+| `~/.herdr/downtime/downtime-project-workspaces.json` | The per-root project-workspace registration map `{ byRoot: { "<normalisedRoot>": { workspaceId, paneId?, tabId?, updatedAt? } }, reconciledAt? }` (machine dir) — learned write-through from live plugin-pane matches **and** reconciled on the leader tick at the bounded cadence (WL-0MXH1A2BP002OBCX); `reconciledAt` is map-level so a record's `updatedAt` keeps its "last successful live plugin-pane match" meaning |
+| `~/.herdr/downtime/downtime-registration-reconcile-state.json` | Registration-reconciliation cadence bookkeeping `{ lastReconcileAt }` (machine dir) — bounds the reconcile pass to `downtimeRegistrationReconcileMinutes`; fail-safe, never crashes the leader tick |
 | `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId, initialTerminalPaneId? }` (machine dir; AC4 fallback + scheduled prompts only). The optional capture names the workspace's initial terminal and is dropped once the scheduled-dispatch success path retires it (WL-0MXHFEBNT007UPFW) |
 | ~~`~/.herdr/downtime/downtime-dispatch-tab-anchors.json`~~ | **Retired** (per-prefix map). Item tabs are discovered via `herdr tab list`; a leftover file is no longer read. |
 | `~/.herdr/downtime/downtime-leader.lock` | Leader lock file (machine dir, `O_CREAT\|O_EXCL`) |
@@ -8105,6 +8248,20 @@ likewise re-read live every tick and clamped on load
   continuously, and the coordination list has offers. Check
   `downtime-coordination.log` for check-ins and the dispatches log for the
   last dispatch.
+- **A root's worklist pane was recreated and the root went dark (stale
+  registration):** the registered `paneId` in
+  `~/.herdr/downtime/downtime-project-workspaces.json` no longer exists, so
+  placement/poller checks targeted a dead pane. The elected leader reconciles
+  the map against the live `Work Items` panes every **10 minutes** by default
+  (`downtimeRegistrationReconcileMinutes`, `0` disables) and re-points, prunes
+  or registers automatically — see [Project-workspace registration
+  reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43).
+  Manual check: `herdr pane list` for the root's live `Work Items` pane versus
+  `byRoot[root].paneId` in the map; decision-log entries
+  `operation: 'registration-reconcile'` (`registration-refresh` /
+  `registration-prune` / `registration-stale`) record every transition. A
+  record's `updatedAt` older than the map-level `reconciledAt` is **normal**
+  (no refresh action was due) — not a stuck-root signal.
 - **A worklog root with dispatchable work is never served:** if no herdr
   instance runs in that root it writes no coordination offer, so the offer
   path can never see it. A root that *does* run an instance with dispatch
@@ -8441,6 +8598,39 @@ fields, so the log shape is unchanged for a pre-feature proxy.
  "at":"2026-10-24T02:00:00.000Z"}
 ```
 
+### Decision-log entries: unusable proxy poll (WL-0MXVT6IVJ001J18E)
+
+An unusable or ambiguous proxy poll — the HTTP fetch failed, timed out, got a
+non-ok status, returned invalid JSON, or failed a fail-closed
+`parseLlamaStatus` rule (`total_slots <= 0`, unknown `capacity_hint`, …) — is
+**observable** from the decision log and the worklist header, never silently
+dropped (the 2026-12-19/20 stall: the proxy reported `total_slots: 0` /
+`capacity_hint: "unknown"`, and the tick's `status === null` branch recorded
+nothing for hours).
+
+| Field | Meaning |
+|---|---|
+| `reason` | `proxy-status-unusable` — a stable, distinct token from the post-parse `slots-unavailable` refusal |
+| header token | `proxy-unusable` (`decisionHeaderToken`), shown as `[downtime held: proxy-unusable]` |
+| `proxyFailureClass` | The classified failure: `timeout`, `network-error`, `http-error`, `invalid-json`, `parse-rejected` (or `unknown` for a poller exposing no failure seam) |
+| `httpStatus` | Present for `http-error`: the non-ok HTTP status code |
+
+The entry is written at the decision log's per-reason rate limit (10 min); a
+rate-limited repeat still updates `blockReason` / the header token, and the
+diagnostic sink line (`Downtime dispatch paused: proxy status unusable
+(<class>) …`) is emitted once per decision write so the TUI console shows the
+pause without spamming the ~10 s tick. The branch stays fail-closed: no
+dispatch, and every tracker reset (global idle, per-slot, audit batch, launch
+fence) is preserved. The failure is evidence only — a following usable poll
+takes the normal dispatch path and the reason never sticks.
+
+```json
+{"kind":"decision","operation":"no-dispatch","outcome":"no-dispatch",
+ "reason":"proxy-status-unusable","freeSlots":0,"totalSlots":0,
+ "ownerPresent":false,"runningPanes":null,"contentionDepth":0,
+ "proxyFailureClass":"parse-rejected","at":"2026-12-20T00:05:25.000Z"}
+```
+
 ### Decision-log vocabulary: proxy refusal reasons (WL-0MXAH6GUU001FIXL)
 
 The dispatcher is moving its capacity verdict onto the proxy (parent epic
@@ -8591,6 +8781,19 @@ siblings are kept; the oldest is dropped. The retained window is therefore
 below `maxEntries × maxRotatedFiles + 1` — with the shipped default
 (500/file × 3 rotated) the coordination log always holds between 1,501 and
 2,000 entries, with disk bounded to ~2,000 JSONL lines.
+
+**No-dispatch decision rate limiting is PER REASON (WL-0MXYKKJGH000TMMS AC4).**
+The decision writer (`recordDecision`, `downtime-worker.orchestrator-dispatch.ts`)
+records each refusal/observation reason at most once per
+`DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS` (10 min). The limit was previously a
+single-slot `lastDecisionReason` check, so two alternating reasons (the incident's
+`dependency-blocked` refusal and the `idle-age-qualified` observation, every ~6 s)
+reset each other and were written on every tick — rotating the 500-entry file
+every ~40 min and discarding 12 h of dispatch history. Each reason now carries
+its own last-write instant (`ctx.decisionReasonWrittenAt`), so a reason change
+still writes immediately (first sighting) while alternating repeats are
+deduplicated; a legacy context without the map falls back to the single-slot
+check unchanged. A 12 h window at the observed cadence is now a few dozen lines.
 
 **Retained TIME depends on the tick rate — the ≥ 24 h claim was wrong
 (WL-0MWT3Z9M9002Z9BF AC4).** The bound above is in ENTRIES, not hours. It was

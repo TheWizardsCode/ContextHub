@@ -9,7 +9,10 @@
  * therefore left an empty pane in a fresh item tab — exactly the live
  * `w3G:p1BK` / `w57:pCV` evidence in the work item.
  *
- * The tests pin the two halves of the fix:
+ * The tests pin the two halves of the fix (WL-0MXSIH134009QTG6 later moved the
+ * local-capacity reserve gate to run AFTER placement, immediately before the
+ * marker write — a reservation refusal therefore provisions first and closes
+ * the placeholder, see the last AC2 case):
  *
  *  1. **Provisioning happens only once the dispatch is admitted.** A
  *     host-budget refusal (implement or audit) never touches the placement
@@ -23,11 +26,15 @@
  *     (fail-safe — a reused live anchor and unavailable liveness are left
  *     open) and the claim/budget reservation are rolled back.
  *  3. **The pre-placement aborts never provision at all** — a lost claim
- *     (`claim-failed`) and a local-capacity reservation refusal return
- *     before the placement block, so there is no tab and therefore no pane
- *     to leak; and a TTL-below-bound grant is NOT an abort (it fails open
- *     with no ticket forwarded) — provisioning continues and the tab
- *     becomes the dispatch pane, so nothing is orphaned there either.
+ *     (`claim-failed`) returns before the placement block, so there is no
+ *     tab and therefore no pane to leak; and a TTL-below-bound grant is NOT
+ *     an abort (it fails open with no ticket forwarded) — provisioning
+ *     continues and the tab becomes the dispatch pane, so nothing is
+ *     orphaned there either. A local-capacity reservation refusal now runs
+ *     AFTER placement (WL-0MXSIH134009QTG6 reordered the reserve gate to sit
+ *     right before the marker/spawn), so it provisions first and then closes
+ *     the placeholder root pane — the no-orphan guarantee holds by cleanup
+ *     on that path instead of by construction.
  *
  * Shared scaffolding (`makeDeps`, etc.) is imported from
  * `downtime-worker.fixtures.ts`; no setup logic is re-implemented here.
@@ -282,7 +289,7 @@ describe('no orphaned placeholder pane — pre-placement aborts (WL-0MW5JE0SZ005
     expect(deps.rollbackClaim).not.toHaveBeenCalled();
   });
 
-  it('AC2: a local-capacity reservation refusal returns before any provisioning — no tab, no pane, no cleanup', async () => {
+  it('AC2: a local-capacity reservation refusal aborts AFTER provisioning — placeholder closed, no pane', async () => {
     const deps = makeDeps({
       getNextImplementCandidate: vi.fn().mockResolvedValue(IMPLEMENT_CANDIDATE),
       reserveLocalCapacity: vi.fn().mockResolvedValue({
@@ -302,11 +309,14 @@ describe('no orphaned placeholder pane — pre-placement aborts (WL-0MW5JE0SZ005
       retryAfterS: 12,
       projectedWaitS: 12,
     });
-    // The refusal returns before the placement block: no tab/placeholder
-    // pane is ever created, so the no-orphan guarantee holds by construction.
-    expect(deps.resolveProjectWorkspace).not.toHaveBeenCalled();
-    expect(deps.getItemTabAnchor).not.toHaveBeenCalled();
-    expect(deps.closePane).not.toHaveBeenCalled();
+    // WL-0MXSIH134009QTG6 reordered the reserve gate to immediately before
+    // the marker write (after host-budget admission and placement), so the
+    // tab IS provisioned before the refusal — and the abandoned placeholder
+    // root pane is closed, so no orphan remains.
+    expect(deps.resolveProjectWorkspace).toHaveBeenCalled();
+    expect(deps.getItemTabAnchor).toHaveBeenCalled();
+    expect(deps.closePane).toHaveBeenCalledTimes(1);
+    expect(deps.closePane).toHaveBeenCalledWith(ANCHOR_PANE_ID, '/repo');
     expect(deps.recordDispatch).not.toHaveBeenCalled();
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
     // The claim is rolled back so the item is re-selectable next idle period.

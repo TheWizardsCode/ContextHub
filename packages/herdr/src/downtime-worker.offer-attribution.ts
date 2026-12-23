@@ -334,6 +334,40 @@ export function summariseEmptyOffer(offer: {
 }
 
 /**
+ * Per-offer rejection attribution, extracted from
+ * `downtime-worker.coordination-leader.ts` by WL-0MXYKKJGH000TMMS so that module
+ * stays inside the split guard's 1,000-line ceiling. Behaviour is unchanged:
+ * every entry rejected at dispatch time records its id, root and the STABLE
+ * gate token (WL-0MVR8FKMU009XTED AC2), and an assignee is kept only when it is
+ * a non-empty trimmed string.
+ */
+export interface OfferRejectionCollector {
+  readonly rejections: CoordinationOfferRejection[];
+  reject(
+    offer: { workItemId: string },
+    worklogRoot: string,
+    gate: DispatchGateToken,
+    assignee?: string,
+  ): void;
+}
+
+/** Create one tick's per-offer rejection collector. */
+export function createOfferRejectionCollector(): OfferRejectionCollector {
+  const rejections: CoordinationOfferRejection[] = [];
+  return {
+    rejections,
+    reject: (offer, worklogRoot, gate, assignee) => {
+      rejections.push({
+        workItemId: offer.workItemId,
+        worklogRoot,
+        gate,
+        ...(assignee !== undefined && assignee.trim().length > 0 ? { assignee: assignee.trim() } : {}),
+      });
+    },
+  };
+}
+
+/**
  * Attach per-entry rejections to an outcome, only when there are any — every
  * other outcome keeps its byte-identical shape (additive-only).
  */

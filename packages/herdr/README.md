@@ -1122,6 +1122,13 @@ pacing* below).
   leaves the candidate universe byte-for-byte unchanged (offers +
   own-backlog only). Re-read each tick, so registry edits apply without a
   plugin restart. See *Registered-root discovery* above
+- `downtimeRegistrationReconcileMinutes` — Registration reconciliation cadence,
+  in minutes (default **10**, clamped to `[0, 1440]`, `0` disables). The
+  elected leader reconciles the persisted project-workspace registration map
+  against live `Work Items` panes at most once per window (refresh / prune /
+  register, with a decision-log entry per action and a warning for a stale or
+  missing registration); the sweep root universe is the union of
+  `downtimeWorklogRoots` and the reconciled live roots. Re-read live each tick.
 
 The worker polls `GET {proxyUrl}/llama/local/status` on the poll interval.
 Idle means: llama-server running, no active **local** query (the proxy's

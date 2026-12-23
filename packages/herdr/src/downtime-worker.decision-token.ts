@@ -65,6 +65,13 @@ export function decisionHeaderToken(reason: string): string {
       return 'no-slots';
     case 'capacity-saturated':
       return 'saturated';
+    case 'proxy-status-unusable':
+      // Unusable PRE-parse poll (WL-0MXVT6IVJ001J18E): the proxy answer
+      // itself could not be used (unreachable / timeout / HTTP error /
+      // invalid JSON / parse rejection). Distinct from the post-parse
+      // `no-slots` refusal; the failure class travels as `proxyFailureClass`
+      // evidence on the decision entry.
+      return 'proxy-unusable';
     // Host-wide dispatch-budget refusals (WL-0MVXY0ZYW009NEJD F5 AC2): each
     // token gets its own header segment so the operator can tell an
     // OPERATOR-IMPOSED machine budget stop (`budget-implement` /

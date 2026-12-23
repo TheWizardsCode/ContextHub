@@ -4,9 +4,15 @@
  *
  * Single responsibility: run ONE already-selected candidate (or one due
  * scheduled prompt) through the fixed, fail-closed pipeline — CAS claim,
- * dependency re-check, local-capacity reservation, host-budget admission,
- * placement/item-tab provisioning, marker write before spawn, spawn, claim
- * rollback on failure, placeholder root-pane cleanup and best-effort enrichment.
+ * dependency re-check, host-budget admission, placement/item-tab provisioning,
+ * local-capacity reservation, marker write before spawn, spawn, claim
+ * rollback on failure, placeholder root-pane cleanup and best-effort
+ * enrichment.
+ *
+ * The reservation runs LAST, immediately before the marker write
+ * (WL-0MXSIH134009QTG6): a dispatch that a host-budget/placement gate refuses
+ * never mints a ticket at all, and a per-candidate pending-ticket guard stops
+ * repeated ticks re-reserving while an unused ticket is still outstanding.
  *
  * Parent: WL-0MVF3F9A7000HKP7 (decompose the `downtime-worker.ts` god class).
  * Moved verbatim out of `downtime-worker.ts` by WL-0MVLII0NO007JJBA. Internal to
@@ -23,10 +29,12 @@ import {
   type LocalPreferenceReason,
 } from './local-preference.js';
 import {
-  DEFAULT_RESERVATION_TTL_SECONDS,
-  buildLocalReservationRequest,
   readLocalReservationSizing,
 } from './downtime-worker.local-reservation.js';
+import {
+  discardPendingReservationTicket,
+  runLocalReservationGate,
+} from './downtime-worker.reserve-gate.js';
 import { evaluateAdmissionProbe } from './downtime-worker.admission-probe.js';
 import { buildDowntimePrompt } from './downtime-worker.prompts.js';
 import { TIER_EXPECTED } from './downtime-worker.gates.js';
@@ -61,7 +69,6 @@ import type {
   DowntimeCandidate,
   DowntimeClaimExpected,
   DowntimeSkillKind,
-  LocalReservationResult,
 } from './downtime-worker.types.js';
 
 /**
@@ -144,9 +151,10 @@ async function releaseHostBudgetForFailure(
  *  - the host-budget reservation is released (a dispatch that never spawns
  *    must not hold a machine slot);
  *  - the CAS claim is rolled back to its pre-claim status+stage so the item is
- *    re-selectable on the next idle period;
- *  - a granted local-capacity ticket is recorded released/expired (single-use
- *    — never reused, never leaked).
+ *    re-selectable on the next idle period.
+ *
+ * No local-capacity ticket is involved: the reserve call runs AFTER placement
+ * (WL-0MXSIH134009QTG6), so this abort path never held one.
  *
  * Fail-closed: a failed rollback leaves the item claimed (no worse than the
  * pre-fix state) and is reported in `error`; the outcome is never success.
@@ -157,7 +165,6 @@ async function abortForAnchorUnavailable(
   itemId: string,
   claimExpected: DowntimeClaimExpected,
   cwd: string,
-  reservation: DowntimeReservationEvidence | undefined,
   attemptId: string | undefined,
   leaseHeld: boolean,
   detail: string | undefined,
@@ -165,8 +172,8 @@ async function abortForAnchorUnavailable(
   // WL-0MWF34932000SNTX F2: whether this attempt held a reservation.
   capped: boolean = true,
 ): Promise<DowntimeDispatchOutcome> {
-  const releasedReservation: DowntimeReservationEvidence | undefined =
-    reservation === undefined ? undefined : { ...reservation, reservationReleased: true };
+  // No reservation evidence to release: the reserve call runs AFTER placement
+  // (WL-0MXSIH134009QTG6), so an anchor-unavailable abort never held a ticket.
   await releaseHostBudgetForFailure(
     deps,
     kind,
@@ -185,15 +192,14 @@ async function abortForAnchorUnavailable(
     // Primary-path near-miss (WL-0MWHCV3PR002WSQM AC4) — never hidden by a fallback failure.
     ...(detail !== undefined ? { detail } : {}),
     ...(projectWorkspaceMismatch !== undefined ? { projectWorkspaceMismatch } : {}),
-    ...(releasedReservation !== undefined ? { reservation: releasedReservation } : {}),
     ...(rollbackOk ? {} : { error: 'claim rollback failed after anchor-unavailable' }),
   };
 }
 
 /**
  * Dispatch one already-selected candidate through the fixed pipeline:
- * CAS claim → local-capacity reservation → host-budget admission →
- * project-workspace/item-tab placement → marker write (before spawn) → spawn.
+ * CAS claim → host-budget admission → project-workspace/item-tab placement →
+ * local-capacity reservation → marker write (before spawn) → spawn.
  *
  *  - Project workspace + item-ID tab (WL-0MU321YK70035AYT): AFTER the CAS
  *    claim and AFTER host-budget admission (WL-0MW5JE0SZ0057K30, so a refused
@@ -303,94 +309,6 @@ export async function dispatchClaimedTier(
       : { dispatched: false, reason: 'wl-error', error: claim.error ?? 'claim failed' };
   }
 
-  // ── Local capacity reservation gate (parent WL-0MVIKRFP0005JDL8, slice C2) ──
-  //
-  // The dispatcher never launches without a ticket: it ASKS the proxy for an
-  // admission ticket after winning the CAS claim and BEFORE the success
-  // marker/spawn — never poll-then-hope. The call rides the existing
-  // single-flight poll cadence (this function is reached at most once per
-  // tick with a won claim, so there is no second request and no new timer).
-  //
-  //   - granted → the ticket id is forwarded to the pane, so the session's
-  //     first request carries `X-Local-Reservation` (AC1); a grant whose TTL
-  //     is below the documented bound is NOT treated as capacity (AC9,
-  //     WL-0MVWEZF4Z004UNYT) — it fails open and is recorded `unavailable`;
-  //   - refused (`429`) → DEFER with the proxy's `retry_after_s`, roll the
-  //     claim back (the item must become selectable again) and never write a
-  //     marker or run the spawn path (AC2);
-  //   - `remote-ok` dispatch (AC8, WL-0MVWEZF4Z004UNYT) → the reserve call is
-  //     SKIPPED and the decision recorded: a remote-ok pane's first request
-  //     goes remote, so a granted ticket could never be consumed — reserving
-  //     would only reserve capacity the dispatch never uses;
-  //   - `unavailable` / throwing client → fail OPEN: proceed exactly as
-  //     today, with no ticket, but record WHICH exchange failed (AC4) so a
-  //     broken contract can never look like an old proxy (AC3 preserved).
-  //
-  // A granted ticket is single-use: a marker/spawn failure releases it; the next idle period asks afresh.
-  let reservation: DowntimeReservationEvidence | undefined;
-  let reservationTicketId: string | undefined;
-  let reservationUnavailableReason: string | undefined;
-  let reservationSkippedReason: string | undefined;
-  if (typeof deps.reserveLocalCapacity === 'function') {
-    if (localPreference === 'remote-ok') {
-      // AC8: a remote-ok pane cannot consume local capacity (its first
-      // request goes remote) — reserve NOTHING and record the decision so
-      // the dispatch record explains the missing ticket. `undefined`
-      // preference (legacy callers) still reserves (AC3 backcompat).
-      reservationSkippedReason = 'remote-ok';
-    } else {
-      let reserveResult: LocalReservationResult | null = null;
-      try {
-        reserveResult = await deps.reserveLocalCapacity(buildLocalReservationRequest(candidate, reservationSizing));
-      } catch {
-        reserveResult = null; // fail-open: a throwing client never blocks dispatch
-      }
-      if (reserveResult?.status === 'refused') {
-        // The proxy's OPEN-vocabulary reason becomes the decision reason (its
-        // own distinct header token via decisionHeaderToken) and the deferral
-        // advice is carried in the evidence fields (AC2/AC4).
-        const rollbackOk = await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd);
-        return {
-          dispatched: false,
-          reason: reserveResult.refusal.reason,
-          // A failed rollback leaves the item claimed (no worse than the
-          // pre-fix state) — it is still not a spawn.
-          ...(rollbackOk ? {} : { error: 'claim rollback failed after reserve refusal' }),
-          reservation: {
-            admit: false,
-            retryAfterS: reserveResult.refusal.retryAfterSeconds,
-            projectedWaitS: reserveResult.refusal.retryAfterSeconds,
-          },
-        };
-      }
-      if (reserveResult?.status === 'granted') {
-        if (reserveResult.ticket.ttlSeconds < DEFAULT_RESERVATION_TTL_SECONDS) {
-          // AC9: a ticket with less than the documented usable window is
-          // already-expired-by-construction — never treated as capacity.
-          // Fail open (no ticket forwarded) and name the exchange.
-          reservationUnavailableReason = 'ttl-below-bound';
-        } else {
-          reservationTicketId = reserveResult.ticket.ticketId;
-          reservation = {
-            admit: true,
-            reservationTicket: {
-              id: reserveResult.ticket.ticketId,
-              grantedAt: new Date().toISOString(),
-            },
-            projectedWaitS: 0,
-          };
-        }
-      } else if (reserveResult?.status === 'unavailable') {
-        // AC4: the proxy answered unusably (wire-contract 400, absent
-        // endpoint, server error, timeout, bad body) — fail open but NAME
-        // the failing exchange so the record can never again read "plain
-        // fail-open" while the contract is broken.
-        reservationUnavailableReason = reserveResult.reason;
-      }
-      // `null` (rare: client without a usable outcome) → plain fail-open,
-      // no marker field (AC3: older wiring, today's byte-identical launch).
-    }
-  }
   // ── Host-wide dispatch-budget admission (WL-0MVXY0YG7009JMHI F3,
   //    audit tier WL-0MVXY0XPF006YUHA F2) ────────────────────────────────
   //
@@ -432,13 +350,11 @@ export async function dispatchClaimedTier(
     budgetAttemptId = admission.attemptId;
     budgetCapped = admission.capped !== false;
     if (!admission.admitted) {
-      // Round trip: a granted local-capacity ticket can no longer reach a pane
-      // (single-use — recorded released/expired, never reused or leaked), the
-      // host-budget entry is released, and the claim is rolled back to its
-      // pre-claim status+stage so the item is re-selectable the moment the host
-      // frees a slot (AC2/AC3).
-      const releasedReservation: DowntimeReservationEvidence | undefined =
-        reservation === undefined ? undefined : { ...reservation, reservationReleased: true };
+      // The host-budget entry is released and the claim is rolled back to its
+      // pre-claim status+stage so the item is re-selectable the moment the
+      // host frees a slot (AC2/AC3). No local-capacity ticket is involved: the
+      // reserve call runs AFTER admission (WL-0MXSIH134009QTG6), so a refused
+      // tick never mints one.
       await releaseHostBudgetForFailure(
         deps,
         kind,
@@ -469,7 +385,6 @@ export async function dispatchClaimedTier(
         // (WL-0MWFJH3NW006F5GN AC2): honoured as the cooldown carried on the
         // decision entry — the audit tier re-checks after `retry_after_s`.
         ...(admission.retryAfterS !== undefined ? { retryAfterS: admission.retryAfterS } : {}),
-        ...(releasedReservation !== undefined ? { reservation: releasedReservation } : {}),
         // A failed rollback leaves the item claimed (no worse than the
         // pre-fix state) — it is still not a spawn.
         ...(rollbackOk ? {} : { error: 'claim rollback failed after host-budget refusal' }),
@@ -490,12 +405,37 @@ export async function dispatchClaimedTier(
   });
   if (!placement.ok) {
     return abortForAnchorUnavailable(
-      deps, kind, candidate.id, expected, opts.cwd, reservation, budgetAttemptId,
+      deps, kind, candidate.id, expected, opts.cwd, budgetAttemptId,
       leaseHeld, placement.detail, placement.projectWorkspaceMismatch, budgetCapped,
     );
   }
   const anchorId = placement.anchorId;
   const anchorIsTabRoot = placement.anchorIsTabRoot;
+
+  // ── Local capacity reservation gate (parent WL-0MVIKRFP0005JDL8, slice C2;
+  //    reordered + extracted by WL-0MXSIH134009QTG6) ──
+  //
+  // Runs LAST, immediately before the success marker/spawn (after host-budget
+  // admission and placement): a dispatch that an earlier gate refuses or rolls
+  // back never mints a ticket, and a per-candidate pending-ticket guard reuses
+  // an already-outstanding ticket instead of minting a fresh one. The gate
+  // itself (and its docs) lives in `downtime-worker.reserve-gate.ts`.
+  const reserveGate = await runLocalReservationGate({
+    deps,
+    candidate,
+    claimExpected: expected,
+    cwd: opts.cwd,
+    localPreference,
+    sizing: reservationSizing,
+    anchorId,
+    anchorIsTabRoot,
+  });
+  if (reserveGate.abortOutcome !== undefined) return reserveGate.abortOutcome;
+  const reservation = reserveGate.reservation;
+  const reservationTicketId = reserveGate.reservationTicketId;
+  const reservationUnavailableReason = reserveGate.reservationUnavailableReason;
+  const reservationSkippedReason = reserveGate.reservationSkippedReason;
+
   let marked = false;
   // Capture ONE timestamp shared by the success marker and its post-spawn
   // enrichment entry (WL-0MUBVL251006JAQ0 / F6 AC6.2) so the marker readers
@@ -727,6 +667,13 @@ export async function dispatchClaimedTier(
       ...(released !== undefined ? { reservation: released } : {}),
     };
   }
+
+  // The pane spawned WITH the ticket (AC2, WL-0MXSIH134009QTG6): the pending
+  // ledger entry is spent — a later tick must never reuse it. Marker-write and
+  // spawn failures above deliberately LEAVE the entry outstanding, so the next
+  // tick for the same candidate reuses the unused ticket instead of minting a
+  // fresh one.
+  discardPendingReservationTicket(deps, opts.cwd, candidate.id);
 
   // Root-pane cleanup (WL-0MU2EOHK900425VU): a project-workspace item tab is
   // provisioned with herdr's initial root pane that is only used as the split

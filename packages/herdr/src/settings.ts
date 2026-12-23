@@ -288,6 +288,13 @@ export interface PluginSettings {
    */
   paneCloseGracePeriodMinutes: number;
   /**
+   * Registration reconciliation cadence, in minutes (WL-0MXH1A2BP002OBCX):
+   * the elected leader reconciles the project-workspace registration map
+   * against live `Work Items` panes at most once per window. Default 10;
+   * clamped to [0, 1440]; `0` disables reconciliation. Re-read live per tick.
+   */
+  downtimeRegistrationReconcileMinutes: number;
+  /**
    * Maximum acceptable staleness (ms) for the last successful `wl sync` before
    * forcing a sync even when the DB hasn't changed locally. Bounded by the
    * auto-sync interval so remote changes are pulled at least once per interval.
@@ -322,6 +329,10 @@ export interface PluginSettings {
    */
   hydratorClaimGraceMs: number;
 }
+
+/** Registration reconciliation cadence default/floor/ceiling, minutes. */
+export const DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES = 10;
+export const MAX_DOWNTIME_REGISTRATION_RECONCILE_MINUTES = 1440;
 
 // ── Defaults ──────────────────────────────────────────────────────────
 
@@ -363,6 +374,7 @@ export const defaultSettings: PluginSettings = {
   paneCloseEnabled: DEFAULT_PANE_CLOSE_ENABLED,
   paneCloseIdleThresholdMinutes: DEFAULT_PANE_CLOSE_IDLE_THRESHOLD_MINUTES,
   paneCloseGracePeriodMinutes: DEFAULT_PANE_CLOSE_GRACE_PERIOD_MINUTES,
+  downtimeRegistrationReconcileMinutes: DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES,
   maxSyncStalenessMs: 60_000,
   // Fail-safe default (parent AC6): no registered roots ⇒ today's
   // offer-only + own-backlog candidate universe is unchanged. Never aliased
@@ -373,6 +385,15 @@ export const defaultSettings: PluginSettings = {
   // one-line change.
   hydratorClaimGraceMs: HYDRATOR_CLAIM_GRACE_MS,
 };
+
+/** Clamp `downtimeRegistrationReconcileMinutes` to [0, 1440]; non-finite → default. */
+export function clampDowntimeRegistrationReconcileMinutes(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES;
+  return Math.min(
+    Math.max(Math.round(value), 0),
+    MAX_DOWNTIME_REGISTRATION_RECONCILE_MINUTES,
+  );
+}
 
 /** Minimum allowed maxSyncStalenessMs (1 s). */
 export const MIN_MAX_SYNC_STALENESS_MS = 1_000;
@@ -583,6 +604,10 @@ export function loadSettings(settingsPath?: string): PluginSettings {
       paneCloseGracePeriodMinutes: typeof parsed.paneCloseGracePeriodMinutes === 'number'
         ? clampPaneCloseGracePeriodMinutes(parsed.paneCloseGracePeriodMinutes)
         : defaultSettings.paneCloseGracePeriodMinutes,
+      downtimeRegistrationReconcileMinutes:
+        typeof parsed.downtimeRegistrationReconcileMinutes === 'number'
+          ? clampDowntimeRegistrationReconcileMinutes(parsed.downtimeRegistrationReconcileMinutes)
+          : defaultSettings.downtimeRegistrationReconcileMinutes,
       maxSyncStalenessMs: typeof parsed.maxSyncStalenessMs === 'number'
         ? clampMaxSyncStalenessMs(parsed.maxSyncStalenessMs)
         : defaultSettings.maxSyncStalenessMs,

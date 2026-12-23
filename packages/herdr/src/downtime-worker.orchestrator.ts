@@ -138,6 +138,7 @@ export function buildOrchestratorContext(opts: DowntimeWorkerConfig): Orchestrat
     // written and when, so repeated identical refusals are rate-limited.
     lastDecisionReason: null,
     lastDecisionAt: 0,
+    decisionReasonWrittenAt: new Map(),
     // Continuous capacity-starvation tracking (WL-0MVKNC2N50025HXE AC3): a run
     // of capacity-flagged refusals is an episode; once it has lasted the
     // configured window a `capacity-starved` observation is written ONCE per

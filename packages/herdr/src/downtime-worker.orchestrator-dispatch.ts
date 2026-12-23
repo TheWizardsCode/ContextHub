@@ -134,6 +134,8 @@ export interface OrchestratorContext {
   errorStrikes: number;
   lastDecisionReason: string | null;
   lastDecisionAt: number;
+  /** Per-reason last-write instants (WL-0MXYKKJGH000TMMS AC4): dedupes alternating no-dispatch reasons. */
+  decisionReasonWrittenAt?: Map<string, number>;
   longRunningThresholdMs: number;
   blockReason: string | null;
   override: boolean | null;
@@ -198,9 +200,9 @@ export interface DispatchAdmission {
 
 // ── No-dispatch decision log (WL-0MU8808ZY0091JIA) ──
 // Record WHY a polled tick refused to dispatch so "idle slots but no
-// dispatches" is diagnosable from the logs alone. Rate-limited: a repeated
-// refusal with the SAME reason is written at most once per
-// DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS; a reason CHANGE always writes. The
+// dispatches" is diagnosable from the logs alone. Rate-limited PER REASON
+// (WL-0MXYKKJGH000TMMS AC4): each reason is written at most once per
+// DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS; a first-seen reason always writes. The
 // header blocking token is updated on EVERY refusal (even a rate-limited
 // one) so the header never goes stale. Fail-closed: a logging failure never
 // affects the dispatch decision.
@@ -285,11 +287,8 @@ export async function recordDecision(
   if (budgetRefusal) {
     emitHostBudgetSkipLine(reason, fields.budget, ctx.opts.deps);
   }
-  if (
-    options.rateLimit !== false &&
-    ctx.lastDecisionReason === decisionReason &&
-    now - ctx.lastDecisionAt < DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS
-  ) {
+  const reasonWrittenAt = ctx.decisionReasonWrittenAt?.get(decisionReason) ?? (ctx.lastDecisionReason === decisionReason ? ctx.lastDecisionAt : Number.NEGATIVE_INFINITY);
+  if (options.rateLimit !== false && now - reasonWrittenAt < DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS) {
     // Rate-limited refusal: skip the refusal line, but never the signal.
     if (starvation !== null) {
       await writeCapacityStarvationSignal(ctx, cwd, starvation, fields, now);
@@ -298,6 +297,7 @@ export async function recordDecision(
   }
   ctx.lastDecisionReason = decisionReason;
   ctx.lastDecisionAt = now;
+  ctx.decisionReasonWrittenAt?.set(decisionReason, now);
   // Leader-block outcome refresh (WL-0MW1VINII003IL7R): keep the shared
   // coordination state's `leader.lastDecisionReason`/`lastDecisionAt` in step
   // with the standing refusal, so "why is nothing being dispatched?" is
@@ -611,9 +611,8 @@ export async function performDispatch(
               // the resolved registry is read once per tick from the worker
               // config and forwarded to the leader's sweep. Absent/empty ⇒
               // no sweep (today's behaviour byte-for-byte, AC6).
-              ...(cfg.registeredRoots !== undefined
-                ? { registeredRoots: cfg.registeredRoots }
-                : {}),
+              ...(cfg.registeredRoots !== undefined ? { registeredRoots: cfg.registeredRoots } : {}),
+              ...(cfg.registrationReconcileMinutes !== undefined ? { registrationReconcileMinutes: cfg.registrationReconcileMinutes } : {}),
               auditBatchMax: cfg.auditBatchMax,
               // Continuation budget (parent WL-0MVEDM8OT007WDRS AC1) —
               // consumed by the coordination continuation item.

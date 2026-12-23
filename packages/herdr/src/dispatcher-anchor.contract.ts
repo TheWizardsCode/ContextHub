@@ -292,6 +292,12 @@ export interface ProjectWorkspaceRecord {
 export interface ProjectWorkspacesByRoot {
   /** Normalised worklog root → its project workspace. */
   byRoot: Record<string, ProjectWorkspaceRecord>;
+  /**
+   * ISO-8601 UTC instant of the last registration reconciliation pass that
+   * wrote the map (map-level, so it never masks a root's `updatedAt` meaning
+   * of "last successful live plugin-pane match").
+   */
+  reconciledAt?: string;
 }
 
 /**

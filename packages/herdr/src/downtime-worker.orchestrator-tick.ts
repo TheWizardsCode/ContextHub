@@ -60,6 +60,7 @@ import {
   type PollEvaluation,
 } from './downtime-worker.orchestrator-dispatch.js';
 import type { OrchestratorTickResult } from './downtime-worker.orchestrator-dispatch.js';
+import { recordUnusablePollTick } from './downtime-worker.unusable-poll.js';
 import type { LlamaSlot, LlamaStatus } from './downtime-worker.types.js';
 // ── Tick phases ────────────────────────────────────────────────────────
 
@@ -512,11 +513,10 @@ export async function pollAndEvaluate(
 
   const status = await ctx.opts.poller.poll();
   if (status === null) {
-    ctx.tracker.record(false); // endpoint failure/ambiguity → busy
-    ctx.perSlotTracker.record([]); // fail-closed: ambiguous poll resets every slot timer
-    ctx.activeAuditBatch = null; // an ambiguous poll ends the batch window
-    ctx.launchWindow.observePoll({ idle: false }); // unusable poll → window over
-    return { polled: true, dispatched: false, idle: false };
+    // WL-0MXVT6IVJ001J18E: the fail-closed resets, the observable
+    // `proxy-status-unusable` no-dispatch decision and the sink line live in
+    // `recordUnusablePollTick` (this file sits at the split guard's ceiling).
+    return recordUnusablePollTick(ctx, cfg);
   }
 
   const requiredFreeSlots = resolveRequiredFreeSlots(cfg.requiredFreeSlots, status.total_slots);

@@ -124,6 +124,15 @@ export const LOCAL_FALLBACK_REASON_HEADER = 'X-Local-Fallback-Reason';
 /** Pane-launch env var carrying a granted reservation ticket (slice C2). */
 export const LOCAL_RESERVATION_TICKET_ENV_VAR = 'PI_LOCAL_RESERVATION_TICKET';
 
+/**
+ * The provider request header that CLAIMS a granted reservation ticket
+ * (WL-0MXSIH134009QTG6 AC1). The proxy's admission guard only calls its
+ * claim step when a request carries this header, so without the injection a
+ * granted ticket was never consumed (`local_admission_reserve_claimed` never
+ * logged). Single-use: sent on the pane's FIRST provider request only.
+ */
+export const LOCAL_RESERVATION_HEADER = 'X-Local-Reservation';
+
 /** File name of the bounded route log inside `.worklog/`. */
 export const LOCAL_ROUTE_LOG_FILE = 'local-route.log';
 
@@ -921,6 +930,78 @@ export function buildDeferralLogEntry(opts: {
 /** Minimal shape of the header map mutated by the `before_provider_headers` hook. */
 type MutableHeaders = Record<string, string | null | undefined>;
 
+// ── Single-use reservation ticket (WL-0MXSIH134009QTG6 AC1) ──────────
+//
+// A dispatched pane is granted ONE single-use reservation ticket
+// (`PI_LOCAL_RESERVATION_TICKET`, 10 s TTL). The ticket must ride the pane's
+// FIRST provider request as `X-Local-Reservation` — that header is what makes
+// the proxy claim the reservation — and NEVER a later one. The single-use
+// rule is enforced in-process (a consumed flag), not by deleting the env var:
+// the route log still correlates every response on the forwarded ticket
+// (C4-AC4).
+//
+// Known race (accepted, documented on the work item): if the first request is
+// aborted/retried before it reaches the proxy, the consumed ticket is lost —
+// the proxy's pending-ticket de-duplication (LLM Proxy LP-0MXRHA6FE004T3X6)
+// is the backstop.
+
+/** True once the pane's ticket has been sent (or explicitly superseded). */
+let reservationTicketConsumed = false;
+
+/**
+ * Consume the pane's reservation ticket: returns it ONCE (trimmed, non-empty
+ * only) and marks the pane's ticket spent, so every later request in the same
+ * process never re-sends it. Returns `undefined` when already consumed or the
+ * env var is absent/empty/blank (fail-open — no header, request unchanged).
+ *
+ * The env var itself is never mutated: the route log's `ticket` field keeps
+ * correlating on it after the header send.
+ */
+export function takeReservationTicket(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  if (reservationTicketConsumed) return undefined;
+  const raw = env[LOCAL_RESERVATION_TICKET_ENV_VAR];
+  if (typeof raw !== 'string') return undefined;
+  const ticket = raw.trim();
+  if (ticket === '') return undefined;
+  reservationTicketConsumed = true;
+  return ticket;
+}
+
+/**
+ * Test seam: clear the in-process single-use state so a fresh registration
+ * sees an unconsumed ticket. Never called on the production path (a pane is
+ * a fresh process; the ticket is spent at most once per process lifetime).
+ */
+export function resetReservationTicketState(): void {
+  reservationTicketConsumed = false;
+}
+
+/**
+ * True when the outgoing headers already carry an explicit reservation header
+ * (any casing — providers may pass the canonical or lower-case form).
+ */
+function hasExplicitReservationHeader(headers: MutableHeaders): boolean {
+  const name = LOCAL_RESERVATION_HEADER.toLowerCase();
+  return Object.keys(headers ?? {}).some((key) => key.toLowerCase() === name);
+}
+
+/**
+ * Inject the pane's single-use reservation ticket into the outgoing headers
+ * (WL-0MXSIH134009QTG6 AC1): `X-Local-Reservation: <ticket>` on the FIRST
+ * request only, never overriding an explicitly-set reservation header (an
+ * explicit header consumes the pane's one send — the ticket is spent either
+ * way, so a later request never injects it). Fail-open: absent/blank env, an
+ * already-consumed ticket or a broken header map leave the request untouched.
+ */
+function injectReservationTicket(headers: MutableHeaders): void {
+  const ticket = takeReservationTicket();
+  if (ticket === undefined) return;
+  if (hasExplicitReservationHeader(headers)) return;
+  headers[LOCAL_RESERVATION_HEADER] = ticket;
+}
+
 /** The extension context fields this module reads (kept loose for tests). */
 interface RouteContext {
   cwd?: string;
@@ -943,14 +1024,19 @@ function safeSessionId(ctx: RouteContext | undefined): string | undefined {
  *
  * - `before_provider_headers` — inject `X-Local-Preference` from
  *   `HERDR_LOCAL_PREFERENCE` on every request (read per request, never
- *   cached, so a re-launched session is never stale);
+ *   cached, so a re-launched session is never stale), AND inject the pane's
+ *   single-use reservation ticket as `X-Local-Reservation` on its FIRST
+ *   request only (WL-0MXSIH134009QTG6 AC1 — the header the proxy's claim
+ *   step keys on; never re-sent, never overriding an explicit header);
  * - `after_provider_response` — parse `X-Local-Route` /
  *   `X-Local-Fallback-Reason` and append one bounded route-log line,
  *   carrying the session id, model and forwarded reservation ticket.
  *
  * Both hooks are no-ops when the knob is unset (byte-identical requests, no
- * log) and never throw. @param pi - The pi extension API. @param admissionDeps -
- * Injectable time/IO seams for the admission gate (tests only).
+ * log) and never throw. The ticket injection is independent of the preference
+ * knob — it keys on `PI_LOCAL_RESERVATION_TICKET` alone. @param pi - The pi
+ * extension API. @param admissionDeps - Injectable time/IO seams for the
+ * admission gate (tests only).
  */
 export function registerLocalPreference(
   pi: ExtensionAPI,
@@ -958,9 +1044,15 @@ export function registerLocalPreference(
 ): void {
   pi.on('before_provider_headers', (event) => {
     try {
+      const headers = event.headers as MutableHeaders;
       const preference = resolveLocalPreference();
-      if (preference === undefined) return;
-      (event.headers as MutableHeaders)[LOCAL_PREFERENCE_HEADER] = preference;
+      if (preference !== undefined) {
+        headers[LOCAL_PREFERENCE_HEADER] = preference;
+      }
+      // WL-0MXSIH134009QTG6 AC1: the granted ticket rides the FIRST request
+      // as `X-Local-Reservation` — independent of the preference knob, single-
+      // use, never overriding an explicit header. Fail-open.
+      injectReservationTicket(headers);
     } catch {
       // fail-open: a broken header hook must never break a request (C4-AC3)
     }
