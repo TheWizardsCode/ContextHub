@@ -8093,6 +8093,147 @@ as fallback — they are orphaned and ignored. Guarantees:
   for per-project observability; they are not migrated — stale per-worklog
   coordination files do not imply log migration.
 
+## Watchdog snapshot and fault classifier (WL-0MXZCT4BD0088C25)
+
+The machine-level downtime-dispatch watchdog observes and diagnoses a stalled
+dispatch pipeline. This read-only slice covers **observe → diagnose**: one
+snapshot per run and exactly one classified fault verdict with evidence, in
+human and `--json` form. Remediation (bounded cursor charge, item
+WL-0MXZCT5SA005EBU1), Discord escalation (WL-0MXZCT7360028Q2J), the installer
+and dry-run enablement (WL-0MXZCT9X80089SKP) and the dispatcher decision-log
+heartbeat (WL-0MXZCT8FC001QXYT) are sibling work items.
+
+### Module layout
+
+| Module | Responsibility | Exports |
+|---|---|---|
+| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; mutation seam allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
+| `downtime-watchdog.types.ts` | Pure snapshot/verdict vocabulary + production thresholds | `WatchdogSnapshot`, `WatchdogVerdict`, `WatchdogEvidence`, `WatchdogFaultClass`, `WATCHDOG_STALL_THRESHOLD_MS` (45 min), `WATCHDOG_IDLE_AGE_THRESHOLD_SECONDS` (600 s) |
+| `downtime-watchdog.snapshot.ts` | Read-only snapshot collector + pure parsers, reusing the dispatcher's own parsers | `collectWatchdogSnapshot`, `isReadOnlyWatchdogExecArgv`, `parseDecisionRows`, `parseDispatchLogText`, `parseLeaderLease`, `parseCursorSnapshot` |
+| `downtime-watchdog.classifier.ts` | Pure precedence-ordered fault classifier (no I/O, no clock read) | `classifyWatchdogSnapshot` |
+| `downtime-watchdog.ts` | Run entry + human/JSON verdict renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson` |
+| `scripts/downtime-watchdog.ts` | Thin CLI entry under `tsx`; the production `WatchdogDeps` wiring (subprocess/HTTP/state read) | `parseWatchdogCliArgs`, `runWatchdogCli`, `createProductionWatchdogDeps` |
+
+### Snapshot sources
+
+Every source is read through the injected `WatchdogDeps` boundary (`exec`,
+`httpGet`, `readState`); no watchdog module imports a subprocess, network or
+filesystem primitive directly (static scan in
+`downtime-watchdog.safety.test.ts`). Reads are fail-open: a missing or
+unreadable source becomes absent evidence, never a throw.
+
+| Source | Read | Mapped snapshot field |
+|---|---|---|
+| `downtime-leader-lease.json` (machine coordination dir) | `readState` | `leaderLease` (`leaderId`, `root` resolved from the coordination entry, `updatedAt`, `ttlSeconds`, `expiresAt`) |
+| `downtime-coordination.json` | `readState` | `coordinationEntries` (offers, `lastUpdated`, `heldReason`) |
+| check-in rows in each root's `downtime-coordination.log*` | `readState` | `instancesCheckingIn` (plus freshness of coordination entries, 2 × the 5-min check-in cadence) |
+| `downtime-round-robin-by-root.json` | `readState` | `cursorFile` (schema v2, legacy v1 flat map migrated on read) |
+| `dispatch-budget.json` + `budget.json` caps | `readState` | `budget` (`liveByKind`, `caps`) and `implementCap` |
+| every root's `downtime-dispatches.log` | `readState` | `lastDispatchByRoot` (last real dispatch marker), three-strike `errorPause`, `wlErrorCount` |
+| offered-item re-reads `wl --worklog-dir <root>/.worklog show <id> --json` + `dep list <id> --json` | `exec` (cwd = root) | per-offer `gateHolds` (`not-open`, `producer-review`, `scheduling-hold`, `not-started`, `dependency-blocked`, `wl-error`) |
+| `herdr pane list` | `exec` | `panes` (`kind` from the downtime label prefix, `alive` from the shared liveness predicate) |
+| `GET /llama/local/status` | `httpGet` | `proxyStatus` (`llamaServerRunning`, `availableSlots`, `totalSlots`, `capacityHint`, `idleAgeSeconds`) |
+| `GET /llama/local/audit/availability` (via the dispatcher's pinned audit-availability client) | `httpGet` | `auditAvailability` (proxy verdict, `cap`, `live`, `reason`) |
+| host CPU sample (`/proc/loadavg` ÷ `/proc/cpuinfo` cores) | `readState` | `hostCpu` (`load1`, `cores`, `percent`) |
+| current leader's rotated `downtime-coordination.log*` decision history | `readState` | `decisionLogExcerpt` (bounded to the latest 50 rows) + `decisionRowCounts` (full window) |
+| code-freeze marker `<root>/.worklog/code-freeze.json`, `.herdr-downtime-disabled`, quiet-hours flag | `readState` / option | `holds` (`codeFreeze` tri-state, `manualDisable`, `quietHours`) |
+
+Leader-root resolution: the lease `leaderId` is matched to the `instanceId` on
+the newest decision row across roots; that root's current + rotated
+`downtime-coordination.log*` files (numbered siblings `.1`…`.<N>`, newest
+suffix first) are the decision history. If no row matches, the lease's
+resolved root is used; otherwise the merged rows of every inspected root are
+the fallback.
+
+### Opportunity precondition — "not dispatching" is NOT "blocked"
+
+A stall (`stall: true`) is only reported when there is **opportunity**:
+
+- the proxy is reachable, running, idle (`capacityHint: idle`), has at least
+  one free slot and its idle age is at or above the idle-age threshold
+  (600 s);
+- the implement cap is not full (`inFlight < cap`, `cap > 0`);
+- at least one advertised offer is admissible (no gate hold);
+- no hold is active (code freeze frozen/ambiguous, manual disable, quiet
+  hours), no empty-backlog cooldown row (`reason: no-candidate`) is present,
+  and no budget is full (host budget caps, proxy audit availability);
+- the last real dispatch is older than the 45 min stall threshold (or none
+  was ever recorded).
+
+Legitimate states still name their observed fault class
+(`expected-hold`, `proxy-not-idle`, `budget-full`, `audit-budget-saturated`,
+`all-offers-gated`) with `stall: false`, and are never notified. A full
+implement cap with a live pane classifies as `none` with `stall: false`.
+
+### Fault-class decision table (precedence order)
+
+The classifier returns the **first** matching class; every verdict carries the
+class, `stall`, `observedAt`, a one-line `summary` and the `evidence` block.
+
+| # | Fault class | Trigger evidence | `stall` |
+|---|---|---|---|
+| 1 | `no-leader` | no lease, or the lease is expired (explicit `expiresAt` or `updatedAt + ttlSeconds`, default TTL 300 s) | opportunity && overdue |
+| 2 | `instances-down` | no instance checking in (no fresh coordination entry and no recent check-in row) | opportunity && overdue |
+| 3 | `paused-errors` | a three-strike error pause entry (`attempt >= 3` or "pausing dispatch") within the 60 min cooldown window | opportunity && overdue |
+| 4 | `expected-hold` | code freeze `frozen`/`ambiguous`, manual disable marker, or quiet hours | always `false` |
+| 5 | `proxy-unavailable` | `llama_server_running` false / status unreachable / `totalSlots <= 0` | demand && not capped/cooldown && overdue (free slots cannot be measured) |
+| 6 | `proxy-not-idle` | proxy busy / `availableSlots <= 0` / `idleAgeSeconds` below 600 s | always `false` |
+| 7 | `budget-full` | any host-dispatch budget kind with `cap > 0` and `live >= cap` | always `false` |
+| 8 | `audit-budget-saturated` | proxy audit availability `available: false` or `reason: audit-budget-saturated` | always `false` |
+| 9 | `all-offers-gated` | offers exist but none is admissible (every offered item carries a gate hold) | always `false` |
+| 10 | `root-starvation` | opportunity + overdue + ≥ 2 no-dispatch rows pinned on the same `selectedRoot` with a dominant reason token (≥ 2) and no `dispatchingRoot` in the window | `true` |
+| 11 | `wl-error` | `wl` error evidence (dispatch-log error entries or `wl-error` decision rows) | opportunity && overdue |
+| 12 | `unknown-stall` | opportunity + overdue and no earlier class matched | `true` |
+| 13 | `none` | no fault class applies (healthy, legitimately idle, cooldown, implement cap full, or no demand) | `false` |
+
+Dominant tokens use the full-window `decisionRowCounts` when served (so the
+golden livelock's 915 `dependency-blocked` beats 911 `idle-age-qualified`),
+else the excerpt counts; ties break lexicographically. `stuckRoot` is populated
+only for `root-starvation`.
+
+### Verdict evidence fields
+
+| Field | Meaning |
+|---|---|
+| `faultClass`, `stall`, `observedAt`, `summary` | the single classified verdict |
+| `freeSlots`, `totalSlots`, `proxy` | proxy capacity and idle-age reading (with the threshold) |
+| `implementCap` | `{ cap, inFlight, full }` from the host budget ledger |
+| `admissibleOfferCount`, `totalOfferCount`, `gatedOfferCount` | offer/gate tallies |
+| `lastDispatchAt`, `lastDispatchAgeSeconds`, `dispatchOverdue` | most recent real dispatch across roots |
+| `decisionWindowRowCount`, `dispatchRowCount`, `decisionRowCounts` | decision-log window scale |
+| `dominantSelectedRoot`, `dominantSelectedRootCount` | mode `selectedRoot` across no-dispatch rows |
+| `dominantReason`, `dominantReasonCount` | dominant refusal token (e.g. `dependency-blocked`) |
+| `stuckRoot` | the starved root (only on `root-starvation`) |
+| `cursorLastChargedAt` | latest fair-share cursor charge (evidence the cursor never moved) |
+| `inFlightPanes`, `inFlightPaneIds` | live downtime panes |
+| `leaderId`, `leaseValid`, `instancesCheckingIn` | leadership/liveness evidence |
+| `holds`, `activeHolds`, `cooldownActive` | hold/override evidence |
+| `wlErrorCount`, `errorPause`, `auditAvailability`, `budget`, `hostCpu` | optional live evidence |
+
+The golden `root-starvation` fixture (2026-12-21/22 AI_Hell livelock) reports
+`stuckRoot` = the AI_Hell root, `dominantReason` = `dependency-blocked`
+(915 in the full window), `lastDispatchAgeSeconds` = 125220 s and
+`cursorLastChargedAt` = the last history entry before the stall.
+
+### CLI
+
+```bash
+npx tsx scripts/downtime-watchdog.ts [--json]
+```
+
+Options: `--json`, `--coordination-dir <dir>`, `--proxy-url <url>`,
+`--root <path>` (repeatable), `--now <iso>` (deterministic replay),
+`--quiet-hours`, `--help`. Exit `0` when a verdict is printed (including a
+stall verdict), `2` on argument errors, `1` on an unexpected failure.
+
+Human form prints the verdict line, summary and one indented line per evidence
+field; `--json` prints the `WatchdogVerdict` object verbatim. The run is
+strictly read-only: `isReadOnlyWatchdogExecArgv` pins the `exec` command
+allow-list (`herdr pane list`, `wl … show`, `wl … dep list`), the collector
+never calls the mutation seam (`writeCursor`), and the production boundary
+wires `writeCursor` to a fail-closed no-op until the bounded remediation item
+lands.
+
 ## Timing defaults (canonical)
 
 The original spec (parent AC8) said "30s proxy poll + 4 min continuous idle
