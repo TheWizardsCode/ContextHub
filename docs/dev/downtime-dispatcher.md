@@ -147,7 +147,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.prompts.ts` | The prompt a dispatched pane receives (incl. blocked-questions instruction) | `buildDowntimePrompt`, `BLOCKED_QUESTIONS_INSTRUCTION`, `buildDowntimeDispatchComment` |
 | `downtime-worker.dispatch-filter.ts` | The Herdr list-head FILTER pipeline (sequential safety filters; critical-first selector) | `selectCriticalFirstCandidates` |
 | `downtime-worker.dispatch-cpu-gate.ts` | Host-CPU dispatch gate (host-utilisation seam) | `CPU_SATURATED_REASON` |
-| `downtime-worker.dispatch-claims.ts` | The claim → reservation → admission → placement → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
+| `downtime-worker.dispatch-claims.ts` | The claim → admission → placement → reservation → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor), the fail-safe placeholder root-pane cleanup, and the `Dispatcher` workspace's initial-terminal retirement on the scheduled-dispatch success path (repoint-then-close) | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
@@ -2960,13 +2960,16 @@ alphabet. The old fixed `"background"` was not a proxy priority at all:
 `parse_priority` silently treated it as `medium`, so the handshake never priced
 the priority it claimed.
 
-**Dispatch gate.** After winning the CAS claim and **before** the success
-marker and the pane spawn, `dispatchClaimedTier` asks for ONE ticket:
+**Dispatch gate.** After winning the CAS claim, passing host-budget admission
+and placement, and **immediately before** the success marker and the pane
+spawn (the order WL-0MXSIH134009QTG6 fixed: a dispatch that an earlier gate
+refuses never mints a ticket at all), `dispatchClaimedTier` asks for ONE
+ticket:
 
 | Reserve outcome | Dispatcher behaviour |
 |---|---|
 | `200` granted | The ticket id is forwarded to the pane (`--reservation-ticket` / `PI_LOCAL_RESERVATION_TICKET`) and the spawn proceeds. The marker records `reservationTicketId` + `reservationGrantedAt`. |
-| `429` refused | **No launch.** The tick defers by the proxy's `retry_after_s`, the CAS claim is rolled back (the item is re-selectable next idle period), and the decision entry records `reason` = the proxy's reason (`reserved-fallback` / `prefill-gate` / `queue-full` / …), `admit: false`, `retryAfterS` and `projectedWaitS`. |
+| `429` refused | **No launch.** The tick defers by the proxy's `retry_after_s`, the CAS claim is rolled back (the item is re-selectable next idle period), the provisioned placeholder root pane is closed, and the decision entry records `reason` = the proxy's reason (`reserved-fallback` / `prefill-gate` / `queue-full` / …), `admit: false`, `retryAfterS` and `projectedWaitS`. |
 | absent (404) / 500 / timeout / malformed | **Fail open** — the dispatch behaves exactly as before this feature: no ticket, no header, no behaviour change. Once per poll, no retry loop (a failed reserve is simply asked again on the next poll cadence). |
 
 **No new polling loop.** The reserve call rides the existing single-flight
@@ -2994,14 +2997,25 @@ does not reach the herdr pane process. The dispatcher therefore forwards the id
 as `--reservation-ticket <id>` (and sets `PI_LOCAL_RESERVATION_TICKET` on the
 spawn's env); `send-to-pi.sh` injects it into the pane process
 (`exec env PI_LOCAL_RESERVATION_TICKET=… bash run-pi-agent.sh …`), where the
-Worklog pi extension (parent slice C4) turns it into the request header.
-Ticket ids are validated token-safe (`[A-Za-z0-9._:-]`); an invalid or absent
-id is ignored (fail-open, the pane still launches).
+Worklog pi extension turns it into the request header on the pane's FIRST
+provider request only — `before_provider_headers` sets `X-Local-Reservation`
+from `PI_LOCAL_RESERVATION_TICKET` once and consumes the in-process ticket so
+later turns never reuse it (WL-0MXSIH134009QTG6; never overrides an explicitly
+set header, fail-open). Ticket ids are validated token-safe
+(`[A-Za-z0-9._:-]`); an invalid or absent id is ignored (fail-open, the pane
+still launches).
 
-**Ticket lifetime.** A ticket is single-use. When it cannot be forwarded (the
-marker or spawn fails) it is dropped — the outcome records
-`reservationReleased: true` with the ticket evidence, and the next idle period
-asks for a fresh one. Tickets are never reused or leaked.
+**Ticket lifetime and the pending-ticket guard.** A ticket is single-use. When
+it cannot be forwarded (the marker or spawn fails) the outcome records
+`reservationReleased: true` with the ticket evidence, and the ticket stays in a
+per-candidate pending ledger for its TTL: the next tick for the SAME candidate
+within that window **reuses the outstanding ticket instead of minting a fresh
+one** (WL-0MXSIH134009QTG6 AC2 — the old claim → reserve → rollback cycle
+minted a fresh 10 s ticket on every retry tick, hundreds of `admit=true`
+grants per hour with zero `local_admission_reserve_claimed` lines on the
+proxy). A successful spawn consumes the ledger entry; once the TTL elapses the
+next idle period asks afresh. Tickets are never reused after a spawn or
+leaked.
 
 **Observability.** Decision entries carry `reservationTicket` (`{ id,
 grantedAt }`), `admit`, `projectedWaitS` and `retryAfterS` alongside the
@@ -3012,9 +3026,14 @@ entries](#decision-log-entries-audit-batch-tokens--metadata-parent-wl-0mvedm8ot0
 grant, 429 refusal, 404/500/timeout/garbage fail-open), the dispatch gate
 (grant → launch with the ticket; refusal → defer, roll back and never spawn;
 fail-open per failure mode; at most one reserve per poll; prefill pacing
-unchanged) and the pane-arg/env forwarding;
-`tests/herdr/send-to-pi.test.ts` pins `--reservation-ticket` →
-`PI_LOCAL_RESERVATION_TICKET` in the pane process.
+unchanged) and the pane-arg/env forwarding, plus the WL-0MXSIH134009QTG6
+ordering and pending-ticket guard (no ticket on a host-budget refusal or
+placement failure; a repeated tick reuses an outstanding ticket instead of
+re-reserving); `tests/herdr/send-to-pi.test.ts`
+pins `--reservation-ticket` → `PI_LOCAL_RESERVATION_TICKET` in the pane
+process; `packages/tui/extensions/local-preference/local-preference.test.ts`
+pins `PI_LOCAL_RESERVATION_TICKET` → `X-Local-Reservation` on the first
+request only (single-use, never overriding an explicit header).
 
 ### Proxy audit availability (shipped wire contract, parent WL-0MW95GBEG005ERHS, child WL-0MWAMS1PW000O3OS)
 
