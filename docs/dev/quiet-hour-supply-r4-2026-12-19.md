@@ -268,8 +268,55 @@ against this baseline:
 - **Attribution baseline**: quiet-band gate-open outcomes
   `wl-error` 158, `audit-budget-saturated` 88, `review-queue-hold` 46,
   `dispatched` 15, `cpu-saturated` 6, others 4.
-- **After** (R5): re-run the identical command once the levers land (or as the
-  no-change control); machine-readable comparison via `--json`.
+- **After** (measured 2026-12-24T13:30Z — no-change control, see below).
+
+### After-window measurement (2026-12-24) — no-change control verdict
+
+The after window was measured on 2026-12-24 with the identical § *Method*
+command, sub-windowed at the R4 decision boundary
+(`--from 2026-12-19T11:08:01.339Z`), five days after the keep-defaults
+decision. No lever key (`downtimeOfferOnly`, `downtimeWorklogRoots`,
+`downtimeNoCandidateCooldownMs`) is present in
+`~/.config/herdr/worklog-plugin.json`, so documented defaults were verifiably
+in force across the whole after window.
+
+```bash
+R=/home/rgardler/projects
+npx tsx scripts/quiet-hour-supply-report.ts \
+  --root $R/ContextHub --root $R/AI_Hell --root $R/SorraAgents \
+  --root $R/Tableau-Card-Engine --root $R/tce-main-street \
+  --root $R/tce-the-rising --root $R/games_curator \
+  --host rgardler-ai-laptop \
+  --from 2026-12-19T11:08:01.339Z --to 2026-12-24T13:30:00Z --json
+```
+
+- **After window**: 2026-12-19T11:11:49Z → 2026-12-24T13:29:26Z (5.10 d,
+  6 UTC days, 6 roots). **40 quiet-band dispatches** (2 scheduled) of 91
+  all-kind events; per-root quiet counts: `ContextHub` 16,
+  `tce-the-rising` 16, `Tableau-Card-Engine` 4, `tce-main-street` 4,
+  `AI_Hell` 0, `SorraAgents` 0.
+- **Quiet rate**: **7.85 quiet dispatches/day** after, vs **7.70/day** on the
+  before-window re-run today (134 over 17.40 d) — **+1.9 %, i.e. stable**.
+  The before-window re-run counts 134 against the 151 recorded on 2026-12-19
+  because the 100-entry-per-root dispatch-log cap rotated earlier entries off
+  the active roots; both are floors (recorded-basis rate: 8.68/day).
+- **Outcome-mix shift**: the after window's quiet gate-open outcomes are
+  **100 % `dependency-blocked`** (54 of 54) — `wl-error` and
+  `audit-budget-saturated`, the baseline's two largest quiet-band outcomes,
+  are absent from the quiet band. The quiet-band binding constraint moved from
+  supply-side gating to an exhausted startable backlog (`SorraAgents` and
+  `AI_Hell` dispatched nothing after 2026-12-18/20 respectively), which is the
+  epic's intended end state, not a supply regression.
+- **Cooldown/scheduled re-check**: 0 pause gaps, 0 of 14 sampled quiet windows
+  lost, 0 no-candidate refusals in the after window — AC3's keep-defaults
+  conclusion holds over fresh data.
+- **Verdict: KEEP documented defaults (no-change control).** No lever was
+  applied, so no rollback trigger fired; the quiet-band dispatch rate is
+  stable across the decision boundary and the remaining quiet-hour gap is
+  dependency-blocked work. R5's validation contract
+  (`quiet-hour-lever-validation-report.ts`) stays available to judge any lever
+  a future change applies, with the after-window command above as the
+  comparison path. Shared with the parent epic WL-0MXP29HVV009D883 via comment.
 
 ## Limitations
 
