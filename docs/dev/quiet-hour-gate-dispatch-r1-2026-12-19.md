@@ -354,6 +354,27 @@ free slots or a relaxed timing gate cannot convert that supply into dispatches.
 5. **UTC bands** — the quiet band is a clock band, not a measured human-activity
    profile; this host is UTC+0, so it coincides with local night.
 
+## Delivery traceability (AC4)
+
+The § *5. Decision* verdict was conveyed to the epic, not left only in this
+file: comment `WL-C0MY1KL8NJ006L0V6` (2026-12-24) on parent epic
+**WL-0MXP29HVV009D883** records the R4-not-R2 decision with the per-band table,
+the quiet-hour reason counts and the second-order audit-cap lever, so the epic
+carries the evidence that gates R2 (epic AC3: "only where the evidence
+identifies the knob as binding").
+
+## Note on the retention figures (post-dates this run)
+
+This report was generated while the coordination-log default was `500` entries ×
+(1 + 3 rotated) = 2 000. WL-0MXZCT8FC001QXYT (2026-12-23) raised the defaults to
+`1 000` × (1 + 4) = **5 000** entries per root
+(`COORDINATION_LOG_MAX_ENTRIES` / `COORDINATION_LOG_MAX_ROTATED_FILES` in
+`packages/herdr/src/downtime-log-storage.ts`), so a re-run of the command above
+prints the larger budget. The producer still declined a retention change for
+R1's sake (2026-12-19, answer 1 = b), and 5 000 entries remains an hours-scale
+window on a busy root — the AC1 shortfall and the rotation-bounded conclusion
+above are unchanged.
+
 ## Follow-ups
 
 - The 159 quiet-hour `wl-error` decision rows (6.5 % of quiet-band refusals) are
