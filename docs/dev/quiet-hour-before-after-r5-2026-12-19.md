@@ -63,6 +63,10 @@ npx tsx scripts/quiet-hour-lever-validation-report.ts \
 window printout is regenerated from whatever logs are retained at run time, so
 re-running later only replaces the evidence, not the hand-written method.)
 
+The after-window validation was run on **2026-12-25** (§ *After-window
+validation (run at 2026-12-25T14:30:00Z)* below): no lever was applied, so it
+is the no-change control.
+
 Add `--json` for the machine-readable report. When a lever is applied, re-run
 with an after window and the lever id, e.g.:
 
@@ -133,6 +137,11 @@ computed by the same command once a lever lands — pass the after window and
 `--lever <id>` (see Method). Until then the report shows the pre-declared
 threshold/rollback contract and the baseline; the validator returns
 `pending`/`insufficient-evidence` rather than a fabricated keep/rollback.
+
+**After window measured 2026-12-25:** § *After-window validation (run at
+2026-12-25T14:30:00Z)* below records the no-change-control before/after
+comparison and a per-lever disposition (every catalogue lever kept at its
+documented default).
 
 ## Generated baseline report (run at 2026-12-19T11:59:01Z)
 
@@ -240,14 +249,238 @@ Uniform success bar: a ≥10% rise in the quiet-band dispatch rate (dispatch-log
 
 No after window supplied — the comparison follows once a lever is applied.
 
+## After-window validation (run at 2026-12-25T14:30:00Z)
+
+AC5's before/after loop closed over the retained logs on 2026-12-25. No lever
+was applied by R1–R4 (the keep-defaults decision of 2026-12-19), so this run is
+the **no-change control**: each lever's disposition is a keep of its documented
+default and no rollback trigger can fire.
+
+Reproduce:
+
+```bash
+R=/home/rgardler/projects
+npx tsx scripts/quiet-hour-lever-validation-report.ts \
+  --root $R/ContextHub --root $R/AI_Hell --root $R/SorraAgents \
+  --root $R/Tableau-Card-Engine --root $R/tce-main-street \
+  --root $R/tce-the-rising --root $R/games_curator \
+  --host rgardler-ai-laptop \
+  --baseline-from 2026-12-14T15:32:00.000Z \
+  --baseline-to 2026-12-19T00:44:00.000Z \
+  --after-from 2026-12-19T11:11:00.000Z \
+  --after-to 2026-12-24T13:30:00.000Z \
+  --out /tmp/r5-after.md
+```
+
+**Rotation caveat (read first).** Both requested windows are clipped to what
+the rolling logs still retain at run time (per root 500 entries × (1 + 3
+rotations)): the baseline re-run observes **1.15 d** (2026-12-17T16:40Z →
+2026-12-18T20:15Z) and the after window **1.41 d** (2026-12-22T12:09Z →
+2026-12-23T22:03Z). Their span ratio (1.23×) is inside the validator's
+0.5×–2× comparability guard and each window carries ≥ 30 quiet decision
+samples (341 / 185), so the comparison is admissible — but it is a one-day
+comparison. The wider **5.10-day** after window measured on 2026-12-24
+(§ *After-window measurement* in `docs/dev/quiet-hour-supply-r4-2026-12-19.md`:
+7.85 quiet dispatches/day after vs 7.70/day before) is the lower-noise
+cross-check and agrees with the verdict below. The 2026-12-19 generated
+baseline report above stays as the dated historical record and is not
+regenerated (its window is no longer retained).
+
+Provenance of this run:
+
+- Generated at: 2026-12-25T14:30:00.000Z
+- Host filter: `rgardler-ai-laptop`; hosts observed: `rgardler-ai-laptop`
+- Quiet band: 00:00–07:00 UTC
+
+### Baseline
+
+- Observed window: **2026-12-17T16:40:39.119Z** → **2026-12-18T20:15:45.298Z** (1.15 d)
+- Decision samples: **848** (no-dispatch **626**); dispatch events: **235** (quiet **94**, scheduled **4**)
+- Hosts observed: `rgardler-ai-laptop`
+
+#### Hourly slot occupancy (UTC)
+
+Occupancy class from `freeSlots`/`totalSlots` (occupied = total − free): `idle` = 0 busy, `one-slot` = 1 busy, `two-slot` = 2 busy, `multi-slot` = ≥3 busy.
+
+| Hour (UTC) | Samples | idle | one-slot | two-slot | multi-slot | unknown |
+|---:|---:|---:|---:|---:|---:|---:|
+| 00 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 01 | 1 | 0 | 0 | 0 | 0 | 1 |
+| 02 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 03 | 74 | 38 | 28 | 2 | 0 | 6 |
+| 04 | 49 | 10 | 21 | 8 | 0 | 10 |
+| 05 | 34 | 8 | 14 | 6 | 0 | 6 |
+| 06 | 183 | 72 | 30 | 2 | 0 | 79 |
+| 07 | 162 | 67 | 31 | 2 | 0 | 62 |
+| 08 | 110 | 43 | 36 | 4 | 0 | 27 |
+| 09 | 94 | 37 | 29 | 5 | 0 | 23 |
+| 10 | 28 | 10 | 10 | 5 | 0 | 3 |
+| 11 | 24 | 8 | 8 | 6 | 0 | 2 |
+| 12 | 33 | 7 | 14 | 10 | 0 | 2 |
+| 13 | 32 | 15 | 10 | 5 | 0 | 2 |
+| 14 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 15 | 3 | 0 | 0 | 0 | 0 | 3 |
+| 16 | 1 | 0 | 0 | 0 | 0 | 1 |
+| 17 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 18 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 19 | 19 | 0 | 0 | 0 | 0 | 19 |
+| 20 | 1 | 0 | 0 | 0 | 0 | 1 |
+| 21 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 22 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 23 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+#### Quiet-hour baseline
+
+- Quiet decision samples: **341** (no-dispatch **260**, gate evidence **265**, gate-open share **53.6%**)
+- Quiet dispatch events: **94** (scheduled **4**; dispatched decisions **5**); rate **275.7** events/1000 quiet decision samples
+- Quiet slot occupancy: idle **128**, one-slot **93**, two-slot **18**, multi-slot **0**, unknown **102**
+
+#### Quiet-hour no-dispatch reason mix
+
+| Reason | Count |
+|---|---:|
+| `review-queue-hold` | 63 |
+| `idle-age-pending` | 47 |
+| `idle-age-qualified` | 41 |
+| `audit-tier-budget-skipped` | 39 |
+| `capacity-saturated` | 39 |
+| `fairness-violation` | 14 |
+| `audit-lease-renewed` | 12 |
+| `cpu-saturated` | 3 |
+| `idle-window-spent` | 1 |
+| `wl-error` | 1 |
+
+Constraint families: `supply` 119 (45.8%), `audit-cap` 51 (19.6%), `idle-threshold` 47 (18.1%), `capacity` 39 (15.0%), `cpu-gate` 3 (1.1%), `tooling` 1 (0.4%).
+
+#### Existing-field evidence (quiet band)
+
+| Field | Evidence |
+|---|---|
+| `skippedTier` | `audit` 39 |
+| `budget` | 0 samples, 0 at/over cap |
+| `hostCpuPercent` | 3 samples; median 96.46%, p95 99.38%, max 99.38% |
+| `localIdleSeconds` | 195 samples; median 11.4 s, p95 240.56 s, max 295.65 s |
+
+
+### After
+
+- Observed window: **2026-12-22T12:09:44.378Z** → **2026-12-23T22:03:19.007Z** (1.41 d)
+- Decision samples: **1483** (no-dispatch **1278**); dispatch events: **91** (quiet **40**, scheduled **2**)
+- Hosts observed: `rgardler-ai-laptop`
+
+#### Hourly slot occupancy (UTC)
+
+Occupancy class from `freeSlots`/`totalSlots` (occupied = total − free): `idle` = 0 busy, `one-slot` = 1 busy, `two-slot` = 2 busy, `multi-slot` = ≥3 busy.
+
+| Hour (UTC) | Samples | idle | one-slot | two-slot | multi-slot | unknown |
+|---:|---:|---:|---:|---:|---:|---:|
+| 00 | 43 | 2 | 4 | 8 | 25 | 4 |
+| 01 | 59 | 1 | 0 | 1 | 14 | 43 |
+| 02 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 03 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 04 | 75 | 0 | 0 | 0 | 0 | 75 |
+| 05 | 8 | 0 | 0 | 0 | 0 | 8 |
+| 06 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 07 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 08 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 09 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 10 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 11 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 12 | 345 | 226 | 2 | 6 | 111 | 0 |
+| 13 | 317 | 316 | 1 | 0 | 0 | 0 |
+| 14 | 60 | 0 | 0 | 0 | 0 | 60 |
+| 15 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 16 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 17 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 18 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 19 | 65 | 51 | 5 | 2 | 7 | 0 |
+| 20 | 48 | 4 | 7 | 4 | 33 | 0 |
+| 21 | 64 | 45 | 3 | 2 | 13 | 1 |
+| 22 | 355 | 337 | 7 | 2 | 8 | 1 |
+| 23 | 44 | 26 | 1 | 3 | 13 | 1 |
+
+#### Quiet-hour baseline
+
+- Quiet decision samples: **185** (no-dispatch **51**, gate evidence **57**, gate-open share **42.1%**)
+- Quiet dispatch events: **40** (scheduled **2**; dispatched decisions **4**); rate **216.2** events/1000 quiet decision samples
+- Quiet slot occupancy: idle **3**, one-slot **4**, two-slot **9**, multi-slot **39**, unknown **130**
+
+#### Quiet-hour no-dispatch reason mix
+
+| Reason | Count |
+|---|---:|
+| `audit-tier-budget-skipped` | 15 |
+| `capacity-saturated` | 11 |
+| `reservation-refused` | 8 |
+| `cpu-saturated` | 5 |
+| `prefill-eta` | 5 |
+| `idle-age-pending` | 3 |
+| `fairness-violation` | 2 |
+| `host-budget-implement` | 2 |
+
+Constraint families: `capacity` 16 (31.4%), `audit-cap` 15 (29.4%), `supply` 10 (19.6%), `cpu-gate` 5 (9.8%), `idle-threshold` 3 (5.9%), `host-budget` 2 (3.9%).
+
+#### Existing-field evidence (quiet band)
+
+| Field | Evidence |
+|---|---|
+| `skippedTier` | `audit` 15 |
+| `budget` | 2 samples, 2 at/over cap |
+| `hostCpuPercent` | 5 samples; median 98.25%, p95 99.77%, max 99.77% |
+| `localIdleSeconds` | 34 samples; median 0 s, p95 4.85 s, max 6.14 s |
+
+### Before/after comparison
+
+| Metric | Baseline | After | Delta |
+|---|---:|---:|---:|
+| Quiet decision samples | 341 | 185 | -156 |
+| Quiet dispatch events | 94 | 40 | -54 |
+| Quiet dispatch rate (events/1000 samples) | 275.7 | 216.2 | -59.4 |
+| Quiet no-dispatch samples | 260 | 51 | -209 |
+| Quiet dispatched decisions | 5 | 4 | -1 |
+| Quiet scheduled dispatches | 4 | 2 | -2 |
+
+
+### Per-lever disposition (AC5)
+
+Every catalogue lever is **not applied** — the keep-defaults decision of
+2026-12-19 left each config key at its documented default — so each row below
+is a confirmation of the default. The rollback trigger and restore action per
+lever remain pre-declared in `LEVER_CATALOGUE` (table in § *Pre-declared
+success thresholds and rollback triggers* above); nothing needed restoring.
+
+| Lever | Config key | Documented default | Applied? | After-window evidence | Disposition |
+|---|---|---|---|---|---|
+| `offer-only` | `downtimeOfferOnly` | false | no — key absent from `~/.config/herdr/worklog-plugin.json` | quiet supply-family refusal share 45.8% → 19.6%; quiet dispatch rate 275.7 → 216.2 per 1000 samples (−21.6%) | KEEP |
+| `worklog-roots` | `downtimeWorklogRoots` | [] | no — key absent | same rate signal 275.7 → 216.2/1000 (−21.6%) | KEEP |
+| `no-candidate-cooldown` | `downtimeNoCandidateCooldownMs` | 3600000 (1 h) | no — key absent | quiet `no-candidate` refusals 0 in both windows | KEEP |
+| `scheduled-prompts` | `<cwd>/.worklog/scheduled-prompts.json` | no added nightly tier (existing defaults) | no — existing entries unchanged (`/skill:standup` 06:05 daily, `/skill:refactor` 3-day) | quiet scheduled dispatch rows 4 → 2 | KEEP |
+| `idle-threshold` | `downtimeIdleThresholdMs` | 60000 (60 s) | no — key absent | idle-threshold family share 18.1% → 5.9%; `localIdleSeconds` median 11.4 s → 0 s | KEEP |
+| `leaf-audit-immediate` | `downtimeLeafAuditImmediate` | false | no — key absent | audit-cap family share 19.6% → 29.4% | KEEP |
+| `audit-batch-max` | `downtimeAuditBatchMax` | 2 | no — key absent | audit-cap family share 19.6% → 29.4% | KEEP |
+| `night-audit-cap` | `~/.herdr/downtime/budget.json maxAudit` | 1 | no — budget file shows `maxAudit: 1` (`maxImplement: 5`) | audit-cap family share 19.6% → 29.4%; `budget` field 0 → 2 samples, both at/over cap | KEEP |
+| `cpu-gate-percent` | `downtimeCpuGatePercent` | 75 | no — key absent | cpu-gate family share 1.1% → 9.8% (5 samples, median 98.25%) | KEEP |
+
+**Verdict: KEEP documented defaults (no-change control).** The quiet-band
+dispatch rate over the comparable one-day windows did not clear the ≥10% rise
+bars (it read 216.2 vs 275.7 events per 1000 samples in the clipped windows;
+the wider 5.10-day measurement is flat at +1.9%), so no candidate lever is
+supported by the after window and none is applied; the after window's quiet
+occupancy is dominated by `multi-slot` (39) and `unknown` (130) samples with a
+capacity/audit-cap refusal mix (`capacity` 31.4%, `audit-cap` 29.4%,
+`supply` 19.6%) rather than supply gating, and the documented defaults stay in
+force. Any future lever is judged by the same command with `--lever <id>` and
+the rollback action pre-declared in the catalogue.
+
 ## AC mapping and limitations
 
 | AC | Where satisfied |
 |---|---|
 | 1. Baseline report attached (dated, hosts named) | This dated artefact + generated baseline report above; host `rgardler-ai-laptop` named |
-| 2. Before/after comparison recorded for each implemented lever with clear keep/rollback verdict | No lever implemented → KEEP defaults (no-change control) recorded; pre-declared contract + validator produce per-lever keep/rollback once an after window and `--lever` are supplied |
+| 2. Before/after comparison recorded for each implemented lever with clear keep/rollback verdict | No lever implemented → KEEP defaults (no-change control); the 2026-12-25 after-window run (§ *After-window validation*) supplies the comparison and a per-lever KEEP disposition for all nine catalogue levers, and the validator produces per-lever keep/rollback for any future applied lever |
 | 3. Any rolled-back lever has default restored and documented | No lever rolled back; every candidate's documented default and rollback action is pre-declared in `LEVER_CATALOGUE` |
 | 4. Final summary comment on parent epic WL-0MXP29HVV009D883 | Posted with this delivery |
+| 5. (Epic AC5) Before/after validation confirms or rolls back each lever, all changes committed on `dev` | § *After-window validation (run at 2026-12-25T14:30:00Z)* + § *Per-lever disposition* above; committed on `dev` |
 
 Limitations:
 
@@ -266,5 +499,8 @@ Limitations:
    windows; it does not isolate a lever from concurrent workload changes or
    another project's rolling deployments. The ≥10% rate bar and comparability
    guards reduce but cannot eliminate that noise.
-5. **After-window pending** — no lever has been applied in this epic yet, so no
-   after window exists; the validation contract and command are ready (AC2).
+5. **After-window measured, retention-clipped** — no lever was applied in this
+   epic, so the 2026-12-25 after-window run is the no-change control, not a
+   lever test; log rotation clips both windows to ~1.2–1.4 d at run time, which
+   is why the wider 2026-12-24 R4 measurement (5.10 d) is cited alongside it.
+   The validation contract and command judge any lever a future change applies.
