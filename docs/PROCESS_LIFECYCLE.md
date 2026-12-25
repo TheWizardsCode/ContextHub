@@ -9,7 +9,9 @@ timeout enforcement, and cleanup utilities to prevent resource leaks.
 
 > **Source of truth:** the module header comment in `src/process-lifecycle.ts` is the
 > authoritative code-level description of the watchdog contract. This page restates only the
-> values an operator needs; if the two disagree, the module header wins.
+> values an operator needs; if the two disagree, the module header wins. The operator facts
+> below are pinned to that header and the shipped constants by
+> `tests/docs/process-lifecycle-docs.test.ts`.
 
 ## Architecture
 
