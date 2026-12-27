@@ -35,7 +35,7 @@
 
 import { WorkItem, DependencyEdge, AuditResult } from '../types.js';
 import { WorklogDatabaseContext, laterTimestamp } from './context.js';
-import { hasWorkItemChanged } from './work-items.js';
+import { compareTrackedFields, hasWorkItemChanged, WORK_ITEM_TRACKED_FIELDS } from './work-items.js';
 
 /**
  * Diagnostics returned by the dependency-edge persist paths.
@@ -173,6 +173,40 @@ export function mergeAuditsNewestWins(
  *   SA-0MUJNFF3K009BF03).
  * @returns The ids of incoming edges that could not be stored locally.
  */
+/**
+ * Tracked fields the sync merge rewrites mechanically, so a diff confined to
+ * them is merge-only churn rather than a human/agent edit (WL-0MY5TOPE00001PTO).
+ *
+ * Deliberately conservative: only `sortIndex` — the field the merge itself
+ * resolves by churn-prone ordering (SA-0MVE34D9B005TUYJ: 34700 → 1400) and
+ * the sole field a merge can rewrite without any edit intent behind it. Every
+ * other tracked field — including `startOn`, `deletedBy`/`deleteReason` and
+ * the GitHub attribution fields — could have been edited by a human or an
+ * agent and therefore counts as a real edit.
+ */
+const MERGE_MECHANICAL_FIELDS: (keyof WorkItem)[] = ['sortIndex'];
+
+const REAL_EDIT_TRACKED_FIELDS: (keyof WorkItem)[] = WORK_ITEM_TRACKED_FIELDS.filter(
+  field => !MERGE_MECHANICAL_FIELDS.includes(field),
+);
+
+/**
+ * Return true when the incoming item differs from the stored one ONLY in
+ * merge-mechanical fields (currently `sortIndex`) — i.e. a `wl sync` merge
+ * resolved a differing value without any human/agent edit behind the diff
+ * (WL-0MY5TOPE00001PTO).
+ *
+ * Both persist paths below use this to save the merged value while
+ * PRESERVING the stored `updatedAt`/`activityAt`: stamping the merge instant
+ * would reset the stale-claim reaper's idle clock on every sync round, so a
+ * dead claim on a constantly-syncing checkout would never age out (motivating
+ * case SA-0MW0JI376007RON7). Returns false for a genuine edit and for
+ * identical items — only an actual (merge-only) change qualifies.
+ */
+function isMergeOnlyChange(oldItem: WorkItem, newItem: WorkItem): boolean {
+  return hasWorkItemChanged(oldItem, newItem) && !compareTrackedFields(oldItem, newItem, REAL_EDIT_TRACKED_FIELDS);
+}
+
 export function importWorkItems(
   ctx: WorklogDatabaseContext,
   items: WorkItem[],
@@ -218,8 +252,22 @@ export function importWorkItems(
           continue;
         }
         toSave = { ...item, updatedAt: existing.updatedAt, activityAt };
+      } else if (existing && isMergeOnlyChange(existing, item)) {
+        // Merge-only churn (WL-0MY5TOPE00001PTO): the sync merge resolved a
+        // differing value in a merge-mechanical field (currently `sortIndex`
+        // only) with no human/agent edit behind the diff. Persist the merged
+        // value but PRESERVE the stored timestamps — stamping the merge
+        // instant would reset the stale-claim reaper's idle clock on every
+        // sync round, so a dead claim on a constantly-syncing checkout would
+        // never age out (SA-0MW0JI376007RON7). A later incoming `activityAt`
+        // (comment activity) is still preserved (laterTimestamp contract).
+        toSave = {
+          ...item,
+          updatedAt: existing.updatedAt,
+          activityAt: laterTimestamp(item.activityAt, existing.activityAt),
+        };
       } else if (existing) {
-        // Semantic change detected — bump the timestamp.
+        // Genuine semantic edit — bump the timestamp.
         toSave = {
           ...item,
           updatedAt: new Date().toISOString(),
@@ -351,11 +399,24 @@ export function upsertItems(
       // No semantic change — skip the save entirely to preserve updatedAt
       continue;
     }
-    // Either a new item or a semantic change — bump the timestamp, keeping
-    // the later activityAt (comment activity must not be lost on sync).
-    const itemToSave = existing
-      ? { ...item, updatedAt: new Date().toISOString(), activityAt: laterTimestamp(item.activityAt, existing.activityAt) }
-      : item;
+    let itemToSave: WorkItem;
+    if (existing && isMergeOnlyChange(existing, item)) {
+      // Merge-only churn (WL-0MY5TOPE00001PTO) — persist the merged value
+      // but keep the stored timestamps so a sync merge never resets the
+      // stale-claim reaper's idle clock (see importWorkItems for detail).
+      itemToSave = {
+        ...item,
+        updatedAt: existing.updatedAt,
+        activityAt: laterTimestamp(item.activityAt, existing.activityAt),
+      };
+    } else {
+      // Either a new item or a genuine semantic edit — bump the timestamp,
+      // keeping the later activityAt (comment activity must not be lost on
+      // sync).
+      itemToSave = existing
+        ? { ...item, updatedAt: new Date().toISOString(), activityAt: laterTimestamp(item.activityAt, existing.activityAt) }
+        : item;
+    }
     ctx.store.saveWorkItem(itemToSave);
     // Keep the FTS index fresh for the upserted item
     if (ctx.store.ftsAvailable) {

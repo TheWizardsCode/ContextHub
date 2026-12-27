@@ -668,9 +668,26 @@ export function compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, field
   });
 }
 
+export const WORK_ITEM_TRACKED_FIELDS: (keyof WorkItem)[] = [
+  'title', 'description', 'status', 'priority', 'sortIndex', 'parentId',
+  'tags', 'assignee', 'stage', 'issueType', 'risk', 'effort',
+  'needsProducerReview', 'githubIssueNumber', 'githubIssueId',
+  'githubIssueUpdatedAt',
+  // Attribution is a semantic field (WL-0MWUSJTZN000MXTF): a cleared
+  // tombstone (`deletedBy`/`deleteReason` → '') after `wl undelete` must be
+  // persisted even when it is the only difference, and a stale non-empty
+  // attribution must count as a change so the merge's authoritative clear is
+  // never discarded by the no-op guard. Without this the hybrid
+  // (live status + leftover attribution) stuck forever.
+  'deletedBy', 'deleteReason',
+  // Keeps a scheduling change part of the sync/import delta
+  // (WL-0MWMGEPY2004EDZ8): without it a `startOn`-only edit is invisible to
+  // `import()`/`upsertItems()` and never propagates.
+  'startOn',
+];
+
 /**
- * Compare an existing work item against a candidate and return true if any
- * tracked field has semantically changed.
+ * Compare an existing work item against a candidate and return true if any tracked field has semantically changed.
  *
  * Uses the same field set and comparison logic as the no-op guard in {@link update}
  * (via {@link compareTrackedFields}). `needsProducerReview` is compared via
@@ -678,22 +695,5 @@ export function compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, field
  * treated as changed against stored `false` values (WL-0MVB9557U009LEIF).
  */
 export function hasWorkItemChanged(oldItem: WorkItem, newItem: WorkItem): boolean {
-  const fieldsToCompare: (keyof WorkItem)[] = [
-    'title', 'description', 'status', 'priority', 'sortIndex', 'parentId',
-    'tags', 'assignee', 'stage', 'issueType', 'risk', 'effort',
-    'needsProducerReview', 'githubIssueNumber', 'githubIssueId',
-    'githubIssueUpdatedAt',
-    // Attribution is a semantic field (WL-0MWUSJTZN000MXTF): a cleared
-    // tombstone (`deletedBy`/`deleteReason` → '') after `wl undelete` must be
-    // persisted even when it is the only difference, and a stale non-empty
-    // attribution must count as a change so the merge's authoritative clear is
-    // never discarded by the no-op guard. Without this the hybrid
-    // (live status + leftover attribution) stuck forever.
-    'deletedBy', 'deleteReason',
-    // Keeps a scheduling change part of the sync/import delta
-    // (WL-0MWMGEPY2004EDZ8): without it a `startOn`-only edit is invisible to
-    // `import()`/`upsertItems()` and never propagates.
-    'startOn',
-  ];
-  return compareTrackedFields(oldItem, newItem, fieldsToCompare);
+  return compareTrackedFields(oldItem, newItem, WORK_ITEM_TRACKED_FIELDS);
 }
