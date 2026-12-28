@@ -123,8 +123,19 @@ judge and no rolled-back lever to restore:
 - **R4** made no config change: ToneForge stays intentionally dark (producer
   decision), `downtimeOfferOnly` / `downtimeWorklogRoots` unchanged, the 1 h
   no-candidate cooldown kept, and no nightly scheduled-prompt tier added.
-- **R2** remains open/unimplemented pending R1 evidence; **R3** is out of this
-  repository (proxy host `sorra-agents-1`).
+- **R2** remains open/unimplemented pending R1 evidence.
+- **R3** (proxy-side) is dispositioned with the llm/proxy owners from
+  `sorra-agents-1` `/var/log/llama-proxy` logs (five quiet-hour windows,
+  2026-12-15 → 2026-12-19): the measurement and per-lever dispositions are in
+  `docs/dev/proxy-quiet-hour-fallback-r3-2026-12-19.md` (+ `.json`), coordinated
+  via owning work item **LP-0MXUJJA35005VV21** in the `llm-manager` worklog and
+  the active proxy epic **LP-0MXUAIZFZ004KO2E**, both linked from
+  WL-0MXP2AM93004WW5F and this epic. On 2026-12-19 00:00–07:00 UTC, 468 of 505
+  local-route skips had ≥1 slot free (`resident_prefix_insufficient` 309);
+  lever dispositions: defer `local_idle_admit_seconds` 60→15–30 s, reject
+  idle-overridable `unmeasured_residency_cold`, reject further
+  `local_resident_prefix_min_ratio` reduction (live 0.45), reject
+  `context_too_large` change. No ContextHub code change implicated.
 
 **Verdict recorded: KEEP documented defaults (no-change control).** No lever
 met a rollback trigger because none was applied; AC3 (restore the default of
