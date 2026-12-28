@@ -173,6 +173,19 @@ function makeWorktreeFixture(tempDirs: string[]): WorktreeFixture {
   };
 }
 
+/**
+ * Create a standalone temp store outside the fixture repository, used as a
+ * declared sandbox for invocations that run from a worktree cwd.
+ */
+function makeSandboxStore(tempDirs: string[]): { worklogDir: string; dbPath: string } {
+  const root = createTempDir();
+  tempDirs.push(root);
+  writeConfig(root, 'Worktree Sandbox', 'WTS');
+  writeInitSemaphore(root);
+  const worklogDir = path.join(root, '.worklog');
+  return { worklogDir, dbPath: path.join(worklogDir, DB_FILE) };
+}
+
 describe('worktree bundle store isolation (WL-0MXRPAXUK000P7ZJ)', () => {
   const tempDirs: string[] = [];
 
@@ -183,20 +196,24 @@ describe('worktree bundle store isolation (WL-0MXRPAXUK000P7ZJ)', () => {
   });
 
   it(
-    'bundled CLI spawned with cwd inside a managed worktree leaves the enclosing main store untouched (cli-bundle.ts)',
+    'bundled CLI with an undeclared sandbox and a stub-worktree cwd is refused loudly, leaving the enclosing main store untouched (cli-bundle.ts)',
     () => {
       // The choke point (WL-0MXRPB8QK000WMKX) refuses an explicit worktree cwd
-      // that would cross into the enclosing checkout's store; either a refusal
-      // (non-zero) or a sandboxed temp store leaves the enclosing store intact.
+      // that would cross into the enclosing checkout's store.
       const fixture = makeWorktreeFixture(tempDirs);
       const rowsBefore = countWorkItems(fixture.dbPath);
       const lockBefore = readLockSnapshot(fixture.lockPath);
 
-      runCliProcess(
-        ['--json', 'create', '-t', 'Worktree spawn leak probe', '--no-re-sort'],
+      const res = runCliProcess(
+        ['--json', 'create', '-t', 'Worktree spawn undeclared probe', '--no-re-sort'],
         { cwd: fixture.worktreeRoot, env: fixtureCliEnv(), timeout: 60000 },
       );
 
+      expect(res.status, 'an undeclared worktree-cwd invocation must be refused').toBe(1);
+      expect(res.stderr).toContain('[cli-store-sandbox] Refusing CLI invocation');
+      // The diagnostic names the resolved (main-checkout) store and the fixture.
+      expect(res.stderr).toContain(path.resolve(fixture.mainWorklogDir));
+      expect(res.stderr).toContain('tests/cli/worktree-bundle-store-isolation.test.ts');
       expect(
         countWorkItems(fixture.dbPath),
         'enclosing main store worklog.db row count must be unchanged',
@@ -209,28 +226,56 @@ describe('worktree bundle store isolation (WL-0MXRPAXUK000P7ZJ)', () => {
   );
 
   it(
-    'in-process CLI routing with cwd inside a managed worktree leaves the enclosing main store untouched (cli-inproc.ts)',
-    async () => {
-      // The choke point (WL-0MXRPB8QK000WMKX) refuses an explicit worktree cwd
-      // in `execAsync()`'s in-process routing (`runInProcess`, cli-inproc.ts).
+    'bundled CLI spawned with cwd inside a managed worktree runs against its declared sandbox and leaves the enclosing main store untouched (cli-bundle.ts)',
+    () => {
       const fixture = makeWorktreeFixture(tempDirs);
+      const sandbox = makeSandboxStore(tempDirs);
       const rowsBefore = countWorkItems(fixture.dbPath);
       const lockBefore = readLockSnapshot(fixture.lockPath);
 
-      // `execAsync` routes `tsx <cli.ts>` non-`init` commands in-process via
-      // `runInProcess()` and applies `options.cwd` the way existing fixtures
-      // already do. A loud sandbox refusal (non-zero exit) is acceptable: the
-      // property under test is that the enclosing store is never mutated.
-      try {
-        await execAsync(
-          `tsx ${cliPath} --json create -t "Worktree inproc leak probe" --no-re-sort`,
-          { cwd: fixture.worktreeRoot, env: fixtureCliEnv(), timeout: 45000 },
-        );
-      } catch {
-        // The invocation may fail loudly once the sandbox diagnostic lands;
-        // only the store-untouched assertions below decide this spec.
-      }
+      const res = runCliProcess(
+        ['--json', 'create', '-t', 'Worktree spawn leak probe', '--no-re-sort'],
+        { cwd: fixture.worktreeRoot, worklogDir: sandbox.worklogDir, env: fixtureCliEnv(), timeout: 60000 },
+      );
 
+      expect(
+        res.status,
+        `bundled CLI must actually run from the worktree cwd: ${res.stderr}`,
+      ).toBe(0);
+      // The row landed in the declared sandbox store, proving the bundle ran
+      // rather than being refused pre-spawn.
+      expect(
+        countWorkItems(sandbox.dbPath),
+        'the created row must land in the declared sandbox store',
+      ).toBe(1);
+      expect(
+        countWorkItems(fixture.dbPath),
+        'enclosing main store worklog.db row count must be unchanged',
+      ).toBe(rowsBefore);
+      expect(
+        readLockSnapshot(fixture.lockPath),
+        'enclosing main store worklog-data.jsonl.lock must be untouched (absence/presence + mtime)',
+      ).toEqual(lockBefore);
+    },
+  );
+
+  it(
+    'in-process CLI routing with cwd inside a managed worktree runs against its declared sandbox and leaves the enclosing main store untouched (cli-inproc.ts)',
+    async () => {
+      const fixture = makeWorktreeFixture(tempDirs);
+      const sandbox = makeSandboxStore(tempDirs);
+      const rowsBefore = countWorkItems(fixture.dbPath);
+      const lockBefore = readLockSnapshot(fixture.lockPath);
+
+      await execAsync(
+        `tsx ${cliPath} --json create -t "Worktree inproc leak probe" --no-re-sort`,
+        { cwd: fixture.worktreeRoot, worklogDir: sandbox.worklogDir, env: fixtureCliEnv(), timeout: 45000 },
+      );
+
+      expect(
+        countWorkItems(sandbox.dbPath),
+        'the created row must land in the declared sandbox store',
+      ).toBe(1);
       expect(
         countWorkItems(fixture.dbPath),
         'enclosing main store worklog.db row count must be unchanged',
