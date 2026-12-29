@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.6.0 (2026-12-29)
+> **Release focus:** This release hardens downtime dispatch and the process watchdog so stalled or blocked work is diagnosed, reported and recovered without halting other projects, extending the earlier sync timeout and dispatch fixes. It also tightens worklist scheduling, worktree and shared-build handling, and audit verdict boundaries so the release gate and worklist header stay accurate.
+### Features
+- Added an hourly watchdog to diagnose dispatch stalls, self-heal safely and alert you on Discord. (WL-0MXYMK2K1005ONZC)
+- Quiet-hour background work now uses free capacity instead of idling, building on the earlier local-model default. (WL-0MXP29HVV009D883)
+### Bug Fixes
+- Audit verdicts now apply the partial/adjusted boundary consistently, so re-audits of the same evidence no longer flip the release gate. (WL-0MXMGGPZC009V7RS)
+- Keep every project with an open worklist pane scheduled, warning when a pane goes stale. (WL-0MXEYUIK0005XO43)
+- Tightened downtime dispatch fairness so idle capacity rotates evenly across active projects. (WL-0MXPCY08O002C0EQ)
+- Create worktrees in the repository holding an item's files, so cross-repo work can proceed. (WL-0MXN4WVSB008M42R)
+- Hardened downtime dispatch so one blocked offer can't stall work from other projects. (WL-0MXYKKJGH000TMMS)
+- Free implement and audit slots as soon as a session finishes, so the worklist header stays accurate. (WL-0MXP6LI0C001X4FG)
+- Fresh worktrees now accept cached shared builds, avoiding spurious freshness failures. (WL-0MXSJO6AO009KHI9)
+- Isolated test runs so they no longer write into your real worklog store. (WL-0MXPCY8XU005ELFX)
+- Removed leftover phantom "Blocked" items and hardened test fixtures so they can't pollute the live worklog. (WL-0MXTGZ2ZH003WHSI)
+- Surface why downtime dispatch pauses when the proxy status is unusable, so stalls are visible in the coordination log. (WL-0MXVT6IVJ001J18E)
+- Improved finish so work items stuck open after a rebased push can be finalised automatically once verified. (WL-0MXWTSNRC000TWB6)
+- Keep abandoned claims ageing out on schedule even when syncs run constantly. (WL-0MY5TOPE00001PTO)
+- Hardened the shared-build freshness check to stop false test-suite aborts on current checkouts. (WL-0MY776R65004SRJG)
+- Hardened downtime dispatch so cross-root work and audits are picked up again, extending the earlier sync fixes. (WL-0MXRJ5W81008PHXE)
+- Sandboxed test CLI runs so fixtures can't write to or lock the live worklog store. (WL-0MXQU2IW5000PCSD)
+- Harden the process watchdog so hung pushes are fully stopped and reported, extending the earlier sync timeout fix. (WL-0MXI993AM0078VBO)
+- Hardened wl worklist and wl next to stop hanging on self-parented items, and blocked creating parent cycles. (WL-0MXQU2BOH0005I33)
+### Other
+- Hardened post-push verification so missing test caches are re-run instead of blocking green verdicts. (WL-0MXT5MIDM00727E0)
+- Hardened skill scripts to keep code-quality checks clean and reliable. (WL-0MX58KGVA006ED51)
+
 ## v1.5.1 (2026-12-15)
 > **Release focus:** This release focuses on making worklog sync and uploads more reliable and responsive, with progress visibility, incremental uploads, timeouts, and better concurrency so slow connections no longer stall sessions. It also tightens auditing, planning, and dispatch behavior so limits are respected, verdicts are accurate, and errors no longer corrupt the workspace.
 ### Features
