@@ -22,11 +22,13 @@ import { vi } from 'vitest';
 
 import { DOWNTIME_LOG_FILE } from './downtime-log.js';
 import type {
+  DowntimeHerdrItem,
   DowntimeWorkerDeps,
   LlamaStatus,
   LocalReservationGrantedBody,
   LocalReservationRefusedBody,
 } from './downtime-worker.js';
+import type { HeadScanContext } from './downtime-worker.head-scan.js';
 
 // ── Status payloads ───────────────────────────────────────────────────
 
@@ -888,4 +890,92 @@ export function writeRawDowntimeLog(cwd: string, raw: string): void {
  */
 export function writeDowntimeLog(cwd: string, entries: Array<Record<string, unknown>>): void {
   writeRawDowntimeLog(cwd, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+}
+
+// ── Herdr-head item fixtures (audit precedence / overnight band) ─────
+//
+// Shared by `downtime-worker.audit-precedence.test.ts` and
+// `downtime-worker.overnight-band.test.ts` (WL-0MY1N0PAV009GVEW).
+
+/**
+ * A root `completed`/`in_review` item with no fresh audit and a recent
+ * `updatedAt` — audit-eligible per `classifyItemForDispatch`.
+ *
+ * `now` injects the clock so the 7-day audit recency window is deterministic
+ * (the item's `updatedAt` is one hour before `now`).
+ */
+export function auditEligibleHerdrItem(
+  id: string,
+  overrides: Partial<DowntimeHerdrItem> = {},
+  now: number = Date.now(),
+): DowntimeHerdrItem {
+  return {
+    id,
+    title: `Audit ${id}`,
+    status: 'completed',
+    stage: 'in_review',
+    priority: 'high',
+    updatedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+    sortIndex: 1,
+    ...overrides,
+  };
+}
+
+/**
+ * A non-critical `open` feature-work item. The default `intake_complete`
+ * stage classifies as `plan`; `plan_complete` carries in-cap risk/effort so
+ * it classifies as `implement`. Override `risk`/`effort` to `undefined` for
+ * the `risk-effort` shape, or pass `idea` for `intake`.
+ */
+export function featureWorkHerdrItem(
+  id: string,
+  stage: string = 'intake_complete',
+  overrides: Partial<DowntimeHerdrItem> = {},
+): DowntimeHerdrItem {
+  return {
+    id,
+    title: `Feature ${id}`,
+    status: 'open',
+    stage,
+    priority: 'high',
+    ...(stage === 'plan_complete' ? { risk: 'Low', effort: 'S' } : {}),
+    sortIndex: 2,
+    ...overrides,
+  };
+}
+
+/**
+ * A `dispatchFromOwnHead` scan context over `window` (the same scaffolding the
+ * existing head-scan tests build by hand, shared here for the precedence
+ * suite). Defaults are the inert/neutral values: no exclusions, every kind
+ * admitted, no cooldown/marker entries, no in-flight panes, no review gate.
+ */
+export function ownHeadScanCtx(
+  window: { head: DowntimeHerdrItem[]; tail: DowntimeHerdrItem[] },
+  overrides: Partial<HeadScanContext> = {},
+): HeadScanContext {
+  return {
+    root: '/repo',
+    window,
+    frozen: false,
+    kinds: null,
+    excludeIds: new Set<string>(),
+    selectionPath: 'test-scan',
+    selectionReason: 'test',
+    skipOnLostClaim: true,
+    includeHead: true,
+    cpuSaturated: false,
+    auditSlotBudget: undefined,
+    panesEligible: true,
+    pinnedAuditItemId: undefined,
+    markerStaleWindowMs: 2 * 60 * 60 * 1000,
+    maxAttempts: 3,
+    cooldownMs: 30 * 60 * 1000,
+    cooldownEntriesForRoot: async () => [],
+    inFlightForRoot: async () => ({ available: true, itemIds: new Set<string>() }),
+    reviewGateForRoot: async () => null,
+    holds: { budget: false, cooldown: false, inFlight: false, review: false, cpu: false },
+    flaggedForBudget: new Set<string>(),
+    ...overrides,
+  };
 }
