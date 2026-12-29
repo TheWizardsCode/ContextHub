@@ -54,6 +54,55 @@ import {
 } from './context.js';
 
 /**
+ * Machine-readable marker on a parent-cycle rejection (WL-0MXROR52A008O04A);
+ * the CLI surfaces it as `error: 'parent-cycle'` with a non-zero exit.
+ */
+export const PARENT_CYCLE_ERROR_CODE = 'parent-cycle';
+
+function rejectParentCycle(message: string): Error {
+  const error = new Error(message) as Error & { code?: string };
+  error.name = 'ParentCycleError';
+  error.code = PARENT_CYCLE_ERROR_CODE;
+  return error;
+}
+
+/**
+ * Reject a parent assignment that would put a work item in a parent cycle:
+ * `parentId === itemId`, a parent whose ancestor chain reaches the item
+ * (re-parenting under a descendant), or a parent whose chain is already cyclic
+ * in a corrupt store. The walk is cycle-safe; a null parent (detach) passes.
+ * Validation lives at the write path so every caller is covered.
+ */
+function assertParentAssignmentAcyclic(
+  ctx: WorklogDatabaseContext,
+  itemId: string,
+  parentId: string | null,
+): void {
+  if (!parentId) return;
+  if (parentId === itemId) {
+    throw rejectParentCycle(`Parent cycle rejected: work item '${itemId}' cannot be its own parent`);
+  }
+  const seen = new Set<string>();
+  const path: string[] = [];
+  let currentId: string | null = parentId;
+  while (currentId) {
+    path.push(currentId);
+    if (currentId === itemId) {
+      throw rejectParentCycle(
+        `Parent cycle rejected: setting parentId of '${itemId}' to '${parentId}' would create a cycle (${path.join(' -> ')})`,
+      );
+    }
+    if (seen.has(currentId)) {
+      throw rejectParentCycle(
+        `Parent cycle rejected: parent '${parentId}' of '${itemId}' has a cyclic ancestor chain (${path.join(' -> ')})`,
+      );
+    }
+    seen.add(currentId);
+    currentId = ctx.store.getWorkItem(currentId)?.parentId ?? null;
+  }
+}
+
+/**
  * Create a new work item.
  *
  * Status is normalised to its canonical hyphenated form on write (so
@@ -67,6 +116,8 @@ export function create(
   input: CreateWorkItemInput,
 ): WorkItem {
   const id = generateId(ctx);
+  const parentId = input.parentId || null;
+  assertParentAssignmentAcyclic(ctx, id, parentId);
   const now = new Date().toISOString();
 
   const item: WorkItem = {
@@ -76,7 +127,7 @@ export function create(
     status: (normalizeStatusValue(input.status) ?? input.status ?? 'open') as WorkItem['status'],
     priority: input.priority || 'medium',
     sortIndex: input.sortIndex ?? 0,
-    parentId: input.parentId || null,
+    parentId,
     createdAt: now,
     updatedAt: now,
     // `startOn` is always populated on write with the effective instant
@@ -249,6 +300,16 @@ export function update(
   const item = ctx.store.getWorkItem(id);
   if (!item) {
     return null;
+  }
+
+  // A parent assignment that changes the item's hierarchy must not create a
+  // cycle (WL-0MXROR52A008O04A). Detaching (`null`) and legitimate re-parenting
+  // pass the check; an unchanged parentId is not re-validated so unrelated
+  // updates of an already-corrupt row stay possible for repair.
+  const nextParentId =
+    input.parentId !== undefined ? (input.parentId || null) : (item.parentId ?? null);
+  if (nextParentId !== (item.parentId ?? null)) {
+    assertParentAssignmentAcyclic(ctx, item.id, nextParentId);
   }
 
   const previousStatus = item.status;
@@ -607,9 +668,26 @@ export function compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, field
   });
 }
 
+export const WORK_ITEM_TRACKED_FIELDS: (keyof WorkItem)[] = [
+  'title', 'description', 'status', 'priority', 'sortIndex', 'parentId',
+  'tags', 'assignee', 'stage', 'issueType', 'risk', 'effort',
+  'needsProducerReview', 'githubIssueNumber', 'githubIssueId',
+  'githubIssueUpdatedAt',
+  // Attribution is a semantic field (WL-0MWUSJTZN000MXTF): a cleared
+  // tombstone (`deletedBy`/`deleteReason` → '') after `wl undelete` must be
+  // persisted even when it is the only difference, and a stale non-empty
+  // attribution must count as a change so the merge's authoritative clear is
+  // never discarded by the no-op guard. Without this the hybrid
+  // (live status + leftover attribution) stuck forever.
+  'deletedBy', 'deleteReason',
+  // Keeps a scheduling change part of the sync/import delta
+  // (WL-0MWMGEPY2004EDZ8): without it a `startOn`-only edit is invisible to
+  // `import()`/`upsertItems()` and never propagates.
+  'startOn',
+];
+
 /**
- * Compare an existing work item against a candidate and return true if any
- * tracked field has semantically changed.
+ * Compare an existing work item against a candidate and return true if any tracked field has semantically changed.
  *
  * Uses the same field set and comparison logic as the no-op guard in {@link update}
  * (via {@link compareTrackedFields}). `needsProducerReview` is compared via
@@ -617,22 +695,5 @@ export function compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, field
  * treated as changed against stored `false` values (WL-0MVB9557U009LEIF).
  */
 export function hasWorkItemChanged(oldItem: WorkItem, newItem: WorkItem): boolean {
-  const fieldsToCompare: (keyof WorkItem)[] = [
-    'title', 'description', 'status', 'priority', 'sortIndex', 'parentId',
-    'tags', 'assignee', 'stage', 'issueType', 'risk', 'effort',
-    'needsProducerReview', 'githubIssueNumber', 'githubIssueId',
-    'githubIssueUpdatedAt',
-    // Attribution is a semantic field (WL-0MWUSJTZN000MXTF): a cleared
-    // tombstone (`deletedBy`/`deleteReason` → '') after `wl undelete` must be
-    // persisted even when it is the only difference, and a stale non-empty
-    // attribution must count as a change so the merge's authoritative clear is
-    // never discarded by the no-op guard. Without this the hybrid
-    // (live status + leftover attribution) stuck forever.
-    'deletedBy', 'deleteReason',
-    // Keeps a scheduling change part of the sync/import delta
-    // (WL-0MWMGEPY2004EDZ8): without it a `startOn`-only edit is invisible to
-    // `import()`/`upsertItems()` and never propagates.
-    'startOn',
-  ];
-  return compareTrackedFields(oldItem, newItem, fieldsToCompare);
+  return compareTrackedFields(oldItem, newItem, WORK_ITEM_TRACKED_FIELDS);
 }

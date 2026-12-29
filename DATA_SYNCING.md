@@ -246,6 +246,41 @@ during a parked sync; a stale second store pushing a newer downgrade) and
 `tests/unit/claim-hold.test.ts` (the pure decision rules, including TTL expiry
 and the attributed-delete exemption).
 
+### Merge-Only Churn Never Re-Stamps Timestamps
+
+A sync merge can produce a row that differs from the stored row only in a
+**merge-mechanical** field — currently `sortIndex` (churn-prone ordering the
+merge resolves on its own, e.g. 34700 → 1400). That diff is not a human/agent
+edit, so `import()` / `upsertItems()` **persist the merged value but preserve
+the stored `updatedAt`/`activityAt`** — the merge instant is never stamped
+(WL-0MY5TOPE00001PTO).
+
+**Why it matters.** Stale-claim reapers and dispatch heuristics measure a
+claim's idle time from `updatedAt`/`activityAt`. If every sync round
+re-stamped merge-only diffs, a checkout that syncs more often than the TTL
+would reset a dead claim's clock forever and the abandoned item would never
+return to `wl next` (a non-empty `assignee` is a scheduling hold) — the
+motivating case being a dead claim perpetually `fresh` on a constantly-syncing
+checkout (SA-0MW0JI376007RON7).
+
+**What is merge-mechanical.** Deliberately conservative: only `sortIndex`,
+the one field the merge rewrites without any edit intent behind it. Every
+other tracked field — including `startOn`, `deletedBy`/`deleteReason` and the
+GitHub attribution fields — could have been edited and still counts as a
+**genuine edit** that propagates and bumps `updatedAt`/`activityAt` exactly as
+before. The no-op guard's semantic-detection guarantees are untouched: a
+`sortIndex`-only change is still persisted, only the timestamp keeps. A later
+incoming `activityAt` (comment activity) is still preserved on a merge-only
+persist (the `laterTimestamp` contract, WL-0MUBVH6JM0093KVM).
+
+The classification lives in the persist layer (`packages/shared/src/database/import-export.ts`:
+`MERGE_MECHANICAL_FIELDS` / `isMergeOnlyChange`, derived from the exported
+`WORK_ITEM_TRACKED_FIELDS` set in `work-items.ts` minus the merge-mechanical
+fields); both persist paths (`importWorkItems`, `upsertItems`) consult it
+before stamping. Regression coverage:
+`tests/unit/merge-only-timestamp-stability.test.ts` (both sync paths, the
+genuine-edit matrix and the repeated-divergent-sync stability loop).
+
 ### Restoring a Soft-Deleted Item
 
 A delete is tombstoned rather than removed, so it propagates to every peer.

@@ -30,6 +30,14 @@ layering and the "where to find X" pointer are in
   (`hasWorkItemChanged` tracks both attribution fields). Rationale and the
   merge matrix: [DATA_SYNCING.md § Restoring a Soft-Deleted Item](../../DATA_SYNCING.md#restoring-a-soft-deleted-item)
   (WL-0MWUSJTZN000MXTF).
+- **Merge-only churn keeps its timestamps:** a persist diff confined to
+  merge-mechanical fields (currently `sortIndex`) is persisted without
+  stamping the merge instant, so a sync merge never resets the stale-claim
+  reaper's idle clock. The classification is `isMergeOnlyChange` in
+  `packages/shared/src/database/import-export.ts` (derived from the exported
+  `WORK_ITEM_TRACKED_FIELDS` set), consulted by both `importWorkItems` and
+  `upsertItems` (WL-0MY5TOPE00001PTO); see
+  [DATA_SYNCING.md § Merge-Only Churn Never Re-Stamps Timestamps](../../DATA_SYNCING.md#merge-only-churn-never-re-stamps-timestamps).
 - **Structural gates:** `tests/sync/split-guard.test.ts` enforces the public
   surface, the ≤ 1,000-line ceiling (no exemptions) and an acyclic import
   graph.

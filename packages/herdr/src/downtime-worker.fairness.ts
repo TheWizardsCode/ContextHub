@@ -8,9 +8,9 @@
  *
  * Every dispatch decision records
  *
- *  - `selectedRoot` — the root `selectLeastRecentlyServed` put first this tick
- *    (absent/null only when there was no candidate root at all, never
- *    fabricated);
+ *  - `selectedRoot` — the first ADMISSIBLE root (on a successful dispatch
+ *    that is the served root; the fair-share selection on a refusal; absent/
+ *    null only when there was no candidate root at all, never fabricated);
  *  - `dispatchingRoot` — the root whose offer was actually consumed (absent on
  *    a `no-dispatch` decision);
  *  - `consecutiveRunLength` — the dispatching root's run length INCLUDING this
@@ -63,7 +63,10 @@ import {
   type CoordinationLogEntry,
 } from './downtime-log-coordination.js';
 import { readCurrentDispatchRun } from './downtime-run-ledger.js';
-import { selectLeastRecentlyServed, orderRootsLeastRecentlyServed } from './downtime-round-robin-by-root.js';
+import {
+  orderRootsFairShare,
+  selectFairShareRoot,
+} from './downtime-round-robin-by-root.js';
 import { entryOffers } from './downtime-worker.offer-selection.js';
 
 /**
@@ -82,37 +85,135 @@ export interface FairnessDecisionEvidence {
   dispatchingRoot?: string;
   /** The dispatching root's run length including this dispatch (`>= 1`). */
   consecutiveRunLength?: number;
+  /**
+   * Held-demand fairness evidence (WL-0MXPE7FAE006263S AC2/AC3): the number of
+   * candidate roots in the fairness denominator (admissible offers PLUS
+   * retained held-demand entries), the held roots with their stable reason,
+   * and a flat `heldReason` convenience for the first held root. Absent when
+   * no root is held, so every earlier evidence shape is unchanged.
+   */
+  candidateRootCount?: number;
+  heldRoots?: HeldRootEvidence[];
+  heldReason?: string;
+}
+
+/** One retained held-demand root as the fairness evidence records it. */
+export interface HeldRootEvidence {
+  root: string;
+  heldReason: string;
+  windowSize?: number;
+  heldUntil?: string;
+}
+
+/** True when an entry is a retained held-demand denominator entry (no offers). */
+export function isHeldDemandEntry(entry: CoordinationEntry): boolean {
+  return typeof entry.heldReason === 'string' && entry.heldReason.trim().length > 0;
+}
+
+/** Terminal-hold flags a retained held-demand entry contributes to a tick. */
+export interface HeldEntryTerminalHold {
+  review: boolean;
+  cooldown: boolean;
+  budget: boolean;
+  inFlight: boolean;
+}
+
+/** Map a retained held-demand entry's `heldReason` onto the terminal hold flags. */
+export function heldEntryTerminalHold(entry: CoordinationEntry): HeldEntryTerminalHold {
+  const reason = typeof entry.heldReason === 'string' ? entry.heldReason : '';
+  return {
+    review: reason === 'review-queue-hold',
+    cooldown: reason === 'non-terminal-cooldown',
+    budget: reason === 'attempt-budget-exhausted',
+    inFlight: reason === 'in-flight-hold' || reason === 'in-flight-pane',
+  };
+}
+
+/** The retained held-demand roots of an entry snapshot, in snapshot order. */
+export function heldRootEvidence(entries: readonly CoordinationEntry[]): HeldRootEvidence[] {
+  return entries
+    .filter((entry) => entry.instanceId.length > 0 && isHeldDemandEntry(entry))
+    .map((entry) => ({
+      root: entry.worklogRoot ?? entry.directory,
+      heldReason: entry.heldReason as string,
+      ...(typeof entry.windowSize === 'number' && Number.isFinite(entry.windowSize)
+        ? { windowSize: entry.windowSize }
+        : {}),
+      ...(typeof entry.heldUntil === 'string' && entry.heldUntil.length > 0
+        ? { heldUntil: entry.heldUntil }
+        : {}),
+    }));
+}
+
+/**
+ * Fairness evidence distinguishing HELD DEMAND from NO DEMAND
+ * (WL-0MXPE7FAE006263S AC2/AC3): when the snapshot contains retained
+ * held-demand entries, report them (with their stable gate-hold reason) and
+ * the full denominator count — admissible roots PLUS held roots. Returns `{}`
+ * when no root is held so every pre-feature decision-entry shape stays
+ * byte-identical.
+ */
+export function heldDemandFairnessFields(
+  entries: readonly CoordinationEntry[],
+): Pick<FairnessDecisionEvidence, 'candidateRootCount' | 'heldRoots' | 'heldReason'> {
+  const heldRoots = heldRootEvidence(entries);
+  if (heldRoots.length === 0) return {};
+  return {
+    candidateRootCount: eligibleOfferRoots(entries).length,
+    heldRoots,
+    heldReason: heldRoots[0].heldReason,
+  };
 }
 
 /**
  * The roots the OFFER path can select this tick: one per live instance entry
- * that still advertises at least one offer. Same filter the leader applies
- * before its `selectLeastRecentlyServed` call, so the orchestrator derives the
- * identical selection from its own snapshot.
+ * that still advertises at least one offer OR is a retained held-demand entry.
+ * Held-demand roots are denominator members, not offers (their `offers` stay
+ * empty), so they count in the fairness rotation without ever being
+ * dispatched. Same filter the leader applies before its
+ * fair-share selection call, so the orchestrator derives the identical
+ * selection from its own snapshot.
  */
 export function eligibleOfferRoots(entries: readonly CoordinationEntry[]): string[] {
   return entries
-    .filter((entry) => entry.instanceId.length > 0 && entryOffers(entry).length > 0)
+    .filter(
+      (entry) =>
+        entry.instanceId.length > 0 &&
+        (entryOffers(entry).length > 0 || isHeldDemandEntry(entry)),
+    )
     .map((entry) => entry.worklogRoot ?? entry.directory);
 }
 
 /**
- * The root `selectLeastRecentlyServed` puts first for this tick's offer list.
- * Pure read via the unchanged round-robin cursor (never charges it).
+ * The root the fair-share allocator puts first for this tick's offer list.
+ * Pure read (never charges the cursor); replaces the least-recently-served
+ * selection on the dispatch path (WL-0MXPE8EC90057W3N, parent R3).
  */
 export function selectedRootForTick(
   coordinationDir: string,
   entries: readonly CoordinationEntry[],
 ): string | null {
-  return selectLeastRecentlyServed(coordinationDir, eligibleOfferRoots(entries));
+  return selectFairShareRoot(coordinationDir, eligibleOfferRoots(entries));
 }
 
 /**
- * The consecutive-run bound (parent WL-0MWKE9VF800101V9 AC1): while a peer root
- * has an admissible offer and surplus capacity exists, a root that has already
- * dispatched this many times in succession is deferred behind its peers.
+ * The consecutive-run bound (parent WL-0MWKE9VF800101V9 AC1): a root that has
+ * already dispatched this many times in succession is deferred behind its
+ * peers at ANY free-slot count (WL-0MXPE6KG6009F689 — the ceiling is never
+ * disabled by the normal single-free-slot band). When no peer can take the
+ * slot the ceiling root still runs and the decision carries the
+ * {@link FAIRNESS_RUN_EXCEEDED_TOKEN} token.
  */
 export const RUN_LENGTH_CEILING = 2;
+
+/**
+ * Decision token stamped on a dispatch that runs the ceiling root once more
+ * (WL-0MXPE6KG6009F689, parent AC1/AC2): the root had already dispatched
+ * {@link RUN_LENGTH_CEILING} times in succession and no admissible peer took
+ * the slot, so the ceiling was exceeded EXPLICITLY rather than silently. It
+ * rides the existing decision-row writer as the decision's reason token.
+ */
+export const FAIRNESS_RUN_EXCEEDED_TOKEN = 'fairness-run-exceeded';
 
 /** A decision entry as the run-length scan needs to see it (defensive read). */
 function dispatchRunOf(entry: CoordinationLogEntry): {
@@ -252,67 +353,138 @@ async function recordedRunLength(
 }
 
 /**
- * Defer a run-length ceiling root behind its peers (parent AC1).
+ * Stamp the `fairness-run-exceeded` token on a dispatch outcome when the root
+ * that dispatched IS the ceiling root (WL-0MXPE6KG6009F689, parent AC1/AC2):
+ * the run exceeded {@link RUN_LENGTH_CEILING} with no admissible peer taking
+ * the slot, so the decision says so explicitly instead of silently breaching
+ * the bound. Identity when the dispatching root is not the ceiling root or the
+ * outcome did not dispatch.
+ */
+export function withRunExceeded<T extends { dispatched?: boolean; reason?: string }>(
+  outcome: T,
+  dispatchingRoot: string,
+  ceilingRoot: string | null,
+): T {
+  return ceilingRoot !== null && dispatchingRoot === ceilingRoot && outcome.dispatched === true
+    ? { ...outcome, reason: FAIRNESS_RUN_EXCEEDED_TOKEN }
+    : outcome;
+}
+
+/**
+ * Apply the run-length ceiling to candidate roots in rotation order and report
+ * whether a ceiling root remains in the order.
  *
- * `orderedRoots` is the whole candidate set in rotation order (fresh — the
- * input is never mutated). When `previousRun` shows the same root dispatched at
- * least {@link RUN_LENGTH_CEILING} times in succession, `surplusCapacity` is
- * true and at least one peer exists, that root is moved to the END of the
- * order: peers are tried first, so the next genuinely admissible peer dispatches
- * instead. A root whose peers are all held still falls through to this root —
- * the bound only bites while a peer has an admissible offer, exactly as parent
- * AC1 states.
+ * When `previousRun` shows the same root dispatched at least
+ * {@link RUN_LENGTH_CEILING} times in succession and `surplusCapacity` is true,
+ * that root is moved to the END of the order: peers are tried first, so the
+ * next genuinely admissible peer dispatches instead. A root whose peers are all
+ * held still falls through to this root — the bound only bites while a peer has
+ * an admissible offer, exactly as parent AC1 states — and `ceilingRoot` names
+ * it so the decision can carry the `fairness-run-exceeded` token. A
+ * single-candidate set is NOT skipped (WL-0MXPE6KG6009F689): the order is
+ * unchanged and `ceilingRoot` still names the root at the ceiling.
  *
  * Pure and total: no I/O, never throws; any condition failing means the order is
  * returned unchanged (fail-open — today's behaviour).
+ */
+export function applyRunLengthCeiling(
+  orderedRoots: readonly string[],
+  previousRun: { root: string; length: number } | null,
+  surplusCapacity: boolean,
+): { ordered: string[]; ceilingRoot: string | null } {
+  const ordered = [...orderedRoots];
+  if (!surplusCapacity || previousRun === null) return { ordered, ceilingRoot: null };
+  if (previousRun.length < RUN_LENGTH_CEILING) return { ordered, ceilingRoot: null };
+  const index = ordered.indexOf(previousRun.root);
+  if (index < 0) return { ordered, ceilingRoot: null };
+  const [deferred] = ordered.splice(index, 1);
+  ordered.push(deferred);
+  return { ordered, ceilingRoot: previousRun.root };
+}
+
+/**
+ * Defer a run-length ceiling root behind its peers (parent AC1).
+ *
+ * Thin wrapper over {@link applyRunLengthCeiling}: the reordered roots only.
+ * `orderedRoots` is fresh — the input is never mutated. Pure and total.
  */
 export function deferRunLengthCeilingRoot(
   orderedRoots: readonly string[],
   previousRun: { root: string; length: number } | null,
   surplusCapacity: boolean,
 ): string[] {
-  const ordered = [...orderedRoots];
-  if (!surplusCapacity || ordered.length < 2 || previousRun === null) return ordered;
-  if (previousRun.length < RUN_LENGTH_CEILING) return ordered;
-  const index = ordered.indexOf(previousRun.root);
-  if (index < 0) return ordered;
-  const [deferred] = ordered.splice(index, 1);
-  ordered.push(deferred);
-  return ordered;
+  return applyRunLengthCeiling(orderedRoots, previousRun, surplusCapacity).ordered;
 }
 
 /**
- * Order the leader's ENTIRE entry list for dispatch (WL-0MWKY1839000JM5O).
+ * Order the leader's ENTIRE entry list for dispatch (WL-0MWKY1839000JM5O) and
+ * report the root at/over the run-length ceiling, if any.
  *
  * The whole admissible candidate set is rotated, not just the tick's first
- * choice: entries follow {@link orderRootsLeastRecentlyServed} (unknown roots
- * first, least-recently-served first, ties alphabetical), so a
+ * choice: entries follow the fair-share allocator (highest accrued credit /
+ * lowest served count in the sliding window first, then least-recently-served,
+ * ties alphabetical), so a
  * selected-but-fully-held root no longer leaves fall-through in raw
  * coordination-file order. The parent AC1 run-length bound then defers a root
- * that already dispatched twice in succession behind its peers while surplus
- * capacity exists, using the machine run ledger (this module's SINGLE
- * run-length source, with the decision-log tail as its fail-open fallback).
- * Stable: entries of one root keep file order, and entries with no
- * candidate root stay last.
+ * that already dispatched twice in succession behind its peers at ANY
+ * free-slot count, including the normal single-slot band (WL-0MXPE6KG6009F689),
+ * using the machine run ledger (this module's SINGLE run-length source, with
+ * the decision-log tail as its fail-open fallback). The ledger is read for
+ * EVERY candidate cardinality, including one, and `ceilingRoot` names the root
+ * at/over the ceiling so the leader can stamp the `fairness-run-exceeded` token
+ * when no peer takes the slot. Stable: entries of one root keep file order, and
+ * entries with no candidate root stay last.
  *
  * Pure read of the cursor and the ledger; the ledger/fallback reads are
  * fail-open. Never mutates `entries` and never throws.
  */
-export async function orderCoordinationEntriesForDispatch(
+export async function orderCoordinationEntriesForDispatchWithCeiling(
   entries: readonly CoordinationEntry[],
-  opts: { coordinationDir: string; countingCwd: string; surplusCapacity: boolean },
-): Promise<CoordinationEntry[]> {
-  const roots = orderRootsLeastRecentlyServed(opts.coordinationDir, eligibleOfferRoots(entries));
+  opts: {
+    coordinationDir: string;
+    countingCwd: string;
+    surplusCapacity?: boolean;
+    /**
+     * Registered-root registry merged into the fair-share universe (R5 /
+     * AC6, WL-0MXPE8EC90057W3N): they participate in ordering/credit
+     * accounting without inventing offer entries. Best-effort merge — the
+     * offers-win rung precedence is unchanged (existing sweep contract).
+     */
+    registeredRoots?: readonly string[];
+  },
+): Promise<{ entries: CoordinationEntry[]; ceilingRoot: string | null }> {
+  const roots = orderRootsFairShare(opts.coordinationDir, [
+    ...eligibleOfferRoots(entries),
+    ...(opts.registeredRoots ?? []).map((root) => root.trim()).filter((root) => root.length > 0),
+  ]);
   const previousRun =
-    roots.length > 1
+    roots.length > 0
       ? await readPreviousDispatchRun(opts.coordinationDir, opts.countingCwd)
       : null;
-  const orderedRoots = deferRunLengthCeilingRoot(roots, previousRun, opts.surplusCapacity);
+  const { ordered: orderedRoots, ceilingRoot } = applyRunLengthCeiling(
+    roots,
+    previousRun,
+    opts.surplusCapacity ?? true,
+  );
   const rank = new Map(orderedRoots.map((root, index) => [root, index]));
-  if (rank.size === 0) return [...entries];
+  if (rank.size === 0) return { entries: [...entries], ceilingRoot: null };
   const rankOf = (entry: CoordinationEntry): number =>
     rank.get(entry.worklogRoot ?? entry.directory) ?? Number.MAX_SAFE_INTEGER;
-  return [...entries].sort((a, b) => rankOf(a) - rankOf(b));
+  return {
+    entries: [...entries].sort((a, b) => rankOf(a) - rankOf(b)),
+    ceilingRoot,
+  };
+}
+
+/**
+ * Order the leader's ENTIRE entry list for dispatch, returning only the
+ * entries (the pre-WL-0MXPE6KG6009F689 shape).
+ */
+export async function orderCoordinationEntriesForDispatch(
+  entries: readonly CoordinationEntry[],
+  opts: { coordinationDir: string; countingCwd: string; surplusCapacity?: boolean },
+): Promise<CoordinationEntry[]> {
+  return (await orderCoordinationEntriesForDispatchWithCeiling(entries, opts)).entries;
 }
 
 /**
@@ -342,6 +514,8 @@ export async function dispatchDecisionFairness(input: {
   selectedRootOverride?: string | null;
   dispatchingRoot?: string;
   dispatched: boolean;
+  /** The tick's coordination-entry snapshot, for held-demand evidence. */
+  entries?: readonly CoordinationEntry[];
 }): Promise<FairnessDecisionEvidence> {
   const {
     coordinationDir,
@@ -351,12 +525,18 @@ export async function dispatchDecisionFairness(input: {
     dispatchingRoot,
     dispatched,
   } = input;
+  const heldEvidence =
+    input.entries !== undefined ? heldDemandFairnessFields(input.entries) : {};
   if (!dispatched || dispatchingRoot === undefined) {
-    return { selectedRoot: selectedRootOverride ?? tickSelectedRoot };
+    return { selectedRoot: selectedRootOverride ?? tickSelectedRoot, ...heldEvidence };
   }
   return {
-    selectedRoot: selectedRootOverride ?? tickSelectedRoot ?? dispatchingRoot,
+    // Parent AC5 / R3 (WL-0MXPE8EC90057W3N): a successful dispatch records the
+    // root that actually proved ADMISSIBLE and served (never a permanently
+    // held oldest root); an explicit sweep override still wins.
+    selectedRoot: selectedRootOverride ?? dispatchingRoot ?? tickSelectedRoot,
     dispatchingRoot,
     consecutiveRunLength: await recordedRunLength(coordinationDir, countingCwd, dispatchingRoot),
+    ...heldEvidence,
   };
 }

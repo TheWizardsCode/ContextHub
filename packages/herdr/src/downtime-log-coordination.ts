@@ -48,6 +48,14 @@ export interface CoordinationLogEntry {
   /** Work item id offered at a check-in (or null/absent when emptied). */
   workItemId?: string | null;
   /**
+   * Work item id a terminal refusal is scoped to (WL-0MXZCT8FC001QXYT):
+   * copied from the dispatch outcome's `workItemId` on an item-scoped refusal
+   * (e.g. `dependency-blocked`, `wl-error`, `spawn-failed`) so the watchdog's
+   * decision-log reader can name the offending item. Additive/optional: every
+   * non-item-scoped row is unchanged.
+   */
+  itemId?: string;
+  /**
    * Number of entries removed by a prune operation: `1` on each PER-ENTRY
    * prune record (a tick's tally is its number of `prune` records — one
    * record per pruned entry, never one per tick).
@@ -84,6 +92,17 @@ export interface CoordinationLogEntry {
   ownerPresent?: boolean;
   runningPanes?: number | null;
   contentionDepth?: number;
+  /**
+   * Per-slot idle-gate evidence (WL-0MXP2AINO005N4UP): the number of slots the
+   * per-slot tracker counts as continuously free for the full idle threshold
+   * (`downtime-worker.orchestrator-tick.ts`), and the resolved number of free
+   * slots the tick required (`requiredFreeSlots`). Recorded on every polled
+   * per-slot decision, so a reader of the log can tell a tick that was waiting
+   * out the 60 s threshold from one whose gate was already open. Additive and
+   * optional: earlier entry shapes are unchanged.
+   */
+  thresholdMetCount?: number;
+  requiredFreeSlots?: number;
   /**
    * Schema-v2 truthful-capacity evidence (LP-0MVGDUVGE0024YAI): the pool
    * summary, payload version and per-slot lease/phase/ETA detail observed at
@@ -289,12 +308,35 @@ export interface CoordinationLogEntry {
    */
   consecutiveRunLength?: number;
   /**
+   * Held-demand denominator evidence (WL-0MXPE7FAE006263S AC2/AC3): the
+   * candidate-root count in the fairness denominator (admissible + held
+   * demand), each held root's stable reason/window/TTL and a flat `heldReason`
+   * convenience field for the first held root. Absent when no root is held —
+   * additive/optional, every earlier entry shape is unchanged.
+   */
+  candidateRootCount?: number;
+  heldRoots?: Array<{
+    root: string;
+    heldReason: string;
+    windowSize?: number;
+    heldUntil?: string;
+  }>;
+  heldReason?: string;
+  /**
    * Tick outcome token (WL-0MWKY141H002LULI, AC3): `dispatched` on a
    * successful dispatch decision, `no-dispatch` on a refusal. Older entries
    * (and non-decision records) omit it; `operation` and `reason` continue to
    * carry the pre-feature vocabulary unchanged. Additive/optional.
    */
-  outcome?: 'dispatched' | 'no-dispatch';
+  outcome?: 'dispatched' | 'no-dispatch' | 'applied' | 'warning';
+  /** Registration-reconciliation provenance (WL-0MXH1A2BP002OBCX). */
+  paneId?: string;
+  previousPaneId?: string;
+  workspaceId?: string;
+  tabId?: string;
+  previousWorkspaceId?: string;
+  previousTabId?: string;
+  warning?: string;
   /**
    * Panes the long-running detector flagged when the starvation signal fired
    * (WL-0MVKNC2N50025HXE AC2/AC3): each entry names the pane, item, kind and
@@ -310,6 +352,19 @@ export interface CoordinationLogEntry {
     agentStatus: string;
     stage: string;
   }>;
+  /**
+   * Periodic fairness self-check evidence (WL-0MXPE9D5Y001G1F1, parent
+   * WL-0MXPCY08O002C0EQ R6/AC7): recorded on every `fairness-violation`
+   * decision row — which documented threshold was breached, the offending
+   * root(s), a one-line numeric summary, and the evaluated window's
+   * dispatch count and start. Additive/optional — every earlier entry shape
+   * is unchanged.
+   */
+  fairnessThreshold?: string;
+  fairnessRoots?: string[];
+  fairnessDetail?: string;
+  fairnessDispatches?: number;
+  fairnessWindowStart?: string;
   at?: string;
 }
 
@@ -320,9 +375,10 @@ export interface CoordinationLogEntry {
  * whole current file rotates to `.1` and a fresh current file starts, so the
  * entry that triggers the rotation is never lost). `policy` is optional and
  * defaults to `COORDINATION_LOG_MAX_ENTRIES` ×
- * `COORDINATION_LOG_MAX_ROTATED_FILES` (documented default 500/file × 3
- * rotated). The bound is in ENTRIES; measured at the observed ≈ 207
- * decisions/hour it retains ≈ 6.5–9.7 h, NOT ≥ 24 h (see
+ * `COORDINATION_LOG_MAX_ROTATED_FILES` (documented default 1,000/file × 4
+ * rotated = 5,000 entries). The bound is in ENTRIES; the 12 h stall window fits
+ * at the current 10 s tick cadence even in the worst case (4,320 ticks) and
+ * the measured ≈ 207 decisions/hour spans ≈ 24 h (see
  * `docs/dev/downtime-dispatcher.md` § Retention & rotation). Fail-closed:
  * never throws; a write failure is swallowed (audit logging must never crash
  * the worker).

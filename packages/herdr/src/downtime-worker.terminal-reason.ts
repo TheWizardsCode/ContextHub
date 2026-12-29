@@ -35,6 +35,7 @@ import type { CoordinationEntry } from './coordination.js';
 import type { DowntimeDispatchOutcome } from './downtime-worker.dispatch-contract.js';
 import { CPU_SATURATED_REASON } from './downtime-worker.dispatch-cpu-gate.js';
 import { REVIEW_QUEUE_HOLD_REASON } from './downtime-worker.gates.js';
+import { DEPENDENCY_BLOCKED_REASON } from './downtime-worker.claim-dependency-guard.js';
 import type { HeadScanHolds } from './downtime-worker.head-scan.js';
 
 /** Everything the precedence chain reads: the flags + evidence a tick recorded. */
@@ -63,6 +64,12 @@ export interface TerminalReasonInput {
   auditBudgetHold: DowntimeDispatchOutcome | undefined;
   /** First host-budget refusal recorded by this tick's offer path. */
   hostBudgetHold: DowntimeDispatchOutcome | undefined;
+  /**
+   * The first offer refused by the claim-boundary dependency guard with a LIVE
+   * outbound dependency (WL-0MXYKKJGH000TMMS): the neutral rung names the
+   * blocked item instead of collapsing into `no-candidate`.
+   */
+  dependencyBlockedItemId?: string;
   /**
    * The tick's head read (WL-0MX1UYPAH006C0BU): projected into the audit rung's
    * clarity evidence so the log distinguishes "no non-audit nominee was
@@ -156,6 +163,16 @@ export function resolveTerminalOutcome(input: TerminalReasonInput): DowntimeDisp
   // so the operator can see WHY the audit was not dispatched.
   if (input.leaseCapabilityHold) {
     return { dispatched: false, reason: LEASE_CAPABILITY_ABSENT_REASON };
+  }
+  // Live outbound dependency (WL-0MXYKKJGH000TMMS AC1): an offer was refused by
+  // the claim-boundary dependency guard and quarantined for the TTL. Neutral —
+  // never `no-candidate` (no cooldown) — and the decision names the blocked item.
+  if (input.dependencyBlockedItemId !== undefined) {
+    return {
+      dispatched: false,
+      reason: DEPENDENCY_BLOCKED_REASON,
+      workItemId: input.dependencyBlockedItemId,
+    };
   }
   // Failed dependency read (WL-0MXFE9MVF002AX4Y AC3): one candidate's outbound
   // `depends-on` lookup could not be trusted, so it was refused (fail closed)

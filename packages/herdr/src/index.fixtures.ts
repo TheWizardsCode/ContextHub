@@ -197,7 +197,10 @@ export function criticalWlMock(
   blockersByItem: Record<string, unknown[]> = {},
   showItems: Record<string, Record<string, unknown>> = {},
 ) {
-  return vi.fn().mockImplementation((_bin: string, args: string[]) => {
+  return vi.fn().mockImplementation((_bin: string, fullArgs: string[]) => {
+    // Normalise away a leading `--worklog-dir <dir>` prefix (buildWlArgsForRoot):
+    // the subcommand verb sits after it. Id/title lookups keep their positions.
+    const args = fullArgs[0] === '--worklog-dir' ? fullArgs.slice(2) : fullArgs;
     if (args[0] === 'dep') {
       const itemId = args[2];
       return Promise.resolve({

@@ -155,7 +155,9 @@ describe('parent demotion on child add', () => {
 
     it('should not demote when reparenting under an open parent', async () => {
       const parentId = await createItem('--status open --stage idea');
-      const childId = await createItem('--status open --stage idea');
+      // Distinct item: the dedup guard would otherwise reuse the recent
+      // same-title parent, making this a self-parent update (now rejected).
+      const childId = await createItem('--status open --stage idea --allow-duplicate');
 
       const { stdout } = await execAsync(
         `tsx ${cliPath} --json update ${childId} --parent ${parentId}`

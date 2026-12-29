@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import Database from 'better-sqlite3';
 import { WorklogDatabase } from '../src/database.js';
 import {
   createTempDir,
@@ -21,6 +22,20 @@ import {
   createTempDbPath,
   wait,
 } from './test-utils.js';
+
+/**
+ * Corrupt one row's `parentId` through raw SQL. The write paths now reject
+ * cycle-forming parent assignments (WL-0MXROR52A008O04A), so raw SQL is the
+ * only way to seed the degenerate cycle the read-path regression below pins.
+ */
+function forceParentId(dbPath: string, itemId: string, parentId: string | null): void {
+  const raw = new Database(dbPath);
+  try {
+    raw.prepare('UPDATE workitems SET parentId = ? WHERE id = ?').run(parentId, itemId);
+  } finally {
+    raw.close();
+  }
+}
 
 describe('wl next regression tests (WL-0MM2FKKOW1H0C0G4)', () => {
   let tempDir: string;
@@ -865,7 +880,9 @@ describe('wl next regression tests (WL-0MM2FKKOW1H0C0G4)', () => {
         parentId: root.id,
       });
       // Degenerate: point the root back at its own child to form a cycle.
-      db.update(root.id, { parentId: child.id });
+      // Raw SQL: the write path now rejects cycle-forming parent assignments
+      // (WL-0MXROR52A008O04A), and this test pins the read-path guard.
+      forceParentId(dbPath, root.id, child.id);
 
       const result = db.computeEffectivePriority(root);
       // Terminates deterministically; never below own/inherited low.

@@ -226,6 +226,10 @@ export function readProjectWorkspaces(dir: string): ProjectWorkspacesByRoot | nu
       return null;
     }
     const out: ProjectWorkspacesByRoot = { byRoot: {} };
+    const reconciledAt = o.reconciledAt ?? o.reconciled_at;
+    if (typeof reconciledAt === 'string' && reconciledAt !== '') {
+      out.reconciledAt = reconciledAt;
+    }
     for (const [root, entry] of Object.entries(byRoot as Record<string, unknown>)) {
       if (entry === null || typeof entry !== 'object') continue;
       const rec = entry as Record<string, unknown>;
@@ -278,7 +282,11 @@ export function upsertProjectWorkspace(
     ? { ...current.byRoot }
     : {};
   byRoot[root] = record;
-  return writeProjectWorkspaces(dir, { byRoot });
+  const next: ProjectWorkspacesByRoot = { byRoot };
+  if (current !== null && current.reconciledAt !== undefined) {
+    next.reconciledAt = current.reconciledAt;
+  }
+  return writeProjectWorkspaces(dir, next);
 }
 
 /**
@@ -292,5 +300,23 @@ export function removeProjectWorkspace(dir: string, root: string): boolean {
   if (current === null || current.byRoot[root] === undefined) return false;
   const byRoot: Record<string, ProjectWorkspaceRecord> = { ...current.byRoot };
   delete byRoot[root];
-  return writeProjectWorkspaces(dir, { byRoot });
+  const next: ProjectWorkspacesByRoot = { byRoot };
+  if (current.reconciledAt !== undefined) next.reconciledAt = current.reconciledAt;
+  return writeProjectWorkspaces(dir, next);
+}
+
+/**
+ * Record the map-level reconciliation instant (`reconciledAt`) separately
+ * from per-root `updatedAt` (which keeps meaning "last successful live
+ * plugin-pane match"). Atomic tmp+rename; returns `false` on I/O failure or
+ * an unreadable map — never throws.
+ */
+export function markProjectWorkspacesReconciledAt(
+  dir: string,
+  reconciledAt: string,
+): boolean {
+  if (reconciledAt === '') return false;
+  const current = readProjectWorkspaces(dir);
+  if (current === null) return false;
+  return writeProjectWorkspaces(dir, { ...current, reconciledAt });
 }

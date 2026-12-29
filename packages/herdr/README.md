@@ -530,10 +530,13 @@ dispatches; the other herdr instances coordinate instead of polling:
   least-recently-*dispatched* root (pure read) and only a CONSUMED offer charges
   its root via `advanceRoundRobinCursor`, never at selection
   (WL-0MWFIZ8H5005FVNN). While **a peer root has an admissible offer and
-  surplus capacity exists** (`freeSlots > 1`), a root that has already
+  surplus capacity exists** (any free-slot count — since WL-0MXPE6KG6009F689
+  the bound is never disabled by a single free slot), a root that has already
   dispatched **twice in succession** is deferred behind its peers
   (`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`, machine
-  run-ledger-sourced and fail-open) — an ordering rule only, never a gate; a
+  run-ledger-sourced and fail-open) — an ordering rule only, never a gate; when
+  the ceiling root is the only admissible root it still dispatches and the
+  decision row carries the `fairness-run-exceeded` token. A
   selected-but-held root is never charged. The run length is read from the
   **machine-scoped run ledger** (`~/.herdr/downtime/downtime-run-by-root.json`),
   not the leader's own decision log, so a leadership hand-off between roots
@@ -764,8 +767,12 @@ dispatches; the other herdr instances coordinate instead of polling:
   - **A finished session frees its slot without closing its pane
     (WL-0MWJVY6NR001E0FS, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI).** The
     **tick budget reconciliation pass** releases a dispatch's ledger entry
-    when its Pi session is **finished** — the final assistant message ends with
-    the `</end_session>` marker, or the herdr agent status is **`exited`** (the
+    when its Pi session is **finished** — the final assistant message carries
+    the `</end_session>` marker line (as its last content, or immediately
+    followed by the documented closing `<work-item-id>: <one-line summary>`
+    line; see
+    [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#host-wide-dispatch-budget--gate-table-defaults-and-scope)),
+    or the herdr agent status is **`exited`** (the
     process is genuinely gone; `done` is NOT finished — it means "ready for
     input", see below) — on its 60 s cadence and **independently of any
     close** and **independently of `paneCloseEnabled`**. The pane-close reaper
@@ -921,7 +928,7 @@ claim target). The sweep starts at the least-recently-DISPATCHED registry root
 via the `downtime-round-robin-by-root` cursor (selection is a pure read — only
 a sweep CONSUMPTION charges its root, WL-0MWFIZ8H5005FVNN), applies the same
 twice-in-succession deferral as the offer path (a root at the ceiling is
-deferred behind its peers while surplus capacity exists), and visits the rest
+deferred behind its peers at any free-slot count), and visits the rest
 in registry order, so no single root can monopolise the leader. An unreadable/missing root
 is skipped without a strike, and a swept dispatch is recorded with
 `selectionPath: registered-root-sweep` and does **not** hand off leadership.
@@ -1115,6 +1122,13 @@ pacing* below).
   leaves the candidate universe byte-for-byte unchanged (offers +
   own-backlog only). Re-read each tick, so registry edits apply without a
   plugin restart. See *Registered-root discovery* above
+- `downtimeRegistrationReconcileMinutes` — Registration reconciliation cadence,
+  in minutes (default **10**, clamped to `[0, 1440]`, `0` disables). The
+  elected leader reconciles the persisted project-workspace registration map
+  against live `Work Items` panes at most once per window (refresh / prune /
+  register, with a decision-log entry per action and a warning for a stale or
+  missing registration); the sweep root universe is the union of
+  `downtimeWorklogRoots` and the reconciled live roots. Re-read live each tick.
 
 The worker polls `GET {proxyUrl}/llama/local/status` on the poll interval.
 Idle means: llama-server running, no active **local** query (the proxy's
@@ -1742,8 +1756,10 @@ mechanisms cannot diverge:
   flags, activity signals, grace-period status, idle threshold) captured for
   every outcome so a close can be explained from the log alone.
 - `extractFinalAssistantText(entries) → string` — the `.trimEnd()`-ed final
-  assistant text; marker detection requires `</end_session>` at the very end
-  (a marker quoted mid-message does not match)
+  assistant text; marker detection requires `</end_session>` as a line in the
+  final assistant message — either its last content, or immediately followed
+  by the documented closing `<work-item-id>: <one-line summary>` line (a
+  marker quoted mid-line or followed by anything else does not match)
 - `SessionSample` fields: `lastAssistantText`, `agentProcessAlive`, `idleMs`,
   `kind`, `needsProducerReview`, `isInvokingPane`, `childProcessCount`,
   `ageSinceDispatchMs` (optional; age since first dispatch),

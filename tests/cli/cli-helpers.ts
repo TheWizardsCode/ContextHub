@@ -8,6 +8,7 @@ import { exportToJsonl } from '../../src/jsonl.js';
 import type { WorkItem, Comment, WorkItemPriority, WorkItemStatus } from '../../src/types.js';
 import { runInProcess } from './cli-inproc.js';
 import { rewriteCliCommandToBundle } from './cli-bundle.js';
+import { STORE_POINTER_ENV_VARS } from './store-pointer-env.js';
 
 // ── Process lifecycle tracking ──────────────────────────────────────────
 // Track spawned child process PIDs so they can be cleaned up on shutdown.
@@ -166,8 +167,54 @@ function _execTracked(
 // binary found at `tests/cli/mock-bin` by prefixing PATH. This allows tests
 // to run fast without invoking the real `git` executable while preserving
 // the same `exec` behaviour (returns { stdout, stderr }).
-export async function execAsync(command: string, options?: childProcess.ExecOptions & { timeout?: number }): Promise<{ stdout: string; stderr: string }> {
+//
+// Test isolation: every worklog store-pointer variable
+// (`STORE_POINTER_ENV_VARS`, mirroring `skill/shared/store_pointer_env.py`) is
+// scrubbed from the environment handed to the CLI on both execution paths (see
+// WL-0MXPCY8XU005ELFX / WL-0MXRPB56O005N6R3 inside the function), so a store
+// pointer exported by an invoking agent session can never redirect
+// test-spawned commands from the test's temp directory into the real store. Use
+// `--worklog-dir` explicitly (flag wins) or `execWithInput` with an explicit
+// `options.env` to target another store.
+/** Options accepted by `execAsync()`: exec options plus store-sandbox controls. */
+export interface ExecAsyncOptions extends childProcess.ExecOptions {
+  timeout?: number;
+  /** Explicit fixture store (equivalent to `--worklog-dir <path>`). */
+  worklogDir?: string;
+  /** `false` opts out of the default sandbox (audited by the static guard). */
+  sandbox?: boolean | string;
+}
+
+/** Resolve an exec option `cwd` (string or file URL) to a path. */
+function execOptionCwd(cwd: childProcess.ExecOptions['cwd']): string | undefined {
+  if (cwd === undefined) return undefined;
+  if (typeof cwd === 'string') return cwd;
+  try {
+    return fileURLToPath(cwd);
+  } catch {
+    return String(cwd);
+  }
+}
+
+export async function execAsync(command: string, options?: ExecAsyncOptions): Promise<{ stdout: string; stderr: string }> {
   const env = { ...process.env } as Record<string, string | undefined>;
+  // WL-0MXPCY8XU005ELFX / WL-0MXRPB56O005N6R3: scrub every store pointer from
+  // the environment the test harness hands to the CLI. Driven agent sessions
+  // export WL_WORKLOG_DIR to point `wl` at the real store; because the CLI
+  // precedence is flag > env > cwd (src/worklog-paths.ts), an inherited value
+  // would redirect test-spawned create/next from the test's temp directory into
+  // the real store (the 2026-12-17 incident, WL-0MXRPAUFW008TVN0). Scrub both
+  // execution paths below (subprocess env copy here, and process.env around the
+  // in-process runInProcess call). Tests that need a specific store pass
+  // --worklog-dir explicitly (flag wins) or use execWithInput with an explicit
+  // options.env.
+  //
+  // Scoped to STORE_POINTER_ENV_VARS only; other env-sensitive variables
+  // (e.g. WL_STATE_MAX_FILES/WL_STATE_TTL_MS in src/read-cache.ts) are
+  // intentionally left alone until a leak is observed for them.
+  for (const name of STORE_POINTER_ENV_VARS) {
+    delete env[name];
+  }
   try {
     const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
     const mockBin = path.join(projectRoot, 'tests', 'cli', 'mock-bin');
@@ -200,14 +247,33 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
     // per spawn). The rest of the command line — including any shell quoting
     // the caller relies on — is passed through untouched.
     if (isInitCommand) {
-      const runnable = rewriteCliCommandToBundle(command);
+      const runnable = rewriteCliCommandToBundle(command, {
+        cwd: execOptionCwd(options?.cwd),
+        cwdIsExplicit: options?.cwd !== undefined,
+        worklogDir: options?.worklogDir,
+        sandbox: options?.sandbox,
+      });
       const result = await _execTracked(runnable, execOptions as any);
       return result;
     }
     const originalCwd = process.cwd();
+    // runInProcess re-applies the env override per invocation
+    // (applyWorklogDirOverrideFromArgv reads process.env), so the leak must
+    // also be scrubbed from process.env around the in-process call — and
+    // restored afterwards so the caller's environment is untouched.
+    const originalStorePointers: Record<string, string | undefined> = {};
+    for (const name of STORE_POINTER_ENV_VARS) {
+      originalStorePointers[name] = process.env[name];
+      delete process.env[name];
+    }
     try {
       if (options?.cwd) process.chdir(options.cwd as string);
-      const res = await runInProcess(command, options?.timeout ?? 25000);
+      const res = await runInProcess(command, options?.timeout ?? 25000, {
+        cwd: execOptionCwd(options?.cwd),
+        cwdIsExplicit: options?.cwd !== undefined,
+        worklogDir: options?.worklogDir,
+        sandbox: options?.sandbox,
+      });
       if (res.exitCode && res.exitCode !== 0) {
         const error: any = new Error(`Command failed: ${command}`);
         error.stdout = res.stdout ?? '';
@@ -218,6 +284,11 @@ export async function execAsync(command: string, options?: childProcess.ExecOpti
       }
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
     } finally {
+      for (const name of STORE_POINTER_ENV_VARS) {
+        const previous = originalStorePointers[name];
+        if (previous === undefined) delete process.env[name];
+        else process.env[name] = previous;
+      }
       try { process.chdir(originalCwd); } catch (_) {}
     }
   }
@@ -235,12 +306,25 @@ export const cliPath = path.join(projectRoot, 'src', 'cli.ts');
 export async function execWithInput(
   command: string,
   input: string,
-  options?: childProcess.ExecOptions
+  options?: childProcess.ExecOptions & { worklogDir?: string; sandbox?: boolean | string }
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   return await new Promise((resolve, reject) => {
     // Ensure the mocked PATH is passed to spawned children so tests that use
     // spawn (with shell) pick up the tests/cli/mock-bin git mock as well.
-    const env = { ...(options?.env || process.env) } as Record<string, string | undefined>;
+    // An explicit `options.env` is the caller's own environment and is honoured
+    // (the documented escape hatch for deliberately targeting another store);
+    // the ambient process.env is scrubbed of every store pointer first
+    // (WL-0MXRPB56O005N6R3), so a pointer exported by the invoking agent session
+    // cannot redirect a spawned fixture into the live store.
+    let env: Record<string, string | undefined>;
+    if (options?.env) {
+      env = { ...options.env } as Record<string, string | undefined>;
+    } else {
+      env = { ...process.env } as Record<string, string | undefined>;
+      for (const name of STORE_POINTER_ENV_VARS) {
+        delete env[name];
+      }
+    }
     try {
       const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
       const mockBin = path.join(projectRoot, 'tests', 'cli', 'mock-bin');
@@ -251,13 +335,34 @@ export async function execWithInput(
       // ignore
     }
 
-    const child = childProcess.spawn(rewriteCliCommandToBundle(command), {
-      shell: true,
-      cwd: options?.cwd,
-      env,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
+    // An explicit options.env is the caller's own escape hatch for targeting a
+    // specific store; an explicit store pointer there counts as a declared
+    // sandbox and is pinned with the same --worklog-dir value (flag > env).
+    let envDeclaredWorklogDir: string | undefined;
+    if (options?.env) {
+      for (const name of STORE_POINTER_ENV_VARS) {
+        const value = options.env[name];
+        if (typeof value === 'string' && value.trim() !== '') {
+          envDeclaredWorklogDir = value.trim();
+          break;
+        }
+      }
+    }
+    const child = childProcess.spawn(
+      rewriteCliCommandToBundle(command, {
+        cwd: execOptionCwd(options?.cwd),
+        cwdIsExplicit: options?.cwd !== undefined,
+        worklogDir: options?.worklogDir ?? envDeclaredWorklogDir,
+        sandbox: options?.sandbox,
+      }),
+      {
+        shell: true,
+        cwd: options?.cwd,
+        env,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe']
+      }
+    );
     _trackChild(child);
 
     let stdout = '';

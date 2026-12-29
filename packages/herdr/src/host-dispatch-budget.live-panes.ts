@@ -51,8 +51,9 @@ import { sessionIdFromSessionPath } from './downtime-worker.route-outcome.js';
  *
  *  - its agent status is NOT terminal ({@link isTerminalAgentStatus}); and
  *  - its pane id is NOT in the optional `finishedPaneIds` set (a session whose
- *    final assistant message ends with the `</end_session>` marker, computed by
- *    `finishedSessionPaneIds` from the SAME records). The marker is the
+ *    final assistant message carries the `</end_session>` marker line — as its
+ *    last content or immediately before the documented closing summary line —
+ *    computed by `finishedSessionPaneIds` from the SAME records). The marker is the
  *    authoritative "session ended" contract: a finished `implement` pane that
  *    settles to herdr status `idle`/`working` (pi alive at the prompt) would
  *    otherwise still count against its tier even after its ledger entry was

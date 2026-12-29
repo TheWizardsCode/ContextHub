@@ -79,13 +79,9 @@ import * as importExportModule from './database/import-export.js';
 // the package's public export surface stays unchanged (decomposition guard).
 import type { DependencyEdgePersistReport } from './database/import-export.js';
 
-export {
-  normalizeTitleForMatch,
-  UpdateIfMatchesResult,
-  GitTarget,
-  JsonlImportResult,
-  WorklogDatabaseServices,
-} from './database/context.js';
+export { normalizeTitleForMatch } from './database/context.js';
+// `export type` keeps the interface re-exports linkable under isolated ESM transpilers (WL-0MXRJ6VVT004BVS9).
+export type { UpdateIfMatchesResult, GitTarget, JsonlImportResult, WorklogDatabaseServices } from './database/context.js';
 
 // ── Injectable service types ────────────────────────────────────────────
 
@@ -879,12 +875,15 @@ export class WorklogDatabase {
    * Check if an item is part of an in-progress subtree by walking up the
    * parent chain. Returns true if any ancestor has status 'in-progress'.
    */
-  private isInProgressSubtree(item: WorkItem, allItems: WorkItem[]): boolean {
+  private isInProgressSubtree(item: WorkItem, allItems: WorkItem[], seen: Set<string> = new Set()): boolean {
     if (!item.parentId) return false;
+    // Cycle-safe (WL-0MXRJ6VVT004BVS9): a corrupt parent chain must not spin forever.
+    if (seen.has(item.parentId)) return false;
+    seen.add(item.parentId);
     const parent = allItems.find(p => p.id === item.parentId);
     if (!parent) return false;
     if (parent.status === 'in-progress') return true;
-    return this.isInProgressSubtree(parent, allItems);
+    return this.isInProgressSubtree(parent, allItems, seen);
   }
 
   /** Items this item depends on whose dependency is still active. Implementation in `./database/dependencies.js` (WL-0MVOBP6K0007574C). */

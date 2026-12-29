@@ -20,7 +20,7 @@
 import { resolveSprintViewWindow } from './browse-window.js';
 import { hasAuditLeaseCapability, removeOffer, type CoordinationEntry } from './coordination.js';
 import type { DowntimeLogEntry } from './downtime-log.js';
-import { orderCoordinationEntriesForDispatch } from './downtime-worker.fairness.js';
+import { eligibleOfferRoots, heldEntryTerminalHold, orderCoordinationEntriesForDispatchWithCeiling, withRunExceeded } from './downtime-worker.fairness.js';
 import {
   advanceRoundRobinCursor,
   isConsumedDispatchOutcome,
@@ -38,11 +38,15 @@ import {
   type HeadScanBase,
   type HeadScanHolds,
 } from './downtime-worker.head-scan.js';
+import { runLeaderRegistrationReconciliation } from './downtime-worker.registration-reconcile.js';
 import {
+  createOfferRejectionCollector,
   withOfferRejections,
-  type CoordinationOfferRejection,
-  type DispatchGateToken,
 } from './downtime-worker.offer-attribution.js';
+import {
+  isDependencyOfferQuarantined,
+  quarantineDependencyOffer,
+} from './downtime-worker.dependency-blocked.js';
 import {
   entryOffers,
   orderAdmissibleOffers,
@@ -50,11 +54,7 @@ import {
   type AdmissibleOffer,
 } from './downtime-worker.offer-selection.js';
 import { resolveTerminalOutcome } from './downtime-worker.terminal-reason.js';
-import {
-  DEPENDENCY_LOOKUP_FAILED_REASON,
-  createDependencyRecheckMemo,
-  isDependencyHoldOutcome,
-} from './downtime-worker.claim-dependency-guard.js';
+import { DEPENDENCY_BLOCKED_REASON, DEPENDENCY_LOOKUP_FAILED_REASON, createDependencyRecheckMemo, isDependencyHoldOutcome } from './downtime-worker.claim-dependency-guard.js';
 import {
   DEFAULT_DOWNTIME_AUDIT_BATCH_MAX,
   DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS,
@@ -112,9 +112,8 @@ import type { LocalPreference, LocalPreferenceMode } from './local-preference.js
 export type CoordinationLeaderDeps = CoordinationDeps & {
   /** Re-fetch one offered item in its own worklog root (dispatch-time re-validation). */
   fetchItem?(itemId: string, cwd: string): Promise<DowntimeItemResult>;
+  listWorklistPanes?(cwd: string): Promise<import('./project-workspaces.reconcile.js').LiveWorklistPane[] | null>;
 };
-
-
 /**
  * Leader-only dispatch from the shared coordination OFFER list
  * (WL-0MTK1ILM2009QYB2 "dispatcher == Herdr list head"): the
@@ -179,7 +178,7 @@ export type CoordinationLeaderDeps = CoordinationDeps & {
  * The machine-scoped run ledger (`downtime-run-ledger.ts`) is the fairness
  * metric's SINGLE run-length source (decision-log tail: fail-open fallback
  * only). It defers a root that already dispatched twice in succession behind its peers
- * while surplus capacity exists — ordering only, fail-open, no gate touched.
+ * at any free-slot count; no admissible peer ⇒ `fairness-run-exceeded` — ordering only, fail-open, no gate touched.
  *
  * Fail-closed at every boundary: a wl failure fetching an entry resolves
  * `wl-error` only when EVERY entry failed (a fully broken lookup — a
@@ -188,11 +187,11 @@ export type CoordinationLeaderDeps = CoordinationDeps & {
  *
  * ## Continuable holds and terminal-reason precedence
  *
- * A budget or dependency-READ refusal is a CONTINUABLE HOLD
- * (WL-0MWBT76WY00298AY, WL-0MXFE9MVF002AX4Y): the offer loop records the
- * first hold and tries the remaining offers; the own-head scan records it on
- * `HeadScanHolds` and steps on, so prep work ranked behind the refused/broken
- * candidate still dispatches. A `dependency-blocked` offer stays terminal. The
+ * A budget, dependency-READ or live `dependency-blocked` refusal is a
+ * CONTINUABLE HOLD (WL-0MWBT76WY00298AY, WL-0MXFE9MVF002AX4Y, WL-0MXYKKJGH000TMMS):
+ * the offer loop records the first hold and tries the remaining offers; the own-head
+ * scan records it on `HeadScanHolds` and steps on, so prep work behind a refused/broken
+ * candidate still dispatches; a live blocked offer is also quarantined for a TTL. The
  * terminal chain folds the holds in with a fixed precedence
  * (WL-0MWDDHVF2004PTYX AC2), reporting the neutral reason — never
  * `no-candidate`, no strike, no cooldown, no attempt-budget charge.
@@ -222,7 +221,7 @@ export async function dispatchFromCoordination(
     /**
      * Resolved `downtimeWorklogRoots` roots the leader may sweep (WL-0MVR8GDJ3008WY3Y O1): already validated/normalised by `loadSettings`; absent/empty ⇒ no sweep (AC6).
      */
-    registeredRoots?: readonly string[] },
+    registeredRoots?: readonly string[]; registrationReconcileMinutes?: number },
   now: number = Date.now(),
 ): Promise<DowntimeDispatchOutcome> {
   // Depth-aware audit-batch surface (parent WL-0MVEDM8OT007WDRS AC1–AC5):
@@ -302,20 +301,7 @@ async function dispatchFromCoordinationGated(
   // rejected at dispatch time records its id, root and the STABLE gate token,
   // so the terminal reason can never collapse them into a bare
   // `no-candidate`. Derived from the entries snapshot already read.
-  const offerRejections: CoordinationOfferRejection[] = [];
-  const rejectOffer = (
-    offer: { workItemId: string },
-    worklogRoot: string,
-    gate: DispatchGateToken,
-    assignee?: string,
-  ): void => {
-    offerRejections.push({
-      workItemId: offer.workItemId,
-      worklogRoot,
-      gate,
-      ...(assignee !== undefined && assignee.trim().length > 0 ? { assignee: assignee.trim() } : {}),
-    });
-  };
+  const { rejections: offerRejections, reject: rejectOffer } = createOfferRejectionCollector();
 
   // Dead-entry prune (WL-0MWFJTKGM006BHLQ): only entries whose instance
   // STOPPED CHECKING IN are pruned (leader check-in path) — LIVE offers
@@ -476,11 +462,10 @@ async function dispatchFromCoordinationGated(
   // Selection is a PURE READ (WL-0MWFIZ8H5005FVNN): the dispatching root is
   // charged only when its offer is CONSUMED below. A stale offer is removed
   // eagerly and dispatch continues to the next offer (WL-0MTMPIQBE001J41P).
-  const orderedEntries = await orderCoordinationEntriesForDispatch(entries, {
+  const { entries: orderedEntries, ceilingRoot } = await orderCoordinationEntriesForDispatchWithCeiling(entries, {
     coordinationDir: opts.coordinationDir,
     // Fallback only (ledger absent/unreadable): the leader's OWN rotated log.
-    countingCwd: opts.cwd,
-    surplusCapacity: opts.freeSlots === undefined || opts.freeSlots > 1,
+    countingCwd: opts.cwd, registeredRoots: opts.registeredRoots,
   });
 
   let fetchAttempts = 0;
@@ -512,7 +497,7 @@ async function dispatchFromCoordinationGated(
   for (const entry of orderedEntries) {
     if (entry.instanceId.length === 0) continue;
     const offers = entryOffers(entry);
-    if (offers.length === 0) continue;
+    if (offers.length === 0) { const h = heldEntryTerminalHold(entry); reviewHold ||= h.review; cooldownHold ||= h.cooldown; budgetHold ||= h.budget; inFlightHold ||= h.inFlight; continue; }
     const worklogRoot = entry.worklogRoot ?? entry.directory;
     // Rejections are per OFFER but the SUCCESS outcome describes one entry's
     // decision, so only THIS entry's slice rides along with a dispatch: a peer
@@ -691,6 +676,11 @@ async function dispatchFromCoordinationGated(
       admissible.length > 1 ? await reviewGateForRoot(worklogRoot) : null,
     );
     for (const chosen of ordered) {
+      // Quarantined dependency-blocked offer (WL-0MXYKKJGH000TMMS AC2): attributed and stepped over until the TTL lifts.
+      if (await isDependencyOfferQuarantined(opts.coordinationDir, worklogRoot, chosen.offer.workItemId, now)) {
+        rejectOffer(chosen.offer, worklogRoot, 'dependency-blocked');
+        continue;
+      }
       // Dispatch attempt (CAS claim → marker → host-budget admission → spawn).
       const outcome = await dispatchClaimedTier(
         deps,
@@ -721,7 +711,7 @@ async function dispatchFromCoordinationGated(
           advanceRoundRobinCursor(opts.coordinationDir, worklogRoot, now);
         }
         return withOfferRejections(
-          { ...outcome, attemptedRoot: worklogRoot },
+          withRunExceeded({ ...outcome, attemptedRoot: worklogRoot }, worklogRoot, ceilingRoot),
           offerRejections.slice(rejectionsBeforeEntry),
         );
       }
@@ -742,14 +732,17 @@ async function dispatchFromCoordinationGated(
         continue;
       }
       if (isDependencyHoldOutcome(outcome)) {
-        // `dependency-blocked` is a fact about the item: NEUTRAL and terminal
-        // for the tick — report the token, never fall through to no-candidate.
-        // A failed READ is scoped to ONE offer (WL-0MXFE9MVF002AX4Y AC2): the
-        // offer fails closed, but the tick continues, recording the per-offer
-        // hold (decision entry) and the terminal hold (AC3).
-        if (outcome.reason !== DEPENDENCY_LOOKUP_FAILED_REASON) return outcome;
-        ownHeadHolds.dependencyLookup ??= { reason: outcome.reason };
-        rejectOffer(chosen.offer, worklogRoot, 'dependency-lookup-failed');
+        // Both holds are item-scoped and CONTINUABLE (WL-0MXYKKJGH000TMMS): a live
+        // `dependency-blocked` offer is quarantined for the TTL and attributed;
+        // a failed READ fails the ONE offer closed (WL-0MXFE9MVF002AX4Y AC2).
+        // The tick steps on to the remaining offers/entries either way.
+        if (outcome.reason === DEPENDENCY_BLOCKED_REASON) {
+          await quarantineDependencyOffer(opts.coordinationDir, worklogRoot, chosen.offer.workItemId, now);
+          rejectOffer(chosen.offer, worklogRoot, 'dependency-blocked');
+        } else {
+          ownHeadHolds.dependencyLookup ??= { reason: DEPENDENCY_LOOKUP_FAILED_REASON };
+          rejectOffer(chosen.offer, worklogRoot, 'dependency-lookup-failed');
+        }
         continue;
       }
       if (outcome.reason === 'claim-rolled-back') {
@@ -907,6 +900,7 @@ async function dispatchFromCoordinationGated(
     }
   }
 
+  const reconciled = await runLeaderRegistrationReconciliation(deps, opts, now);
   // ── Registered-root sweep (parent WL-0MVR8GDJ3008WY3Y O1, AC1–AC6) ──
   // ONLY when the offer list yielded nothing dispatchable. Sweeps the resolved
   // `downtimeWorklogRoots` registry in round-robin order through the SAME
@@ -921,8 +915,8 @@ async function dispatchFromCoordinationGated(
     deps,
     {
       ...scanOptions,
-      coordinationDir: opts.coordinationDir,
-      ...(opts.registeredRoots !== undefined ? { registeredRoots: opts.registeredRoots } : {}),
+      coordinationDir: opts.coordinationDir, candidateRoots: eligibleOfferRoots(entries),
+      ...(reconciled.registeredRoots !== undefined ? { registeredRoots: reconciled.registeredRoots } : {}),
       ...(opts.browseItemCount !== undefined ? { browseItemCount: opts.browseItemCount } : {}),
       frozen,
     },
@@ -993,6 +987,8 @@ async function dispatchFromCoordinationGated(
     leaseCapabilityHold: offerRejections.some((r) => r.gate === 'lease-capability-absent'),
     auditBudgetHold,
     hostBudgetHold,
+    // WL-0MXYKKJGH000TMMS AC1: the terminal rung names the blocked offer.
+    dependencyBlockedItemId: offerRejections.find((r) => r.gate === 'dependency-blocked')?.workItemId,
     // WL-0MX1UYPAH006C0BU: the head read the audit rung's clarity evidence names.
     advertisedEntries: orderedEntries,
   });

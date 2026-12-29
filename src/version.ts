@@ -1,2 +1,2 @@
 // Auto-generated; do not edit.
-export const WORKLOG_VERSION = '1.5.1';
+export const WORKLOG_VERSION = '1.6.0';

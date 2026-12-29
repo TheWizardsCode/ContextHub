@@ -42,6 +42,7 @@ import {
   createDowntimeWorker,
   createLocalReserver,
   decisionHeaderToken,
+  dispatchDowntimeWork,
   estimateReservationTokens,
   localReservationSizingFromStatus,
   parseLocalReservationResponse,
@@ -49,6 +50,7 @@ import {
   type DowntimeWorkerDeps,
   type LocalReserveFetcher,
 } from './downtime-worker.js';
+import { dispatchClaimedTier } from './downtime-worker.dispatch-claims.js';
 import {
   ago,
   idleAllSlotsFree,
@@ -1284,5 +1286,143 @@ describe('dispatch reserve gate — capacity refusal precedes the reserve (AC6)'
     expect(fetchStub).not.toHaveBeenCalled();
     expect(deps.spawnAgentPane).not.toHaveBeenCalled();
     expect(recordedDecisions(recordDecision).some((d) => d.reason === 'prefill-cap')).toBe(true);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════
+// WL-0MXSIH134009QTG6 AC2 — no ticket on a refused dispatch, no re-mint
+// while a ticket is outstanding
+// ══════════════════════════════════════════════════════════════════════
+
+describe('reserve gate ordering and pending-ticket guard (WL-0MXSIH134009QTG6 AC2)', () => {
+  /** Drive one leaf dispatch directly (same deps object across ticks). */
+  function dispatchOnce(
+    deps: DowntimeWorkerDeps,
+    id = 'WL-PLAN-1',
+  ): ReturnType<typeof dispatchClaimedTier> {
+    const candidate = planCandidate(id) as unknown as Parameters<typeof dispatchClaimedTier>[2];
+    return dispatchClaimedTier(deps, 'plan', candidate, { model: 'plan', cwd: C2_CWD });
+  }
+
+  it('AC2: a host-budget refusal issues NO reservation ticket (reserve runs after admission)', async () => {
+    const fetchStub = fixtureFetcher(reserveGranted());
+    const deps = makeDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({ ok: true, items: [planCandidate()] }),
+      reserveLocalCapacity: createLocalReserver(
+        'http://proxy:8000',
+        fetchStub as unknown as LocalReserveFetcher,
+      ),
+      admitHostDispatch: vi.fn().mockResolvedValue({
+        admitted: false,
+        live: 2,
+        max: 2,
+        reason: 'host-budget-plan',
+      }),
+    });
+
+    const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: C2_CWD });
+
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('host-budget-plan');
+    // The refused tick never reached the reserve gate: zero tickets minted.
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(outcome.reservation).toBeUndefined();
+    // The claim is rolled back (re-selectable) and nothing spawned.
+    expect(deps.rollbackClaim).toHaveBeenCalledTimes(1);
+    expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+  });
+
+  it('AC2: a placement failure (anchor-unavailable) issues NO reservation ticket', async () => {
+    const fetchStub = fixtureFetcher(reserveGranted());
+    const deps = makeDeps({
+      getHerdrListHead: vi.fn().mockResolvedValue({ ok: true, items: [planCandidate()] }),
+      reserveLocalCapacity: createLocalReserver(
+        'http://proxy:8000',
+        fetchStub as unknown as LocalReserveFetcher,
+      ),
+      // No project workspace; the retained Dispatcher anchor is unavailable →
+      // placement fails BEFORE the reserve gate.
+      getDispatcherAnchor: vi.fn().mockResolvedValue(null),
+    });
+
+    const outcome = await dispatchDowntimeWork(deps, { model: 'plan', cwd: C2_CWD });
+
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('anchor-unavailable');
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(outcome.reservation).toBeUndefined();
+    expect(deps.rollbackClaim).toHaveBeenCalledTimes(1);
+    expect(deps.spawnAgentPane).not.toHaveBeenCalled();
+  });
+
+  it('AC2: repeated ticks for the same candidate REUSE an outstanding ticket instead of minting a new one', async () => {
+    const fetchStub = fixtureFetcher(reserveGranted());
+    const deps = makeDeps({
+      claimItem: vi.fn().mockResolvedValue({ ok: true }),
+      // First tick: the marker write fails after the ticket was granted → the
+      // ticket is released unused and the claim is rolled back.
+      recordDispatch: vi.fn().mockResolvedValue(false),
+      reserveLocalCapacity: createLocalReserver(
+        'http://proxy:8000',
+        fetchStub as unknown as LocalReserveFetcher,
+      ),
+    });
+
+    const first = await dispatchOnce(deps);
+    expect(first.dispatched).toBe(false);
+    expect(first.reservation).toMatchObject({
+      reservationTicket: expect.objectContaining({ id: 'tkt-granted-1' }),
+      reservationReleased: true,
+    });
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+
+    // Second tick for the SAME candidate: the outstanding ticket is still
+    // within its TTL, so it is reused — NO second reserve request.
+    (deps.recordDispatch as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+    const second = await dispatchOnce(deps);
+
+    expect(second.dispatched).toBe(true);
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+    const spawnOpts = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(spawnOpts.reservationTicketId).toBe('tkt-granted-1');
+    expect(deps.recordDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ reservationTicketId: 'tkt-granted-1' }),
+    );
+    // The pending ticket was spent by the successful spawn: a THIRD tick is
+    // free to ask again (the ledger entry was cleared, not left behind).
+    const third = await dispatchOnce(deps);
+    expect(third.dispatched).toBe(true);
+    expect(fetchStub).toHaveBeenCalledTimes(2);
+  });
+
+  it('AC2: an expired outstanding ticket is replaced by a fresh reserve', async () => {
+    const fetchStub = fixtureFetcher(reserveGranted());
+    const deps = makeDeps({
+      claimItem: vi.fn().mockResolvedValue({ ok: true }),
+      recordDispatch: vi.fn().mockResolvedValue(false),
+      reserveLocalCapacity: createLocalReserver(
+        'http://proxy:8000',
+        fetchStub as unknown as LocalReserveFetcher,
+      ),
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const first = await dispatchOnce(deps, 'WL-PLAN-EXP');
+      expect(first.dispatched).toBe(false);
+      expect(fetchStub).toHaveBeenCalledTimes(1);
+
+      // Past the fixture grant's TTL (`ttl_s: 30`) — the stale ticket can no
+      // longer be honoured, so a fresh one is minted.
+      vi.setSystemTime(1_000_000 + 31_000);
+      (deps.recordDispatch as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+      const second = await dispatchOnce(deps, 'WL-PLAN-EXP');
+
+      expect(second.dispatched).toBe(true);
+      expect(fetchStub).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

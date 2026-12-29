@@ -120,6 +120,25 @@ Passing raw rows or omitting the description reintroduces the zero-row skew
 `tests/unit/audit-fingerprint-ac-resolver.test.ts` asserts every call site binds
 `acceptanceCriteria` to the resolver and threads the description.
 
+### The freshness gate and the re-audit verdict diff (WL-0MXMGGPZC009V7RS)
+
+The freshness gate stays authoritative: a re-audit whose stored fingerprint
+still matches the item's current content short-circuits to the stored report,
+so the diff below can only appear after a **forced** (`--force`) or **stale**
+re-audit. On that path the SorraAgents audit runner
+(`skill/audit/scripts/audit_runner.py`) compares the new AC verdicts with the
+verdicts parsed from the stored audit report, keyed on unchanged criterion
+text. When a criterion's verdict differs, the runner prints
+`Verdict changed vs previous audit:` on stderr and records the same difference
+under `## Verdict Changes vs Previous Audit` in the report.
+
+The diff is **advisory only**: it adds no blocking condition and never changes
+`Ready to close` (`readyToClose`) — the run's own verdict computation stands.
+An absent or unparsable stored audit, or an identical verdict set, emits
+nothing and is not an error. The runner-side change is tracked by SorraAgents
+work item **SA-0MXTB7UIP005ZC8H** (cross-repo origin: this ContextHub epic,
+**WL-0MXMGGPZC009V7RS**).
+
 ## Manual (synthetic) audit writes
 
 Every manual audit write records a fingerprint, including manual approvals

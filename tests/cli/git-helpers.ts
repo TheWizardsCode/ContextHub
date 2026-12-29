@@ -1,6 +1,11 @@
 import { execAsync } from './cli-helpers.js';
 import * as fs from 'fs';
 import * as path from 'path';
+import { STORE_POINTER_ENV_VARS } from './store-pointer-env.js';
+
+// Re-exported so the per-invocation helper list is namespaced alongside
+// `REPOSITORY_OVERRIDE_ENV_VARS` (mirrors the framework store_pointer_env.py).
+export { STORE_POINTER_ENV_VARS };
 
 const __dirname = path.dirname(new URL(import.meta.url).pathname);
 
@@ -73,6 +78,11 @@ export function realGitPath(): string {
  * own repository — corrupting the enclosing gate's evidence and failing the
  * fixture itself (WL-0MVWRR4GD001M9LA).
  *
+ * The worklog store-pointer variables (`STORE_POINTER_ENV_VARS`, mirroring
+ * `skill/shared/store_pointer_env.py`) are scrubbed unconditionally as well:
+ * a fixture always pins its store with an explicit `--worklog-dir` flag, so no
+ * ambient `WL_WORKLOG_DIR` may reach a fixture command (WL-0MXRPB56O005N6R3).
+ *
  * An explicitly supplied base value wins over the scrub, so a test that
  * deliberately targets an index / `GIT_DIR` can pass them in `base`. Do NOT
  * spread the ambient `process.env` into `base` — pass no argument to scrub
@@ -89,6 +99,13 @@ export function fixtureGitEnv(base?: NodeJS.ProcessEnv): Record<string, string> 
     delete env[name];
     const explicit = base?.[name];
     if (explicit !== undefined) env[name] = explicit;
+  }
+  // Store pointers are scrubbed unconditionally: unlike a git repository
+  // override (which a fixture may deliberately target), a Worklog store is
+  // always pinned with an explicit `--worklog-dir` flag, never an ambient env
+  // pointer (WL-0MXRPB56O005N6R3).
+  for (const name of STORE_POINTER_ENV_VARS) {
+    delete env[name];
   }
   return env;
 }

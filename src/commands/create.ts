@@ -21,6 +21,7 @@ import {
 } from '../acceptance-criteria-guard.js';
 import { recordDemotionAuditTrail } from '../demotion-audit.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
+import { isParentCycleError, PARENT_CYCLE_ERROR_CODE } from '../parent-cycle-error.js';
 
 /**
  * Default dedup match window for `wl create` (WL-0MSTNG2QF0049B97): retried
@@ -315,26 +316,40 @@ export default function register(ctx: PluginContext): void {
         }
       }
 
-      const item = db.createWithNextSortIndex({
-        title: options.title,
-        description: description,
-        status: normalizedStatus as WorkItemStatus,
-        priority: (options.priority || 'medium') as WorkItemPriority,
-        parentId,
-        tags: options.tags ? options.tags.split(',').map((t: string) => t.trim()) : [],
-        assignee: options.assignee || '',
-        stage: normalizedStage,
-        risk: (options.risk || '') as WorkItemRiskLevel | '',
-        effort: (options.effort || '') as WorkItemEffortLevel | '',
-        issueType: options.issueType || '',
-        createdBy: options.createdBy || '',
-        deletedBy: options.deletedBy || '',
-        deleteReason: options.deleteReason || '',
-        startOn: startOnValue,
-        needsProducerReview: (options.needsProducerReview !== undefined) ?
-          (['true','yes','1'].includes(String(options.needsProducerReview).toLowerCase())) :
-          false,
-      });
+      let item: WorkItem;
+      try {
+        item = db.createWithNextSortIndex({
+          title: options.title,
+          description: description,
+          status: normalizedStatus as WorkItemStatus,
+          priority: (options.priority || 'medium') as WorkItemPriority,
+          parentId,
+          tags: options.tags ? options.tags.split(',').map((t: string) => t.trim()) : [],
+          assignee: options.assignee || '',
+          stage: normalizedStage,
+          risk: (options.risk || '') as WorkItemRiskLevel | '',
+          effort: (options.effort || '') as WorkItemEffortLevel | '',
+          issueType: options.issueType || '',
+          createdBy: options.createdBy || '',
+          deletedBy: options.deletedBy || '',
+          deleteReason: options.deleteReason || '',
+          startOn: startOnValue,
+          needsProducerReview: (options.needsProducerReview !== undefined) ?
+            (['true','yes','1'].includes(String(options.needsProducerReview).toLowerCase())) :
+            false,
+        });
+      } catch (error) {
+        if (!isParentCycleError(error)) {
+          throw error;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        output.error(message, {
+          success: false,
+          error: PARENT_CYCLE_ERROR_CODE,
+          message,
+        });
+        process.exit(1);
+      }
 
       // Back-fill the criteria extracted from the description before the
       // audit is persisted, so a create-time audit hashes the same rows the

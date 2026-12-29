@@ -27,6 +27,8 @@ import {
   type GitTarget,
 } from '../../src/sync.js';
 import { GitTimeoutError } from '../../src/sync/git-exec.js';
+import { withStorePublishLock } from '../../src/mutation-lock.js';
+import { getLockPathForPublish } from '../../src/file-lock.js';
 import { realGitPath, fixtureGitEnv } from '../cli/git-helpers.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
 
@@ -163,6 +165,34 @@ describe('push wall-clock bound', () => {
     fs.chmodSync(shimPath, 0o755);
     process.env.PATH = `${shimDir}${path.delimiter}${realGitPath()}`;
   }
+
+  it(
+    'releases the store publishing lock after a hung push so the awaiting caller settles',
+    async () => {
+      installHangingPushShim();
+      const publishLockPath = getLockPathForPublish(repos.dataPath);
+      const startedAt = Date.now();
+      let caught: unknown;
+
+      try {
+        await withStorePublishLock(repos.dataPath, () =>
+          gitPushDataFileToBranch(repos.dataPath, 'sync worklog data', TARGET)
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      // The awaited push caller settled (bounded), not hung forever.
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(caught).toBeInstanceOf(GitTimeoutError);
+      // The store publishing lock was released on the rejection path — the
+      // next publisher can acquire it without `wl unlock`.
+      expect(fs.existsSync(publishLockPath)).toBe(false);
+      const reacquired = await withStorePublishLock(repos.dataPath, async () => 'reacquired');
+      expect(reacquired).toBe('reacquired');
+    },
+    30_000
+  );
 
   it(
     'bounds a hung incremental push, retains the JSONL and kills the tree',

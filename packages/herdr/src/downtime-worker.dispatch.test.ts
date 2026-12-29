@@ -79,7 +79,7 @@ describe('dispatch selection', () => {
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args (status/stage guard)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-ABC',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',
@@ -108,7 +108,7 @@ describe('dispatch selection', () => {
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args (status/stage guard)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-DEF',
-      { status: 'open', stage: 'idea' },
+      { status: 'open', stage: 'idea', assignee: 'Intake (D)' },
       '/repo',
       undefined,
       'intake',
@@ -173,7 +173,7 @@ describe('dispatch selection', () => {
     // Observable contract: deps.claimItem boundary CAS call — sole channel proving the claim args (status/stage guard)
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-IDE',
-      { status: 'open', stage: 'idea' },
+      { status: 'open', stage: 'idea', assignee: 'Intake (D)' },
       '/repo',
       undefined,
       'intake',

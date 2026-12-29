@@ -207,6 +207,62 @@ describe('MyFeature', () => {
 4. **Arrange-Act-Assert** - Structure tests with clear setup, execution, and verification phases
 5. **Test edge cases** - Include tests for error conditions and boundary cases
 
+### Environment isolation (`WL_WORKLOG_DIR`)
+
+Driven agent sessions export `WL_WORKLOG_DIR` pointing at the real store.
+Because the CLI resolves its store as **flag > env > cwd**
+(`src/worklog-paths.ts`), an inherited variable would redirect test-spawned
+`create`/`next` calls away from the test's temp directory and into the live
+store (`WL-0MXPCY8XU005ELFX`, incident `WL-0MXRPAUFW008TVN0`).
+
+The store pointer is scrubbed at two independent layers, mirroring the
+`GIT_*` repository-override precedent (`WL-0MVWRR4GD001M9LA`):
+
+1. **Suite-wide** (`tests/setup-tests.ts`): every entry in the store-pointer
+   set is deleted once, before any test file runs, so even a direct
+   `vitest run` / `npm test` from a driven session is hermetic.
+2. **Per invocation** (`tests/cli/cli-helpers.ts` and `tests/cli/git-helpers.ts`):
+   `execAsync` scrubs the set from both execution paths (the subprocess
+   environment copy and the in-process `runInProcess` call, temporarily
+   deleting and then restoring `process.env`), `execWithInput` scrubs the
+   ambient environment of every command it spawns, and `fixtureGitEnv()`
+   scrubs the same list from every fixture git environment.
+
+The shared TypeScript list `STORE_POINTER_ENV_VARS`
+(`tests/cli/store-pointer-env.ts`, re-exported by `git-helpers.ts`) mirrors the
+agent-framework constant `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`
+— currently the sole entry `WL_WORKLOG_DIR` (recorded assumption); a future
+entry must be added to it and to `tests/setup-tests.ts` together. If a test
+needs a specific store, it should either pass `--worklog-dir <path>` explicitly
+(the flag wins) or use `execWithInput` with an explicit `options.env`.
+
+Both repo-side layers sit under the **runner-side** scrub: the test skill's
+suite-command env builder (`test_runner.subprocess_env_with_scrubbed_overrides`
+→ `run_tests._suite_command_env`) calls
+`skill/shared/store_pointer_env.py::scrub_store_pointers()`
+(SA-0MXPLVKQA000GLNA) on every test subprocess environment. The suite-wide and
+per-invocation scrubs are defence-in-depth for callers that bypass the runner
+(a direct `vitest run` / `npm test` from a driven session).
+
+The pointer scrub is only one of the two leaks. The other is closed by the
+**harness-side store sandbox** (`WL-0MXRPB8QK000WMKX`): `tests/cli/cli-bundle.ts`
+(spawn path) and `tests/cli/cli-inproc.ts` (in-process path) are the central
+choke points that pin every fixture `wl` invocation to a sandbox store via
+`tests/cli/store-sandbox.ts` (`CLI_STORE_SANDBOX_DEFAULT` /
+`INPROC_STORE_SANDBOX_DEFAULT` both `true`), failing loudly when an invocation
+would resolve the repository's real `.worklog` — including a cwd inside a
+managed worktree, where `resolveWorklogDir()`'s deliberate worktree → main-store
+rule applies (product behaviour, unchanged). The auditable `OPT_OUT_FILES` list
+lives in `tests/unit/cli-store-sandbox-guard.ts`; see
+`docs/dev/worktree-isolation.md` § Fixture-sandbox invariant for the full
+contract and diagnostics.
+
+The regression guards live in `tests/cli/worklog-dir-env-isolation.test.ts`,
+`tests/cli/store-pointer-leak.test.ts`,
+`tests/cli/worktree-bundle-store-isolation.test.ts`,
+`tests/cli/cli-store-sandbox.test.ts` and
+`tests/unit/no-unsandboxed-cli-store.test.ts`.
+
 ## Continuous Integration
 
 Tests run automatically on:
