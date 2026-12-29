@@ -18,7 +18,7 @@
  * log, offer computation, attribution helper) — never the barrel.
  */
 
-import { getEntry, removeEntry, upsertEntry, toOfferBucket, AUDIT_LEASE_CAPABILITY, type CoordinationEntry, type CoordinationOffer } from './coordination.js';
+import { getEntry, removeEntry, upsertEntry, toOfferBucket, AUDIT_LEASE_CAPABILITY, DEFAULT_HELD_DEMAND_TTL_MS, type CoordinationEntry, type CoordinationOffer } from './coordination.js';
 import {
   appendCoordinationLogEntry,
   type CoordinationLogPolicy,
@@ -34,7 +34,7 @@ import {
   computeMostImportantItem,
   type CoordinationDeps,
 } from './downtime-worker.coordination.js';
-import type { EmptyOfferAttribution } from './downtime-worker.offer-attribution.js';
+import type { EmptyOfferAttribution, EmptyOfferReason } from './downtime-worker.offer-attribution.js';
 
 /**
  * The flat log fields for one emptied check-in (AC1). The check-in entry
@@ -96,6 +96,11 @@ export async function runCoordinationCheckIn(
      * defaults to the documented constants in `downtime-log.ts`.
      */
     coordinationLogPolicy?: CoordinationLogPolicy;
+    /**
+     * Held-demand entry TTL (WL-0MXPE7FAE006263S R2); defaults to
+     * `DEFAULT_HELD_DEMAND_TTL_MS`. Injectable for deterministic tests.
+     */
+    heldEntryTtlMs?: number;
   },
   now: number = Date.now(),
 ): Promise<{ offered: string | null; updated: boolean }> {
@@ -147,13 +152,88 @@ export async function runCoordinationCheckIn(
     return { offered: current?.workItemId ?? null, updated: false };
   }
   if (!('candidate' in result)) {
-    // Genuinely nothing dispatchable (`noCandidate`), the deep-queue hold
-    // left nothing offerable (`reviewQueueHold`, WL-0MTTSWC1X005P4VD), or a
-    // stalled pane was resumed in place (`stalledResume`,
-    // WL-0MUYMBSA90092QV2) — either way the own entry is removed (no dead
-    // offers; the owner re-offers once work becomes offerable). The caller
-    // distinguishes the reasons via the probe path (reviewQueueHold and
-    // stalledResume must never pause).
+    // Held-demand retention (WL-0MXPE7FAE006263S, R2): a root whose demand is
+    // HELD by a gate (deep review queue, non-terminal cooldown, attempt
+    // budget, in-flight pane) is NOT removed on check-in — it is published as
+    // a denominator-only entry (`offers: []`, `heldReason`, `windowSize`) with
+    // a bounded `heldUntil` TTL so the fairness metric can distinguish held
+    // demand from no demand. Once the TTL elapses the entry reverts to
+    // removal (pre-feature behaviour).
+    const heldReason: EmptyOfferReason | null =
+      'reviewQueueHold' in result && result.reviewQueueHold
+        ? 'review-queue-hold'
+        : 'nonTerminalCooldownHold' in result && result.nonTerminalCooldownHold
+          ? 'non-terminal-cooldown'
+          : 'attemptBudgetHold' in result && result.attemptBudgetHold
+            ? 'attempt-budget-exhausted'
+            : 'inFlightHold' in result && result.inFlightHold
+              ? 'in-flight-hold'
+              : null;
+    if (heldReason !== null) {
+      const attribution =
+        result.attribution ?? { reason: heldReason, windowSize: 0 };
+      const windowSize = attribution.windowSize;
+      const ttlMs = coordinator.heldEntryTtlMs ?? DEFAULT_HELD_DEMAND_TTL_MS;
+      const nowIso = new Date(now).toISOString();
+      const existingHeldUntil =
+        current !== null &&
+        typeof current.heldReason === 'string' &&
+        typeof current.heldUntil === 'string'
+          ? Date.parse(current.heldUntil)
+          : NaN;
+      // A held entry past its bounded TTL reverts to removal.
+      if (Number.isFinite(existingHeldUntil) && now >= existingHeldUntil) {
+        const removed = removeEntry(coordinator.coordinationDir, coordinator.instanceId) !== null;
+        void appendCoordinationLogEntry(
+          coordinator.cwd,
+          {
+            kind: 'coordination',
+            operation: 'checkin',
+            instanceId: coordinator.instanceId,
+            workItemId: null,
+            ...emptyOfferLogFields(attribution),
+            at: nowIso,
+          },
+          coordinator.coordinationLogPolicy,
+        );
+        return { offered: null, updated: removed };
+      }
+      const heldUntilIso = Number.isFinite(existingHeldUntil)
+        ? new Date(existingHeldUntil).toISOString()
+        : new Date(now + ttlMs).toISOString();
+      const heldEntry: CoordinationEntry = {
+        instanceId: coordinator.instanceId,
+        workItemId: '',
+        directory: coordinator.cwd,
+        worklogRoot: coordinator.cwd,
+        assignedAt: current?.assignedAt ?? nowIso,
+        lastUpdated: nowIso,
+        offers: [],
+        heldReason,
+        windowSize,
+        heldUntil: heldUntilIso,
+        capabilities: [AUDIT_LEASE_CAPABILITY],
+      };
+      const updated = upsertEntry(coordinator.coordinationDir, heldEntry);
+      void appendCoordinationLogEntry(
+        coordinator.cwd,
+        {
+          kind: 'coordination',
+          operation: 'checkin',
+          instanceId: coordinator.instanceId,
+          workItemId: null,
+          ...emptyOfferLogFields(attribution),
+          at: nowIso,
+        },
+        coordinator.coordinationLogPolicy,
+      );
+      return { offered: null, updated };
+    }
+    // Genuinely nothing dispatchable (`noCandidate`), or a stalled pane was
+    // resumed in place (`stalledResume`, WL-0MUYMBSA90092QV2) — the own entry
+    // is removed (no dead offers; the owner re-offers once work becomes
+    // offerable). The caller distinguishes the reasons via the probe path
+    // (stalledResume must never pause).
     const removed = removeEntry(coordinator.coordinationDir, coordinator.instanceId) !== null;
     // Audit trail (WL-0MSXHAE290067VAL): log the emptied check-in, now with
     // the machine-readable empty-offer reason (WL-0MVR8FKMU009XTED AC1).

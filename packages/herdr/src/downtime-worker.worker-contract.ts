@@ -686,8 +686,9 @@ export interface DowntimeWorkerDeps {
    * touching the filesystem. Fail-closed: a throw is swallowed.
    */
   recordDecision?(entry: CoordinationLogEntry, cwd: string): Promise<void>;
+  /** Live `Work Items` pane read for registration reconciliation (WL-0MXH1A2BP002OBCX). */
+  listWorklistPanes?(cwd: string): Promise<import('./project-workspaces.reconcile.js').LiveWorklistPane[] | null>;
 }
-
 /**
  * Per-tick configuration; re-read every tick so settings apply live.
  *
@@ -760,7 +761,7 @@ export interface DowntimeWorkerConfig {
      * `registeredRoots`. Optional for backward compat — absent/empty means no
      * sweep, i.e. today's behaviour byte-for-byte (parent AC6).
      */
-    registeredRoots?: readonly string[];
+    registeredRoots?: readonly string[]; /** Registration reconciliation cadence minutes (default 10; <=0 disables). */ registrationReconcileMinutes?: number;
     /**
      * Depth-aware audit-batch cap (`downtimeAuditBatchMax`, parent
      * WL-0MVEDM8OT007WDRS AC1). Optional for backward compat — defaults to
@@ -832,7 +833,7 @@ export interface DowntimeWorkerConfig {
      * `coordinationLogMaxEntries × (1 + coordinationLogMaxRotatedFiles)`
      * entries and never falls below
      * `coordinationLogMaxEntries × coordinationLogMaxRotatedFiles + 1`.
-     * Defaults (500/file, 3 rotated: always 1,501–2,000 entries; retained TIME depends on the tick rate — measured ≈ 207 decisions/hour gives ≈ 6.5–9.7 h, NOT ≥ 24 h) come from
+     * Defaults (1,000/file, 4 rotated: always 4,001–5,000 entries; 12 h at the 10 s tick cadence fits even at one row/tick = 4,320 rows; measured ≈ 207/hour gives ≈ 24 h) come from
      * `COORDINATION_LOG_MAX_ENTRIES` / `COORDINATION_LOG_MAX_ROTATED_FILES`
      * in `downtime-log.ts`, and values are clamped by
      * `resolveCoordinationLogPolicy` (10–10,000 entries, 0–20 siblings;
@@ -854,6 +855,7 @@ export interface DowntimeWorkerConfig {
      */
     paneLifecycleIntervalMs?: number;
     auditLeaseRenewIntervalMs?: number; // WL-0MXMH5WB10025E19 AC1: renewal sweep cadence, default 10 min (floored 60 s), inside the 1 h proxy TTL.
+    fairnessSelfCheckIntervalMs?: number; // WL-0MXPE9D5Y001G1F1: fairness self-check cadence, default 30 min (the per-window rate limit for fairness-violation records).
     /**
      * Pane-close reaper scheduling (WL-0MUJL1NAH0042GOS). Optional — when
      * absent the reaper does not run. `enabled` gates the pass, `intervalMs`
@@ -914,13 +916,11 @@ export interface DowntimeWorkerConfig {
    */
   leaderCheckInIntervalMs?: number;
 }
-
 export interface DowntimeWorkerTickResult {
   polled: boolean;
   dispatched: boolean;
   idle: boolean;
 }
-
 export interface DowntimeWorker {
   /** One poll + evaluation + possible dispatch. Call from the scheduler task. */
   tick(): Promise<DowntimeWorkerTickResult>;

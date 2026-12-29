@@ -294,7 +294,7 @@ describe('dispatchFromCoordination', () => {
     // CAS guard = the item's actual retired stage (race-safe) + migration.
     const claimArgs = claimItem.mock.calls[0];
     expect(claimArgs[0]).toBe('WL-RETIRED');
-    expect(claimArgs[1]).toEqual({ status: 'open', stage: 'in_progress' });
+    expect(claimArgs[1]).toEqual({ status: 'open', stage: 'in_progress', assignee: 'Risk-effort (D)' });
     expect(claimArgs[3]).toBe('plan_complete');
     const spawnCall = (deps.spawnAgentPane as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
     expect(spawnCall).toContain('/skill:effort-and-risk WL-RETIRED');
@@ -798,7 +798,14 @@ describe('dispatchFromCoordination', () => {
     const reloaded = loadRoundRobinCursor(testDir);
     expect(reloaded['/roots/contexthub']).toBe('2026-09-02T00:00:00.000Z');
     const raw = readFileSync(join(testDir, ROUND_ROBIN_BY_ROOT_FILE_NAME), 'utf-8');
-    expect(JSON.parse(raw)['/roots/contexthub']).toBe('2026-09-02T00:00:00.000Z');
+    // Schema v2 (WL-0MXPE8EC90057W3N): the legacy timestamp lives at
+    // `roots[root].lastServed` and stays readable through the flat loader.
+    const parsed = JSON.parse(raw) as {
+      version: number;
+      roots: Record<string, { lastServed?: string }>;
+    };
+    expect(parsed.version).toBe(2);
+    expect(parsed.roots['/roots/contexthub'].lastServed).toBe('2026-09-02T00:00:00.000Z');
   });
 });
 
@@ -3088,7 +3095,7 @@ describe('review-queue depth gate — coordination leader path (WL-0MTTSWC1X005P
     expect(result.kind).toBe('implement');
   });
 
-  it('runCoordinationCheckIn: a reviewQueueHold result removes the own (unofferable) entry', async () => {
+  it('runCoordinationCheckIn: a reviewQueueHold result retains a held-demand entry (WL-0MXPE7FAE006263S)', async () => {
     const deps = makeCoordinationDeps({
       getHerdrListHead: vi.fn().mockResolvedValue({
         ok: true,
@@ -3099,7 +3106,13 @@ describe('review-queue depth gate — coordination leader path (WL-0MTTSWC1X005P
     writeCoordinationFile(testDir, { version: 1, entries: [makeEntry('inst-1', 'WL-OLD', '/repo')] });
     const result = await runCoordinationCheckIn(deps, { cwd: '/repo', coordinationDir: testDir, instanceId: 'inst-1', browseItemCount: 20 });
     expect(result.offered).toBe(null);
-    expect(getEntry(testDir, 'inst-1')).toBe(null);
+    // Held demand is retained as a denominator-only entry (no offers, stable
+    // hold reason, bounded TTL) instead of being removed.
+    const entry = getEntry(testDir, 'inst-1');
+    expect(entry).not.toBe(null);
+    expect(entry?.offers).toEqual([]);
+    expect(entry?.heldReason).toBe('review-queue-hold');
+    expect(entry?.windowSize).toBeGreaterThan(0);
   });
 
   it('worker tick: a deep queue with only a held implement offer never pauses and keeps polling (AC2/AC3)', async () => {
@@ -3158,10 +3171,10 @@ describe('review-queue depth gate — coordination leader path (WL-0MTTSWC1X005P
         fetchItem: vi.fn().mockResolvedValue({ ok: true, info: implementOffer('WL-IMP', 'high') }),
       });
       // An OLD entry already floats for this instance; with the queue deep
-      // and its head a held non-critical implement, the check-in must REMOVE
-      // it (nothing offerable) — but the removal only happens if the
-      // check-in actually RAN (the sprint-complete auto-disable that halted
-      // check-ins before leader-election is removed).
+      // and its head a held non-critical implement, the check-in must REPLACE
+      // it with the retained held-demand entry (no stale offer) — but that
+      // only happens if the check-in actually RAN (the sprint-complete
+      // auto-disable that halted check-ins before leader-election is removed).
       writeCoordinationFile(testDir, { version: 1, entries: [makeEntry('inst-x', 'WL-OLD', '/repo')] });
       const { worker } = makeCoordWorker({ coordinationDir: testDir, instanceId: 'inst-x', depsOverrides: deps });
 
@@ -3169,9 +3182,11 @@ describe('review-queue depth gate — coordination leader path (WL-0MTTSWC1X005P
       await worker.tick();
       expect(worker.isLeader).toBe(true);
       expect(worker.lastDispatchAt).toBe(null); // nothing dispatched — held
-      // The check-in ran: the hold result removed the own (unofferable) entry
-      // rather than floating a held implement.
-      expect(getEntry(testDir, 'inst-x')).toBe(null); // own stale offer removed by the check-in
+      // The check-in ran: the stale offer was replaced by the retained
+      // held-demand entry (heldReason + empty offers) rather than floated.
+      const held = getEntry(testDir, 'inst-x');
+      expect(held?.offers).toEqual([]);
+      expect(held?.heldReason).toBe('review-queue-hold');
       // The worker is NOT disabled by queue depth — polling continues.
       vi.setSystemTime(T0 + 60_001);
       const attempt = await worker.tick();

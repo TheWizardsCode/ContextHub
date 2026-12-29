@@ -17,10 +17,11 @@ import sys
 import time
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_SCRIPTS = _REPO_ROOT / "scripts"
-if str(_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS))
+# The scripts directory must be on sys.path before the module under test is
+# imported. The path is spelled out inline (no module-level assignment before
+# the import) so the import below stays in the import block for linter E402.
+if str(Path(__file__).resolve().parent.parent / "scripts") not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import prune_audit_debug_logs as mod
 

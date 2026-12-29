@@ -231,6 +231,12 @@ the TUI icon path (`stageDisplayIcon`), the `in_review` ordering predicate
    that is a different, pipeline-skip decision and is deliberately not used as
    the currency predicate here.)
 
+On a forced or stale re-audit the SorraAgents audit runner additionally prints a
+`Verdict changed vs previous audit:` line on stderr when a criterion's verdict
+differs from the stored audit — advisory only, never changing `Ready to close`
+(WL-0MXMGGPZC009V7RS; see
+[`docs/dev/audit-fingerprint.md`](./dev/audit-fingerprint.md)).
+
 Freshness is **atomic**: `saveAuditResult` — the path behind `wl audit-set`,
 `wl update --audit-text`, and the audit runner's `persist_audit.py` (see
 `packages/shared/src/persistent-store.ts`) — writes the `audit_results` row

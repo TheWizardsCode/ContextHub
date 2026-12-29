@@ -63,6 +63,12 @@ export function refusalDecisionFields(
     ...base,
     ...fairness,
     ...(reservationRefused ? { reservationReason: outcome.reason } : {}),
+    // Item-scoped terminal refusals carry the offending item id as `itemId`
+    // (WL-0MXZCT8FC001QXYT) so the watchdog's decision-log reader (which reads
+    // `e.itemId`) can name the item from the row alone. Absent when unscoped.
+    ...(outcome.workItemId !== undefined && outcome.workItemId.length > 0
+      ? { itemId: outcome.workItemId }
+      : {}),
     ...(outcome.offerRejections !== undefined ? { offerRejections: outcome.offerRejections } : {}),
     ...(outcome.budget !== undefined ? { budget: outcome.budget } : {}),
     // Audit-budget clarity (WL-0MX1UYPAH006C0BU): the silent implement-cap hold

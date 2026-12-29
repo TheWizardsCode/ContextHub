@@ -52,6 +52,9 @@ interface RouteLogEntry {
 interface LocalPreferenceModule {
   LOCAL_PREFERENCE_ENV_VAR: string;
   LOCAL_PREFERENCE_HEADER: string;
+  LOCAL_RESERVATION_HEADER: string;
+  LOCAL_RESERVATION_TICKET_ENV_VAR: string;
+  resetReservationTicketState(): void;
   LOCAL_ROUTE_HEADER: string;
   LOCAL_FALLBACK_REASON_HEADER: string;
   LOCAL_ROUTE_LOG_FILE: string;
@@ -278,6 +281,122 @@ describe('appendRouteLogEntry (C4-AC2)', () => {
     // Newest entries survive; the two oldest seeds rolled off.
     expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ at: 'newest-2' });
     expect(JSON.parse(lines[0])).toMatchObject({ at: 't2' });
+  });
+});
+
+// ── X-Local-Reservation ticket injection (WL-0MXSIH134009QTG6 AC1) ─────
+//
+// A dispatched pane is granted a single-use reservation ticket
+// (`PI_LOCAL_RESERVATION_TICKET`, forwarded by herdr as `--reservation-ticket`).
+// The pane's FIRST provider request must carry it as `X-Local-Reservation` so
+// the proxy can claim the reservation; later turns must NEVER reuse it.
+
+describe('X-Local-Reservation ticket injection (WL-0MXSIH134009QTG6 AC1)', () => {
+  const TICKET_ENV = 'PI_LOCAL_RESERVATION_TICKET';
+
+  /** Register a fresh hook set with the in-process ticket state reset. */
+  async function registerFresh(): Promise<{
+    mod: LocalPreferenceModule;
+    handlers: Record<string, (event: Record<string, unknown>, ctx?: unknown) => void>;
+  }> {
+    const mod = await loadModule();
+    mod.resetReservationTicketState();
+    const handlers: Record<string, (event: Record<string, unknown>, ctx?: unknown) => void> = {};
+    mod.registerLocalPreference({
+      on: (event, handler) => {
+        handlers[event] = handler;
+        return () => {
+          delete handlers[event];
+        };
+      },
+    });
+    return { mod, handlers };
+  }
+
+  it('pins the reservation header and ticket env-var contract', async () => {
+    const { mod } = await registerFresh();
+    expect(mod.LOCAL_RESERVATION_HEADER).toBe('X-Local-Reservation');
+    expect(mod.LOCAL_RESERVATION_TICKET_ENV_VAR).toBe(TICKET_ENV);
+  });
+
+  it('AC1: the first request carries the granted ticket; later requests never reuse it', async () => {
+    const { handlers } = await registerFresh();
+    process.env[TICKET_ENV] = 'tkt-first-request';
+
+    const h1: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: h1 });
+    expect(h1['X-Local-Reservation']).toBe('tkt-first-request');
+
+    // Second (and every later) request in the same pane: the ticket is
+    // single-use — consumed by the first request, never re-sent.
+    const h2: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: h2 });
+    expect(h2['X-Local-Reservation']).toBeUndefined();
+
+    // The env var is NOT deleted (the route log still correlates on it);
+    // the single-use rule is enforced in-process.
+    expect(process.env[TICKET_ENV]).toBe('tkt-first-request');
+  });
+
+  it('AC1: injection is independent of the preference knob (no knob, ticket still sent)', async () => {
+    const { handlers } = await registerFresh();
+    // HERDR_LOCAL_PREFERENCE deliberately unset — a dispatched pane always
+    // has one, but the ticket must never depend on the preference knob.
+    delete process.env[ENV_VAR];
+    process.env[TICKET_ENV] = 'tkt-no-knob';
+
+    const h: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: h });
+    expect(h['X-Local-Reservation']).toBe('tkt-no-knob');
+    expect(h['X-Local-Preference']).toBeUndefined();
+  });
+
+  it('AC1: never overrides an explicitly set X-Local-Reservation header (any casing)', async () => {
+    const { handlers } = await registerFresh();
+    process.env[TICKET_ENV] = 'tkt-explicit';
+
+    const lower: Record<string, string | null> = {
+      'content-type': 'application/json',
+      'x-local-reservation': 'explicit-ticket',
+    };
+    handlers.before_provider_headers({ headers: lower });
+    expect(lower['x-local-reservation']).toBe('explicit-ticket');
+    expect(lower['X-Local-Reservation']).toBeUndefined();
+
+    // The explicit header consumed the pane's single send: even a later
+    // request WITHOUT an explicit header never injects the env ticket.
+    const later: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: later });
+    expect(later['X-Local-Reservation']).toBeUndefined();
+  });
+
+  it('AC1: absent, empty or blank ticket env injects nothing (fail-open)', async () => {
+    const { handlers } = await registerFresh();
+
+    const hNone: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: hNone });
+    expect(hNone['X-Local-Reservation']).toBeUndefined();
+
+    process.env[TICKET_ENV] = '';
+    const hEmpty: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: hEmpty });
+    expect(hEmpty['X-Local-Reservation']).toBeUndefined();
+
+    process.env[TICKET_ENV] = '   ';
+    const hBlank: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: hBlank });
+    expect(hBlank['X-Local-Reservation']).toBeUndefined();
+  });
+
+  it('AC1: the preference header and the ticket travel together on the first request', async () => {
+    const { handlers } = await registerFresh();
+    process.env[ENV_VAR] = 'local-preferred';
+    process.env[TICKET_ENV] = 'tkt-both';
+
+    const h: Record<string, string | null> = { 'content-type': 'application/json' };
+    handlers.before_provider_headers({ headers: h });
+    expect(h['X-Local-Preference']).toBe('local-preferred');
+    expect(h['X-Local-Reservation']).toBe('tkt-both');
   });
 });
 

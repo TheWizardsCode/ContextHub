@@ -1006,3 +1006,31 @@ describe('downtimeWorklogRoots — saveSettings round-trip (no derived-field str
     expect(loaded.browseItemCount).toBe(7);
   });
 });
+
+describe('downtimeRegistrationReconcileMinutes (WL-0MXH1A2BP002OBCX)', () => {
+  it('defaults to 10 minutes', () => {
+    expect(defaultSettings.downtimeRegistrationReconcileMinutes).toBe(10);
+  });
+
+  it('clamps to [0, 1440] and falls back to the default for non-finite input', () => {
+    expect(settingsModule.clampDowntimeRegistrationReconcileMinutes(-5)).toBe(0);
+    expect(settingsModule.clampDowntimeRegistrationReconcileMinutes(0)).toBe(0);
+    expect(settingsModule.clampDowntimeRegistrationReconcileMinutes(15.4)).toBe(15);
+    expect(settingsModule.clampDowntimeRegistrationReconcileMinutes(5000)).toBe(1440);
+    expect(settingsModule.clampDowntimeRegistrationReconcileMinutes(Number.NaN)).toBe(10);
+  });
+
+  it('loads a persisted value and falls back to the default when missing or invalid', () => {
+    const path = tempSettingsPath();
+    try {
+      saveSettings(path, { ...defaultSettings, downtimeRegistrationReconcileMinutes: 25 });
+      expect(loadSettings(path).downtimeRegistrationReconcileMinutes).toBe(25);
+      writeFileSync(path, JSON.stringify({ ...defaultSettings, downtimeRegistrationReconcileMinutes: 'ten' }), 'utf-8');
+      expect(loadSettings(path).downtimeRegistrationReconcileMinutes).toBe(10);
+      writeFileSync(path, JSON.stringify({ ...defaultSettings, downtimeRegistrationReconcileMinutes: -1 }), 'utf-8');
+      expect(loadSettings(path).downtimeRegistrationReconcileMinutes).toBe(0);
+    } finally {
+      rmSync(join(path, '..'), { recursive: true, force: true });
+    }
+  });
+});

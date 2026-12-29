@@ -54,8 +54,17 @@ import type { DowntimeSkillKind } from './downtime-worker.types.js';
 type FakeExecResult = { stdout: string; stderr?: string };
 function makeWlInterpreter(db: WorklogDatabase) {
   return async (_binary: string, args: string[]): Promise<FakeExecResult> => {
-    // Args arrive as [<global...>, 'update', <id>, <key>, <value>...] with a
-    // trailing '--json'. Normalise by locating the 'update' token.
+    // Args arrive as [<global...>, 'update' | 'show', <id>, ...] with a
+    // trailing '--json'. Normalise by locating the command token.
+    if (args.includes('show')) {
+      const showIdx = args.findIndex((a) => a === 'show');
+      const id = args[showIdx + 1];
+      const item = db.get(id);
+      if (!item) {
+        throw new Error(JSON.stringify({ success: false, error: 'not-found' }));
+      }
+      return { stdout: JSON.stringify({ success: true, workItem: item }) };
+    }
     const cmdIdx = args.findIndex((a) => a === 'update');
     if (cmdIdx === -1) {
       throw new Error(JSON.stringify({ success: false, error: 'unsupported-command', args }));
@@ -372,4 +381,167 @@ describe('dispatcher claim family: the claim write (WL-0MXL32NYG009SOTL)', () =>
     const args = recorded[0];
     expect(args[args.indexOf('--assignee') + 1]).toBe(DISPATCHER_ASSIGNEE);
   });
+});
+
+// ── Stale dispatcher-claim self-heal (WL-0MXRJ6TI3007W4YV) ────────────
+//
+// A completed/in_review item whose audit dispatch left its `Audit (D)` claim
+// behind (a failed rollback or a pane that died before the audit session took
+// the claim) refuses the audit claim's `--if-assignee ""` CAS forever: the
+// in-progress-only hydrator and the 24 h stale-claim reaper both skip
+// completed items. The audit claim path therefore self-heals: when its CAS is
+// refused `stale` and the item is still completed/in_review carrying a
+// dispatcher-FAMILY claim, it releases that orphan (CAS-guarded on the value
+// observed) and retries the claim. A genuine non-family hold is never stolen.
+
+describe('audit claim self-heals a leftover dispatcher-family claim (WL-0MXRJ6TI3007W4YV)', () => {
+  beforeEach(() => {
+    resetExecFileAsync();
+  });
+
+  afterEach(() => {
+    resetExecFileAsync();
+  });
+
+  function withDb(
+    item: Record<string, unknown>,
+    run: (db: WorklogDatabase, recorded: string[][]) => Promise<void>,
+  ) {
+    return async () => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'wl-herdr-heal-'));
+      const db = new WorklogDatabase(
+        'TEST',
+        join(tempDir, 'worklog.db'),
+        join(tempDir, 'data.jsonl'),
+        true,
+      );
+      try {
+        db.import([makeItem(item)] as any);
+        const inner = makeWlInterpreter(db);
+        const recorded: string[][] = [];
+        setExecFileAsync((async (b: string, args: string[]) => {
+          recorded.push(args);
+          return inner(b, args);
+        }) as any);
+        await run(db, recorded);
+      } finally {
+        resetExecFileAsync();
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    };
+  }
+
+  it(
+    'reclaims a completed/in_review item whose stranded Audit (D) claim refused the CAS',
+    withDb({ assignee: 'Audit (D)' }, async (db, recorded) => {
+      const claim = await claimWorkItem('WL-AUD', 'Audit (D)', {
+        status: 'completed',
+        stage: 'in_review',
+      });
+
+      expect(claim.success).toBe(true);
+      const stored = db.get('WL-AUD');
+      // Status-neutral: the item never leaves the review queue.
+      expect(stored?.status).toBe('completed');
+      expect(stored?.stage).toBe('in_review');
+      expect(stored?.assignee).toBe('Audit (D)');
+      // The heal released the orphan (CAS on the observed value) before the
+      // retried empty-assignee claim.
+      const release = recorded.find(
+        (a) =>
+          a.includes('update') &&
+          a[a.indexOf('--assignee') + 1] === '' &&
+          a[a.indexOf('--if-assignee') + 1] === 'Audit (D)',
+      );
+      expect(release).toBeDefined();
+      const retried = recorded.filter(
+        (a) =>
+          a.includes('update') &&
+          a[a.indexOf('--assignee') + 1] === 'Audit (D)' &&
+          a[a.indexOf('--if-assignee') + 1] === '',
+      );
+      expect(retried.length).toBeGreaterThanOrEqual(2);
+    }),
+  );
+
+  it(
+    'reclaims a leftover claim from ANOTHER dispatcher family member (legacy dispatcher)',
+    withDb({ assignee: DISPATCHER_ASSIGNEE }, async (db) => {
+      const claim = await claimWorkItem('WL-AUD', 'Audit (D)', {
+        status: 'completed',
+        stage: 'in_review',
+      });
+
+      expect(claim.success).toBe(true);
+      const stored = db.get('WL-AUD');
+      expect(stored?.status).toBe('completed');
+      expect(stored?.stage).toBe('in_review');
+      expect(stored?.assignee).toBe('Audit (D)');
+    }),
+  );
+
+  it(
+    'never steals a genuine non-dispatcher hold: stale, item untouched',
+    withDb({ assignee: 'Map' }, async (db, recorded) => {
+      const claim = await claimWorkItem('WL-AUD', 'Audit (D)', {
+        status: 'completed',
+        stage: 'in_review',
+      });
+
+      expect(claim.success).toBe(false);
+      expect(claim.stale).toBe(true);
+      const stored = db.get('WL-AUD');
+      expect(stored?.assignee).toBe('Map');
+      expect(stored?.status).toBe('completed');
+      expect(stored?.stage).toBe('in_review');
+      // No release write was issued — only the read (`show`) and the failed claim.
+      expect(
+        recorded.some(
+          (a) => a.includes('update') && a[a.indexOf('--assignee') + 1] === '',
+        ),
+      ).toBe(false);
+    }),
+  );
+
+  it(
+    'does not heal when the item is still unassigned (a genuine lost race)',
+    withDb({ assignee: '' }, async (db) => {
+      // Simulate a race: the item is unassigned but the claim still reports
+      // stale (the state moved on between the failed CAS and the read).
+      setExecFileAsync((async (_b: string, args: string[]) => {
+        if (args.includes('show')) {
+          return { stdout: JSON.stringify({ success: true, workItem: db.get('WL-AUD') }) };
+        }
+        throw new Error(
+          '{"success":false,"error":"stale","message":"Conditional update skipped"}',
+        );
+      }) as any);
+
+      const claim = await claimWorkItem('WL-AUD', 'Audit (D)', {
+        status: 'completed',
+        stage: 'in_review',
+      });
+
+      expect(claim.success).toBe(false);
+      expect(claim.stale).toBe(true);
+      expect(db.get('WL-AUD')?.assignee).toBe('');
+    }),
+  );
+
+  it(
+    'rollback with the actual tier claim identity clears the Audit (D) claim (no stranded hold)',
+    withDb({ assignee: 'Audit (D)' }, async (db) => {
+      const ok = await rollbackClaimWorkItem('WL-AUD', {
+        status: 'completed',
+        stage: 'in_review',
+        assignee: 'Audit (D)',
+      });
+
+      expect(ok).toBe(true);
+      const stored = db.get('WL-AUD');
+      expect(stored?.assignee).toBe('');
+      expect(stored?.status).toBe('completed');
+      expect(stored?.stage).toBe('in_review');
+    }),
+  );
 });

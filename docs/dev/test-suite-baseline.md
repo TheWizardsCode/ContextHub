@@ -901,6 +901,21 @@ naming that directory, the two mtimes and `cd <repo root> && npm run build:share
   mtime heuristic and its trade-off: a branch switch or restored `dist/` can
   cost one unnecessary re-run, and a copied `dist/` can carry an older mtime
   with newer content.
+- **Build-cache restore stamps restored mtimes (SA-0MXSN3CJA005IX8K).** A
+  fresh worktree's `packages/shared` build may be restored from the
+  content-addressed cross-worktree build cache (`skill/build_cache.py` in the
+  `~/.pi/agent/skills` framework) instead of being rebuilt: `implement.py
+  start`/`finish` copy the cached `dist/` into the worktree. `shutil.copytree`
+  (copy2 semantics) would preserve the cache entry's own mtimes, so an entry
+  published before the worktree checkout delivered a `dist` older than the
+  fresh sources and tripped this preflight on a usable build.
+  `build_cache.restore` now stamps every restored file and directory with the
+  restore time, and the `implement.py` `_ensure_shared_build` cache-hit path
+  re-checks freshness after restore — falling through to a real build
+  (fail-closed) if the restored dist is still stale (e.g. sources with skewed
+  future mtimes).
+  A genuinely stale non-cached `dist` still fails the preflight; the guard
+  itself is unchanged.
 
 Recovery detail — including a wiped `packages/shared` tree and
 `scripts/repair-shared-package.sh` — is in

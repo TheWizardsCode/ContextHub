@@ -5,6 +5,7 @@
  * killAllTracked directly through the process-lifecycle module.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { Command } from 'commander';
 
 // ── Mocks ───────────────────────────────────────────────────────────
 const mockKill = vi.fn<(...args: any[]) => boolean>();
@@ -147,5 +148,35 @@ describe('cleanup-worktree integration with auto-registered processes', () => {
 
     const processes = mod.getTrackedProcesses();
     expect(processes['/tmp/wt']).toContain(6001);
+  });
+});
+
+describe('cleanup-worktree CLI survivor reporting (WL-0MXIGSMRQ003C8UU)', () => {
+  afterEach(() => {
+    process.exitCode = 0;
+  });
+
+  it('reports failure and names survivors instead of unconditional success: true', async () => {
+    const mod = await freshModule();
+    const wtPath = '/tmp/worktrees/wl-SURVIVOR';
+    mod.registerProcess(7001, wtPath);
+
+    // The mocked process.kill reports the PID still alive after the signal, so
+    // the kill verification must flag it as a survivor.
+    const cleanupCommand = (await import('../src/commands/cleanup-worktree.js')).default;
+    let payload: any;
+    const program = new Command();
+    cleanupCommand({
+      program,
+      output: { json: (data: any) => { payload = data; } },
+      utils: { isJsonMode: () => true },
+    } as any);
+
+    await program.parseAsync(['node', 'wl', 'cleanup-worktree', wtPath]);
+
+    expect(payload.success).toBe(false);
+    expect(payload.survivors).toContain(7001);
+    expect(payload.error).toContain('survived');
+    expect(process.exitCode).toBe(1);
   });
 });

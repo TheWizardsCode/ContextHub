@@ -56,6 +56,7 @@ import {
   riskOrdinal,
 } from './downtime-worker.selection.js';
 import type { ClassifyGateToken } from './downtime-worker.offer-attribution.js';
+import { dispatcherClaimAssignees } from './assignee-identities.js';
 import { hasChildReadinessHold } from './child-readiness-hold.js';
 import type {
   CriticalFirstGuardDecision,
@@ -200,13 +201,18 @@ export interface DowntimeAuditBatchStatus {
  * the pre-dispatch claim only applies while the item is still in the exact
  * state the tier selected it in. The audit tier selects `completed` /
  * `in_review` items; every other tier selects `open` items at their stage.
+ * Each tier's `assignee` is the claim identity its dispatch WRITES
+ * (`Audit (D)`, `Implement (D)`, …; WL-0MXL32NYG009SOTL) so the expectation
+ * can ride into a failure rollback: the guarded clear (`--if-assignee
+ * <claimedAgent>`) must match the stored claim, else the rollback is stale
+ * and the claim is stranded forever (WL-0MXRJ6TI3007W4YV).
  */
 export const TIER_EXPECTED: Record<DowntimeSkillKind, DowntimeClaimExpected> = {
-  audit: { status: 'completed', stage: 'in_review' },
-  implement: { status: 'open', stage: 'plan_complete' },
-  plan: { status: 'open', stage: 'intake_complete' },
-  intake: { status: 'open', stage: 'idea' },
-  'risk-effort': { status: 'open', stage: 'plan_complete' },
+  audit: { status: 'completed', stage: 'in_review', assignee: dispatcherClaimAssignees.audit },
+  implement: { status: 'open', stage: 'plan_complete', assignee: dispatcherClaimAssignees.implement },
+  plan: { status: 'open', stage: 'intake_complete', assignee: dispatcherClaimAssignees.plan },
+  intake: { status: 'open', stage: 'idea', assignee: dispatcherClaimAssignees.intake },
+  'risk-effort': { status: 'open', stage: 'plan_complete', assignee: dispatcherClaimAssignees['risk-effort'] },
 };
 
 // ── Leaf-vs-parent audit scope (parent WL-0MSORQ8Y4004YT63, C1/C2) ────

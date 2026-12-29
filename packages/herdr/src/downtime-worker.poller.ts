@@ -36,6 +36,41 @@ import type {
 export const DEFAULT_DOWNTIME_POLL_TIMEOUT_MS = 5_000;
 
 /**
+ * The failure classes of an UNUSABLE poll (WL-0MXVT6IVJ001J18E). Every
+ * class fails closed to a null status exactly as before — the class is
+ * EVIDENCE only, recorded on the `proxy-status-unusable` decision entry so
+ * a silent machine-wide dispatch stall is attributable from the log alone
+ * (the 2026-12-19/20 outage: hours of null polls with no trace).
+ *
+ *  - `timeout`        — the per-poll abort fired;
+ *  - `network-error`  — the fetch rejected for any other reason (unreachable);
+ *  - `http-error`     — the response was non-ok (carries `httpStatus`);
+ *  - `invalid-json`   — the response body was not parseable JSON;
+ *  - `parse-rejected` — the payload parsed as JSON but failed a
+ *    fail-closed {@link parseLlamaStatus} rule (missing/malformed field,
+ *    `total_slots <= 0`, unknown `capacity_hint`, …).
+ */
+export type LlamaPollFailureClass =
+  | 'timeout'
+  | 'network-error'
+  | 'http-error'
+  | 'invalid-json'
+  | 'parse-rejected';
+
+/** The classified failure of one unusable poll. */
+export interface LlamaPollFailure {
+  readonly class: LlamaPollFailureClass;
+  /** Present for `http-error`: the non-ok HTTP status code. */
+  readonly httpStatus?: number;
+}
+
+/** The outcome of one detailed poll: the status, or the classified failure. */
+export interface LlamaStatusPollResult {
+  readonly status: LlamaStatus | null;
+  readonly failure: LlamaPollFailure | null;
+}
+
+/**
  * Parse an optional non-negative finite count from a proxy payload.
  * Returns `undefined` when absent (backward compatible), and `null` when
  * malformed/negative (ambiguous → the caller fails closed to busy).
@@ -419,35 +454,68 @@ export function parseLlamaStatus(raw: unknown): LlamaStatus | null {
 }
 
 /**
- * Fetch and parse `GET {url}/llama/local/status` with a per-poll timeout.
- * Every failure mode — network error, timeout, HTTP error status, invalid
- * JSON, ambiguous payload — resolves to null (busy); this function never
- * throws.
+ * Fetch and parse `GET {url}/llama/local/status` with a per-poll timeout,
+ * CLASSIFYING every failure mode (WL-0MXVT6IVJ001J18E). Every failure mode
+ * — network error, timeout, HTTP error status, invalid JSON, ambiguous
+ * payload — still resolves to a null status (busy); this function never
+ * throws. The difference from {@link fetchLocalStatus}: the failure CLASS
+ * is returned alongside, so the caller can record WHY the poll was unusable
+ * instead of discarding it silently.
  */
-export async function fetchLocalStatus(
+export async function fetchLocalStatusDetailed(
   url: string,
   opts?: { timeoutMs?: number; fetcher?: LlamaStatusFetcher },
-): Promise<LlamaStatus | null> {
+): Promise<LlamaStatusPollResult> {
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_DOWNTIME_POLL_TIMEOUT_MS;
   const fetcher = opts?.fetcher ?? (globalThis.fetch as unknown as LlamaStatusFetcher);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetcher(url, { signal: controller.signal });
-    if (!res.ok) return null;
+    let res: { ok: boolean; status: number; json(): Promise<unknown> };
+    try {
+      res = await fetcher(url, { signal: controller.signal });
+    } catch {
+      // Network errors / timeouts → busy, never throw. The per-poll abort
+      // is classified as `timeout`; any other rejection is unreachable.
+      return {
+        status: null,
+        failure: { class: controller.signal.aborted ? 'timeout' : 'network-error' },
+      };
+    }
+    if (!res.ok) {
+      return { status: null, failure: { class: 'http-error', httpStatus: res.status } };
+    }
     let raw: unknown;
     try {
       raw = await res.json();
     } catch {
-      return null; // invalid JSON
+      // Invalid JSON (a mid-body abort still classifies as `timeout`).
+      return {
+        status: null,
+        failure: { class: controller.signal.aborted ? 'timeout' : 'invalid-json' },
+      };
     }
-    return parseLlamaStatus(raw);
-  } catch {
-    return null; // network errors / timeouts → busy, never throw
+    const status = parseLlamaStatus(raw);
+    return status === null
+      ? { status: null, failure: { class: 'parse-rejected' } }
+      : { status, failure: null };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Fetch and parse `GET {url}/llama/local/status` with a per-poll timeout.
+ * Every failure mode resolves to null (busy); this function never throws.
+ * Thin wrapper over {@link fetchLocalStatusDetailed} — the failure class is
+ * for callers that need it (the poller records it for the decision log).
+ */
+export async function fetchLocalStatus(
+  url: string,
+  opts?: { timeoutMs?: number; fetcher?: LlamaStatusFetcher },
+): Promise<LlamaStatus | null> {
+  return (await fetchLocalStatusDetailed(url, opts)).status;
 }
 
 
@@ -460,8 +528,12 @@ export function createDowntimePoller(
   proxyUrl: string,
   fetcher: LlamaStatusFetcher = globalThis.fetch as unknown as LlamaStatusFetcher,
   timeoutMs: number = DEFAULT_DOWNTIME_POLL_TIMEOUT_MS,
-): DowntimePoller {
+): DowntimePoller & { lastPollFailure(): LlamaPollFailure | null } {
   let inFlight: Promise<LlamaStatus | null> | null = null;
+  // Last poll's classified failure (WL-0MXVT6IVJ001J18E): cleared on every
+  // usable poll so the reason never sticks. The tick reads it right after
+  // awaiting `poll()` (single-flight coalescing keeps the two in step).
+  let lastFailure: LlamaPollFailure | null = null;
   // Last USABLE status (WL-0MXAH6HKX003DBQP): the reserve handshake prices the
   // pane's prompt from the proxy's own published reference, and the dispatch
   // happens in the same tick as the poll that admitted it. A failed poll keeps
@@ -473,8 +545,9 @@ export function createDowntimePoller(
   return {
     poll(): Promise<LlamaStatus | null> {
       if (inFlight !== null) return inFlight;
-      inFlight = fetchLocalStatus(url, { timeoutMs, fetcher })
-        .then((status) => {
+      inFlight = fetchLocalStatusDetailed(url, { timeoutMs, fetcher })
+        .then(({ status, failure }) => {
+          lastFailure = failure;
           if (status !== null) lastUsableStatus = status;
           return status;
         })
@@ -488,6 +561,9 @@ export function createDowntimePoller(
     },
     lastStatus(): LlamaStatus | null {
       return lastUsableStatus;
+    },
+    lastPollFailure(): LlamaPollFailure | null {
+      return lastFailure;
     },
   };
 }

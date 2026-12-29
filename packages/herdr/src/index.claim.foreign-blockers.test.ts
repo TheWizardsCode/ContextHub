@@ -54,11 +54,16 @@ interface WlCall {
  * returns the `{ stdout }` the CLI would print; throwing simulates a CLI
  * failure. Every call is recorded so a test can prove `wl show` was not run.
  */
+/** The recorded vector after any leading `--worklog-dir <dir>` pair. */
+function commandArgs(args: WlArgs): WlArgs {
+  return args[0] === '--worklog-dir' ? args.slice(2) : args;
+}
+
 function stubWl(answer: (args: WlArgs) => { stdout: string }): WlCall[] {
   const calls: WlCall[] = [];
   const mock = vi.fn(async (command: string, args: WlArgs) => {
     calls.push({ command, args: [...args] });
-    return { stdout: answer(args).stdout, stderr: '' };
+    return { stdout: answer(commandArgs(args)).stdout, stderr: '' };
   });
   setExecFileAsync(mock as never);
   return calls;
@@ -66,12 +71,13 @@ function stubWl(answer: (args: WlArgs) => { stdout: string }): WlCall[] {
 
 /** The `dep list` verb of a recorded call (`args[0]` + `args[1]`). */
 function isDepList(call: WlCall): boolean {
-  return call.args[0] === 'dep' && call.args[1] === 'list';
+  const args = commandArgs(call.args);
+  return args[0] === 'dep' && args[1] === 'list';
 }
 
 /** The `show` verb of a recorded call. */
 function isShow(call: WlCall): boolean {
-  return call.args[0] === 'show';
+  return commandArgs(call.args)[0] === 'show';
 }
 
 /** A `wl dep list --json` envelope with ONE outbound `depends-on` edge. */

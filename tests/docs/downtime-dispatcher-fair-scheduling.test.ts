@@ -94,22 +94,48 @@ describe('downtime-dispatcher documents the enforced fair-scheduling rule', () =
   it('states that the WHOLE admissible candidate set is rotated, not just the first choice', () => {
     expect(flatDoc).toContain('Enforced rule: rotate the whole admissible candidate set');
     expect(flatDoc).toContain('orders the **entire** entry list');
-    expect(flatDoc).toContain('Unknown/new roots first');
+    expect(flatDoc).toContain('fair-share/deficit allocator');
+    expect(flatDoc).toContain('Highest accrued credit first');
+    expect(flatDoc).toContain('lowest served count in the sliding window');
     expect(flatDoc).toContain('least-recently-DISPATCHED root first');
     // The fall-through defect the rule fixes.
     expect(flatDoc).toContain('cannot leave the fall-through in raw file order');
   });
 
+  it('documents the fair-share allocator, held-demand entry shape and selectedRoot semantics', () => {
+    expect(flatDoc).toContain('FAIR_SHARE_WINDOW_SIZE = 64');
+    expect(flatDoc).toContain('downtime-round-robin-by-root.json');
+    expect(flatDoc).toContain('schema v2');
+    // Held-demand denominator shape and TTL.
+    expect(flatDoc).toContain('heldReason');
+    expect(flatDoc).toContain('DEFAULT_HELD_DEMAND_TTL_MS');
+    expect(flatDoc).toContain('denominator');
+    // New selectedRoot semantics: the served root on a dispatch.
+    expect(flatDoc).toContain('the first **admissible** root');
+    expect(flatDoc).toContain('the fair-share selection');
+    // Observability tokens.
+    expect(flatDoc).toContain('fairness-run-exceeded');
+    expect(flatDoc).toContain('fairness-violation');
+    // Cross-link to the live validation item.
+    expect(flatDoc).toContain('WL-0MXPECF61005TST7');
+  });
+
   it('states the twice-in-succession bound and its condition', () => {
     expect(flatDoc).toContain('The twice-in-succession bound');
     expect(flatDoc).toContain('dispatched **twice in succession** is deferred behind its peers');
-    expect(flatDoc).toContain(
+    // The bound applies while any peer has an admissible offer, at any
+    // free-slot count; the old surplus-capacity precondition is stated as
+    // removed, never as the live condition.
+    expect(flatDoc).toContain('any peer root has an admissible offer');
+    expect(flatDoc).toContain('at **any** free-slot count');
+    expect(flatDoc).toContain('removed the old `freeSlots > 1` / `surplusCapacity` precondition');
+    expect(flatDoc).not.toContain(
       'a peer root has an admissible offer and surplus capacity exists',
     );
     // Ordering only, never a gate: the bound must not read as a new hold.
     expect(flatDoc).toContain('This is an **ordering** rule, never a gate');
     // The exemption must be explicit: held peers do not arm the bound.
-    expect(flatDoc).toContain('If every peer is held');
+    expect(flatDoc).toContain('if every peer is held');
   });
 
   it('states that a selected-but-held root is never charged, and why', () => {
@@ -217,19 +243,23 @@ describe('docs and source record the leadership-independent run-length source', 
     expect(flatDoc).toContain('Run-length source: the machine run ledger');
   });
 
-  it('states the measured retention window, not the retracted ≥ 24 h claim', () => {
+  it('states the retained window that covers the 12 h stall window (WL-0MXZCT8FC001QXYT)', () => {
     const storage = read(STORAGE_SRC).replace(/\s+/g, ' ');
     const coord = read(COORD_LOG_SRC).replace(/\s+/g, ' ');
-    // The source constants document the measured window and the non-claim.
-    expect(storage).toContain('Retained TIME is NOT bounded');
-    expect(storage).toContain('≈ 6.5–9.7 h');
-    expect(coord).toContain('it retains ≈ 6.5–9.7 h, NOT ≥ 24 h');
-    // No stale assumption-driven claim survives in these docblocks.
+    // The source constants document the 5,000-entry default and the 12 h
+    // tick-cadence guarantee, plus the honest non-multi-day limitation.
+    expect(storage).toContain('4,001–5,000 entries');
+    expect(storage).toContain('12 h = 4,320 ticks');
+    expect(storage).toContain('not a multi-day');
+    expect(coord).toContain('documented default 1,000/file × 4');
+    expect(coord).toContain('12 h stall window');
+    // No stale defaults or retracted assumption-driven claims survive.
+    expect(storage).not.toContain('Default: 500');
     expect(storage).not.toContain('carries the 24 h retention');
     expect(storage).not.toContain('≥ 25 h at the observed ≥ 60');
-    expect(coord).not.toContain('≈ ≥ 24 h at the');
-    // The page states the measurement and points at the capture recipe.
-    expect(flatDoc).toContain('the ≥ 24 h claim was wrong');
+    expect(coord).not.toContain('documented default 500/file');
+    // The page states the tick-cadence maths and points at the capture recipe.
+    expect(flatDoc).toContain('12 h of 10 s ticks is 4,320 rows');
     expect(flatDoc).toContain('capture the aggregates while the evidence is live');
   });
 });

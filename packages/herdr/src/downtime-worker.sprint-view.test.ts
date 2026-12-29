@@ -113,7 +113,7 @@ describe('critical-first scan on Herdr-head path (WL-0MU6UL3XY001M3VT)', () => {
         expect(outcome.candidate?.id).toBe('CR-1');
         // Observable contract: claimItem boundary CAS call
         expect(deps.claimItem).toHaveBeenCalledWith(
-          'CR-1', { status: 'open', stage: 'plan_complete' }, root, undefined, 'implement',
+          'CR-1', { status: 'open', stage: 'plan_complete', assignee: 'Implement (D)' }, root, undefined, 'implement',
         );
       } finally {
         rmSync(root, { recursive: true, force: true });

@@ -140,7 +140,7 @@ describe('cross-tick starve replay — dispatchFromHerdrList (AC1/AC2)', () => {
       // Claim + marker + spawn all completed for the plan.
       expect(deps.claimItem).toHaveBeenCalledWith(
         'WL-PLAN',
-        { status: 'open', stage: 'intake_complete' },
+        { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
         '/repo',
         undefined,
         'plan',
@@ -206,7 +206,7 @@ describe('cross-tick starve replay — dispatchFromHerdrList (AC1/AC2)', () => {
     expect(first.candidate?.id).toBe('WL-CRIT-PLAN');
     expect(deps.claimItem).toHaveBeenCalledWith(
       'WL-CRIT-PLAN',
-      { status: 'open', stage: 'intake_complete' },
+      { status: 'open', stage: 'intake_complete', assignee: 'Plan (D)' },
       '/repo',
       undefined,
       'plan',

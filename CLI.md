@@ -106,6 +106,12 @@ runtime uses, so a linked worktree without its own `dist/` (which resolves the
 main checkout's build) never trips it. Details:
 [`docs/dev/wl-shared-dist-diagnostic.md`](docs/dev/wl-shared-dist-diagnostic.md).
 
+When the tracked sources under `packages/shared/` have also been deleted from
+the checkout (a wiped tree), `scripts/repair-shared-package.sh` restores every
+deleted tracked file from `HEAD`, rebuilds the output and verifies the
+artifact the CLI resolves in one command; it never stashes, resets or discards
+modified-but-present files.
+
 **Stale build and the global `wl` link.** `dist/` is gitignored, so a source
 edit or `git pull` does not change the installed CLI until it is rebuilt, and
 `wl --version` cannot reveal the gap (the version string is baked into the same
@@ -1156,6 +1162,13 @@ Leaf items (items without children, or whose children are all completed) continu
 Items whose parent (or ancestor) has status `in-progress` are **not** returned — the entire in-progress subtree is skipped from `wl next` recommendations. This includes critical-priority children.
 
 **An epic's readiness is derived from its children.** An item that has non-closed children but no *startable* child — every child dependency-blocked, or inside an in-progress subtree — is not returned, even though the epic's own `status` stays `open` and it owns no blocking edge. A child blocked by an unresolved cross-project target holds its epic too (fail closed). The hold is a **read-time derivation**: no status, stage or dependency edge is written, so unblocking one child makes the very next read offer the epic again. Pass `--include-blocked` to inspect such an epic anyway; the same gate applies to `wl worklist` and batch mode, and leaves leaves (and items whose children are all closed) untouched.
+
+**Parent cycles are tolerated on read and refused on write.** A row whose
+`parentId` points at itself, or that otherwise closes a parent cycle, cannot
+make `wl next` or `wl worklist` loop: the selection skips the offending item
+and the command still returns (WL-0MXQU2BOH0005I33). `wl create` and
+`wl update` refuse to write a `parentId` that would place an item inside a
+parent cycle.
 
 A worked cycle, with an epic (`PROJ-EPIC`) whose two children each depend on an
 open blocker:

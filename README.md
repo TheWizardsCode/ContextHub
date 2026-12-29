@@ -174,6 +174,7 @@ You can get a lot of value from using Worklog as a memory for your agents. But y
 | [DOCTOR_AND_MIGRATIONS.md](DOCTOR_AND_MIGRATIONS.md#missing-git-hooks-hooksnot-installed) | Missing worklog git hooks (`wl init` before `git init`): `wl doctor` detection and `wl doctor --fix` installation |
 | [docs/SYNC_IDENTITY_GATE.md](docs/SYNC_IDENTITY_GATE.md) | Refusing foreign/empty-author commits on sync (`--allow-foreign-author`, polluted-ref recovery) |
 | [docs/AGENTS-INSTALL.md](docs/AGENTS-INSTALL.md) | How `wl init` installs AGENTS.md / workflow guidance and how local rules relate to the global agent file |
+| [docs/machine-maintenance-cron.md](docs/machine-maintenance-cron.md) | Machine maintenance cron installers: audit-debug log sweep (`scripts/install-audit-log-hygiene.sh`) and downtime watchdog (`scripts/install-downtime-watchdog.sh`) |
 
 ### Reference
 

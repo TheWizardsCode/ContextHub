@@ -147,7 +147,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.prompts.ts` | The prompt a dispatched pane receives (incl. blocked-questions instruction) | `buildDowntimePrompt`, `BLOCKED_QUESTIONS_INSTRUCTION`, `buildDowntimeDispatchComment` |
 | `downtime-worker.dispatch-filter.ts` | The Herdr list-head FILTER pipeline (sequential safety filters; critical-first selector) | `selectCriticalFirstCandidates` |
 | `downtime-worker.dispatch-cpu-gate.ts` | Host-CPU dispatch gate (host-utilisation seam) | `CPU_SATURATED_REASON` |
-| `downtime-worker.dispatch-claims.ts` | The claim → reservation → admission → placement → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
+| `downtime-worker.dispatch-claims.ts` | The claim → admission → placement → reservation → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor), the fail-safe placeholder root-pane cleanup, and the `Dispatcher` workspace's initial-terminal retirement on the scheduled-dispatch success path (repoint-then-close) | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
@@ -161,6 +161,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.coordination-leader.ts` | Leader-side coordination dispatch (per-offer iteration), own-head fallback, check-in | `dispatchFromCoordination`, `runCoordinationCheckIn` |
 | `downtime-worker.offer-selection.ts` | The leader's drain-aware tie-break over one entry's ADMISSIBLE offers (pure ordering arithmetic — never a gate, never a cross-root ranking) | `entryOffers`, `drainAwareRank`, `orderAdmissibleOffers` |
 | `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open) and the fairness decision evidence | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness` |
+| `downtime-worker.fairness-selfcheck.ts` | Periodic fairness SELF-CHECK (WL-0MXPE9D5Y001G1F1, parent WL-0MXPCY08O002C0EQ R6/AC7): read-only evaluation of the decision log against the three documented thresholds (even share > 2×, `consecutiveRunLength > 2`, selection-override ratio), emitting one non-blocking `fairness-violation` record per breach — cadence-gated inside the leader's pane-maintenance path | `evaluateFairnessSelfCheck`, `runFairnessSelfCheckPass`, `maybeRunFairnessSelfCheckPass`, `FAIRNESS_VIOLATION_REASON` |
 | `downtime-run-ledger.ts` | Machine-scoped consecutive-run ledger (`~/.herdr/downtime/downtime-run-by-root.json`, one `{ root, runLength, at }` record written INSIDE the round-robin charge critical section on every consumed outcome) — the leadership-independent run-length source that replaced the per-leader decision-log tail (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN) | `writeDispatchRunLocked`, `readCurrentDispatchRun`, `loadDispatchRun`, `RUN_LEDGER_FILE_NAME` |
 | `downtime-worker.terminal-reason.ts` | The neutral terminal-reason precedence chain for a tick that dispatched nothing, attaching the audit rung's clarity evidence | `resolveTerminalOutcome` |
 | `downtime-worker.audit-budget-clarity.ts` | The audit rung's decision-log clarity projection: the head read's advertised buckets plus the non-audit holds recorded OUTSIDE `offerRejections` (pure — never a gate, ranking or verdict) | `collectAuditBudgetClarity` |
@@ -168,6 +169,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.head-scan.ts` | Bounded head/extension candidate scan over ONE root, plus the registered-root sweep that applies it per root in round-robin order | `dispatchFromOwnHead`, `dispatchFromRegisteredRoots` |
 | `downtime-worker.worker-contract.ts` | The injected dependency boundary (`DowntimeWorkerDeps`) + config/result/handle types | `DowntimeWorker`, `DowntimeWorkerDeps` |
 | `downtime-worker.launch-fence.ts` | One-per-idle-window launch fence (closes the stale-status launch window) | `createIdleWindowLaunchFence` |
+| `downtime-worker.dependency-blocked.ts` | Per-offer quarantine for live `dependency-blocked` coordination offers (WL-0MXYKKJGH000TMMS): a blocked offer is skipped (attributed, no re-attempt) for a 15 min TTL instead of being re-attempted every tick | `isDependencyOfferQuarantined`, `quarantineDependencyOffer` |
 | `downtime-worker.orchestrator-dispatch.ts` | Per-tick dispatch admission and the dispatch attempt (shared tick context) | *(internal to the orchestrator)* |
 | `downtime-worker.orchestrator-signals.ts` | The observation/state writers the orchestrator composes: the three-strike pause, the capacity-starvation signal and the shared refusal-field composition | `refusalDecisionFields`, `pauseAfterPersistentErrors`, `writeCapacityStarvationSignal` |
 | `downtime-worker.orchestrator-tick.ts` | The per-tick state machine: markers, leader/check-in, cooldown/three-strike, decision log | *(internal to the orchestrator)* |
@@ -177,7 +179,7 @@ below; each one carries a doc comment stating its single responsibility.
 | `host-dispatch-budget.admission.ts` | The dispatcher's single host-budget admission read for every capped kind (proxy-derived audit admission, fail closed; the bounded audit-lease leak self-heal) (F2/F3) | `admitHostDispatch`, `decideAuditAvailability`, `detectAuditDivergence`, `readAuditBudgetState` (legacy only), `confirmHostDispatch`, `releaseHostDispatch` |
 | `host-dispatch-budget.repair.ts` | Explicit operator repair of a damaged ledger from the live pane list: decoration-stripping label decode for every dispatcher form, conservative tier fallback, all-or-nothing reconstruction (WL-0MWFJD8ZO000J1R8) | `decodeBudgetPaneLabel`, `planBudgetRepair`, `repairBudgetLedgerFromPanes` |
 | `host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents AND marker-finished panes (given the `finishedSessionPaneIds` set) from the full pane-record set, so a finished session whose pane stays open (including a settled-to-`idle` implement pane) no longer counts against its tier (WL-0MWJVY6NR001E0FS, WL-0MX7YDJUT006W9YI) | `liveBudgetPanesFromRecords` |
-| `host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (the shared `</end_session>` marker in the pane's session file, or an `exited` status — deliberately NOT `done`, which is "ready for input") so the tick reconcile pass can free their budget slot independent of `paneCloseEnabled`; also exports the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `finishedSessionPaneIds`, `defaultFinalAssistantTextReader`, `FinalAssistantTextReader` |
+| `host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (the shared `</end_session>` marker in the pane's session file in its accepted placement — last content or immediately before the documented closing summary line, partner `SA-0MXP880D20051J6J` — or an `exited` status — deliberately NOT `done`, which is "ready for input") so the tick reconcile pass can free their budget slot independent of `paneCloseEnabled`; also exports the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `finishedSessionPaneIds`, `defaultFinalAssistantTextReader`, `FinalAssistantTextReader` |
 | `host-dispatch-budget.reconcile.ts` | The tick reconciliation pass: sweep closed panes (against RAW pane presence, so a transiently-terminal fresh pane is never swept as closed), reap stale, release finished sessions (identity-safe, kind-general — implement and audit), adopt pane-less entries; UNKNOWN read writes nothing (WL-0MWFJDEY5002FBRE, WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) | `reconcileBudgetLedger`, `budgetReconcileDue`, `HOST_BUDGET_RECONCILE_INTERVAL_MS` |
 | `host-dispatch-budget.audit-leak.ts` | The leaked-audit-slot detector and its persisted grace-window marker (evidence only — never admits or releases) | `isAuditLeakCandidate`, `detectAuditLeak`, `observeAuditLeak`, `withAuditLeakEvidence`, `readAuditLeakMarker` |
 | `host-dispatch-budget.audit-leak-heal.ts` | The bounded, idempotent self-heal for a confirmed leak: release the SAME still-served stale lease, or escalate (fail closed) — never admits a dispatch | `decideAuditLeakHeal`, `performAuditLeakHeal` |
@@ -2042,7 +2044,10 @@ candidates = offers ∪ sweep(downtimeWorklogRoots) ∪ ownBacklog(opts.cwd)
 The sweep is **strictly additive and ordered**: it runs only when the offer
 list yielded nothing dispatchable, and it runs **before** the leader's own
 out-of-view backlog, so a busy leader root can never starve a registered root
-(AC4). It lives on the **coordination leader path** (`dispatchFromCoordination`)
+(AC4). Since the leader-tick registration reconciliation (WL-0MXH1A2BP002OBCX)
+the sweep rung's root universe is the **union of the configured
+`downtimeWorklogRoots` and the reconciled live worklist-pane roots** — see
+[Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43). It lives on the **coordination leader path** (`dispatchFromCoordination`)
 only — legacy mode (no coordination directory) is unchanged. When no registry
 is configured nothing changes (AC6, below).
 
@@ -2154,6 +2159,107 @@ that is precisely the bug it fixes. Note that the whole-backlog window
 (WL-0MW9XS0XR007K1TH) now lets any path reach deep work; the sweep's distinctive
 job is *cross-root reach* into roots that have no running instance to offer
 work.
+
+### Project-workspace registration reconciliation (WL-0MXH1A2BP002OBCX, child of WL-0MXEYUIK0005XO43)
+
+**The registration file.** The dispatcher learns each root's `Work Items`
+plugin pane through the machine-wide registration map
+`~/.herdr/downtime/downtime-project-workspaces.json` (`byRoot[normalisedRoot]`
+→ `{ workspaceId, paneId?, tabId?, updatedAt? }`). It is **not** write-once at
+pane creation: entries are learned write-through from live plugin-pane matches
+during placement ([*Pane placement: project workspace first*](#pane-placement-project-workspace-first-dispatcher-fallback-wl-0mur5fuwd00024xn)),
+**and** they are continuously reconciled against the live pane list by the
+elected leader, below. A stale `paneId` (a recreated/reopened worklist pane)
+is therefore a transient state, not a permanent dark root.
+
+**Where it runs.** On the **coordination leader tick only**, inside
+`dispatchFromCoordination` (`packages/herdr/src/downtime-worker.registration-reconcile.ts`),
+**before** the registered-root sweep — so the sweep's root universe is already
+refreshed when it composes candidates. The tick wiring is pure: the pure
+planner/applier live in `packages/herdr/src/project-workspaces.reconcile.ts`
+(frozen contract: `project-workspaces.reconcile.test.ts`,
+`coordination-registration-reconcile.test.ts`).
+
+**Cadence.** Default **10 minutes**
+(`DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`), overridable per plugin
+setting `downtimeRegistrationReconcileMinutes` (re-read live each tick,
+clamped to `[0, 1440]` — `0` disables reconciliation; non-finite falls back to
+default, `clampDowntimeRegistrationReconcileMinutes` in `settings.ts`). The
+last pass is recorded in the coordination dir as
+`downtime-registration-reconcile-state.json` (`lastReconcileAt`); a pass
+inside the cadence window is skipped **without** touching the registration
+file. The cadence is **bounded** because each pass enumerates the machine-wide
+`herdr pane list` and reads every candidate pane's process environment — an
+unbounded (per-tick, 10 s) cadence would put that scan on every idle tick of
+every leader.
+
+**Semantics — refresh / prune / register.** The planner compares the durable
+map against the live `Work Items` panes and emits a deterministic action plan
+(one action per normalised root, in **descending normalised-root order** so the
+plan is identical regardless of iteration order):
+
+- **refresh** — the root is registered but the registered `paneId` is not
+  among the live candidates → the registration is re-pointed at the chosen
+  candidate (`upsertProjectWorkspace`, stamping `updatedAt`).
+- **prune** — the root is registered but has **no** live `Work Items` pane →
+  the record is removed (`removeProjectWorkspace`), reason
+  `no-live-worklist-pane`.
+- **register** — a live `Work Items` pane exists for an unregistered root → a
+  record is created for it.
+- **no action** — the registration already points at a live pane for the root.
+
+**Deterministic candidate rule.** When several live panes serve one normalised
+root, the **focused pane wins, then the highest pane id** (ties broken by
+workspace/tab id, descending, so the result is total and stable). This is
+deliberately the **inverse** of the placement resolver's lowest-id ambiguity
+rule: placement wants determinism for anchoring, while reconciliation wants
+the **newest** live pane (pane ids increase with creation).
+
+**Decision-log warning shape.** Every plan action emits one coordination-log
+entry with `operation: 'registration-reconcile'` and the root in
+`worklogRoot`: `refresh` → `outcome: 'applied'`,
+`reason: 'registration-refresh'`, carrying the `previousPaneId` /
+`previousWorkspaceId` / `previousTabId` **and** the new `paneId` /
+`workspaceId` / `tabId`; `register` → `outcome: 'applied'`,
+`reason: 'registration-register'` (no previous fields); `prune` →
+`outcome: 'warning'`, `reason: 'registration-prune'`, `warning:
+'no-live-worklist-pane'`, carrying the removed record's previous ids. After
+the plan, a configured root from `downtimeWorklogRoots` whose registered pane
+is no longer live **and** was not covered by a plan action emits
+`outcome: 'warning'`, `reason: 'registration-stale'` (with `previousPaneId`
+when known) — the operator-visible signal that a registry root's pane needs
+attention. Logging is fail-safe: a logging failure never crashes the tick.
+
+**Fail-safe behaviour.** The planner is pure and never throws: a `null` or
+unreadable registration map yields an empty plan with
+`skipReason: 'registration-unreadable'`; a `null`/unreadable live pane list (a
+failed or throwing `herdr pane list`) yields
+`skipReason: 'live-panes-unreadable'`. In both cases the tick **skips
+reconciliation without writing the registration file**, still stamps the
+cadence bookkeeping (so a failing read is not retried every tick), and moves
+on. The applier writes nothing for an empty plan; any write failure is reported
+as `failed: true` on the result and **never thrown** across the module
+boundary. A missing coordination directory, an unwired `listWorklistPanes`
+seam, or a cadence of `0` are all silent no-ops.
+
+**`updatedAt` vs `reconciledAt` — not a stuck-root signal.** A record's
+`updatedAt` keeps its documented meaning: *the last successful live
+plugin-pane match* (written by placement write-through **and** by refresh /
+register). A map-level `reconciledAt` is stamped separately whenever a
+reconciliation pass writes the map. A `updatedAt` that lags `reconciledAt` is
+**normal** — the root simply had no refresh action — and must not be read as a
+stuck root; the dark-root signals are a root **missing** from the map, a
+`registration-prune`/`registration-stale` warning, or a frozen `updatedAt`
+alongside a pane that is verifiably dead.
+
+**Sweep root universe union.** The tick result feeds the registered-root sweep
+as the **union of the configured `downtimeWorklogRoots` and the roots of the
+reconciled live worklist panes** (configured roots first, trimmed,
+duplicates collapsed). A root with a live `Work Items` pane is therefore
+reachable by the sweep even when the operator never registered it — the sweep
+rung of the candidate universe is no longer strictly the explicit registry.
+See [*Registered-root discovery*](#registered-root-discovery--sweeping-roots-with-no-running-instance-parent-wl-0mvr8gdj3008wy3y-option-o1)
+for the sweep contract itself.
 
 ## Which cross-root mechanism applies when: offers, passive instances, or downtimeWorklogRoots
 
@@ -2369,6 +2475,19 @@ bucket (`implement` / `audit` / `prep`), so at most three offers per entry;
 - **No schema-level change elsewhere.** The file still holds ONE entry per
   instance, one lock and one atomic tmp+rename write (the v2 payload is
   nested, so `instanceId`-keyed lease/liveness logic is untouched).
+- **Held-demand retention (WL-0MXPE7FAE006263S, R2).** A root whose demand
+  exists but is held at check-in by a gate (`review-queue-hold`,
+  `non-terminal-cooldown`, `attempt-budget-exhausted`, `in-flight-hold`) is
+  **retained** instead of having its entry removed: it carries
+  `offers: []`, `workItemId: ""`, the stable `heldReason`, the dispatch
+  `windowSize` and an absolute `heldUntil` TTL (24 h from first becoming
+  held). While retained it is a **fairness-denominator member**, never an
+  offer — the leader skips it for dispatch, reports the gate hold as the
+  terminal reason (never `no-candidate`) and lists it in the decision row's
+  `heldRoots` / `heldReason` evidence. Its owner refreshes `lastUpdated` on
+  each check-in; once `heldUntil` passes the next check-in (or leader
+  `pruneDeadEntries`) reverts to the pre-feature removal. Genuine no-demand
+  (`empty-window`/`noCandidate`) still removes the entry.
 - **Capability advertisement (fleet version skew, WL-0MWJE9MIR005SBQK).** Each
   check-in also advertises an additive `capabilities` array; a modern pane
   advertises `["audit-lease"]` so the leader knows it can acquire the proxy
@@ -2841,13 +2960,16 @@ alphabet. The old fixed `"background"` was not a proxy priority at all:
 `parse_priority` silently treated it as `medium`, so the handshake never priced
 the priority it claimed.
 
-**Dispatch gate.** After winning the CAS claim and **before** the success
-marker and the pane spawn, `dispatchClaimedTier` asks for ONE ticket:
+**Dispatch gate.** After winning the CAS claim, passing host-budget admission
+and placement, and **immediately before** the success marker and the pane
+spawn (the order WL-0MXSIH134009QTG6 fixed: a dispatch that an earlier gate
+refuses never mints a ticket at all), `dispatchClaimedTier` asks for ONE
+ticket:
 
 | Reserve outcome | Dispatcher behaviour |
 |---|---|
 | `200` granted | The ticket id is forwarded to the pane (`--reservation-ticket` / `PI_LOCAL_RESERVATION_TICKET`) and the spawn proceeds. The marker records `reservationTicketId` + `reservationGrantedAt`. |
-| `429` refused | **No launch.** The tick defers by the proxy's `retry_after_s`, the CAS claim is rolled back (the item is re-selectable next idle period), and the decision entry records `reason` = the proxy's reason (`reserved-fallback` / `prefill-gate` / `queue-full` / …), `admit: false`, `retryAfterS` and `projectedWaitS`. |
+| `429` refused | **No launch.** The tick defers by the proxy's `retry_after_s`, the CAS claim is rolled back (the item is re-selectable next idle period), the provisioned placeholder root pane is closed, and the decision entry records `reason` = the proxy's reason (`reserved-fallback` / `prefill-gate` / `queue-full` / …), `admit: false`, `retryAfterS` and `projectedWaitS`. |
 | absent (404) / 500 / timeout / malformed | **Fail open** — the dispatch behaves exactly as before this feature: no ticket, no header, no behaviour change. Once per poll, no retry loop (a failed reserve is simply asked again on the next poll cadence). |
 
 **No new polling loop.** The reserve call rides the existing single-flight
@@ -2875,14 +2997,25 @@ does not reach the herdr pane process. The dispatcher therefore forwards the id
 as `--reservation-ticket <id>` (and sets `PI_LOCAL_RESERVATION_TICKET` on the
 spawn's env); `send-to-pi.sh` injects it into the pane process
 (`exec env PI_LOCAL_RESERVATION_TICKET=… bash run-pi-agent.sh …`), where the
-Worklog pi extension (parent slice C4) turns it into the request header.
-Ticket ids are validated token-safe (`[A-Za-z0-9._:-]`); an invalid or absent
-id is ignored (fail-open, the pane still launches).
+Worklog pi extension turns it into the request header on the pane's FIRST
+provider request only — `before_provider_headers` sets `X-Local-Reservation`
+from `PI_LOCAL_RESERVATION_TICKET` once and consumes the in-process ticket so
+later turns never reuse it (WL-0MXSIH134009QTG6; never overrides an explicitly
+set header, fail-open). Ticket ids are validated token-safe
+(`[A-Za-z0-9._:-]`); an invalid or absent id is ignored (fail-open, the pane
+still launches).
 
-**Ticket lifetime.** A ticket is single-use. When it cannot be forwarded (the
-marker or spawn fails) it is dropped — the outcome records
-`reservationReleased: true` with the ticket evidence, and the next idle period
-asks for a fresh one. Tickets are never reused or leaked.
+**Ticket lifetime and the pending-ticket guard.** A ticket is single-use. When
+it cannot be forwarded (the marker or spawn fails) the outcome records
+`reservationReleased: true` with the ticket evidence, and the ticket stays in a
+per-candidate pending ledger for its TTL: the next tick for the SAME candidate
+within that window **reuses the outstanding ticket instead of minting a fresh
+one** (WL-0MXSIH134009QTG6 AC2 — the old claim → reserve → rollback cycle
+minted a fresh 10 s ticket on every retry tick, hundreds of `admit=true`
+grants per hour with zero `local_admission_reserve_claimed` lines on the
+proxy). A successful spawn consumes the ledger entry; once the TTL elapses the
+next idle period asks afresh. Tickets are never reused after a spawn or
+leaked.
 
 **Observability.** Decision entries carry `reservationTicket` (`{ id,
 grantedAt }`), `admit`, `projectedWaitS` and `retryAfterS` alongside the
@@ -2893,9 +3026,14 @@ entries](#decision-log-entries-audit-batch-tokens--metadata-parent-wl-0mvedm8ot0
 grant, 429 refusal, 404/500/timeout/garbage fail-open), the dispatch gate
 (grant → launch with the ticket; refusal → defer, roll back and never spawn;
 fail-open per failure mode; at most one reserve per poll; prefill pacing
-unchanged) and the pane-arg/env forwarding;
-`tests/herdr/send-to-pi.test.ts` pins `--reservation-ticket` →
-`PI_LOCAL_RESERVATION_TICKET` in the pane process.
+unchanged) and the pane-arg/env forwarding, plus the WL-0MXSIH134009QTG6
+ordering and pending-ticket guard (no ticket on a host-budget refusal or
+placement failure; a repeated tick reuses an outstanding ticket instead of
+re-reserving); `tests/herdr/send-to-pi.test.ts`
+pins `--reservation-ticket` → `PI_LOCAL_RESERVATION_TICKET` in the pane
+process; `packages/tui/extensions/local-preference/local-preference.test.ts`
+pins `PI_LOCAL_RESERVATION_TICKET` → `X-Local-Reservation` on the first
+request only (single-use, never overriding an explicit header).
 
 ### Proxy audit availability (shipped wire contract, parent WL-0MW95GBEG005ERHS, child WL-0MWAMS1PW000O3OS)
 
@@ -3293,9 +3431,15 @@ renews `herdr-audit-<itemId>` through
 `POST /llama/local/audit/lease/renew`, and refreshes the ledger entry's
 `heartbeatAt` so the 2 h stale reap cannot drop a live multi-hour audit.
 Renewal stops when the pane stops being live: liveness is re-derived every
-pass, so a closed/finished pane is `pane-not-live` and its lease is left to
-the terminal release path (the sweep never releases it either). A ledger
-entry removed by a release path is never renewed again.
+pass using the same `finishedSessionPaneIds` predicate as the reconcile pass,
+so a closed or marker-finished pane is `pane-not-live` and its lease is left
+to the terminal release path (the sweep never releases it either). A
+marker-finished pane is one whose final assistant message carries the
+`</end_session>` marker line in its accepted placement (last content, or
+immediately followed by the documented closing `<work-item-id>: <one-line
+summary>` line — the same tolerance as the partner contract
+`SA-0MXP880D20051J6J`). A ledger entry removed by a release path is never
+renewed again.
 
 **Cadence.** The default cadence is ten minutes
 (`DEFAULT_AUDIT_LEASE_RENEW_INTERVAL_MS = 10 * 60_000`), floored at 60 s
@@ -3628,6 +3772,24 @@ wl update <id> --assignee <agent> --if-status completed --if-stage in_review --i
 Every OTHER tier keeps the legacy status-flip claim
 (`--status in_progress` + the tier's status/stage CAS), and its rollback
 keeps the legacy status restore guarded by `--if-status in_progress`.
+
+**Rollback carries the claim the tier actually WROTE, and the audit claim
+self-heals a leftover dispatcher-family claim (WL-0MXRJ6TI3007W4YV).**
+`TIER_EXPECTED[kind].assignee` is `dispatcherClaimFor(kind)` (`Audit (D)`,
+`Implement (D)`, …), so every rollback expectation carries the exact claim
+identity the dispatch stored. The guarded clear (`--if-assignee <claimed>`)
+then matches the assignee and the claim is released on every terminal
+outcome — including the audit `spawn-failed` path that skips the failure
+trace because a fresh audit was recorded during the interim. A rollback
+carrying the legacy `dispatcher` literal instead is stale and strands the
+claim. As the backstop for a claim already orphaned (a pane that died before
+the skill session claimed, or an older release), the audit claim path
+self-heals: when its `--if-assignee ""` CAS is refused `stale`, it reads the
+item (`wl show <id>`) and, ONLY if the item is still `completed`/`in_review`
+and carries a dispatcher-FAMILY assignee, releases that orphan (CAS on the
+observed value) and retries the claim. Any other assignee (`Map`, a human, an
+agent identity) is a genuine hold and is never touched; a state change means
+the item moved on and the claim still reports `stale`.
 
 ### Dispatcher claim identity (WL-0MW51OB1Y0073TLG)
 
@@ -5609,18 +5771,33 @@ to the next candidate ONLY for an allow-listed **continuable hold**:
   per-offer `offerRejections` token) and steps to the next candidate/root. A
   failed read for one item must never abort the tick (the motivating
   regression: one foreign blocker starved the whole schedule).
-  `dependency-blocked` — a LIVE edge — stays terminal for the tick exactly as
-  before: it is a fact about the item, not a broken read.
+- **live dependency-blocked offer (leader offer loop only)** —
+  `dependency-blocked` (WL-0MXYKKJGH000TMMS): a live outbound dependency is a
+  fact about the ITEM, not a whole-tick abort. The leader's offer loop records
+  the hold, attributes the offer (`offerRejections` token
+  `dependency-blocked` with the offer's `workItemId`) and steps on to the
+  entry's remaining offers, the remaining entries and the fallbacks, so a
+  blocked root can never pin the fair-share cursor and starve every other
+  project. The blocked offer is then **quarantined** for `15 min`
+  (`downtime-worker.dependency-blocked.ts`, machine-scoped
+  `downtime-dependency-quarantine.json`): later ticks inside the TTL step over
+  it (attributed, no dispatch attempt) instead of re-running the dependency
+  read every tick, and it is re-attempted once after the TTL lifts. When
+  nothing dispatches the terminal reason is `dependency-blocked` naming the
+  blocked item's `workItemId` (never `no-candidate`). Head scans still skip
+  blocked candidates at selection and treat the claim-boundary refusal as
+  terminal (`isContinuableHoldOutcome` is unchanged).
 
 Everything else is **terminal/strike-worthy** and returns immediately, ending
 the tick exactly as before: `wl-error`, `spawn-failed`, `marker-write-failed`,
-`anchor-unavailable`, `dependency-blocked`, … The rule lives in ONE allow-list
+`anchor-unavailable`, … The rule lives in ONE allow-list
 predicate (`isContinuableHoldOutcome`,
 `downtime-worker.dispatch-contract.ts`) used identically by
 `dispatchFromOwnHead` and both `dispatchFromHerdrList` loops. It is
 deliberately an allow-list, not a deny-list, so a new refusal class must be
-added explicitly and can never be swallowed into a silent retry loop. When
-nothing else dispatches, each recorded hold keeps its own neutral terminal
+added explicitly and can never be swallowed into a silent retry loop. (The
+leader offer loop handles the live `dependency-blocked` hold explicitly — see
+above.) When nothing else dispatches, each recorded hold keeps its own neutral terminal
 reason — a failed dependency read reports `dependency-lookup-failed`, never
 `no-candidate`, so no empty-backlog cooldown is armed for a broken read.
 
@@ -5725,8 +5902,16 @@ ends:
   finished session's entry is released **independently of any close** and
   **independently of `paneCloseEnabled`**. There are two callers, both
   applying the same shared `finishedSessionPaneIds` predicate: the final
-  assistant message ends with the `</end_session>` marker **or** the herdr agent
-  status is **`exited`** (the process is genuinely gone). `done` is deliberately
+  assistant message carries the `</end_session>` marker line **or** the herdr
+  agent status is **`exited`** (the process is genuinely gone). The marker's
+  accepted placement is tolerant of the documented closing line: it appears as
+  a line in the final assistant message — either as its last content (after
+  trailing whitespace is stripped) or immediately followed by the documented
+  closing `<work-item-id>: <one-line summary>` line. A marker quoted
+  mid-sentence or mid-line, or followed by any other text, is not accepted.
+  The partner skill-side contract repair is `SA-0MXP880D20051J6J` in
+  `../SorraAgents`, and ContextHub stays compatible with both placements
+  (WL-0MXP8W67C002WS2P, WL-0MXP8W8HK003DF4M). `done` is deliberately
   NOT treated as finished — herdr documents `done` as "ready for input" (a
   completed turn; the session may continue), and a freshly-spawned dispatch
   pane transiently reports `done` before pi registers `working`, so treating it
@@ -5789,8 +5974,10 @@ projection excludes two things:
 - **terminal agent status** (`done`/`exited`, the shared `isPaneAgentLive`
 definition); and
 - **marker-finished panes** — a pane id in the `finishedSessionPaneIds` set
-(the final assistant message ends with `</end_session>`, or the status is
-`exited`). This is what stops a finished `implement` pane that settled to
+(the final assistant message carries the `</end_session>` marker line in its
+accepted placement — last content or immediately before the documented
+closing summary line, matching the partner contract `SA-0MXP880D20051J6J` —
+or the status is `exited`). This is what stops a finished `implement` pane that settled to
 herdr **`idle`** (pi alive at the prompt) from being re-counted as an
 unreserved live pane after its entry was released (`WL-0MX7YDJUT006W9YI`).
 
@@ -5958,7 +6145,10 @@ freed with `paneCloseEnabled: false` (an operator's deliberate "no
 auto-close" must not also disable budget management). It reads the pane list
 once and, for every confirmed entry whose pane's Pi session is authoritatively
 finished (`finishedSessionPaneIds`: the `</end_session>` marker in the pane's
-session file, or an `exited` status — NOT `done`, see above), calls the
+session file in its accepted placement — the marker line as the final content
+or immediately followed by the documented closing `<work-item-id>: <one-line
+summary>` line, matching the partner contract `SA-0MXP880D20051J6J` — or an
+`exited` status — NOT `done`, see above), calls the
 identity-safe `release` with reason `session-finished`. It runs **before**
 adoption so a finished pane's entry is never re-confirmed onto it; it is a
 no-op on an UNKNOWN pane read, and it never closes a pane. The sweep step is
@@ -6878,8 +7068,9 @@ else dispatches, the tick still reports `dependency-lookup-failed` — never
 `no-candidate`, so no empty-backlog cooldown is armed for a broken read. The
 offer path surfaces the same token as its `EmptyOfferAttribution.reason`. A
 chain that legitimately bottoms in closed / non-dispatchable items simply
-dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) stays
-terminal for the tick exactly as before.
+dispatches nothing at that candidate; a LIVE edge (`dependency-blocked`) on the
+leader's offer loop is a continuable, quarantined hold since WL-0MXYKKJGH000TMMS
+(see *Continuable vs terminal outcomes* above).
 
 **Foreign (cross-project) blockers are read from the edge, not from
 `wl show`** (WL-0MXFE9LYA0064APG). A blocker whose id belongs to a sibling
@@ -6987,38 +7178,81 @@ through.
 > check-in, so the next cycle serves the next offer in the file. The cursor module
 > (`downtime-round-robin-by-root.ts`) is LIVE on the dispatch path (the per-tier
 > second ranking `sortEntriesByRoundRobin` is deleted — WL-0MWFIZ8H5005FVNN):
-> `selectLeastRecentlyServed` orders the offers (pure read, no write) and
-> `advanceRoundRobinCursor` charges the dispatching root on every consumed
-> offer (`dispatched` / `spawn-failed` / `marker-write-failed`), never at
-> selection. The historical description below is retained for the record,
-> updated to the dispatch-driven charge.
+> `selectFairShareRoot` orders the offers (pure read, no write; the fair-share
+> allocator replaced the least-recently-served selection —
+> WL-0MXPE8EC90057W3N) and `advanceRoundRobinCursor` charges the dispatching
+> root on every consumed offer (`dispatched` / `spawn-failed` /
+> `marker-write-failed`), never at selection. The historical description below
+> is retained for the record, updated to the dispatch-driven charge.
 
-**Enforced rule: rotate the whole admissible candidate set
-(WL-0MWKY1839000JM5O).** The leader does not rotate only the tick's first choice
-and then fall through in coordination-file order. `orderCoordinationEntriesForDispatch`
+**Enforced rule: rotate the whole admissible candidate set, fair-share ordered
+(WL-0MWKY1839000JM5O; fair-share allocator WL-0MXPE8EC90057W3N, parent
+R3/AC4/AC5).** The leader does not rotate only the tick's first choice and then
+fall through in coordination-file order. `orderCoordinationEntriesForDispatch`
 (`downtime-worker.fairness.ts`) orders the **entire** entry list from
-`orderRootsLeastRecentlyServed` — the whole-set form of the cursor read:
+`orderRootsFairShare` — the fair-share/deficit allocator over the cursor state:
 
-- **Unknown/new roots first** — a project with no dispatch history is never
-  penalised; ties are broken alphabetically.
-- Then **least-recently-DISPATCHED root first** (global cross-project
-  round-robin); ties alphabetical.
+- **Highest accrued credit first** (`fairShareCredit`): the even share of the
+  last `FAIR_SHARE_WINDOW_SIZE = 64` consumed dispatches
+  (`history.length ÷ candidateRootCount`) minus the root's own served count in
+  that window. Every dispatch to a peer raises the even share while a skipped
+  root's count stays put, so a skipped root accrues credit; equivalently, the
+  root with the **lowest served count in the sliding window** is served next.
+  This deficit accounting is what keeps a root from exceeding its fair share
+  over a sequence of dispatches.
+- Then **least-recently-DISPATCHED root first** (unknown/new roots have no
+  `lastServed` and sort first, so a project with no dispatch history is never
+  penalised); ties alphabetical.
 - **Stable within a root** — entries of one root keep their coordination-file
   order, and entries with no candidate root stay last.
 
+The cursor file (`downtime-round-robin-by-root.json`) is schema v2:
+`{ "version": 2, "roots": { "<root>": { "lastServed" } }, "history": [ { "root", "at" } ] }`.
+`lastServed` is the legacy per-root timestamp field kept readable for the
+transition; a v1 flat `{ "<root>": ISO-8601 }` file is migrated on read.
+`history` is the bounded sliding window that drives the allocator; `advanceRoot`
+appends to it (dropping the oldest entry past 64) in the SAME critical section
+as `lastServed` and the run ledger, so the allocator, the run ledger and the
+dispatch log cannot drift. Fail-open: a missing/unreadable/corrupt cursor
+degrades to empty state (all roots tie on served count and sort alphabetically)
+and never blocks dispatch. The registered-root sweep orders the registry inside
+the merged candidate universe (offer roots ∪ registered roots) with
+`orderRootsFairShare`, so its credit accounting uses the same active roots as
+the offer path. `orderRootsLeastRecentlyServed` / `selectLeastRecentlyServed`
+remain exported for backwards compatibility but are no longer on the dispatch
+path.
+
 A root that is selected but whose offers are all held therefore cannot leave the
 fall-through in raw file order: the next candidate is always the next admissible
-root, not whichever entry happens to sit next in the file.
+root, not whichever entry happens to sit next in the file. Since
+WL-0MXPE7FAE006263S, a **retained held-demand entry** (see *Held-demand
+retention* under the coordination file) is included in `eligibleOfferRoots` and
+in `orderRootsFairShare`, so held demand stays in the rotation and in the
+fairness denominator rather than looking like no demand. A retained held-demand
+entry has the shape `offers: []`, `workItemId: ""`, a stable `heldReason`
+(`review-queue-hold` / `non-terminal-cooldown` / `attempt-budget-exhausted` /
+`in-flight-hold`), the dispatch `windowSize` that produced the hold and an
+absolute `heldUntil` TTL (24 h from first becoming held,
+`DEFAULT_HELD_DEMAND_TTL_MS`); past `heldUntil` the next check-in or
+`pruneDeadEntries` reverts it to removal. While retained it is a denominator
+member only — its empty `offers` keep it undispatched — and the decision row
+records `candidateRootCount`, `heldRoots` and `heldReason` so gate holds are
+distinguishable from `no-candidate` (no demand).
 
-**The twice-in-succession bound.** While **a peer root has an admissible offer
-and surplus capacity exists** (`freeSlots > 1`), a root that has already
-dispatched **twice in succession** is deferred behind its peers
-(`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`). This is an **ordering**
-rule, never a gate: it moves a ceiling root to the end of the candidate order so
-the next genuinely admissible peer dispatches first. If every peer is held (or
-capacity has fallen to a single free slot, `requiredFreeSlots = 1` ⇒
-`surplusCapacity = false`), the order is returned unchanged and the ceiling root
-still dispatches — the bound only bites when a peer can actually take the slot.
+**The twice-in-succession bound.** While **any peer root has an admissible
+offer** — an active peer root whose offer passes every gate and can take the
+slot — a root that has already dispatched **twice in succession** is deferred
+behind its peers (`deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING = 2`). This
+is an **ordering** rule, never a gate: it moves a ceiling root to the end of the
+candidate order so the next genuinely admissible peer dispatches first. The
+bound applies at **any** free-slot count, including the normal `freeSlots = 1`
+band (WL-0MXPE6KG6009F689 removed the old `freeSlots > 1` / `surplusCapacity`
+precondition): a peer's admissible offer is enough, because a single free slot
+is one the peer can take. **Held-peer exception:** if every peer is held (no
+admissible offer — each is gate-refused), the order is returned unchanged and
+the ceiling root still dispatches; the run is recorded, and the decision row
+carries an explicit `fairness-run-exceeded` reason token instead of silently
+exceeding the bound.
 The run length is read from the **machine-scoped run ledger**
 (`~/.herdr/downtime/downtime-run-by-root.json`), not from the leader's own
 decision log, so a leadership hand-off between roots cannot reset it
@@ -7031,8 +7265,8 @@ ledger (WL-0MWT54AR8005LMKN). The registered-root sweep uses the same ordered
 candidate list and the same deferral helper, so the two paths cannot drift.
 
 **A selected-but-held root is never charged.** Selection
-(`selectLeastRecentlyServed` / `orderRootsLeastRecentlyServed`) is a **pure
-read**: it takes no coordination lock and writes nothing, so a tick that selects
+(`selectFairShareRoot` / `orderRootsFairShare`) is a **pure read**: it takes no
+coordination lock and writes nothing, so a tick that selects
 a root and consumes nothing leaves `downtime-round-robin-by-root.json`
 **byte-identical**. Only a **consumed offer** charges the dispatching root, via
 `advanceRoundRobinCursor` and the shared `isConsumedDispatchOutcome` predicate
@@ -7062,15 +7296,17 @@ night's per-project distribution is auditable from
 | Field | On a dispatch | On `no-dispatch` |
 |---|---|---|
 | `outcome` | `dispatched` | `no-dispatch` |
-| `selectedRoot` | the root `selectLeastRecentlyServed` put first | the same selection (`null` when no candidate root existed) |
+| `selectedRoot` | the first **admissible** root — the root that actually proved admissible and served, i.e. equal to `dispatchingRoot` (parent AC5, WL-0MXPE8EC90057W3N: never a permanently held oldest root; an explicit registered-root sweep override still wins) | the fair-share selection (`null` when no candidate root existed) |
 | `dispatchingRoot` | the root whose offer was consumed | **absent** (never fabricated) |
 | `consecutiveRunLength` | the dispatching root's run length INCLUDING this dispatch (`1` = the previous dispatch went to a different root) | absent |
+| `candidateRootCount` / `heldRoots` / `heldReason` | present only when a retained held-demand root exists (WL-0MXPE7FAE006263S) | same |
 
 A successful dispatch is written as a non-refusal **observation**
 (`blocking: false`, so the header token and the starvation tracker are
 untouched) and is **never rate-limited** — every slot must be recorded. The
 registered-root sweep records the same fields, with `selectedRoot` being the
-sweep's own least-recently-served root rather than the offer-list selection.
+sweep's own fair-share selection over the merged candidate universe (offer
+roots ∪ registered roots) rather than the offer-list selection.
 
 **Worked example: auditing a night from the decision log alone.** The fairness
 fields are sufficient to reconstruct a night's per-root distribution without
@@ -7103,23 +7339,63 @@ Three facts make the audit trustworthy:
   reflected in `consecutiveRunLength` only counts actual dispatches (row 5 is
   `beta`'s second run because the intervening hold at row 4 served nobody).
 - **The bound is self-evident in the data.** No row records a
-  `consecutiveRunLength` above `2`, which is the enforced ceiling; the row 3
-  `selectedRoot`/`dispatchingRoot` switch is the deferral taking effect after
-  `alpha` reached two.
+  `consecutiveRunLength` above `2`, which is the enforced ceiling; the root
+  switch from `alpha` (row 2) to `beta` (row 3) is the deferral taking effect
+  after `alpha` reached two.
 - **A held root is visible and uncharged.** Row 4 selects `/p/alpha` yet
   dispatches nothing, so no cursor charge and no `dispatchingRoot` were
   fabricated; the reason names the gate that held it. A root that appears only
-  in `selectedRoot` rows was selected but never served — the open question the
-  metric answers.
+  in `selectedRoot` rows was selected but never served — because a successful
+  dispatch now records the served root as `selectedRoot` (AC5), a permanently
+  held root can appear in `selectedRoot` only on `no-dispatch` rows.
 
 Count from the log alone; there is no need to read the round-robin cursor file
 or re-run the dispatcher.
 
+**Periodic fairness self-check (WL-0MXPE9D5Y001G1F1, parent
+WL-0MXPCY08O002C0EQ R6/AC7).** The metric above *records* the evidence;
+the self-check *checks* it. `downtime-worker.fairness-selfcheck.ts` reads the
+EXISTING decision rows (read-only, `readCoordinationLogAllEntries`) and
+applies the three documented thresholds over a sliding
+**6-hour evaluation window** (`DEFAULT_FAIRNESS_SELFCHECK_WINDOW_MS`):
+
+| Threshold (`fairnessThreshold`) | Breach condition | Offending `fairnessRoots` |
+|---|---|---|
+| `even-share` | a root's dispatch count exceeds **2× the even share** (total dispatches ÷ active roots in the window) — the parent RCA's documented "twice the even share" (2026-12-15: 39 of 65 over 4 roots, limit 32.5) | the breaching root(s), most-offending first |
+| `run-length` | any dispatch row with **`consecutiveRunLength > 2`** (`RUN_LENGTH_CEILING`) | the root(s) over the ceiling |
+| `selection-override` | the **`selectedRoot != dispatchingRoot`** ratio exceeds 50% on at least 8 selection-carrying dispatch rows (the sample floor keeps a one-tick fall-through from alerting) | the roots that dispatched instead of the selected root |
+
+A dispatch row is a `kind: "decision"` row carrying a non-empty
+`dispatchingRoot`; rows whose `at` falls outside the window are ignored
+(a missing/unparseable `at` counts as in-window, so evidence is never
+silently dropped), and non-decision rows and `no-dispatch` refusals are not
+dispatch evidence. On a breach the pass emits **one `fairness-violation`
+decision record per breached threshold** through the existing decision
+writer, naming the threshold (`fairnessThreshold`), the offending roots
+(`fairnessRoots`), a one-line numeric summary (`fairnessDetail`), the
+window's dispatch count (`fairnessDispatches`) and window start
+(`fairnessWindowStart`). The record is an **observation, not a refusal**
+(`blocking: false` — the header blocking token and the starvation tracker
+are untouched) and its identical-reason rate limit is disabled because the
+**cadence is the per-window rate limit**: `maybeRunFairnessSelfCheckPass`
+runs at most once per **30 minutes** (default
+`DEFAULT_FAIRNESS_SELFCHECK_INTERVAL_MS`, override
+`fairnessSelfCheckIntervalMs`) from `runPaneMaintenance` — the leader-only
+periodic maintenance path — fire-and-forget, so no new scheduler process is
+introduced and the single-flight dispatch guard keeps its no-extra-await
+contract. Fail-open end to end: an unreadable log is an empty history (a
+pass), the evaluator is pure and never throws, and the self-check's own
+`fairness-violation` rows carry no `dispatchingRoot`, so they are never
+mistaken for dispatch evidence on the next pass. The thresholds and record
+shape are pinned by `downtime-worker.fairness-selfcheck.test.ts` against
+synthetic decision rows for both pass and breach cases.
+
 **Re-measuring concentration after a fix (WL-0MWKY1KL8009PS7K, parent AC5).**
 The enforced rule is verified in two ways: deterministically by the four-root
 fairness-invariant test, and empirically by re-measuring the live dispatch logs
-over a comparable window. The counting rules below are the empirical contract —
-state them with any result so it can be reproduced.
+over a comparable window. The live post-fix re-measurement under the fair-share
+allocator is tracked by **WL-0MXPECF61005TST7**. The counting rules below are
+the empirical contract — state them with any result so it can be reproduced.
 
 *Counting rules.*
 
@@ -7136,19 +7412,27 @@ state them with any result so it can be reproduced.
 - **Regime check.** The rows must be produced by the fixed code. The live
   marker is the fairness fields in `.worklog/downtime-coordination.log`: a
   decision entry carrying `selectedRoot` proves a build that includes the
-  fairness accounting and therefore the whole-set rotation. **No `selectedRoot`
+  fairness accounting and therefore the whole-set rotation. The fair-share
+  allocator is additionally identified by the cursor's v2 `history` field and by
+  successful-dispatch rows whose `selectedRoot` equals `dispatchingRoot` (never
+  a pinned unserved root). **No `selectedRoot`
   in the window ⇒ the measurement is inconclusive, not a pass** — the running
   worker predates the fix.
 - **Even share.** `total dispatches in the window ÷ number of projects with at
   least one dispatch` (projects with an admissible offer that got served).
-  Threshold: **no project above twice its even share**.
+  Threshold: **no project above twice its even share**. This is the measurement
+  denominator; the allocator's own runtime denominator (`candidateRootCount`)
+  additionally includes retained held-demand roots, which stay in the rotation
+  and accrue credit without being dispatched.
 - **Consecutive run.** Merge every project's rows chronologically and take the
   longest maximal same-project sequence. Threshold: **no run longer than 2**
-  (`RUN_LENGTH_CEILING`) — the bound the code enforces while **two or more roots
-  have an *admissible* offer and surplus capacity exists** (parent
-  WL-0MWKE9VF800101V9 AC1). A longer run is therefore a breach only after the
-  precondition is checked: a run of 3 or more on ticks where every peer offer
-  was refused by a gate is the documented fall-through, so attribute the breach
+  (`RUN_LENGTH_CEILING`) — the bound the code enforces while **a peer root has
+  an admissible offer** at any free-slot count (parent
+  WL-0MWKE9VF800101V9 AC1; WL-0MXPE6KG6009F689 removed the old
+  surplus-capacity precondition). A longer run is therefore a breach only after
+  the precondition is checked: a run of 3 or more on ticks where every peer offer
+  was refused by a gate is the documented fall-through (`fairness-run-exceeded`
+  on the decision row), so attribute the breach
   against the peer check-ins / `no-dispatch` rows before calling it a defect.
   The code enforces the run length from the machine run ledger
   (`downtime-run-by-root.json`), which survives a leadership hand-off and log
@@ -7195,8 +7479,10 @@ run was **3**, twice (SorraAgents 2026-11-22T21:02Z→21:35Z; Tableau-Card-Engin
 **exactly** on the decision-covered sub-window (03:17Z→10:07Z, 13 dispatches,
 max `consecutiveRunLength` 2): every dispatch has exactly one matching
 `dispatched` decision row. Two measured evidence limits qualify the result: the
-leader's decision log rotates ≈ every 2.2 h at the observed tick rate (466
-decision rows per 2 h 15 m; four 500-line generations ≈ 6.5 h), so the first 40
+leader's decision log rotated ≈ every 2.2 h at the tick rate then (466
+decision rows per 2 h 15 m; four 500-line generations ≈ 6.5 h — since
+WL-0MXZCT8FC001QXYT the default is 1,000 lines × 5 files, ≥ 12 h at tick
+cadence), so the first 40
 dispatches have no decision-log counterpart and the two runs' precondition
 cannot be re-derived; and the run-length read is per-leader (its own log's
 current file), so a leadership hand-off resets it to the fail-open `1`. In the
@@ -7259,9 +7545,9 @@ leader instance `8aed93da-…`, contiguous 09:32Z→17:00Z), so the accounting
 identity is checked across **every** dispatch in the window rather than a
 decision-covered sub-window. The older window could verify only its last 13
 dispatches because its earlier generations had already rotated past the window
-start; at ≈ 6.5–9.7 h of retention (see [Retention &
-rotation](#rolling-log-trimming-retention--rotation)) a window chosen inside
-the retained history verifies completely.
+start; the retained window is now ≥ 12 h at the tick cadence (5,000 entries,
+see [Retention & rotation](#rolling-log-trimming-retention--rotation)) so the
+same evidence window is preserved with margin.
 
 Counts (rows with a `paneId`, deduped; project key = `cwd` basename): **13
 dispatches, 4 active projects, even share 3.25**:
@@ -7317,6 +7603,92 @@ for p in "$PROJECTS"/*/; do
 done | sort | uniq -c
 ```
 
+*Recorded measurement — 2026-12-17T13:15:13Z → 2026-12-17T22:20:00Z (NOT a
+pass — inconclusive: the fixed worker is not running; WL-0MXPECF61005TST7).* The
+window starts at the first fairness fix commit `0aa2cf2df` and was captured
+promptly while the live logs still held it. Counts (rows with a `paneId`,
+deduped; project key = `cwd` basename): **14 dispatches, 3 active projects,
+even share 4.67**:
+
+| Project | Dispatches | × even share | Longest run | Kind mix |
+|---|---|---|---|---|
+| ContextHub | 5 | 1.07× | 2 | `intake` 2, `plan` 2, `risk-effort` 1 |
+| SorraAgents | 5 | 1.07× | **5** | `intake` 5 |
+| AI_Hell | 4 | 0.86× | 2 | `intake` 1, `plan` 1, `implement` 1, `audit` 1 |
+
+The even-share threshold is met (max **1.07×**), but the **run-length threshold
+is breached**: the longest consecutive run was **5** (SorraAgents,
+19:36Z→20:54Z) and three decision rows record `consecutiveRunLength > 2`
+(3, 4, 5). `selectedRoot` is pinned to `tce-the-rising` (never dispatched) with
+12 of 14 dispatches (86%) to a different root — the pre-fix signature.
+
+**Regime check: FAIL — the fixed worker has never been loaded.** Every decision
+row in the window (781 rows, 765 `no-dispatch`, 14 `dispatched`) comes from
+leader instance `da34c785-…`, process started **2026-12-15T11:18:07Z**, running
+commit **`2c1a25492`** (committed 2026-12-15T03:42:32Z) — **11 commits behind**
+the first fairness fix `0aa2cf2df` (2026-12-17T13:15:13Z). The last
+`dispatcher-start` record is 2026-12-17T00:44:25Z (commit `27d3a271a`), also
+pre-fix; no dispatcher process has been restarted since the fix landed on `dev`
+(`HEAD` `9e665a6a5`). Because `tsx` keeps the module graph loaded at process
+start ([Running-code freshness](#running-code-freshness--which-commit-is-the-dispatcher-actually-running-wl-0mwwmpdvm009ltqr)),
+the fix has never been live: the breaches above are the **pre-fix code still
+running**, not a regression of the fix. This window proves nothing about the
+fix — it is **inconclusive**, not a pass (the same false-negative the
+2026-11-19 record captured). Restart and re-measurement are tracked by
+**WL-0MXS4XXR6007HG2Q**.
+
+*Recorded measurement — 2026-12-17T23:36:21Z → 2026-12-18T16:20:00Z (NOT a
+pass — thresholds missed; the fixed worker is live; WL-0MXS4XXR6007HG2Q).* The
+dispatcher panes were restarted at 2026-12-17T23:36:21Z onto commit
+**`1c4f93fb2`** (committed 2026-12-17T23:19:18Z), which is a descendant of every
+fairness fix (`0aa2cf2df`, `f9249db07`, `4fd0656ac`, `6e3af6d5a`, `9e665a6a5`).
+The window starts at that restart instant and ends at capture; first dispatch
+2026-12-18T01:01:34Z, last 2026-12-18T16:06:16Z. Counts (rows with a `paneId`,
+deduped; project key = `cwd` basename): **43 dispatches, 4 active projects,
+even share 10.75, 2× limit 21.5**:
+
+| Project | Dispatches | × even share | Longest run | Kind mix |
+|---|---|---|---|---|
+| SorraAgents | 22 | **2.05×** | **7** | `intake` 14, `plan` 7, `audit` 1 |
+| ContextHub | 8 | 0.74× | 2 | `implement` 3, `intake` 3, `plan` 2 |
+| AI_Hell | 8 | 0.74× | 2 | `implement` 4, `plan` 3, `intake` 1 |
+| tce-the-rising | 5 | 0.47× | 1 | `implement` 4, `intake` 1 |
+
+**Both thresholds are missed.** Concentration: SorraAgents 22 exceeds twice its
+even share (limit 21.5) at **2.05×**. Run length: the longest consecutive run
+is **7** (SorraAgents 02:19:15Z→03:09:50Z), with a second run of 6
+(01:14:33Z→01:34:50Z), against a ceiling of 2. That is the stricter reading;
+the allocator's own non-blocking self-check logged **39 `fairness-violation`
+records** across the window (25 `run-length`, 14 `even-share`), confirming the
+fixed self-check is live too. Eleven dispatch rows carry the
+`fairness-run-exceeded` fall-through token (the ceiling root still dispatched
+while every peer offer was gate-refused). The earlier sub-window
+(23:36:21Z→04:27:26Z, recorded on WL-0MXSI72TJ002NNH5) showed the same failure at
+2.96× (SorraAgents 17 of 23) and the same longest run 7; this longer window
+still fails even-share, though only just (22 vs limit 21.5).
+
+**Regime check: PASS — the fixed worker is live.** Every decision row in the
+window (964 leader rows, plus audit-budget-divergence rows) carries
+`sourceCommit` `1c4f93fb2c467dd176b603bcb608cb72624457ca`; the
+`dispatcher-start` records written at 23:36:23–23:36:46Z name the same commit
+with `sourceStale: false`. All 43 enriched dispatch decisions have
+`selectedRoot == dispatchingRoot` (0% selection override); a further 4
+un-enriched `dispatched` marker rows carry `selectedRoot` pinned to
+`tce-the-rising` without a `dispatchingRoot`/`paneId` and are ignored by the
+counting rules. **Accounting identity is exact:** decision `dispatchingRoot`
+counts (SorraAgents 22 / ContextHub 8 / AI_Hell 8 / tce-the-rising 5) match the
+dispatch-log aggregates one-for-one. The maximum recorded
+`consecutiveRunLength` is **8** (first post-restart dispatch, 01:02:44Z): the
+machine run ledger carries a pre-restart SorraAgents run across the restart
+(no reset on start), so the recorded maximum over-counts the in-window run by
+one; the ledger carry-over is tracked by WL-0MXSUU9UE000EH5S.
+
+**Verdict: FAIL (thresholds missed) — not a pass.** Follow-up filed as
+**WL-0MXSI72TJ002NNH5** (*Fairness enforcement gap: post-fix window 2026-12-18
+fails even-share and run-length thresholds*), with child verdicts for the
+even-share bound, run-ledger restart carry-over and no-dispatch attribution
+(WL-0MXSUU5P3002XZNZ and siblings).
+
 *Attribution of the two length-3 runs (WL-0MWT3Z9M9002Z9BF AC5).* The two runs
 are attributed to the **leadership-hand-off defect now fixed**, not to a
 dispatching defect in the peers:
@@ -7346,9 +7718,10 @@ dispatching defect in the peers:
 
 *Evidence retention for a three-day audit (WL-0MWT3Z9M9002Z9BF AC4).* The
 leader's decision log is **not** a three-day store: re-measured at the observed
-tick rate (466 decision rows in 2 h 15 m ⇒ ≈ 207 decisions/h; 500-line cap ×
-4 files ≈ 2,000 rows) it retains only ≈ **6.5–9.7 h**, not the ≥ 24 h the
-retention policy previously claimed. Claims that therefore **cannot** be
+tick rate (466 decision rows in 2 h 15 m ⇒ ≈ 207 decisions/h; 1,000-line cap ×
+5 files ≈ 5,000 rows) it retains ≈ **24 h** at the measured rate, and always
+≥ 12 h at the 10 s tick cadence even at one row per tick — though still not
+the multi-day store the retention policy once claimed. Claims that therefore **cannot** be
 re-derived after rotation: (a) the per-tick peer-admissibility check at the
 moment of a run (used for attribution), and (b) the precise dispatch time of
 any dispatch older than the retained window. The **aggregates an operator MUST
@@ -7413,10 +7786,10 @@ the offer in the coordination file:
 | `host-budget-*` / `audit-budget-*` refusal | no | no |
 | non-dispatchable offer dropped in the filter chain (`removeOffer`, offer stayed in the entry) | no | no |
 
-Selection (`selectLeastRecentlyServed`) takes no coordination lock and writes
-nothing, so a tick that selects a root and consumes nothing leaves the cursor
-file **byte-identical** — a root is never parked behind the rotation for an
-empty turn. Because the old selection-time charge also charged a root that
+Selection (`selectFairShareRoot` / `orderRootsFairShare`) takes no coordination
+lock and writes nothing, so a tick that selects a root and consumes nothing
+leaves the cursor file **byte-identical** — a root is never parked behind the
+rotation for an empty turn. Because the old selection-time charge also charged a root that
 dispatched from a **non-front** slot, restoring the charge at consumption is
 what keeps the rotation honest in both directions.
 
@@ -7446,14 +7819,15 @@ bound is the intended mechanism; **no gate was relaxed, reordered or duplicated
 to buy fairness**, and the override-precedence regression tests stay green
 (WL-0MWKY1CIJ00462ZD).
 
-**Fail-open:** a missing, corrupt, or unreadable cursor degrades to
-file order (the pre-refactor behaviour) — the cursor never blocks
-dispatch. Lock contention during cursor WRITES also degrades gracefully
-(selection is a lock-free read; WL-0MWFIZ8H5005FVNN).
+**Fail-open:** a missing, corrupt, or unreadable cursor degrades to empty
+state — all roots tie on served count and sort alphabetically — and the cursor
+never blocks dispatch. Lock contention during cursor WRITES also degrades
+gracefully (selection is a lock-free read; WL-0MWFIZ8H5005FVNN).
 
-**Cursor persistence across restarts:** the cursor is written to disk
-whenever an offer is consumed, so a leader restart picks up the most-recently
-served root from the persisted file. No cursor state is lost.
+**Cursor persistence across restarts:** the cursor (last-served timestamps plus
+the bounded fair-share `history` window) is written to disk whenever an offer
+is consumed, so a leader restart picks up the most-recently served root and the
+fair-share window from the persisted file. No cursor state is lost.
 
 **Critical override (global pre-tier) — retired by WL-0MTK1ILM2009QYB2, kept as
 history; per-root "critical first" survives via the Herdr ranking:** the critical
@@ -7640,8 +8014,11 @@ idempotent:
 
 The reaper classifies each Herdr pane via the shared `classifySession()`
 module (`packages/herdr/src/pane-close.ts`): close when the final assistant
-message ends with `</end_session>`, or (only when the idle threshold is
-positive) when the agent is alive but idle beyond the threshold. It never
+message carries the `</end_session>` marker line in its accepted placement (as
+its last content, or immediately before the documented closing summary line —
+tolerant of both placements, matching the partner contract
+`SA-0MXP880D20051J6J`), or (only when the idle threshold is positive) when the
+agent is alive but idle beyond the threshold. It never
 closes an `implement` pane, an item awaiting producer review, the invoking
 pane, a pane with live children, or a pane still within its grace period. A
 dead agent is **not** closed — the operator may still need to read the final
@@ -7670,8 +8047,9 @@ same rolling-log record — is the cross-run idempotency key.
 
 **Free the budget, keep the pane (WL-0MWJVY6NR001E0FS).** The same pass also
 releases the host dispatch-budget slot of every pane whose session is
-**finished** (`isSessionFinished`: the `</end_session>` marker or a terminal
-`done`/`exited` status), independent of the close decision — so the
+**finished** (`isSessionFinished`: the `</end_session>` marker in its accepted
+placement or a terminal `done`/`exited` status), independent of the close
+decision — so the
 never-closed `implement` pane and the dead-agent-guard `audit` pane stop
 holding their tier. Only the ledger entry is removed; the pane stays open for
 the operator to inspect.
@@ -7718,6 +8096,304 @@ as fallback — they are orphaned and ignored. Guarantees:
   for per-project observability; they are not migrated — stale per-worklog
   coordination files do not imply log migration.
 
+## Watchdog snapshot and fault classifier (WL-0MXZCT4BD0088C25)
+
+The machine-level downtime-dispatch watchdog observes and diagnoses a stalled
+dispatch pipeline. This read-only slice covers **observe → diagnose**: one
+snapshot per run and exactly one classified fault verdict with evidence, in
+human and `--json` form. Remediation (bounded cursor charge, item
+WL-0MXZCT5SA005EBU1), Discord escalation (WL-0MXZCT7360028Q2J), the installer
+and dry-run enablement (WL-0MXZCT9X80089SKP) and the dispatcher decision-log
+heartbeat (WL-0MXZCT8FC001QXYT) are sibling work items.
+
+### Module layout
+
+| Module | Responsibility | Exports |
+|---|---|---|
+| `downtime-watchdog.deps.ts` | The injected exec/deps boundary (the ONLY external seam; remediation mutation allow-list pinned by the safety harness) | `WatchdogDeps`, `WATCHDOG_DEPS_SEAMS`, `WATCHDOG_READ_ONLY_SEAMS`, `WATCHDOG_MUTATION_SEAMS`, `WATCHDOG_BOOKKEEPING_SEAMS`, `WATCHDOG_NOTIFICATION_SEAMS`, `WATCHDOG_INITIAL_REMEDIATION_ALLOWLIST`, `checkRemediationAllowlist` |
+| `downtime-watchdog.types.ts` | Pure snapshot/verdict vocabulary + production thresholds | `WatchdogSnapshot`, `WatchdogVerdict`, `WatchdogEvidence`, `WatchdogFaultClass`, `WATCHDOG_STALL_THRESHOLD_MS` (45 min), `WATCHDOG_IDLE_AGE_THRESHOLD_SECONDS` (600 s) |
+| `downtime-watchdog.snapshot.ts` | Read-only snapshot collector + pure parsers, reusing the dispatcher's own parsers | `collectWatchdogSnapshot`, `isReadOnlyWatchdogExecArgv`, `parseDecisionRows`, `parseDispatchLogText`, `parseLeaderLease`, `parseCursorSnapshot` |
+| `downtime-watchdog.classifier.ts` | Pure precedence-ordered fault classifier (no I/O, no clock read) | `classifyWatchdogSnapshot` |
+| `downtime-watchdog.remediation.ts` | Bounded, allow-listed remediation keyed by fault class (only `root-starvation` → cursor charge) + state/log bookkeeping | `remediateWatchdogVerdict`, `WATCHDOG_REMEDIATION_ALLOWLIST`, `parseWatchdogRemediationState`, `WATCHDOG_ACTION_RATE_LIMIT_MS`, `WATCHDOG_MAX_CONSECUTIVE_UNSUCCESSFUL` |
+| `downtime-watchdog.escalation.ts` | Discord episode escalation: `discord.webhook_url` precedence loader, embed builder, episode/reminder/recovery bookkeeping in the shared state file | `escalateWatchdogVerdict`, `resolveDiscordWebhookUrl`, `buildWatchdogEscalationEmbed`, `buildWatchdogAllClearEmbed`, `parseSimpleYaml` |
+| `downtime-watchdog.ts` | Run entry + human/JSON verdict + remediation + escalation renderers | `runWatchdog`, `formatWatchdogVerdictHuman`, `formatWatchdogVerdictJson`, `formatWatchdogRunHuman`, `formatWatchdogRunJson` |
+| `scripts/downtime-watchdog.ts` | Thin CLI entry under `tsx`; the production `WatchdogDeps` wiring (subprocess/HTTP/state read, cursor charge, state/log writes) | `parseWatchdogCliArgs`, `runWatchdogCli`, `createProductionWatchdogDeps` |
+
+### Snapshot sources
+
+Every source is read through the injected `WatchdogDeps` boundary (`exec`,
+`httpGet`, `readState`); no watchdog module imports a subprocess, network or
+filesystem primitive directly (static scan in
+`downtime-watchdog.safety.test.ts`). Reads are fail-open: a missing or
+unreadable source becomes absent evidence, never a throw.
+
+| Source | Read | Mapped snapshot field |
+|---|---|---|
+| `downtime-leader-lease.json` (machine coordination dir) | `readState` | `leaderLease` (`leaderId`, `root` resolved from the coordination entry, `updatedAt`, `ttlSeconds`, `expiresAt`) |
+| `downtime-coordination.json` | `readState` | `coordinationEntries` (offers, `lastUpdated`, `heldReason`) |
+| check-in rows in each root's `downtime-coordination.log*` | `readState` | `instancesCheckingIn` (plus freshness of coordination entries, 2 × the 5-min check-in cadence) |
+| `downtime-round-robin-by-root.json` | `readState` | `cursorFile` (schema v2, legacy v1 flat map migrated on read) |
+| `dispatch-budget.json` + `budget.json` caps | `readState` | `budget` (`liveByKind`, `caps`) and `implementCap` |
+| every root's `downtime-dispatches.log` | `readState` | `lastDispatchByRoot` (last real dispatch marker), three-strike `errorPause`, `wlErrorCount` |
+| offered-item re-reads `wl --worklog-dir <root>/.worklog show <id> --json` + `dep list <id> --json` | `exec` (cwd = root) | per-offer `gateHolds` (`not-open`, `producer-review`, `scheduling-hold`, `not-started`, `dependency-blocked`, `wl-error`) |
+| `herdr pane list` | `exec` | `panes` (`kind` from the downtime label prefix, `alive` from the shared liveness predicate) |
+| `GET /llama/local/status` | `httpGet` | `proxyStatus` (`llamaServerRunning`, `availableSlots`, `totalSlots`, `capacityHint`, `idleAgeSeconds`) |
+| `GET /llama/local/audit/availability` (via the dispatcher's pinned audit-availability client) | `httpGet` | `auditAvailability` (proxy verdict, `cap`, `live`, `reason`) |
+| host CPU sample (`/proc/loadavg` ÷ `/proc/cpuinfo` cores) | `readState` | `hostCpu` (`load1`, `cores`, `percent`) |
+| current leader's rotated `downtime-coordination.log*` decision history | `readState` | `decisionLogExcerpt` (bounded to the latest 50 rows) + `decisionRowCounts` (full window) |
+| code-freeze marker `<root>/.worklog/code-freeze.json`, `.herdr-downtime-disabled`, quiet-hours flag | `readState` / option | `holds` (`codeFreeze` tri-state, `manualDisable`, `quietHours`) |
+
+Leader-root resolution: the lease `leaderId` is matched to the `instanceId` on
+the newest decision row across roots; that root's current + rotated
+`downtime-coordination.log*` files (numbered siblings `.1`…`.<N>`, newest
+suffix first) are the decision history. If no row matches, the lease's
+resolved root is used; otherwise the merged rows of every inspected root are
+the fallback.
+
+### Opportunity precondition — "not dispatching" is NOT "blocked"
+
+A stall (`stall: true`) is only reported when there is **opportunity**:
+
+- the proxy is reachable, running, idle (`capacityHint: idle`), has at least
+  one free slot and its idle age is at or above the idle-age threshold
+  (600 s);
+- the implement cap is not full (`inFlight < cap`, `cap > 0`);
+- at least one advertised offer is admissible (no gate hold);
+- no hold is active (code freeze frozen/ambiguous, manual disable, quiet
+  hours), no empty-backlog cooldown row (`reason: no-candidate`) is present,
+  and no budget is full (host budget caps, proxy audit availability);
+- the last real dispatch is older than the 45 min stall threshold (or none
+  was ever recorded).
+
+Legitimate states still name their observed fault class
+(`expected-hold`, `proxy-not-idle`, `budget-full`, `audit-budget-saturated`,
+`all-offers-gated`) with `stall: false`, and are never notified. A full
+implement cap with a live pane classifies as `none` with `stall: false`.
+
+### Fault-class decision table (precedence order)
+
+The classifier returns the **first** matching class; every verdict carries the
+class, `stall`, `observedAt`, a one-line `summary` and the `evidence` block.
+
+| # | Fault class | Trigger evidence | `stall` |
+|---|---|---|---|
+| 1 | `no-leader` | no lease, or the lease is expired (explicit `expiresAt` or `updatedAt + ttlSeconds`, default TTL 300 s) | opportunity && overdue |
+| 2 | `instances-down` | no instance checking in (no fresh coordination entry and no recent check-in row) | opportunity && overdue |
+| 3 | `paused-errors` | a three-strike error pause entry (`attempt >= 3` or "pausing dispatch") within the 60 min cooldown window | opportunity && overdue |
+| 4 | `expected-hold` | code freeze `frozen`/`ambiguous`, manual disable marker, or quiet hours | always `false` |
+| 5 | `proxy-unavailable` | `llama_server_running` false / status unreachable / `totalSlots <= 0` | demand && not capped/cooldown && overdue (free slots cannot be measured) |
+| 6 | `proxy-not-idle` | proxy busy / `availableSlots <= 0` / `idleAgeSeconds` below 600 s | always `false` |
+| 7 | `budget-full` | any host-dispatch budget kind with `cap > 0` and `live >= cap` | always `false` |
+| 8 | `audit-budget-saturated` | proxy audit availability `available: false` or `reason: audit-budget-saturated` | always `false` |
+| 9 | `all-offers-gated` | offers exist but none is admissible (every offered item carries a gate hold) | always `false` |
+| 10 | `root-starvation` | opportunity + overdue + ≥ 2 no-dispatch rows pinned on the same `selectedRoot` with a dominant reason token (≥ 2) and no `dispatchingRoot` in the window | `true` |
+| 11 | `wl-error` | `wl` error evidence (dispatch-log error entries or `wl-error` decision rows) | opportunity && overdue |
+| 12 | `unknown-stall` | opportunity + overdue and no earlier class matched | `true` |
+| 13 | `none` | no fault class applies (healthy, legitimately idle, cooldown, implement cap full, or no demand) | `false` |
+
+Dominant tokens use the full-window `decisionRowCounts` when served (so the
+golden livelock's 915 `dependency-blocked` beats 911 `idle-age-qualified`),
+else the excerpt counts; ties break lexicographically. `stuckRoot` is populated
+only for `root-starvation`.
+
+### Verdict evidence fields
+
+| Field | Meaning |
+|---|---|
+| `faultClass`, `stall`, `observedAt`, `summary` | the single classified verdict |
+| `freeSlots`, `totalSlots`, `proxy` | proxy capacity and idle-age reading (with the threshold) |
+| `implementCap` | `{ cap, inFlight, full }` from the host budget ledger |
+| `admissibleOfferCount`, `totalOfferCount`, `gatedOfferCount` | offer/gate tallies |
+| `lastDispatchAt`, `lastDispatchAgeSeconds`, `dispatchOverdue` | most recent real dispatch across roots |
+| `decisionWindowRowCount`, `dispatchRowCount`, `decisionRowCounts` | decision-log window scale |
+| `dominantSelectedRoot`, `dominantSelectedRootCount` | mode `selectedRoot` across no-dispatch rows |
+| `dominantReason`, `dominantReasonCount` | dominant refusal token (e.g. `dependency-blocked`) |
+| `stuckRoot` | the starved root (only on `root-starvation`) |
+| `cursorLastChargedAt` | latest fair-share cursor charge (evidence the cursor never moved) |
+| `inFlightPanes`, `inFlightPaneIds` | live downtime panes |
+| `leaderId`, `leaseValid`, `instancesCheckingIn` | leadership/liveness evidence |
+| `holds`, `activeHolds`, `cooldownActive` | hold/override evidence |
+| `wlErrorCount`, `errorPause`, `auditAvailability`, `budget`, `hostCpu` | optional live evidence |
+
+The golden `root-starvation` fixture (2026-12-21/22 AI_Hell livelock) reports
+`stuckRoot` = the AI_Hell root, `dominantReason` = `dependency-blocked`
+(915 in the full window), `lastDispatchAgeSeconds` = 125220 s and
+`cursorLastChargedAt` = the last history entry before the stall.
+
+### CLI
+
+```bash
+npx tsx scripts/downtime-watchdog.ts [--json]
+```
+
+Options: `--json`, `--coordination-dir <dir>`, `--proxy-url <url>`,
+`--root <path>` (repeatable), `--now <iso>` (deterministic replay),
+`--quiet-hours`, `--dry-run` (default), `--apply`, `--allow-root <path>`
+(repeatable), `--help`. Exit `0` when a verdict is printed (including a
+stall verdict), `2` on argument errors, `1` on an unexpected failure.
+
+Human form prints the verdict line, summary, one indented line per evidence
+field and a remediation block; `--json` prints the `WatchdogVerdict` object
+with an added `remediation` field. The snapshot/classification run is
+strictly read-only: `isReadOnlyWatchdogExecArgv` pins the `exec` command
+allow-list (`herdr pane list`, `wl … show`, `wl … dep list`) and the collector
+never calls the mutation seam (`writeCursor`).
+
+### Bounded cursor remediation (WL-0MXZCT5SA005EBU1)
+
+The remediation surface is keyed by fault class and initially has exactly one
+entry: `root-starvation` → charge the stuck root's fair-share cursor through
+`writeCursor` (production wiring calls `advanceRoot`, which takes the existing
+coordination lock and fails open on contention). Every other fault class is
+report-only. No remediation path closes/kills/restarts a pane, server or
+leader, writes a work item/claim/assignee/`needsProducerReview`/budget ledger
+entry, or performs any git/worktree/stash operation; the safety harness pins
+the remediation allow-list to `['writeCursor']` and keeps the watchdog's own
+state/log writes in a separate bookkeeping seam category.
+
+Gates and bounds:
+
+- **Dry-run default.** A plain run never mutates; remediation runs only with
+  `--apply` (or `dryRun: false`).
+- **Global kill switch.** The presence of
+  `<coordinationDir>/watchdog-disabled` (mirroring the
+  `.herdr-downtime-disabled` convention) skips remediation while diagnosis
+  still runs.
+- **Per-root allow list.** `--allow-root <path>` (repeatable) gates which
+  stuck roots may be charged; the default is empty (fail-closed: no root
+  allowed).
+- **Rate limit and suppression.** At most one action per (fault class, root)
+  per hour (`WATCHDOG_ACTION_RATE_LIMIT_MS`), with a per-episode suppression
+  window. An applied action whose window elapses while the same fault
+  persists counts as unsuccessful.
+- **Two-strike stop.** Two consecutive unsuccessful actions on the same
+  (fault class, root) stop remediation and record an escalation marker in
+  `lastEscalationByClass` for the escalation slice.
+- **Fail-closed preconditions.** Lock contention, unreadable/malformed state,
+  insufficient decision history or a missing `stuckRoot` report and do not
+  act.
+
+State is persisted in `<coordinationDir>/watchdog-state.json` (episodes with
+ids, last action per (fault class, root), escalation markers) and the audit
+trail in `<coordinationDir>/watchdog.log`, bounded to the last
+`WATCHDOG_LOG_MAX_LINES` (500) lines by the production append seam. Both are
+written through the injected `writeState`/`appendLog` bookkeeping seams, never
+directly by watchdog modules.
+
+### Discord episode escalation (WL-0MXZCT7360028Q2J)
+
+The escalation slice turns an actionable stall verdict into a Discord webhook
+message through the injected `postWebhook` notification seam (a separate
+boundary category — never a remediation mutation and never on the remediation
+allow-list). The production wiring in `scripts/downtime-watchdog.ts` posts the
+JSON payload with a timeout; every failure returns `{ok:false}` and never
+throws.
+
+Webhook resolution follows the documented `discord.webhook_url` precedence,
+matching SorraAgents `skill/ship/scripts/discord-notify.js`:
+
+1. `<project>/.worklog/config.private.yaml`
+2. `<project>/.worklog/config.yaml`
+3. `~/.pi/agent/config.yaml`
+
+The first file defining a non-empty `discord.webhook_url` wins; config reads
+go through the `readState` seam. The URL is never logged, persisted or echoed
+in an outcome.
+
+Episode behaviour:
+
+- **One alert per fault episode.** The first actionable stall verdict sends an
+  embed carrying the fault class, evidence (free/total slots, admissible offer
+  count, last dispatch age, stuck root, dominant reason token, in-flight
+  panes), the remediation outcome (`reason` + `detail`, or why no action ran)
+  and the owning work-item id (`WL-0MXYMK2K1005ONZC`).
+- **Daily reminder throttle.** While the same `faultClass|root` episode stays
+  active, repeated runs send nothing within 24 h; the first run at/after
+  `WATCHDOG_ESCALATION_REMINDER_INTERVAL_MS` (24 h) sends one reminder.
+- **One all clear on recovery.** When the verdict returns to `none` while an
+  alerted episode is active, one "all clear" embed is sent and the episode is
+  marked recovered; later healthy runs send nothing.
+- **Legitimate states are silent.** `all-offers-gated`, `budget-full`,
+  `expected-hold`, `proxy-not-idle`, `audit-budget-saturated` and any
+  non-actionable verdict send nothing (no alert, no all clear).
+- **Delivery failure tolerance.** A failed delivery is logged to
+  `watchdog.log`, leaves the episode state unchanged so the next run retries,
+  and never crashes the run or changes the diagnosis exit code.
+- **Shared state.** Escalation bookkeeping (episodes with ids, opened/
+  last-notified/recovered instants, reminder counts, active episode key) lives
+  in the same `watchdog-state.json` under `escalation`, preserving the
+  remediation slice; state files written before this slice parse with empty
+  escalation bookkeeping.
+- **Dry-run default.** A plain run never sends or persists escalation state;
+  escalation runs only with `--apply` (or `dryRun: false`).
+
+### Watchdog cron installer and enablement (WL-0MXZCT9X80089SKP)
+
+`scripts/install-downtime-watchdog.sh` wires the watchdog into cron, modelled
+on `scripts/install-audit-log-hygiene.sh`: one managed crontab entry tagged
+with a stable marker comment (`# managed by install-downtime-watchdog.sh
+(worklog downtime watchdog)`), idempotent on re-run, and never touching
+unrelated crontab lines. The default schedule is hourly (`17 * * * *`) and the
+entry runs `npx tsx scripts/downtime-watchdog.ts --dry-run` (report only),
+appending stdout/stderr to the bounded cron log.
+
+**Install** (idempotent; re-running replaces a stale managed entry):
+
+```bash
+scripts/install-downtime-watchdog.sh
+```
+
+**Dry-run verification** (the watchdog's default mode is read-only; run it
+before enabling and after any change):
+
+```bash
+npx tsx scripts/downtime-watchdog.ts --json --root <worklog-root>
+```
+
+Exit `0` with a verdict (`faultClass`, `summary`, `remediation.reason =
+"dry-run"`, `escalation.reason = "dry-run"`) is a clean dry run. A clean pass
+against live state was recorded on 2026-12-23: verdict `expected-hold`
+(manual-disable hold active, `stall: false`), remediation and escalation both
+`dry-run`, nothing persisted or sent.
+
+**Enablement** (bounded, allow-listed remediation): the default entry is
+dry-run only. To enable remediation, re-run the installer with the extra
+watchdog arguments — the installer rewrites the managed entry in place:
+
+```bash
+WATCHDOG_CRON_ARGS="--apply --allow-root <worklog-root>" scripts/install-downtime-watchdog.sh
+```
+
+The allow list is fail-closed: `--apply` with no `--allow-root` charges no
+root. Re-run with `WATCHDOG_CRON_ARGS="--dry-run"` (or just re-run the
+installer with the default) to return to report-only.
+
+**Global kill switch.** Create `<coordination dir>/watchdog-disabled` (default
+`~/.herdr/downtime/watchdog-disabled`, mirroring the
+`.herdr-downtime-disabled` convention) to skip remediation while diagnosis
+still runs; remove the file to re-enable. The installer `--help` and this
+runbook are the operator-facing references for it.
+
+**Uninstall** (preserves unrelated entries):
+
+```bash
+scripts/install-downtime-watchdog.sh --remove
+```
+
+**Expected log and state locations** (coordination dir defaults to
+`HERDR_COORDINATION_DIR` or `~/.herdr/downtime`):
+
+| Path | Contents |
+|---|---|
+| `<coordination dir>/watchdog-cron.log` | cron stdout/stderr capture; rotated to `.1` by `--rotate-log` once over `WATCHDOG_LOG_MAX_BYTES` (default 5 MiB) |
+| `<coordination dir>/watchdog.log` | watchdog audit trail, bounded to `WATCHDOG_LOG_MAX_LINES` (500) lines |
+| `<coordination dir>/watchdog-state.json` | episodes, last action per (fault class, root), escalation bookkeeping |
+| `<coordination dir>/watchdog-disabled` | global kill-switch marker (presence disables remediation) |
+
+Installer environment overrides (test seams): `CRONTAB`, `HOME`,
+`WATCHDOG_CRON_SCHEDULE`, `WATCHDOG_COORDINATION_DIR`, `WATCHDOG_LOG_FILE`,
+`WATCHDOG_LOG_MAX_BYTES`, `TSX_CMD`, `WATCHDOG_CRON_ARGS`.
+
 ## Timing defaults (canonical)
 
 The original spec (parent AC8) said "30s proxy poll + 4 min continuous idle
@@ -7742,6 +8418,7 @@ runs one live tick through the production path and prints the entry it wrote.
 | LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee, re-confirmed 2026-12-15 under the current cache (`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`, *Recommendation and follow-ups*); the per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
 | Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
+| Registration reconciliation cadence | **10 min** (`downtimeRegistrationReconcileMinutes`; clamped to 0 – 1440, `0` disables; leader tick only, before the registered-root sweep, WL-0MXH1A2BP002OBCX — see [Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43)) | `DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`, `clampDowntimeRegistrationReconcileMinutes` (`settings.ts`), cadence state `downtime-registration-reconcile-state.json` |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |
 | Leader check-in | 4 min (`DEFAULT_LEADER_CHECK_IN_MS`) — leader re-offer + lease renew inside 5-min TTL | `downtime-worker.constants.ts`, `leader-election.ts` |
 | Follower check-in | 5 min (`DEFAULT_COORDINATION_CHECK_IN_MS`, WL-0MTMPSCL8000O45H) — non-leader re-offer | `downtime-worker.constants.ts` |
@@ -7824,13 +8501,15 @@ likewise re-read live every tick and clamped on load
 | `packages/herdr/src/downtime-log*.ts` | The downtime-log module family: the barrel (`downtime-log.ts`, re-exports only) over the sibling modules — storage/rotation policy and atomic append (`downtime-log-storage.ts`), host-budget refusal vocabulary (`downtime-log-budget.ts`), coordination/decision log (`downtime-log-coordination.ts`), dispatch log and pane-close entries (`downtime-log-entries.ts`), dispatched-marker readers and suppression decisions (`downtime-log-markers.ts`), recent-dispatches projection and time blocks (`downtime-log-recent.ts`) (full layout: [downtime-log module layout](#downtime-log-module-layout-wl-0mvgkhft4003x6jw)) |
 | `packages/herdr/src/pane-close.ts` | Shared pane-closure classifier (`classifySession`, `extractFinalAssistantText`) and the shared finished-session predicate (`isSessionFinished`, `hasEndSessionMarker`) consumed by the reaper, the finished-session budget release and `pane-triage` (WL-0MUJL1NAH0042GOS, WL-0MWJVY6NR001E0FS) |
 | `packages/herdr/src/host-dispatch-budget.live-panes.ts` | The budget's LIVE-pane projection (`liveBudgetPanesFromRecords`): trims `done`/`exited` agents AND marker-finished panes (via the `finishedSessionPaneIds` set) from the full pane-record set, so a finished session whose pane stays open no longer counts against its tier (WL-0MWJVY6NR001E0FS, WL-0MX7YDJUT006W9YI) |
-| `packages/herdr/src/host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (`</end_session>` marker or `exited` status; NOT `done`) so the tick reconcile pass frees their budget slot independent of `paneCloseEnabled`; owns the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) |
+| `packages/herdr/src/host-dispatch-budget.finished-sessions.ts` | Detects live dispatch panes whose Pi session is FINISHED (`</end_session>` marker in its accepted placement — last content or immediately before the documented closing summary line, partner `SA-0MXP880D20051J6J` — or `exited` status; NOT `done`) so the tick reconcile pass frees their budget slot independent of `paneCloseEnabled`; owns the production session reader (WL-0MX7TX1VN003O3OM, WL-0MX7YDJUT006W9YI) |
 | `packages/herdr/src/pane-close-reaper.ts` | Closure reaper orchestration + CLI (`runReaper`, `runReaperCli`, `finishedSessionReleaseIdentity`) — close decisions, the finished-session budget release (an additional, idempotent caller of the tick pass's release; runs only when `paneCloseEnabled`), and the single close block that owns the rolling-log `entryType:'pane-close'` record + audit-lease release (WL-0MWJ7QYX0001KAQX AC1, WL-0MX7TX1VN003O3OM) |
 | `packages/herdr/src/pane-close-scheduler.ts` | Periodic scheduling, settings clamps, enabled guard (`runScheduledPaneClose`) |
 | `packages/herdr/src/pane-close-herdr.ts` | Production `ReaperDeps` over `herdr pane list` + `herdr pane process-info` + pi session logs (activity probes: agent status, recent file modifications, spawned child processes) |
 | `packages/herdr/src/process-group.ts` | Session-scoped child-process teardown (SIGTERM → grace → SIGKILL) |
 | `packages/herdr/shared/send-to-pi.sh` | `--anchor <paneId>` \u2192 `herdr pane split --pane <anchor>` (no `pane current` in anchor mode); forwards `--cwd`/`--model`/`AUDIT_PHASE2_PARALLELISM` and injects `HERDR_REQUEST_PRIORITY` from `--request-priority` |
 | `packages/herdr/shared/grid.py` | Grid rebalance around anchor pane |
+| `~/.herdr/downtime/downtime-project-workspaces.json` | The per-root project-workspace registration map `{ byRoot: { "<normalisedRoot>": { workspaceId, paneId?, tabId?, updatedAt? } }, reconciledAt? }` (machine dir) — learned write-through from live plugin-pane matches **and** reconciled on the leader tick at the bounded cadence (WL-0MXH1A2BP002OBCX); `reconciledAt` is map-level so a record's `updatedAt` keeps its "last successful live plugin-pane match" meaning |
+| `~/.herdr/downtime/downtime-registration-reconcile-state.json` | Registration-reconciliation cadence bookkeeping `{ lastReconcileAt }` (machine dir) — bounds the reconcile pass to `downtimeRegistrationReconcileMinutes`; fail-safe, never crashes the leader tick |
 | `~/.herdr/downtime/downtime-dispatch-anchor.json` | Persisted Dispatcher fallback anchor `{ paneId, workspaceId, initialTerminalPaneId? }` (machine dir; AC4 fallback + scheduled prompts only). The optional capture names the workspace's initial terminal and is dropped once the scheduled-dispatch success path retires it (WL-0MXHFEBNT007UPFW) |
 | ~~`~/.herdr/downtime/downtime-dispatch-tab-anchors.json`~~ | **Retired** (per-prefix map). Item tabs are discovered via `herdr tab list`; a leftover file is no longer read. |
 | `~/.herdr/downtime/downtime-leader.lock` | Leader lock file (machine dir, `O_CREAT\|O_EXCL`) |
@@ -7841,11 +8520,11 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open) |
 | `~/.herdr/downtime/host-id` | Stable machine identity (WL-0MX3LR5JE002Z4PS): one token (a UUID), read/validated at dispatcher start and created once with an exclusive `O_EXCL` write. Written as `hostId` on every decision entry and dispatch marker/enrichment so per-host local slot-seconds are computable from the dispatcher's own logs. Absent/unwritable → the process falls back to `host:<hostname>`, then to no id. Fail-open; never a gate |
 | `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
-| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (500 lines/file × 4 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.3` |
+| `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (1,000 lines/file × 5 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.4` |
 | `~/.herdr/downtime/budget.json` | Optional per-kind caps as a map over kinds, e.g. `{ "implement": 2, "audit": 1, "plan": 3 }` (absent → the `implement: 2` / `audit: 1` defaults, every other kind uncapped; `0` disables a kind; `HERDR_HOST_MAX_<KIND>` overrides — the single env vocabulary). **Implement-tier only for admission**: `maxAudit` is **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local figure the divergence log compares against |
 | `~/.herdr/downtime/active-audit` | ~~Host-wide audit serialisation marker~~ **Retired and deleted** (WL-0MVXY0XPF006YUHA F2, WL-0MWF34IEP00221NU): no reader, writer or remover remains; a leftover file is ignored entirely |
 | `<worklog-root>/.worklog/downtime-leader.lock` | Legacy per-worklog lock (orphaned after F6, ignored) |
-| `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (per worklog; rotating, 500 entries/file × 4 files — a **measured** ≈ 6.5–9.7 h at the observed tick rate, NOT ≥ 24 h — see [Retention & rotation](#rolling-log-trimming-retention--rotation)) |
+| `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (item-scoped terminal refusals also carry the item id as `itemId`, WL-0MXZCT8FC001QXYT). Per worklog; rotating, 1,000 entries/file × 5 files = 4,001–5,000 entries — ≥ 12 h at the current 10 s tick cadence, ≈ 24 h at the measured ≈ 207 rows/h — see [Retention & rotation](#rolling-log-trimming-retention--rotation) |
 | `<worklog-root>/.worklog/downtime-dispatches.log` | Dispatched items (per worklog, retained; includes `anchor-unavailable` neutral no-dispatch) |
 | `<worklog-root>/.worklog/local-route.log` | Per-response local-preference route evidence written by the Worklog pi extension (bounded at 2000 lines; `at`/`sessionId`/`preference`/`route`/`fallbackReason`/`model`/`ticket`, WL-0MVLJTV03000KIQZ) |
 | `<worklog-root>/.worklog/pane-close-ledger.jsonl` | Pane-closure reaper per-run diagnostic ledger (one JSONL row per evaluated pane, per worklog, WL-0MUJL1NAH0042GOS) — retained alongside, and NOT a substitute for, the rolling-log `entryType:'pane-close'` record the reaper owns (WL-0MWJ7QYX0001KAQX AC1) |
@@ -7870,6 +8549,20 @@ likewise re-read live every tick and clamped on load
   continuously, and the coordination list has offers. Check
   `downtime-coordination.log` for check-ins and the dispatches log for the
   last dispatch.
+- **A root's worklist pane was recreated and the root went dark (stale
+  registration):** the registered `paneId` in
+  `~/.herdr/downtime/downtime-project-workspaces.json` no longer exists, so
+  placement/poller checks targeted a dead pane. The elected leader reconciles
+  the map against the live `Work Items` panes every **10 minutes** by default
+  (`downtimeRegistrationReconcileMinutes`, `0` disables) and re-points, prunes
+  or registers automatically — see [Project-workspace registration
+  reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43).
+  Manual check: `herdr pane list` for the root's live `Work Items` pane versus
+  `byRoot[root].paneId` in the map; decision-log entries
+  `operation: 'registration-reconcile'` (`registration-refresh` /
+  `registration-prune` / `registration-stale`) record every transition. A
+  record's `updatedAt` older than the map-level `reconciledAt` is **normal**
+  (no refresh action was due) — not a stuck-root signal.
 - **A worklog root with dispatchable work is never served:** if no herdr
   instance runs in that root it writes no coordination offer, so the offer
   path can never see it. A root that *does* run an instance with dispatch
@@ -8206,6 +8899,39 @@ fields, so the log shape is unchanged for a pre-feature proxy.
  "at":"2026-10-24T02:00:00.000Z"}
 ```
 
+### Decision-log entries: unusable proxy poll (WL-0MXVT6IVJ001J18E)
+
+An unusable or ambiguous proxy poll — the HTTP fetch failed, timed out, got a
+non-ok status, returned invalid JSON, or failed a fail-closed
+`parseLlamaStatus` rule (`total_slots <= 0`, unknown `capacity_hint`, …) — is
+**observable** from the decision log and the worklist header, never silently
+dropped (the 2026-12-19/20 stall: the proxy reported `total_slots: 0` /
+`capacity_hint: "unknown"`, and the tick's `status === null` branch recorded
+nothing for hours).
+
+| Field | Meaning |
+|---|---|
+| `reason` | `proxy-status-unusable` — a stable, distinct token from the post-parse `slots-unavailable` refusal |
+| header token | `proxy-unusable` (`decisionHeaderToken`), shown as `[downtime held: proxy-unusable]` |
+| `proxyFailureClass` | The classified failure: `timeout`, `network-error`, `http-error`, `invalid-json`, `parse-rejected` (or `unknown` for a poller exposing no failure seam) |
+| `httpStatus` | Present for `http-error`: the non-ok HTTP status code |
+
+The entry is written at the decision log's per-reason rate limit (10 min); a
+rate-limited repeat still updates `blockReason` / the header token, and the
+diagnostic sink line (`Downtime dispatch paused: proxy status unusable
+(<class>) …`) is emitted once per decision write so the TUI console shows the
+pause without spamming the ~10 s tick. The branch stays fail-closed: no
+dispatch, and every tracker reset (global idle, per-slot, audit batch, launch
+fence) is preserved. The failure is evidence only — a following usable poll
+takes the normal dispatch path and the reason never sticks.
+
+```json
+{"kind":"decision","operation":"no-dispatch","outcome":"no-dispatch",
+ "reason":"proxy-status-unusable","freeSlots":0,"totalSlots":0,
+ "ownerPresent":false,"runningPanes":null,"contentionDepth":0,
+ "proxyFailureClass":"parse-rejected","at":"2026-12-20T00:05:25.000Z"}
+```
+
 ### Decision-log vocabulary: proxy refusal reasons (WL-0MXAH6GUU001FIXL)
 
 The dispatcher is moving its capacity verdict onto the proxy (parent epic
@@ -8346,25 +9072,42 @@ untouched by the retention work.
 
 **Coordination log (`downtime-coordination.log`) — size-based rotation with
 N kept (WL-0MVKNC28B003UOLX):** the current file holds up to
-`COORDINATION_LOG_MAX_ENTRIES` (default **500**) entries; when the next
+`COORDINATION_LOG_MAX_ENTRIES` (default **1,000**) entries; when the next
 append would exceed that the whole current file rotates to a numbered sibling
 (`downtime-coordination.log.1`, `.2`, … — `.1` is the newest rotated file)
 and a fresh current file starts, so the entry that triggers the rotation is
-never lost. At most `COORDINATION_LOG_MAX_ROTATED_FILES` (default **3**)
+never lost. At most `COORDINATION_LOG_MAX_ROTATED_FILES` (default **4**)
 siblings are kept; the oldest is dropped. The retained window is therefore
 **bounded** by `maxEntries × (1 + maxRotatedFiles)` entries and never falls
 below `maxEntries × maxRotatedFiles + 1` — with the shipped default
-(500/file × 3 rotated) the coordination log always holds between 1,501 and
-2,000 entries, with disk bounded to ~2,000 JSONL lines.
+(1,000/file × 4 rotated) the coordination log always holds between 4,001 and
+5,000 entries, with disk bounded to ~5,000 JSONL lines. This guarantees the
+watchdog's 12 h stall window at the current tick cadence (WL-0MXZCT8FC001QXYT):
+12 h of 10 s ticks is 4,320 rows, which fits inside the 5,000-entry budget even
+at the worst case of one row per tick.
 
-**Retained TIME depends on the tick rate — the ≥ 24 h claim was wrong
-(WL-0MWT3Z9M9002Z9BF AC4).** The bound above is in ENTRIES, not hours. It was
-previously documented as "≥ 25 h" at an assumed ≥ 60 decisions/hour; the
-**measured** post-fix rate is ≈ 466 decision rows per 2 h 15 m (≈ 207/h), so the
-retained window is only **≈ 6.5–9.7 h** (500-line generations rotate ≈ every
-2.2 h; 1,501–2,000 rows ÷ ≈ 207/h). It is **not** a three-day store and it is
-**not** reliably ≥ 24 h. To make a multi-day audit possible without raising the
-caps, capture the aggregates while the evidence is live (see the recipe below);
+**No-dispatch decision rate limiting is PER REASON (WL-0MXYKKJGH000TMMS AC4).**
+The decision writer (`recordDecision`, `downtime-worker.orchestrator-dispatch.ts`)
+records each refusal/observation reason at most once per
+`DOWNTIME_DECISION_LOG_MIN_INTERVAL_MS` (10 min). The limit was previously a
+single-slot `lastDecisionReason` check, so two alternating reasons (the incident's
+`dependency-blocked` refusal and the `idle-age-qualified` observation, every ~6 s)
+reset each other and were written on every tick — rotating the 500-entry file
+every ~40 min and discarding 12 h of dispatch history. Each reason now carries
+its own last-write instant (`ctx.decisionReasonWrittenAt`), so a reason change
+still writes immediately (first sighting) while alternating repeats are
+deduplicated; a legacy context without the map falls back to the single-slot
+check unchanged. A single repeated refusal reason now writes at most 6 lines/hour (72 per 12 h), so an alternating two-reason tick no longer consumes the window.
+
+**Retained TIME depends on the tick rate (WL-0MWT3Z9M9002Z9BF AC4,
+WL-0MXZCT8FC001QXYT).** The bound above is in ENTRIES, not hours. At the
+previous 500/file × 4-file default the measured ≈ 466 decision rows per 2 h
+15 m (≈ 207/h) retained only ≈ 6.5–9.7 h; the shipped 1,000/file × 5-file
+default covers ≥ 12 h even at the worst case of one row per 10 s tick (4,320
+rows) and ≈ 24 h at the measured rate (5,000 rows ÷ ≈ 207/h). It is still
+**not** a three-day store and it is not unbounded. To make a multi-day audit
+possible without raising the caps, capture the aggregates while the evidence
+is live (see the recipe below);
 the machine run ledger (`downtime-run-by-root.json`) and the round-robin cursor
 retain the *current* run and last-dispatch time indefinitely for the run-length
 bound itself, so only the *historical per-tick attribution* is lost to rotation.
@@ -8421,8 +9164,8 @@ The same tally is available programmatically via
 `readCoordinationLogAllEntries(cwd)` + `hourlyReasonTally(entries, { from, to })`.
 
 **Fairness-audit capture recipe (WL-0MWT3Z9M9002Z9BF AC4) — capture before
-rotation.** Because the decision log retains only ≈ 6.5–9.7 h at the measured
-rate, an operator auditing a multi-day window must capture these aggregates
+rotation.** Because the decision log retains ≈ 24 h at the measured rate
+(≥ 12 h at tick cadence), an operator auditing a multi-day window must capture these aggregates
 **while the rows are live** and paste them into the work item (rotation destroys
 the underlying rows, not the captured summary):
 

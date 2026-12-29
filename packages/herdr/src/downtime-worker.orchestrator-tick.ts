@@ -12,7 +12,6 @@
  *
  * Parent: WL-0MVF3F9A7000HKP7 (decompose the `downtime-worker.ts` god class).
  */
-
 import { getEntry, hasPeerOffer, pruneDeadEntries, readCoordinationFile, upsertLeader } from './coordination.js';
 import { appendCoordinationLogEntry, coordinationLogPolicyFromConfig } from './downtime-log.js';
 import { logPrunedEntries } from './downtime-log-coordination.js';
@@ -49,6 +48,7 @@ import {
 import { paneCloseReaperDue } from './pane-close-scheduler.js';
 import { maybeRunBudgetReconcilePass } from './downtime-worker.budget-reconcile.js';
 import { maybeRunAuditLeaseRenewPass } from './downtime-worker.audit-lease-renew.js';
+import { maybeRunFairnessSelfCheckPass } from './downtime-worker.fairness-selfcheck.js';
 import { capacityWithBranchEvidence } from './downtime-worker.branch-evidence.js';
 import {
   admitDispatch,
@@ -60,8 +60,8 @@ import {
   type PollEvaluation,
 } from './downtime-worker.orchestrator-dispatch.js';
 import type { OrchestratorTickResult } from './downtime-worker.orchestrator-dispatch.js';
+import { recordUnusablePollTick } from './downtime-worker.unusable-poll.js';
 import type { LlamaSlot, LlamaStatus } from './downtime-worker.types.js';
-
 // ── Tick phases ────────────────────────────────────────────────────────
 
 /**
@@ -438,6 +438,7 @@ export function runPaneMaintenance(
   maybeRunBudgetReconcilePass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   // Audit-lease renewal sweep (WL-0MXMH5WB10025E19 AC1): fire-and-forget + cadence-bounded, like the reconcile pass.
   maybeRunAuditLeaseRenewPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
+  maybeRunFairnessSelfCheckPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps)); // WL-0MXPE9D5Y001G1F1: periodic fairness self-check (parent AC7)
   if (paneCloseReaperDue(cfg.paneClose, ctx.lastPaneCloseReaperAt, tickNow)) {
     ctx.lastPaneCloseReaperAt = tickNow;
     const paneClose = cfg.paneClose!;
@@ -512,11 +513,10 @@ export async function pollAndEvaluate(
 
   const status = await ctx.opts.poller.poll();
   if (status === null) {
-    ctx.tracker.record(false); // endpoint failure/ambiguity → busy
-    ctx.perSlotTracker.record([]); // fail-closed: ambiguous poll resets every slot timer
-    ctx.activeAuditBatch = null; // an ambiguous poll ends the batch window
-    ctx.launchWindow.observePoll({ idle: false }); // unusable poll → window over
-    return { polled: true, dispatched: false, idle: false };
+    // WL-0MXVT6IVJ001J18E: the fail-closed resets, the observable
+    // `proxy-status-unusable` no-dispatch decision and the sink line live in
+    // `recordUnusablePollTick` (this file sits at the split guard's ceiling).
+    return recordUnusablePollTick(ctx, cfg);
   }
 
   const requiredFreeSlots = resolveRequiredFreeSlots(cfg.requiredFreeSlots, status.total_slots);

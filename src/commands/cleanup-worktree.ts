@@ -98,7 +98,28 @@ export default function register(ctx: PluginContext): void {
         return;
       }
 
-      killProcessesForWorktree(normalizedPath, signal);
+      const result = killProcessesForWorktree(normalizedPath, signal);
+      const survivors = result.survivors ?? [];
+
+      if (survivors.length > 0) {
+        const message =
+          `Processes survived cleanup for ${normalizedPath} after ${signal}: ${survivors.join(', ')}`;
+        if (jsonMode) {
+          output.json({
+            success: false,
+            mode: 'single',
+            path: normalizedPath,
+            signal,
+            processesKilled: result.killed,
+            survivors,
+            error: message,
+          });
+        } else {
+          console.error(`Error: ${message}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
 
       if (jsonMode) {
         output.json({
@@ -106,10 +127,10 @@ export default function register(ctx: PluginContext): void {
           mode: 'single',
           path: normalizedPath,
           signal,
-          processesKilled: tracked[normalizedPath].length,
+          processesKilled: result.killed,
         });
       } else {
-        console.log(`Cleaned up ${tracked[normalizedPath].length} process(es) for ${normalizedPath} using ${signal}.`);
+        console.log(`Cleaned up ${result.killed} process(es) for ${normalizedPath} using ${signal}.`);
       }
     });
 }

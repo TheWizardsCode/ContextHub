@@ -718,6 +718,15 @@ per-turn capacity claim against the llama-proxy:
   `local-preferred` keeps the prompt local while it fits and is deferred with a
   retryable 429 + `Retry-After` when the local slot is contended (never a silent
   remote fallback); `remote-ok` lets background work go remote.
+- **Reservation ticket** (WL-0MXSIH134009QTG6) — a dispatched pane is granted a
+  single-use local reservation ticket (`PI_LOCAL_RESERVATION_TICKET`, forwarded
+  by herdr as `--reservation-ticket` / the pane spawn env). On the pane's FIRST
+  provider request `before_provider_headers` injects
+  `X-Local-Reservation: <ticket>` — the header the proxy's admission guard keys
+  its claim step on — and consumes the in-process ticket, so later requests and
+  turns never re-send it. Independent of the preference knob, never overrides an
+  explicitly-set `X-Local-Reservation` header, and fail-open (absent/blank env
+  leaves the request byte-identical).
 - **Response** — parses `X-Local-Route` / `X-Local-Fallback-Reason` on
   `after_provider_response` and appends one bounded JSONL line per
   **route-bearing** response to `<cwd>/.worklog/local-route.log` (rolling,

@@ -69,6 +69,33 @@ for (const name of [
   delete process.env[name]
 }
 
+// ── Hermetic worklog-store environment for the whole suite (WL-0MXRPAUFW008TVN0) ──
+// `WL_WORKLOG_DIR` is the worklog-store equivalent of the GIT_* overrides above:
+// the CLI honours it *above* cwd discovery (precedence flag > env > cwd), and a
+// driven agent session exports it (`implement.py drive` child-env injection). A
+// direct `vitest run` / `npm test` from such a session bypasses the runner-side
+// `scrub_store_pointers` (SA-0MXPLVKQA000GLNA), so without this scrub every
+// fixture that relies on cwd discovery resolves the host project's production
+// store instead of its own temp-dir store — the 2026-12-17 incident in which
+// 297 `TEST-*` rows landed in the live DB and a runaway fixture (PID 283015)
+// held the production mutation lock for ~10 hours even though its cwd was a
+// pristine temp dir (WL-0MXRPAUFW008TVN0, epic WL-0MXQU2IW5000PCSD).
+//
+// Defence-in-depth: this is the suite-wide layer only, mirroring the GIT_*
+// precedent (WL-0MVWRR4GD001M9LA). Fixtures that hand an environment to their
+// own CLI/git commands must additionally route it through the shared helpers
+// (`tests/cli/git-helpers.ts::fixtureGitEnv` / `STORE_POINTER_ENV_VARS` and the
+// env plumbing in `tests/cli/cli-helpers.ts`), which scrub the same list per
+// invocation — a pointer set *after* this setup has run must still not leak.
+//
+// Recorded assumption: `WL_WORKLOG_DIR` is currently the sole store-pointer
+// variable, mirroring the agent-framework constant
+// `skill/shared/store_pointer_env.py::STORE_POINTER_ENV_VARS`. A future entry
+// must be added here and to the helper-layer list together.
+for (const name of ['WL_WORKLOG_DIR']) {
+  delete process.env[name]
+}
+
 // Prepend tests/cli/mock-bin to PATH so child_process.spawn/exec pick up the
 // test-local git mock. This runs once before the test suite (configured in
 // vitest.config.ts).
