@@ -227,8 +227,20 @@ export interface CoordinationLogEntry {
    * entry shape is unchanged.
    */
   auditLeakHeal?: AuditLeakHealEvidence;
-  /** The wl/CLI error that caused an entry-kept check-in (`reason: 'wl-error'`). */
+  /**
+   * The wl/CLI error text behind a `wl-error` row: an entry-kept check-in
+   * (`operation: 'checkin'`) or a tooling-failure decision row
+   * (`kind: 'decision'`, WL-0MXTXVRDP000X9OK). On a decision row it is paired
+   * with `command` so the refusal is attributable from the log alone.
+   */
   error?: string;
+  /**
+   * The failing `wl`/CLI call on a tooling-failure decision row
+   * (`reason: 'wl-error'`, WL-0MXTXVRDP000X9OK), e.g.
+   * `getNextItem:intake_complete`, `claimItem`, `fetchItem`. Additive and
+   * optional — absent on every entry that records no wl failure.
+   */
+  command?: string;
   /**
    * Running-code freshness (WL-0MWWMPDVM009LTQR): the full commit hash of the
    * source this dispatcher process loaded, its process start time and whether

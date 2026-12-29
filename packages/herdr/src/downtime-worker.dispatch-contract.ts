@@ -743,11 +743,10 @@ export interface DowntimeDispatchOutcome {
    * entry. Absent on every other outcome.
    */
   retryAfterS?: number;
-  /**
-   * Spawn-level error message ('spawn-failed' trace, e.g. ENOENT on
-   * send-to-pi.sh — WL-0MSLWJ3I70031Z8U AC2).
-   */
+  /** Spawn-level error ('spawn-failed' trace); on `wl-error` the failing wl error, forwarded to the decision row (WL-0MXTXVRDP000X9OK). */
   error?: string;
+  /** Failing wl call on a `wl-error` outcome (WL-0MXTXVRDP000X9OK), e.g. `getNextItem:intake_complete` / `claimItem` / `fetchItem`; copied to the decision row. */
+  command?: string;
   /**
    * send-to-pi.sh exit code ('spawn-failed' trace; null = killed by a
    * signal — WL-0MSLWJ3I70031Z8U AC2).

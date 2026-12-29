@@ -409,14 +409,10 @@ export interface DecisionEntryFields extends CapacityEvidence {
   capacityBudget?: number;
   effectiveFreeSlots?: number;
   skippedTier?: string;
-  /**
-   * Failing exchange on a fail-closed audit-budget refusal
-   * (`audit-budget-unknown`): `http-404` / `timeout` / `network` /
-   * `http-<status>` / `bad-body` / `seam-absent`, copied from the dispatch
-   * outcome so the decision entry names the broken proxy contract without
-   * reading code (WL-0MWDDHVF2004PTYX AC3). Absent on every other entry.
-   */
+  /** Failing exchange on a fail-closed audit-budget refusal (`audit-budget-unknown`): `http-404` / `timeout` / `network` / `http-<status>` / `bad-body` / `seam-absent` (WL-0MWDDHVF2004PTYX AC3). */
   detail?: string;
+  /** Tooling-failure evidence on a `wl-error` row (WL-0MXTXVRDP000X9OK): the failing `wl` error text (same field the check-in rows use) and call (`command`). */
+  error?: string; command?: string;
   /** Dry-run probe evidence (WL-0MXAH6G4V004B6GN): verdict + fail-open exchange. */
   capacityProbeVerdict?: string;
   capacityProbeReason?: string;

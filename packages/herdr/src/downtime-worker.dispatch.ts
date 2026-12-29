@@ -487,7 +487,7 @@ export async function dispatchDowntimeWork(
     {
       const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, childrenHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
       const head = await deps.getHerdrListHead(opts.cwd, sprintWindow);
-      if (!head.ok) return { dispatched: false, reason: 'wl-error', error: (head as { error?: string }).error };
+      if (!head.ok) return { dispatched: false, reason: 'wl-error', error: (head as { error?: string }).error, command: 'getHerdrListHead' };
       if (head.items.length > 0) {
         // Depth-derived batch activation (parent WL-0MVEDM8OT007WDRS AC1):
         // derive the audit-eligible depth from the ALREADY-FETCHED head (no
@@ -588,7 +588,7 @@ export async function dispatchDowntimeWork(
           }
           return finalize({ dispatched: false, reason: 'audit-in-flight' });
         }
-        if (auditCheckFailed) return finalize({ dispatched: false, reason: 'wl-error', error: auditCheckError });
+        if (auditCheckFailed) return finalize({ dispatched: false, reason: 'wl-error', error: auditCheckError, command: 'getActiveAudit' });
         // Deep review queue held the only remaining (non-critical implement)
         // candidates: neutral 'review-queue-hold', NEVER 'no-candidate' — no
         // cooldown while audits drain the queue (WL-0MTTSWC1X005P4VD AC2).
@@ -781,7 +781,7 @@ export async function dispatchDowntimeWork(
                 }
               }
             } else {
-              return { dispatched: false, reason: 'wl-error', error: audit.error };
+              return { dispatched: false, reason: 'wl-error', error: audit.error, command: 'getNextAuditCandidate' };
             }
           }
         } else {
@@ -838,7 +838,7 @@ export async function dispatchDowntimeWork(
           // the non-critical tiers.
         }
       } else {
-        return { dispatched: false, reason: 'wl-error', error: critical.error };
+        return { dispatched: false, reason: 'wl-error', error: critical.error, command: 'getNextCriticalCandidate' };
       }
     }
 
@@ -945,7 +945,7 @@ export async function dispatchDowntimeWork(
         // provably empty (the intake_complete state is unknown) → fail
         // closed to busy (a strike), never a no-candidate — partial
         // information must not pause the worker.
-        return { dispatched: false, reason: 'wl-error', error: tier2ErrorDetail };
+        return { dispatched: false, reason: 'wl-error', error: tier2ErrorDetail, command: 'getNextItem:intake_complete' };
       }
       // Both tiers answered with no candidate → genuine empty backlog. The
       // freeze gate must NOT pause the worker on an empty plan/intake
@@ -971,14 +971,14 @@ export async function dispatchDowntimeWork(
                 ...(auditHostSaturated && auditHostRetryAfterS !== undefined ? { retryAfterS: auditHostRetryAfterS } : {}),
               }
             : auditCheckFailed
-              ? { dispatched: false, reason: 'wl-error', error: tier2ErrorDetail }
+              ? { dispatched: false, reason: 'wl-error', error: tier2ErrorDetail, command: 'getNextItem:intake_complete' }
               : { dispatched: false, reason: 'no-candidate' };
     }
     // Tier 3 errored (with or without a tier-2 error): fail closed to busy.
     // The worker counts this as one CLI-error strike; the backlog is not
     // provably empty so this is never `no-candidate` (the three-strike rule
     // governs when consecutive errors pause the worker).
-    return { dispatched: false, reason: 'wl-error', error: (idea as { error?: string }).error ?? tier2ErrorDetail };
+    return { dispatched: false, reason: 'wl-error', error: (idea as { error?: string }).error ?? tier2ErrorDetail, command: idea.ok ? 'getNextItem:intake_complete' : 'getNextItem:idea' };
   } finally {
     dispatchInFlightCount -= 1;
   }

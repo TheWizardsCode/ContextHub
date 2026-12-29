@@ -306,7 +306,7 @@ export async function dispatchClaimedTier(
   if (!claim.ok) {
     return claim.reason === 'stale'
       ? { dispatched: false, reason: 'claim-failed' }
-      : { dispatched: false, reason: 'wl-error', error: claim.error ?? 'claim failed' };
+      : { dispatched: false, reason: 'wl-error', error: claim.error ?? 'claim failed', command: 'claimItem' };
   }
 
   // ── Host-wide dispatch-budget admission (WL-0MVXY0YG7009JMHI F3,

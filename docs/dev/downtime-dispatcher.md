@@ -9015,6 +9015,34 @@ unknown reason can never fake a capacity-starvation episode.
  "at":"2026-12-05T02:00:00.000Z"}
 ```
 
+### Decision-log entries: tooling-failure evidence (WL-0MXTXVRDP000X9OK)
+
+A `wl-error` no-dispatch decision row carries the failure behind the refusal
+as **additive** evidence: `error` — the failing `wl`/CLI error text, the same
+field the entry-kept `operation: 'checkin'` rows already use — and `command`,
+the failing call (`getHerdrListHead`, `getActiveAudit`,
+`getNextAuditCandidate`, `getNextCriticalCandidate`,
+`getNextItem:intake_complete`, `getNextItem:idea`, `claimItem`, `fetchItem`).
+Both are copied from the dispatch outcome by `refusalDecisionFields`
+(`downtime-worker.orchestrator-signals.ts`) and only on a `wl-error` reason,
+so every other refusal keeps its existing entry shape. The quiet-hour report's
+`tooling` family (which maps `wl-error` and `host-budget-reconcile-failed`)
+can therefore be triaged from the log alone: `command` names what broke, and
+`error` says why.
+
+```json
+{"kind":"decision","operation":"no-dispatch","instanceId":"…",
+ "reason":"wl-error","error":"wl list failed: SQLITE_BUSY",
+ "command":"getNextCriticalCandidate",
+ "freeSlots":2,"totalSlots":4,"at":"2026-12-19T02:10:03.000Z"}
+```
+
+A `wl-error` refusal therefore stays attributable even when it never reaches
+the three-strike pause line (below), which only fires on the third
+consecutive strike. `host-budget-reconcile-failed` already names its failing
+operation and message in `detail` (`downtime-worker.budget-reconcile.ts`), so
+it needed no new field.
+
 ### `DowntimeErrorEvent` fields (per-strike error log entries)
 
 These fields are written to `.worklog/downtime-dispatches.log` when
@@ -9032,7 +9060,7 @@ optional — only fields with actual data are serialized.
 | `exitCode` | number \| null | Non-zero exit code of the `wl` command, or null if not available |
 | `timeoutMs` | number | Timeout in milliseconds for the failing `wl` command (typically `DOWNTIME_WL_TIMEOUT_MS = 10_000`) |
 | `workItemId` | string | The work item ID being dispatched when the error occurred (may be `undefined` for coordination-probe failures) |
-| `command` | string | The CLI command that failed (e.g. `wl next <stage>`, `wl list --priority critical`) |
+| `command` | string | The failing `wl` call (e.g. `getNextItem:intake_complete`, `getNextCriticalCandidate`, `fetchItem`), copied from the dispatch outcome's `command` (WL-0MXTXVRDP000X9OK) |
 | `probeContext` | string | One of `"coordination-probe"` (shared coordination file probe) or `"dispatch-cli"` (dispatch-tier `wl` call) |
 
 ### Dispatch marker fields: selection provenance + pane id (F6)

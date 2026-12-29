@@ -981,7 +981,8 @@ export async function performDispatch(
         `Downtime worker: ${DOWNTIME_ERROR_STRIKE_LIMIT} consecutive ` +
         `wl CLI errors — pausing dispatch for ${cfg.noCandidateCooldownMs}ms.`,
         outcome.error,
-        { probeContext: 'dispatch-cli', timeoutMs: DOWNTIME_WL_TIMEOUT_MS, workItemId: outcome.workItemId },
+        { probeContext: 'dispatch-cli', timeoutMs: DOWNTIME_WL_TIMEOUT_MS, workItemId: outcome.workItemId,
+          ...(outcome.command !== undefined ? { command: outcome.command } : {}) },
       );
     }
     // Any other non-dispatch outcome (dispatch-in-flight, code-freeze

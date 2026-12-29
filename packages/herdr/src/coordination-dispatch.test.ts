@@ -5562,6 +5562,67 @@ describe('audit-budget decision-log clarity (WL-0MX1UYPAH006C0BU)', () => {
       ],
     });
   });
+
+  it('WL-0MXTXVRDP000X9OK: refusalDecisionFields forwards the wl-error failure evidence onto the decision entry', () => {
+    const base = { freeSlots: 2, totalSlots: 2, ownerPresent: true, runningPanes: 1, contentionDepth: 0 };
+    const entry = refusalDecisionFields(
+      {
+        dispatched: false,
+        reason: 'wl-error',
+        error: 'wl list failed: SQLITE_BUSY',
+        command: 'getNextItem:intake_complete',
+      },
+      base,
+      {},
+      false,
+    );
+    // AC1/AC2: the decision entry names both the failing call and its error
+    // text, in the same `error` field the check-in rows already use.
+    expect(entry.error).toBe('wl list failed: SQLITE_BUSY');
+    expect(entry.command).toBe('getNextItem:intake_complete');
+    // Additive and scoped: a non-tooling refusal keeps its existing shape even
+    // when the outcome happens to carry an error/command pair.
+    const other = refusalDecisionFields(
+      { dispatched: false, reason: 'no-candidate', error: 'ignored', command: 'ignored' },
+      base,
+      {},
+      false,
+    );
+    expect('error' in other).toBe(false);
+    expect('command' in other).toBe(false);
+    // Optional: a wl-error outcome without a command forwards only the error.
+    const noCommand = refusalDecisionFields(
+      { dispatched: false, reason: 'wl-error', error: 'spawn ENOENT' },
+      base,
+      {},
+      false,
+    );
+    expect(noCommand.error).toBe('spawn ENOENT');
+    expect('command' in noCommand).toBe(false);
+  });
+
+  it('WL-0MXTXVRDP000X9OK: a wl-error decision row records the failing wl call and its error text', async () => {
+    const deps = makeCoordinationDeps({
+      fetchItem: vi.fn().mockResolvedValue({ ok: false, error: 'wl show failed: timeout' }),
+    });
+    const entries = [makeEntry('inst-a', 'WL-A'), makeEntry('inst-b', 'WL-B')];
+    const outcome = await dispatchFromCoordination(deps, entries, {
+      model: 'plan',
+      cwd: '/repo',
+      coordinationDir: testDir,
+    });
+    expect(outcome.reason).toBe('wl-error');
+    expect(outcome.error).toBe('wl show failed: timeout');
+    expect(outcome.command).toBe('fetchItem');
+    const entry = refusalDecisionFields(
+      outcome,
+      { freeSlots: 2, totalSlots: 2, ownerPresent: true, runningPanes: 1, contentionDepth: 0 },
+      {},
+      false,
+    );
+    expect(entry.error).toBe('wl show failed: timeout');
+    expect(entry.command).toBe('fetchItem');
+  });
 });
 
 // ── Per-bucket nominees from one head read (parent WL-0MWDDHQON0015T3P AC2/AC3) ──

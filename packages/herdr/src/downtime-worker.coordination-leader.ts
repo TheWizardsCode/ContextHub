@@ -280,7 +280,7 @@ async function dispatchFromCoordinationGated(
   // never classify an entry — fail closed to a strike (a misconfigured
   // deployment must be visible, not silently idle).
   if (typeof deps.fetchItem !== 'function') {
-    return { dispatched: false, reason: 'wl-error', error: 'fetchItem unavailable' };
+    return { dispatched: false, reason: 'wl-error', error: 'fetchItem unavailable', command: 'fetchItem' };
   }
   const freezeStatus = deps.readCodeFreezeStatus(opts.cwd);
   const frozen = freezeStatus === 'frozen' || freezeStatus === 'ambiguous';
@@ -813,6 +813,7 @@ async function dispatchFromCoordinationGated(
         dispatched: false,
         reason: 'wl-error',
         error: lastFetchError ?? 'all fetchItem lookups failed',
+        command: 'fetchItem',
         workItemId: lastEntryWorkItemId,
       },
       offerRejections,

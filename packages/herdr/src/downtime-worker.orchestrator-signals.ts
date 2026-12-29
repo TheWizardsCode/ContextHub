@@ -79,6 +79,18 @@ export function refusalDecisionFields(
       : {}),
     ...(outcome.budgetRelief !== undefined ? { budgetRelief: outcome.budgetRelief } : {}),
     ...(outcome.detail !== undefined ? { detail: outcome.detail } : {}),
+    // Tooling-failure evidence (WL-0MXTXVRDP000X9OK): a `wl-error` refusal
+    // names the failing call and its error text on the decision entry (the
+    // same `error` field the entry-kept check-in rows already use), so an
+    // overnight stop is attributable from the log alone rather than only at
+    // the third consecutive strike. Scoped to `wl-error`: every other
+    // outcome keeps its existing entry shape.
+    ...(outcome.reason === 'wl-error' && outcome.error !== undefined
+      ? { error: outcome.error }
+      : {}),
+    ...(outcome.reason === 'wl-error' && outcome.command !== undefined
+      ? { command: outcome.command }
+      : {}),
     ...(outcome.projectWorkspaceMismatch !== undefined
       ? { projectWorkspaceMismatch: outcome.projectWorkspaceMismatch }
       : {}),
