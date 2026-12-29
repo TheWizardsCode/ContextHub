@@ -35,7 +35,12 @@
 
 import { WorkItem, DependencyEdge, AuditResult } from '../types.js';
 import { WorklogDatabaseContext, laterTimestamp } from './context.js';
-import { compareTrackedFields, hasWorkItemChanged, WORK_ITEM_TRACKED_FIELDS } from './work-items.js';
+import {
+  compareTrackedFields,
+  hasWorkItemChanged,
+  WORK_ITEM_TRACKED_FIELDS,
+} from './work-items.js';
+import { findParentCycleInfo } from './parent-cycles.js';
 
 /**
  * Diagnostics returned by the dependency-edge persist paths.
@@ -50,6 +55,12 @@ import { compareTrackedFields, hasWorkItemChanged, WORK_ITEM_TRACKED_FIELDS } fr
 export interface DependencyEdgePersistReport {
   /** Edges the persist could not store locally, formatted `fromId->toId`. */
   droppedEdges: string[];
+  /**
+   * Human-readable warnings for cycle-forming `parentId` assignments that were
+   * cleared (detached) instead of persisted, naming the repaired item and the
+   * cleared parent (WL-0MY7ZUGZ10050Q30).
+   */
+  repairedParentCycles: string[];
 }
 
 /**
@@ -207,6 +218,57 @@ function isMergeOnlyChange(oldItem: WorkItem, newItem: WorkItem): boolean {
   return hasWorkItemChanged(oldItem, newItem) && !compareTrackedFields(oldItem, newItem, REAL_EDIT_TRACKED_FIELDS);
 }
 
+/**
+ * Clear cycle-forming `parentId` assignments among `candidateIds`, mutating
+ * `parentMap` in place and recording one warning per repair. `parentMap` is
+ * the effective parent map being written (incoming snapshot for import, store
+ * overlaid with incoming rows for upsert); `fallbackLookup` resolves ids
+ * outside that map (the stored rows for upsert).
+ *
+ * Runs in two passes so the repair is minimal: the first pass detaches items
+ * that are themselves on a cycle (self-parent, or the chain returns to the
+ * item), breaking every cycle among the candidates; the second pass detaches
+ * any remaining candidate that still points into a cyclic ancestor chain
+ * (corruption outside the writable batch). Deterministic by id order.
+ */
+function repairParentCyclesInBatch(
+  candidateIds: string[],
+  parentMap: Map<string, string | null>,
+  fallbackLookup: (id: string) => string | null,
+  repairedParentCycles: string[],
+): Set<string> {
+  const lookup = (id: string): string | null => {
+    if (parentMap.has(id)) {
+      return parentMap.get(id) ?? null;
+    }
+    return fallbackLookup(id);
+  };
+  const repairedIds = new Set<string>();
+  const deferred: string[] = [];
+  const applyRepair = (id: string, directOnly: boolean): void => {
+    const parentId = parentMap.get(id) ?? null;
+    if (!parentId) return;
+    const info = findParentCycleInfo(lookup, id, parentId);
+    if (!info) return;
+    if (directOnly && info.kind === 'ancestor-cycle') {
+      deferred.push(id);
+      return;
+    }
+    parentMap.set(id, null);
+    repairedIds.add(id);
+    repairedParentCycles.push(
+      `Parent cycle repaired: cleared parentId of '${id}' (was '${parentId}') — ${info.message}`,
+    );
+  };
+  for (const id of [...new Set(candidateIds)].sort((a, b) => a.localeCompare(b))) {
+    applyRepair(id, true);
+  }
+  for (const id of deferred) {
+    applyRepair(id, false);
+  }
+  return repairedIds;
+}
+
 export function importWorkItems(
   ctx: WorklogDatabaseContext,
   items: WorkItem[],
@@ -224,6 +286,23 @@ export function importWorkItems(
   const storedEdges = dependencyEdges ? ctx.store.getAllDependencyEdges() : [];
   const importedIdSet = new Set(items.map(item => item.id));
 
+  // Repair any parent cycle in the incoming snapshot instead of persisting it:
+  // bulk restore is also the recovery path for a corrupt store, so refusing
+  // the whole import would brick recovery (WL-0MY7ZUGZ10050Q30). Cycle members
+  // are detached first, then any row still pointing into a cyclic chain; each
+  // repair names the item in `repairedParentCycles`.
+  const incomingParentById = new Map(items.map(item => [item.id, item.parentId ?? null]));
+  const repairedParentCycles: string[] = [];
+  const repairedIds = repairParentCyclesInBatch(
+    items.map(item => item.id),
+    incomingParentById,
+    () => null,
+    repairedParentCycles,
+  );
+  const sanitizedItems = repairedIds.size === 0
+    ? items
+    : items.map(item => (repairedIds.has(item.id) ? { ...item, parentId: null } : item));
+
   // Destructive-replace semantics are preserved: ids absent from the
   // incoming snapshot are deleted (their comments, edges and audit rows
   // cascade through the FK constraints, their FTS row is removed below).
@@ -239,7 +318,7 @@ export function importWorkItems(
       }
     }
 
-    for (const item of items) {
+    for (const item of sanitizedItems) {
       const existing = existingItems.get(item.id);
       let toSave: WorkItem;
       if (existing && !hasWorkItemChanged(existing, item)) {
@@ -354,7 +433,7 @@ export function importWorkItems(
   });
 
   ctx.writeHooks.triggerAutoSync();
-  return { droppedEdges };
+  return { droppedEdges, repairedParentCycles };
 }
 
 /**
@@ -389,11 +468,34 @@ export function upsertItems(
   dependencyEdges?: DependencyEdge[],
 ): DependencyEdgePersistReport {
   if (items.length === 0) {
-    return { droppedEdges: [] };
+    return { droppedEdges: [], repairedParentCycles: [] };
   }
   const droppedEdges: string[] = [];
+  const repairedParentCycles: string[] = [];
 
-  for (const item of items) {
+  // Repair parent cycles among the rows this upsert writes (partial sync
+  // cannot brick on a corrupt snapshot either). Unchanged parent assignments
+  // are skipped, matching `update`'s repair tolerance; new or changed rows
+  // that would close a cycle are detached with a warning naming the item
+  // (WL-0MY7ZUGZ10050Q30).
+  const incomingParentById = new Map(items.map(item => [item.id, item.parentId ?? null]));
+  const candidateIds = items
+    .filter(item => {
+      const existing = ctx.store.getWorkItem(item.id);
+      return !existing || (existing.parentId ?? null) !== (item.parentId ?? null);
+    })
+    .map(item => item.id);
+  const repairedIds = repairParentCyclesInBatch(
+    candidateIds,
+    incomingParentById,
+    id => ctx.store.getWorkItem(id)?.parentId ?? null,
+    repairedParentCycles,
+  );
+  const sanitizedItems = repairedIds.size === 0
+    ? items
+    : items.map(item => (repairedIds.has(item.id) ? { ...item, parentId: null } : item));
+
+  for (const item of sanitizedItems) {
     const existing = ctx.store.getWorkItem(item.id);
     if (existing && !hasWorkItemChanged(existing, item)) {
       // No semantic change — skip the save entirely to preserve updatedAt
@@ -445,5 +547,5 @@ export function upsertItems(
   }
 
   ctx.writeHooks.triggerAutoSync();
-  return { droppedEdges };
+  return { droppedEdges, repairedParentCycles };
 }

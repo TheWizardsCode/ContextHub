@@ -488,3 +488,229 @@ describe('parent-cycle rejection at the database write path (WL-0MXROR52A008O04A
     expect(db.list({}).length).toBe(before);
   });
 });
+
+/**
+ * Bulk write-path parent-cycle repair (WL-0MY7ZUGZ10050Q30): `wl import`
+ * (`importWorkItems`) and the incremental `upsertItems` sync path are the
+ * write paths the create/update guard does not pass through. A cycle-forming
+ * row must not be persisted as a cycle, yet restoring a corrupt snapshot must
+ * still succeed (it can be the only recovery copy), so the cyclic `parentId`
+ * is cleared (detached) and the repair names the item.
+ */
+function workItemRecord(id: string, parentId: string | null, title = `Item ${id}`): Record<string, unknown> {
+  const now = new Date().toISOString();
+  return {
+    id,
+    title,
+    description: '',
+    status: 'open',
+    priority: 'low',
+    sortIndex: 0,
+    parentId,
+    createdAt: now,
+    updatedAt: now,
+    startOn: now,
+    tags: [],
+    assignee: '',
+    stage: '',
+    issueType: '',
+    risk: '',
+    effort: '',
+    needsProducerReview: false,
+    createdBy: '',
+    deletedBy: '',
+    deleteReason: '',
+  };
+}
+
+/** True when walking the parent chain from `startId` revisits a node (a cycle). */
+function storeHasParentCycle(db: WorklogDatabase): boolean {
+  for (const item of db.list({})) {
+    const seen = new Set<string>([item.id]);
+    let current = item.parentId ?? null;
+    while (current) {
+      if (seen.has(current)) return true;
+      seen.add(current);
+      current = db.get(current)?.parentId ?? null;
+    }
+  }
+  return false;
+}
+
+describe('parent-cycle repair on the bulk import/upsert write paths (WL-0MY7ZUGZ10050Q30)', () => {
+  let tempDir: string;
+  let dbPath: string;
+  let jsonlPath: string;
+  let db: WorklogDatabase;
+
+  beforeEach(() => {
+    tempDir = createTempDir();
+    dbPath = createTempDbPath(tempDir);
+    jsonlPath = createTempJsonlPath(tempDir);
+    db = new WorklogDatabase('TEST', dbPath, jsonlPath, true, true);
+  });
+
+  afterEach(() => {
+    try {
+      db.close();
+    } catch (_err) {
+      // already closed
+    }
+    cleanupTempDir(tempDir);
+  });
+
+  it('db.import restores a self-parented snapshot, clears the parentId and warns naming the item', () => {
+    const selfParent = workItemRecord('TEST-SELFPARENT', 'TEST-SELFPARENT') as any;
+
+    const report = db.import([selfParent]);
+
+    expect(report.repairedParentCycles.length).toBe(1);
+    expect(report.repairedParentCycles[0]).toContain('TEST-SELFPARENT');
+    const stored = db.get('TEST-SELFPARENT')!;
+    expect(stored.parentId ?? null).toBeNull();
+    expect(storeHasParentCycle(db)).toBe(false);
+  });
+
+  it('db.import restores a store that already contains a corrupt self-parented row (recovery not bricked)', () => {
+    const created = db.create({ title: 'Corrupt self-parent', priority: 'low', status: 'open' });
+    forceParentId(dbPath, created.id, created.id);
+    const snapshot = [{ ...db.get(created.id)! }];
+
+    const report = db.import(snapshot);
+
+    expect(report.repairedParentCycles.length).toBe(1);
+    expect(report.repairedParentCycles[0]).toContain(created.id);
+    expect(db.get(created.id)!.parentId ?? null).toBeNull();
+  });
+
+  it('db.import repairs a longer parent cycle to an acyclic hierarchy', () => {
+    const a = workItemRecord('TEST-CYCLEA', 'TEST-CYCLEB') as any;
+    const b = workItemRecord('TEST-CYCLEB', 'TEST-CYCLEC') as any;
+    const c = workItemRecord('TEST-CYCLEC', 'TEST-CYCLEA') as any;
+
+    const report = db.import([a, b, c]);
+
+    expect(report.repairedParentCycles.length).toBe(1);
+    expect(report.repairedParentCycles[0]).toContain('TEST-CYCLEA');
+    expect(storeHasParentCycle(db)).toBe(false);
+    // One link of the cycle is cut; the remaining rows keep their hierarchy.
+    expect(db.get('TEST-CYCLEA')!.parentId ?? null).toBeNull();
+    expect(db.get('TEST-CYCLEB')!.parentId).toBe('TEST-CYCLEC');
+    expect(db.get('TEST-CYCLEC')!.parentId).toBe('TEST-CYCLEA');
+  });
+
+  it('db.import still accepts a legitimate parent/child hierarchy with no repairs', () => {
+    const parent = workItemRecord('TEST-PARENT', null) as any;
+    const child = workItemRecord('TEST-CHILD', 'TEST-PARENT') as any;
+
+    const report = db.import([parent, child]);
+
+    expect(report.repairedParentCycles).toEqual([]);
+    expect(storeHasParentCycle(db)).toBe(false);
+    expect(db.get('TEST-CHILD')!.parentId).toBe('TEST-PARENT');
+  });
+
+  it('db.upsertItems repairs an item upserted into a self-parent state and warns naming it', () => {
+    const existing = db.create({ title: 'Existing', priority: 'low', status: 'open' });
+    const incoming = { ...existing, parentId: existing.id };
+
+    const report = db.upsertItems([incoming]);
+
+    expect(report.repairedParentCycles.length).toBe(1);
+    expect(report.repairedParentCycles[0]).toContain(existing.id);
+    expect(db.get(existing.id)!.parentId ?? null).toBeNull();
+  });
+
+  it('db.upsertItems repairs a new item whose parent chain closes a cycle with existing rows', () => {
+    const a = db.create({ title: 'A', priority: 'low', status: 'open' });
+    const b = db.create({ title: 'B', priority: 'low', status: 'open', parentId: a.id });
+    // Re-parent A under B would form A -> B -> A.
+    const reparentedA = { ...db.get(a.id)!, parentId: b.id };
+
+    const report = db.upsertItems([reparentedA]);
+
+    expect(report.repairedParentCycles.length).toBe(1);
+    expect(report.repairedParentCycles[0]).toContain(a.id);
+    expect(db.get(a.id)!.parentId ?? null).toBeNull();
+    expect(db.get(b.id)!.parentId).toBe(a.id);
+    expect(storeHasParentCycle(db)).toBe(false);
+  });
+
+  it('wl import --json repairs a self-parented JSONL snapshot, reports the repair and leaves no cycle', () => {
+    writeConfig(tempDir, 'Import Cycle Fixture', 'TEST');
+    writeInitSemaphore(tempDir);
+    const worklogDir = path.join(tempDir, '.worklog');
+    const jsonlFile = path.join(tempDir, 'self-parent.jsonl');
+    const selfParent = workItemRecord('TEST-SELFPARENT', 'TEST-SELFPARENT') as any;
+    fs.writeFileSync(jsonlFile, `${JSON.stringify({ type: 'workitem', data: selfParent })}\n`);
+
+    const res = runCliProcess(
+      ['--json', '--worklog-dir', worklogDir, 'import', '--file', jsonlFile],
+      { cwd: tempDir, encoding: 'utf-8', timeout: 30_000 },
+    );
+
+    expect(res.status, res.stderr).toBe(0);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    expect(Array.isArray(payload.warnings)).toBe(true);
+    expect(payload.warnings.length).toBe(1);
+    expect(payload.warnings[0]).toContain('TEST-SELFPARENT');
+
+    const checkDb = new WorklogDatabase(
+      'TEST',
+      path.join(worklogDir, 'worklog.db'),
+      path.join(worklogDir, 'worklog-data.jsonl'),
+      true,
+      true,
+    );
+    try {
+      const stored = checkDb.get('TEST-SELFPARENT');
+      expect(stored).not.toBeNull();
+      expect(stored!.parentId ?? null).toBeNull();
+      expect(storeHasParentCycle(checkDb)).toBe(false);
+    } finally {
+      checkDb.close();
+    }
+  });
+
+  it('wl import --json repairs a longer parent cycle in a JSONL snapshot and reports it', () => {
+    writeConfig(tempDir, 'Import Longer Cycle Fixture', 'TEST');
+    writeInitSemaphore(tempDir);
+    const worklogDir = path.join(tempDir, '.worklog');
+    const jsonlFile = path.join(tempDir, 'longer-cycle.jsonl');
+    const items = [
+      workItemRecord('TEST-CYCLEA', 'TEST-CYCLEB'),
+      workItemRecord('TEST-CYCLEB', 'TEST-CYCLEC'),
+      workItemRecord('TEST-CYCLEC', 'TEST-CYCLEA'),
+    ];
+    fs.writeFileSync(
+      jsonlFile,
+      items.map(item => JSON.stringify({ type: 'workitem', data: item })).join('\n') + '\n',
+    );
+
+    const res = runCliProcess(
+      ['--json', '--worklog-dir', worklogDir, 'import', '--file', jsonlFile],
+      { cwd: tempDir, encoding: 'utf-8', timeout: 30_000 },
+    );
+
+    expect(res.status, res.stderr).toBe(0);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    expect(payload.warnings.length).toBe(1);
+    expect(payload.warnings[0]).toContain('TEST-CYCLEA');
+
+    const checkDb = new WorklogDatabase(
+      'TEST',
+      path.join(worklogDir, 'worklog.db'),
+      path.join(worklogDir, 'worklog-data.jsonl'),
+      true,
+      true,
+    );
+    try {
+      expect(checkDb.get('TEST-CYCLEA')).not.toBeNull();
+      expect(storeHasParentCycle(checkDb)).toBe(false);
+    } finally {
+      checkDb.close();
+    }
+  });
+});

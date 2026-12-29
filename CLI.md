@@ -1168,7 +1168,10 @@ Items whose parent (or ancestor) has status `in-progress` are **not** returned â
 make `wl next` or `wl worklist` loop: the selection skips the offending item
 and the command still returns (WL-0MXQU2BOH0005I33). `wl create` and
 `wl update` refuse to write a `parentId` that would place an item inside a
-parent cycle.
+parent cycle; the bulk write paths (`wl import`, sync import/upsert) instead
+repair a cycle-forming row by clearing its `parentId` and reporting the item,
+so a corrupt snapshot can still be restored for recovery
+(WL-0MY7ZUGZ10050Q30).
 
 A worked cycle, with an epic (`PROJ-EPIC`) whose two children each depend on an
 open blocker:
@@ -1802,6 +1805,11 @@ wl --json export -f .worklog/worklog-data.jsonl
 ### `import` [options]
 
 Import work items and comments from a JSONL file.
+
+An item whose `parentId` is itself, or that closes a parent cycle, is repaired
+on import: its `parentId` is cleared (detached) and the repair is named in the
+JSON output's `warnings` array (stderr text in non-JSON mode) â€” the import
+still succeeds so a corrupt store can be restored for recovery.
 
 Example:
 

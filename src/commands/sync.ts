@@ -715,13 +715,16 @@ async function performSyncUnderPublishLock(
     // alongside the pre-merge filter's dropped-edge line rather than silently
     // discarded (WL-0MWXIT6H3006TY2I AC5).
     let persistDroppedEdges: string[] = [];
+    let persistRepairedParentCycles: string[] = [];
     if (remoteSyncKind === 'delta') {
       // Delta persist: items + edges, comments, acceptance criteria, audits. The
       // audit window folds into persist-items (item-derived records) so the
       // phase set stays the documented five; the timer accumulates both item
       // windows.
       phaseTimer.start('persist-items');
-      persistDroppedEdges = db.upsertItems(itemsToPersist, edgeMergeResult.merged).droppedEdges;
+      const upsertReport = db.upsertItems(itemsToPersist, edgeMergeResult.merged);
+      persistDroppedEdges = upsertReport.droppedEdges;
+      persistRepairedParentCycles = upsertReport.repairedParentCycles ?? [];
       phaseTimer.end('persist-items');
       phaseTimer.start('persist-comments');
       db.upsertComments(commentMergeResult.merged);
@@ -732,7 +735,9 @@ async function performSyncUnderPublishLock(
       phaseTimer.end('persist-items');
     } else {
       phaseTimer.start('persist-items');
-      persistDroppedEdges = db.import(itemsToPersist, edgeMergeResult.merged, auditMergeResult.merged).droppedEdges;
+      const importReport = db.import(itemsToPersist, edgeMergeResult.merged, auditMergeResult.merged);
+      persistDroppedEdges = importReport.droppedEdges;
+      persistRepairedParentCycles = importReport.repairedParentCycles ?? [];
       phaseTimer.end('persist-items');
       phaseTimer.start('persist-comments');
       db.importComments(commentMergeResult.merged);
@@ -744,6 +749,15 @@ async function performSyncUnderPublishLock(
       const preview = persistDroppedEdges.slice(0, 5).join(', ');
       const ellipsis = persistDroppedEdges.length > 5 ? ', …' : '';
       const line = `Foreign-edge persist: dropped ${persistDroppedEdges.length} edge(s) that cannot be stored locally (${preview}${ellipsis})`;
+      logLine(line);
+      if (!isJsonMode && !isSilent) {
+        console.log(`\n${line}`);
+      }
+    }
+    if (persistRepairedParentCycles.length > 0) {
+      const preview = persistRepairedParentCycles.slice(0, 5).join('; ');
+      const ellipsis = persistRepairedParentCycles.length > 5 ? '; …' : '';
+      const line = `Parent-cycle repair: detached ${persistRepairedParentCycles.length} item(s) (${preview}${ellipsis})`;
       logLine(line);
       if (!isJsonMode && !isSilent) {
         console.log(`\n${line}`);

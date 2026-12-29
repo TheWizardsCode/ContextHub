@@ -52,54 +52,20 @@ import {
   generateId,
   normalizeTitleForMatch,
 } from './context.js';
+import { assertParentAssignmentAcyclicWithLookup } from './parent-cycles.js';
 
-/**
- * Machine-readable marker on a parent-cycle rejection (WL-0MXROR52A008O04A);
- * the CLI surfaces it as `error: 'parent-cycle'` with a non-zero exit.
- */
-export const PARENT_CYCLE_ERROR_CODE = 'parent-cycle';
+export { PARENT_CYCLE_ERROR_CODE } from './parent-cycles.js';
 
-function rejectParentCycle(message: string): Error {
-  const error = new Error(message) as Error & { code?: string };
-  error.name = 'ParentCycleError';
-  error.code = PARENT_CYCLE_ERROR_CODE;
-  return error;
-}
-
-/**
- * Reject a parent assignment that would put a work item in a parent cycle:
- * `parentId === itemId`, a parent whose ancestor chain reaches the item
- * (re-parenting under a descendant), or a parent whose chain is already cyclic
- * in a corrupt store. The walk is cycle-safe; a null parent (detach) passes.
- * Validation lives at the write path so every caller is covered.
- */
 function assertParentAssignmentAcyclic(
   ctx: WorklogDatabaseContext,
   itemId: string,
   parentId: string | null,
 ): void {
-  if (!parentId) return;
-  if (parentId === itemId) {
-    throw rejectParentCycle(`Parent cycle rejected: work item '${itemId}' cannot be its own parent`);
-  }
-  const seen = new Set<string>();
-  const path: string[] = [];
-  let currentId: string | null = parentId;
-  while (currentId) {
-    path.push(currentId);
-    if (currentId === itemId) {
-      throw rejectParentCycle(
-        `Parent cycle rejected: setting parentId of '${itemId}' to '${parentId}' would create a cycle (${path.join(' -> ')})`,
-      );
-    }
-    if (seen.has(currentId)) {
-      throw rejectParentCycle(
-        `Parent cycle rejected: parent '${parentId}' of '${itemId}' has a cyclic ancestor chain (${path.join(' -> ')})`,
-      );
-    }
-    seen.add(currentId);
-    currentId = ctx.store.getWorkItem(currentId)?.parentId ?? null;
-  }
+  assertParentAssignmentAcyclicWithLookup(
+    id => ctx.store.getWorkItem(id)?.parentId ?? null,
+    itemId,
+    parentId,
+  );
 }
 
 /**

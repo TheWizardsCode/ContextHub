@@ -35,9 +35,13 @@ export default function register(ctx: PluginContext): void {
         // SAFETY: db.import() is destructive (clears all items before inserting).
         // This is intentional here — the import command replaces the entire
         // database with the contents of the JSONL file.
-        db.import(items, dependencyEdges, auditResults);
+        const report = db.import(items, dependencyEdges, auditResults);
         db.importComments(comments);
         db.importAcceptanceCriteria(acceptanceCriteria);
+        // A corrupt snapshot is restored rather than refused (it may be the
+        // only copy available for recovery): cycle-forming parentIds are
+        // cleared and each repair is reported here (WL-0MY7ZUGZ10050Q30).
+        const warnings = report.repairedParentCycles ?? [];
         
         if (utils.isJsonMode()) {
           output.json({ 
@@ -46,10 +50,14 @@ export default function register(ctx: PluginContext): void {
             itemsCount: items.length,
             commentsCount: comments.length,
             auditCount: auditResults.length,
-            file: options.file
+            file: options.file,
+            warnings
           });
         } else {
           console.log(`Imported ${items.length} work items, ${comments.length} comments, and ${auditResults.length} audit results from ${filePath}`);
+          for (const warning of warnings) {
+            console.warn(warning);
+          }
         }
       });
     });
