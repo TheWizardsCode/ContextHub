@@ -4,7 +4,9 @@
  *
  * Single responsibility: copy the packaged scheduled-prompts template into the
  * worklog directory on first init, never clobbering an existing file (user
- * edits or runtime `lastTriggeredAt` state).
+ * edits or a legacy `lastTriggeredAt` field). The file is the versioned
+ * SCHEDULE; dispatcher run data lives in the ignored
+ * `<worklog-dir>/scheduled-prompts.state.json` (WL-0MYA3QORU00430W0).
  *
  * Dependency direction: `init.paths.ts` (template location) and
  * `init.constants.ts` (destination filename) only. This module never imports
@@ -20,8 +22,8 @@ import { locateScheduledPromptsTemplate } from './init.paths.js';
 /**
  * Provision the scheduled-prompts config (WL-0MSS1Q5ER007QDKX AC1): copy
  * templates/scheduled-prompts.json into `<worklog-dir>/scheduled-prompts.json`
- * CREATE-IF-ABSENT — an existing file (user edits or runtime lastTriggeredAt
- * state) is never clobbered. A missing template is skipped (never fatal).
+ * CREATE-IF-ABSENT — an existing file (user edits or legacy lastTriggeredAt
+ * field) is never clobbered. A missing template is skipped (never fatal).
  */
 export function ensureScheduledPromptsInstalled(options: {
   silent: boolean;
@@ -34,7 +36,7 @@ export function ensureScheduledPromptsInstalled(options: {
   const destinationPath = path.join(worklogDir, SCHEDULED_PROMPTS_DESTINATION_FILENAME);
   try {
     if (fs.existsSync(destinationPath)) {
-      // Create-if-absent: never clobber user edits or lastTriggeredAt state.
+      // Create-if-absent: never clobber user edits or a legacy lastTriggeredAt.
       return { installed: false, skipped: true, reason: 'already in place', destinationPath };
     }
     fs.mkdirSync(worklogDir, { recursive: true });

@@ -14,7 +14,12 @@ import { createDowntimeDeps } from './index.js';
 import { DISPATCHER_ASSIGNEE } from './index.claim.js';
 import { reserve } from './host-dispatch-budget.js';
 import type { ScheduledPrompt } from './downtime-worker.js';
-import { SCHEDULED_PROMPTS_FILE, scheduledPromptsPath } from './scheduled-prompts.js';
+import {
+  SCHEDULED_PROMPTS_FILE,
+  SCHEDULED_PROMPTS_STATE_FILE,
+  scheduledPromptsPath,
+  scheduledPromptsStatePath,
+} from './scheduled-prompts.js';
 import { resetExecFileAsync, resetWorklogDir, setExecFileAsync, setWorklogDir } from './fetcher.js';
 import { setupHostCpuPin, makeTempDir, resetTempDirs } from './index.fixtures.js';
 
@@ -23,10 +28,12 @@ setupHostCpuPin();
 // ---------------------------------------------------------------------------
 // createDowntimeDeps scheduled-prompts wiring (WL-0MSS1Q5ER007QDKX)
 //
-// The scheduled-prompts tier reads the project-local config at
-// <cwd>/.worklog/scheduled-prompts.json through getDueScheduledPrompt and
-// persists lastTriggeredAt through recordScheduledPromptTrigger (atomic
-// tmp+rename). Both are fail-closed: absent/malformed config ⇒ no dispatch.
+// The scheduled-prompts tier reads the project-local SCHEDULE at
+// <cwd>/.worklog/scheduled-prompts.json plus the ignored RUN DATA at
+// <cwd>/.worklog/scheduled-prompts.state.json through getDueScheduledPrompt
+// and persists lastTriggeredAt to the state file through
+// recordScheduledPromptTrigger (atomic tmp+rename). Both are fail-closed:
+// absent/malformed config or malformed state ⇒ no dispatch.
 // ---------------------------------------------------------------------------
 
 describe('createDowntimeDeps getDueScheduledPrompt', () => {
@@ -113,6 +120,40 @@ describe('createDowntimeDeps getDueScheduledPrompt', () => {
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
     expect(await deps.getDueScheduledPrompt(cwd)).toEqual(refactor);
   });
+
+  it('migrates a legacy schedule lastTriggeredAt into the state file without touching the schedule', async () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, '.worklog'), { recursive: true });
+    const legacy = new Date(Date.now() - 86_400_000).toISOString(); // 1 day ago → not due (3d interval)
+    writeFileSync(
+      scheduledPromptsPath(cwd),
+      JSON.stringify({ entries: [{ ...refactor, lastTriggeredAt: legacy }] }),
+      'utf8',
+    );
+    const scheduleBefore = readFileSync(scheduledPromptsPath(cwd), 'utf8');
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    expect(await deps.getDueScheduledPrompt(cwd)).toBeNull();
+
+    // The tracked schedule is untouched; the legacy value was seeded into state.
+    expect(readFileSync(scheduledPromptsPath(cwd), 'utf8')).toBe(scheduleBefore);
+    const state = JSON.parse(readFileSync(scheduledPromptsStatePath(cwd), 'utf8')) as {
+      version: number;
+      entries: Record<string, { lastTriggeredAt: string }>;
+    };
+    expect(state.version).toBe(1);
+    expect(state.entries['/skill:refactor'].lastTriggeredAt).toBe(legacy);
+  });
+
+  it('fails closed when the state file is malformed', async () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, '.worklog'), { recursive: true });
+    writeFileSync(scheduledPromptsPath(cwd), JSON.stringify({ entries: [refactor] }), 'utf8');
+    writeFileSync(scheduledPromptsStatePath(cwd), '{broken', 'utf8');
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    expect(await deps.getDueScheduledPrompt(cwd)).toBeNull();
+  });
 });
 
 describe('createDowntimeDeps recordScheduledPromptTrigger', () => {
@@ -128,7 +169,7 @@ describe('createDowntimeDeps recordScheduledPromptTrigger', () => {
   };
   const at = '2026-08-17T12:00:00.000Z';
 
-  it('persists lastTriggeredAt atomically and preserves the other entries', async () => {
+  it('persists lastTriggeredAt atomically to the state file, leaving the tracked schedule untouched', async () => {
     const cwd = makeTempDir();
     mkdirSync(join(cwd, '.worklog'), { recursive: true });
     writeFileSync(
@@ -136,17 +177,23 @@ describe('createDowntimeDeps recordScheduledPromptTrigger', () => {
       JSON.stringify({ entries: [refactor, { ...refactor, id: 'weekly', intervalDays: 7 }] }),
       'utf8',
     );
+    const scheduleBefore = readFileSync(scheduledPromptsPath(cwd), 'utf8');
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
     await expect(deps.recordScheduledPromptTrigger(cwd, '/skill:refactor', at)).resolves.toBe(true);
 
-    const parsed = JSON.parse(readFileSync(scheduledPromptsPath(cwd), 'utf8')) as {
-      entries: ScheduledPrompt[];
+    // The tracked schedule file is never rewritten by the runtime persist.
+    expect(readFileSync(scheduledPromptsPath(cwd), 'utf8')).toBe(scheduleBefore);
+    const state = JSON.parse(readFileSync(scheduledPromptsStatePath(cwd), 'utf8')) as {
+      version: number;
+      entries: Record<string, { lastTriggeredAt: string }>;
     };
-    expect(parsed.entries.find((e) => e.id === '/skill:refactor')?.lastTriggeredAt).toBe(at);
-    expect(parsed.entries.find((e) => e.id === 'weekly')?.lastTriggeredAt).toBeNull();
+    expect(state.entries['/skill:refactor'].lastTriggeredAt).toBe(at);
+    expect(state.entries['weekly']).toBeUndefined();
     // No tmp file left behind (atomic tmp+rename).
-    expect(readdirSync(join(cwd, '.worklog'))).toEqual([SCHEDULED_PROMPTS_FILE]);
+    expect(readdirSync(join(cwd, '.worklog')).sort()).toEqual(
+      [SCHEDULED_PROMPTS_FILE, SCHEDULED_PROMPTS_STATE_FILE].sort(),
+    );
   });
 
   it('resolves false when the config is absent or malformed (fail-closed, never throws)', async () => {

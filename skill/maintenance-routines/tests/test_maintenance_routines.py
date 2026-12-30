@@ -164,7 +164,9 @@ class TestReconcileEntries(unittest.TestCase):
             ["/skill:test", "/skill:standup", "/skill:refactor"],
         )
         for entry in entries:
-            self.assertIsNone(entry["lastTriggeredAt"])
+            # Run data (lastTriggeredAt) lives in the ignored state file, not
+            # in the versioned schedule, so a newly created entry omits it.
+            self.assertNotIn("lastTriggeredAt", entry)
             self.assertEqual(entry["priority"], "high")
             self.assertEqual(entry["intervalDays"], 1)
         self.assertEqual(entries[0]["time"], "07:00")

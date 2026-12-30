@@ -87,10 +87,13 @@ This will create issues with IDs like `MP-0J8L1JQ3H8ZQ2K6D`, `MP-0J8L1JQ3H8ZQ2K6
 
 `wl init` provisions a project-local scheduled-prompts config file at
 `.worklog/scheduled-prompts.json` (create-if-absent — re-running `wl init`
-never clobbers an existing file, so user edits and runtime state are
-preserved). The file is consumed by the herdr plugin's downtime worker:
-the worker dispatches each due prompt's text in a pi agent pane during
-local-LLM idle time on a best-effort cadence (WL-0MSS1Q5ER007QDKX).
+never clobbers an existing file, so user edits and any legacy `lastTriggeredAt`
+field are preserved). The file is consumed by the herdr plugin's downtime
+worker: the worker dispatches each due prompt's text in a pi agent pane during
+local-LLM idle time on a best-effort cadence (WL-0MSS1Q5ER007QDKX). The file is
+**versioned** (the worklog `.gitignore` allow-lists it) and holds only the
+schedule; dispatcher run data lives in the ignored
+`.worklog/scheduled-prompts.state.json` (WL-0MYA3QORU00430W0).
 
 The base set provisioned on a fresh init is the canonical **daily
 maintenance-routines** set (WL-0MVIDWJ090090J3Q), which the
@@ -105,24 +108,21 @@ maintenance-routines** set (WL-0MVIDWJ090090J3Q), which the
       "prompt": "/skill:test",
       "intervalDays": 1,
       "time": "07:00",
-      "priority": "high",
-      "lastTriggeredAt": null
+      "priority": "high"
     },
     {
       "id": "/skill:standup",
       "prompt": "/skill:standup",
       "intervalDays": 1,
       "time": "08:00",
-      "priority": "high",
-      "lastTriggeredAt": null
+      "priority": "high"
     },
     {
       "id": "/skill:refactor",
       "prompt": "/skill:refactor",
       "intervalDays": 1,
       "time": "09:00",
-      "priority": "high",
-      "lastTriggeredAt": null
+      "priority": "high"
     }
   ]
 }
@@ -145,11 +145,16 @@ Each entry carries:
   **Absent defaults to `high`** so scheduled maintenance sessions are served
   even during peak periods; set `low`/`medium` on an entry that should be
   polite. An invalid value skips the whole entry (fail-closed, logged).
-- `lastTriggeredAt` — ISO-8601 UTC datetime of the last dispatch
-  (`null` = never run; missing is treated as due).
+- a legacy `lastTriggeredAt` — ISO-8601 UTC datetime of the last dispatch —
+  is read as a first-run migration seed only; live run data lives in the
+  ignored `.worklog/scheduled-prompts.state.json`
+  (`{ "version": 1, "entries": { "<id>": { "lastTriggeredAt": "<iso>" } } }`),
+  which the dispatcher updates instead of the tracked schedule.
 
 Add, remove, or adjust entries by editing the file directly — no code
-changes needed. The file is gitignored (part of `.worklog/`). See the herdr
+changes needed. The schedule file is version-tracked (allow-listed in the
+worklog `.gitignore` section); the run-data state file stays ignored under
+`.worklog/`. See the herdr
 downtime-worker docs in `packages/herdr/README.md` for the dispatch
 semantics (freeze gating, fail-closed absent/malformed handling, cooldown
 interaction).

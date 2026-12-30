@@ -2017,7 +2017,10 @@ migration needed); re-saving the file drops them.
 **Scheduled prompts (WL-0MSS1Q5ER007QDKX)** — the FIRST dispatch stage: a
 project-local config file `.worklog/scheduled-prompts.json` (provisioned by
 `wl init` from `templates/scheduled-prompts.json`, create-if-absent) carries
-periodic maintenance prompts with a best-effort frequency. The base set is
+periodic maintenance prompts with a best-effort frequency. `wl init`'s
+worklog `.gitignore` section allow-lists the schedule
+(`!.worklog/scheduled-prompts.json`) while the run data file remains ignored
+under `.worklog/`. The base set is
 the canonical **daily maintenance routines** (WL-0MVIDWJ090090J3Q), kept in
 step by the `/skill:maintenance-routines` skill (see the
 [maintenance-routines skill](../../skill/maintenance-routines/SKILL.md)):
@@ -2028,15 +2031,23 @@ step by the `/skill:maintenance-routines` skill (see the
 | `/skill:standup` | `08:00` | 1 | `high` |
 | `/skill:refactor` | `09:00` | 1 | `high` |
 
-Every entry starts with `lastTriggeredAt: null` (never run). Each entry has:
+The schedule file is **versioned** and holds only the schedule — the
+**run data** (`lastTriggeredAt` per entry id) lives in the separate,
+gitignored `.worklog/scheduled-prompts.state.json`
+(`{ "version": 1, "entries": { "<id>": { "lastTriggeredAt": "<iso>" } } }`),
+and the dispatcher never writes the tracked schedule file
+(WL-0MYA3QORU00430W0). Each schedule entry has:
 
 - `id` — stable entry id (pane name `Downtime <id>` and rolling-log marker
   `itemId`); set it to the command itself (e.g. `/skill:refactor`) so the
   pane name clearly identifies the scheduled command,
 - `prompt` — any text the pi agent pane can run (e.g. `/skill:refactor`),
 - `intervalDays` — best-effort frequency in whole days,
-- `lastTriggeredAt` — ISO-8601 UTC datetime of the last dispatch
-  (`null` = never run; a missing field is treated as due),
+- a legacy `lastTriggeredAt` (ISO-8601 UTC datetime) is still **parsed as a
+  migration seed** when an id has no state entry yet (existing repos keep
+  their "last run" without a tracked-file rewrite); the live value is read
+  from the state file (state entry → legacy schedule value → null = never
+  run), and the field is never written back to the schedule,
 - `priority` — *(optional)* the dispatch request priority
   (`low` | `medium` | `high` | `critical`), forwarded to the pane as
   `HERDR_REQUEST_PRIORITY` and hence the `X-Priority` provider header.
@@ -2083,18 +2094,28 @@ prompt text, with the entry's `priority` (default `high`) passed through
 Multiple due entries dispatch one per idle slot in config order
 (the single-flight guard prevents overlap).
 
+**First-run migration.** Before selecting a due prompt, when the state file
+has no entry for an id and the schedule still carries a legacy
+`lastTriggeredAt`, the dispatcher seeds that value into the state file
+(writing ONLY the ignored state file; the tracked schedule is untouched) so
+existing repos keep their last-run without dirtying the checkout. A
+**malformed** state file fails closed — no scheduled dispatch occurs (logged
+error) and the dispatch aborts before spawning.
+
 Fail-closed at every boundary: an **absent** config is an empty set (silent —
 absence is the expected state; `wl init` is the provisioning path, no defaults
 are synthesized), and a **malformed** config (unreadable, corrupt JSON, no
-`entries` list) is an empty set (logged error) — in both cases no scheduled
-dispatch occurs and the
+`entries` list) or **malformed** state file is an empty set (logged error) —
+in all cases no scheduled dispatch occurs and the
 existing tiers are unaffected. Invalid entries (missing/empty id or prompt,
-missing/non-finite/≤ 0 `intervalDays`, unparseable `lastTriggeredAt`,
+missing/non-finite/≤ 0 `intervalDays`, unparseable legacy `lastTriggeredAt`,
 invalid `time` or `priority`) are
 skipped with a logged warning — never a crash.
 
-Before the pane spawns, `lastTriggeredAt` is persisted to the config (atomic
-tmp+rename write, re-reading the file first) and a `kind: scheduled` marker is
+Before the pane spawns, `lastTriggeredAt` is persisted to the ignored run-data
+state file `.worklog/scheduled-prompts.state.json` (atomic tmp+rename write,
+re-reading the file first; the tracked schedule is never written) and a
+`kind: scheduled` marker is
 written to `.worklog/downtime-dispatches.log` (no work-item comment or claim
 — there is no work item). If either write fails, the dispatch ABORTS before
 the spawn (an unrecorded dispatch never runs) and the entry stays due for the

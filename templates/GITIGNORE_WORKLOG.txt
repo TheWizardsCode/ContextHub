@@ -10,6 +10,10 @@ Worklog Specific Ignores
 !.worklog/plugins/
 !.worklog/plugins/**
 
+# The maintenance schedule is version-controlled; dispatcher run data
+# (e.g. scheduled-prompts.state.json) stays ignored under .worklog/
+!.worklog/scheduled-prompts.json
+
 # opencode temporary files
 .opencode/tmp/
 

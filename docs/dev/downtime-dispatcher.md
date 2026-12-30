@@ -75,7 +75,7 @@ remains in that factory's object literal (WL-0MXLS9FW3006IFMN):
 |---|---|---|
 | `claimItem` | `Downtime claim failed for <item>: <wl error> [(another pane won the claim race — dispatch aborted)]` | `sinkFromDeps(this)` |
 | `runPaneCloseReaper` | the pass's warnings (`onWarn`) and `Pane-close reaper: <error>` | `sinkFromDeps(this)` |
-| `getDueScheduledPrompt` | the `loadScheduledPrompts(cwd, log)` logger (`scheduled-prompts: …`) | `sinkFromDeps(this)` |
+| `getDueScheduledPrompt` | the `migrateScheduledPromptState` / `loadScheduledPrompts` loggers (`scheduled-prompts: …`) | `sinkFromDeps(this)` |
 
 Interactive, user-initiated feedback sites (`index.claim.ts`,
 `index.background.ts`, `index.ts` `notify` / host-budget-gate /
@@ -2679,6 +2679,29 @@ offer**. An entry whose last offer is removed is dropped whole, exactly as befor
    contribute an entry exactly like a follower (never pooling, never
    leading) — see *Offer-only mode* above.
 
+### Scheduled prompts: versioned schedule vs ignored run data (WL-0MYA3QORU00430W0)
+
+The scheduled-prompts tier splits its two concerns so a dispatch never dirties
+the tracked checkout:
+
+- **Schedule (versioned)** — `<worklog root>/.worklog/scheduled-prompts.json`
+  holds only `id`, `prompt`, `intervalDays`, `time`, `priority`. The dispatcher
+  never writes it. `wl init`'s worklog `.gitignore` section allow-lists it
+  (`!.worklog/scheduled-prompts.json`), and `templates/scheduled-prompts.json`
+  no longer carries `lastTriggeredAt`.
+- **Run data (ignored)** — `<worklog root>/.worklog/scheduled-prompts.state.json`
+  holds `{ "version": 1, "entries": { "<id>": { "lastTriggeredAt": "<iso>" } } }`.
+  `updateScheduledPromptLastTriggered` is the only writer (atomic tmp+rename,
+  re-read before write, fail-closed); `recordScheduledPromptTrigger` aborts the
+  spawn when it fails. The loader resolves an entry's last run as state entry →
+  legacy schedule `lastTriggeredAt` → null.
+- **First-run migration** — before selection, `getDueScheduledPrompt` calls
+  `migrateScheduledPromptState`: when the state file lacks an id and the
+  schedule still carries a legacy `lastTriggeredAt`, the value is seeded into
+  the state file (writing only the ignored state file — never the tracked
+  schedule). A malformed state file fails closed (no scheduled dispatch) and
+  the dispatch aborts before spawning.
+
 ### Truthful local-slot capacity (schema v2, LP-0MVGDUVGE0024YAI)
 
 The llama-proxy publishes `status_schema_version: 2` with additive
@@ -5263,7 +5286,9 @@ the parent contract (WL-0MVE1NZ4J000H5NH):
   `/skill:maintenance-routines` skill
   ([SKILL.md](../../skill/maintenance-routines/SKILL.md)) creates and
   reconciles those three entries (ids, `intervalDays`, `time` and `priority`)
-  in each project's `.worklog/scheduled-prompts.json`.
+  in each project's `.worklog/scheduled-prompts.json` (the versioned schedule;
+  `lastTriggeredAt` run data lives in the ignored
+  `.worklog/scheduled-prompts.state.json` — WL-0MYA3QORU00430W0).
 - **Interactive** — the agent route resolves the dispatched item's priority
   with a bounded `wl show --json` lookup (2 s budget), maps it with the
   interactive table and passes it to `buildSendToPiArgs(...,

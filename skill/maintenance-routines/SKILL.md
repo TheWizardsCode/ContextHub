@@ -20,10 +20,16 @@ peak periods:
 They live in the project-local scheduled-prompts config consumed by the
 herdr downtime worker (`.worklog/scheduled-prompts.json`, dispatched on idle —
 see [packages/herdr/README.md](../../packages/herdr/README.md#scheduled-prompts)
-and [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#request-priority-x-priority-on-dispatched-panes)).
+and [docs/dev/downtime-dispatcher.md](../../docs/dev/downtime-dispatcher.md#scheduled-prompts-versioned-schedule-vs-ignored-run-data-wl-0mya3qoru00430w0)).
 This skill is the **single maintained definition** of that set: it creates the
 missing routines, corrects drifted `intervalDays` / `time` / `priority`
 values, and touches nothing else.
+
+That file is the **versioned schedule** (ids, prompts, intervals, times,
+priorities). Dispatcher run data (`lastTriggeredAt` per entry id) lives in the
+separate ignored `.worklog/scheduled-prompts.state.json`; a legacy
+`lastTriggeredAt` still on an entry is inert (herdr seeds it into the state
+file on first run) and is never newly written by this skill.
 
 `priority: high` is threaded by herdr into `HERDR_REQUEST_PRIORITY`, which the
 Worklog pi extension turns into the `X-Priority` provider request header — the
@@ -67,7 +73,8 @@ Owned per routine — corrected whenever they drift from the table above:
 
 Never changed:
 
-- `lastTriggeredAt` (runtime state — preserved verbatim),
+- a legacy `lastTriggeredAt` already on an entry (inert run data — preserved
+  verbatim, never newly added),
 - unknown fields on a required entry,
 - every other entry (user-defined routines, disabled experiments, …),
 - unrecognised raw list items,
@@ -78,9 +85,9 @@ existing entries; existing entry order is otherwise preserved. A second run
 changes nothing (byte-identical file).
 
 Writes are atomic: a unique temp file in the same directory followed by
-`os.replace`, mirroring herdr's `saveScheduledPrompts` tmp+rename pattern, so
-a reader never sees a partial config. An already-canonical config is not
-written at all.
+`os.replace`, mirroring herdr's state-file tmp+rename pattern, so a reader
+never sees a partial config. An already-canonical config is not written at
+all.
 
 ## Fail-closed behaviour
 
@@ -128,8 +135,9 @@ per-routine `action` is `created`, `updated` or `unchanged`.
 ## New projects and drift
 
 `templates/scheduled-prompts.json` (the `wl init` base set) carries the same
-three routines, so a freshly initialised project is already canonical and a
-reconcile reports `unchanged` — a test pins that agreement
+three routines (schedule fields only, no `lastTriggeredAt`), so a freshly
+initialised project is already canonical and a reconcile reports `unchanged` —
+a test pins that agreement
 (`tests/skill/maintenance-routines/test_maintenance_routines_cli.py`), so the
 template and this skill cannot silently drift apart. `wl init` itself stays
 create-if-absent: existing configs are never clobbered; use this skill to

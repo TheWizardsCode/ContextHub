@@ -236,6 +236,7 @@ import {
 import {
   getDueScheduledPrompt as getFirstDuePrompt,
   loadScheduledPrompts,
+  migrateScheduledPromptState,
   updateScheduledPromptLastTriggered,
 } from './scheduled-prompts.js';
 import type { ItemTabAnchor } from './dispatcher-anchor.js';
@@ -1281,25 +1282,32 @@ export function createDowntimeDeps(
       }
     },
     // Scheduled-prompts tier (WL-0MSS1Q5ER007QDKX): read the project-local
-    // config at <cwd>/.worklog/scheduled-prompts.json and select the first
-    // DUE entry in config order. Fail-closed: an absent or malformed config
-    // resolves null (logged notice/error inside loadScheduledPrompts) — no
-    // scheduled dispatch and the existing tiers are unaffected; `wl init` is
-    // the provisioning path (AC2).
+    // SCHEDULE at <cwd>/.worklog/scheduled-prompts.json plus the ignored RUN
+    // DATA at <cwd>/.worklog/scheduled-prompts.state.json and select the first
+    // DUE entry in config order (WL-0MYA3QORU00430W0). First-run migration:
+    // legacy `lastTriggeredAt` values in the tracked schedule are seeded into
+    // the state file (writing only the state file) before selection. Fail-closed:
+    // an absent or malformed config or a malformed state resolves null (logged
+    // error) — no scheduled dispatch and the existing tiers are unaffected;
+    // `wl init` is the provisioning path (AC2).
     async getDueScheduledPrompt(cwd: string): Promise<ScheduledPrompt | null> {
       // The loader's logger is a dispatcher diagnostic
       // (WL-0MXLS9FW3006IFMN AC1): route it through the bound sink so an
       // unreadable/malformed config never writes to the interactive pane's
       // pty. Absent sink ⇒ the loader's own stderr default (byte-identical).
-      const { entries } = loadScheduledPrompts(cwd, sinkFromDeps(this));
+      const log = sinkFromDeps(this);
+      const migration = await migrateScheduledPromptState(cwd, log);
+      if (!migration.ok) return null; // fail-closed before any dispatch
+      const { entries } = loadScheduledPrompts(cwd, log);
       return getFirstDuePrompt(entries);
     },
     // Scheduled-prompts persist (WL-0MSS1Q5ER007QDKX): atomic tmp+rename
-    // write of the prompt's lastTriggeredAt AFTER a successful dispatch so a
-    // delayed dispatch never fires more often than its frequency. Resolves
-    // false on any failure (absent/malformed file, unknown id, I/O error) —
-    // the dispatcher ABORTS the spawn (an unrecorded dispatch never runs)
-    // and the entry stays due for the next idle slot (AC4). Never throws.
+    // write of the prompt's lastTriggeredAt to the ignored RUN-DATA state file
+    // AFTER a successful dispatch so a delayed dispatch never fires more often
+    // than its frequency (the tracked schedule file is never written). Resolves
+    // false on any failure (absent/malformed schedule or state, unknown id, I/O
+    // error) — the dispatcher ABORTS the spawn (an unrecorded dispatch never
+    // runs) and the entry stays due for the next idle slot (AC4). Never throws.
     async recordScheduledPromptTrigger(cwd: string, promptId: string, at: string): Promise<boolean> {
       return updateScheduledPromptLastTriggered(cwd, promptId, at);
     },

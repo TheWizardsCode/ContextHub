@@ -425,6 +425,8 @@ describe('CLI Init Tests', () => {
       // The base set is the canonical daily maintenance-routines set
       // (WL-0MVIDWJ090090J3Q AC4): test 07:00, standup 08:00, refactor 09:00,
       // all daily and all dispatched at `priority: high`.
+      // The provisioned file is the versioned SCHEDULE: no lastTriggeredAt
+      // run data (that lives in the ignored scheduled-prompts.state.json).
       expect(config.entries).toEqual([
         {
           id: '/skill:test',
@@ -432,7 +434,6 @@ describe('CLI Init Tests', () => {
           intervalDays: 1,
           time: '07:00',
           priority: 'high',
-          lastTriggeredAt: null,
         },
         {
           id: '/skill:standup',
@@ -440,7 +441,6 @@ describe('CLI Init Tests', () => {
           intervalDays: 1,
           time: '08:00',
           priority: 'high',
-          lastTriggeredAt: null,
         },
         {
           id: '/skill:refactor',
@@ -448,7 +448,6 @@ describe('CLI Init Tests', () => {
           intervalDays: 1,
           time: '09:00',
           priority: 'high',
-          lastTriggeredAt: null,
         },
       ]);
     } finally {

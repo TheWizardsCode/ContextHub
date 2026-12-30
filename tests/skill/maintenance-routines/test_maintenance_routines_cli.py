@@ -86,7 +86,9 @@ class TestReconcileIntegration(MaintenanceRoutinesIntegrationTestCase):
         for entry in entries:
             self.assertEqual(entry["intervalDays"], 1)
             self.assertEqual(entry["priority"], "high")
-            self.assertIsNone(entry["lastTriggeredAt"])
+            # Run data lives in the ignored state file; the schedule entry
+            # never carries lastTriggeredAt.
+            self.assertNotIn("lastTriggeredAt", entry)
             self.assertEqual(REQUIRED_TIMES[entry["time"]], entry["id"])
 
     def test_migrates_a_legacy_schedule_without_losing_runtime_state(self):

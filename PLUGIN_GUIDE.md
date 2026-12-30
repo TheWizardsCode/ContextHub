@@ -654,10 +654,13 @@ node --inspect-brk $(which worklog) my-command
 consume (in addition to the plugin files in `.worklog/plugins/`). One example
 is `.worklog/scheduled-prompts.json` (WL-0MSS1Q5ER007QDKX): `wl init` copies
 `templates/scheduled-prompts.json` there on first init (create-if-absent —
-re-running `wl init` never clobbers user edits or runtime state). The herdr
-downtime worker reads the file to dispatch periodic maintenance prompts
-(e.g. `/skill:refactor` every three days) during local-LLM idle time; the
-worker updates each entry's `lastTriggeredAt` in place after a dispatch.
+re-running `wl init` never clobbers user edits or a legacy `lastTriggeredAt`
+field). The herdr downtime worker reads the file (the versioned schedule) to
+dispatch periodic maintenance prompts (e.g. `/skill:refactor` every three
+days) during local-LLM idle time; the worker persists each entry's
+`lastTriggeredAt` in the separate, gitignored
+`.worklog/scheduled-prompts.state.json` instead of writing the tracked
+schedule (WL-0MYA3QORU00430W0).
 Plugins should follow the same rules as the CLI when consuming such files:
 
 - Treat an absent file as an empty/default set (never synthesize state into

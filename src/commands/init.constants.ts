@@ -26,9 +26,10 @@ export const CANONICAL_GLOBAL_REFERENCE_LINE = 'Read the global agent instructio
 /**
  * Scheduled-prompts provisioning (WL-0MSS1Q5ER007QDKX AC1): `wl init` copies
  * templates/scheduled-prompts.json into .worklog/scheduled-prompts.json when
- * the file is absent (create-if-absent — never clobbers user edits or
- * lastTriggeredAt state). The file is consumed by the herdr downtime
- * worker's scheduled-prompts dispatch tier.
+ * the file is absent (create-if-absent — never clobbers user edits or a
+ * legacy lastTriggeredAt field). The file is the versioned schedule consumed
+ * by the herdr downtime worker's scheduled-prompts dispatch tier; run data
+ * lives in the ignored scheduled-prompts.state.json (WL-0MYA3QORU00430W0).
  */
 export const SCHEDULED_PROMPTS_TEMPLATE_RELATIVE_PATH = 'templates/scheduled-prompts.json';
 export const SCHEDULED_PROMPTS_DESTINATION_FILENAME = 'scheduled-prompts.json';

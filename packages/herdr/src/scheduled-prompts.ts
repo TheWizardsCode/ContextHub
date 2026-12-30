@@ -6,6 +6,14 @@
  * prompts tier: `<cwd>/.worklog/scheduled-prompts.json` (provisioned by
  * `wl init` from `templates/scheduled-prompts.json`, create-if-absent).
  *
+ * The file is VERSIONED and holds ONLY the schedule (WL-0MYA3QORU00430W0):
+ * the dispatcher never writes it. Run data (`lastTriggeredAt` per entry id)
+ * lives in the separate, gitignored `<cwd>/.worklog/scheduled-prompts.state.json`
+ * (`{ "version": 1, "entries": { "<id>": { "lastTriggeredAt": "<iso>" } } }`).
+ * A legacy `lastTriggeredAt` still present on a schedule entry is parsed as a
+ * first-run MIGRATION SEED (seeded into the state file, never written back to
+ * the tracked schedule file).
+ *
  * Each entry carries:
  *  - a stable `id` (used for the pane name `Downtime <id>` — set it to the
  *    command itself, e.g. `/skill:refactor`, so the pane name clearly
@@ -14,7 +22,6 @@
  *    `/skill:refactor`),
  *  - a best-effort `intervalDays` frequency (whole days; a delayed dispatch
  *    never fires more often than the frequency),
- *  - `lastTriggeredAt` (ISO-8601 UTC datetime; `null` = never run),
  *  - optional `time` (wall-clock `HH:MM`, e.g. `06:05`) — when present,
  *    dispatch waits until the first idle window at/after that time (local
  *    wall-clock) and the interval gate has elapsed; when absent, the
@@ -37,8 +44,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-/** File name of the scheduled-prompts config inside `.worklog/`. */
+/** File name of the scheduled-prompts config (schedule, versioned) inside `.worklog/`. */
 export const SCHEDULED_PROMPTS_FILE = 'scheduled-prompts.json';
+
+/** File name of the scheduled-prompts run data (ignored) inside `.worklog/`. */
+export const SCHEDULED_PROMPTS_STATE_FILE = 'scheduled-prompts.state.json';
+
+/** Schema version of `.worklog/scheduled-prompts.state.json`. */
+export const SCHEDULED_PROMPTS_STATE_VERSION = 1 as const;
 
 /** One day in milliseconds (best-effort frequency granularity is whole days). */
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -96,6 +109,27 @@ export interface ScheduledPromptsConfig {
   entries: ScheduledPrompt[];
 }
 
+/** One entry's run data in `.worklog/scheduled-prompts.state.json`. */
+export interface ScheduledPromptRunData {
+  /** ISO-8601 UTC datetime of the last dispatch. */
+  lastTriggeredAt: string;
+}
+
+/** Root shape of `.worklog/scheduled-prompts.state.json` (ignored run data). */
+export interface ScheduledPromptsState {
+  version: typeof SCHEDULED_PROMPTS_STATE_VERSION;
+  entries: Record<string, ScheduledPromptRunData>;
+}
+
+/** Result of loading the run-data state file (fail-closed). */
+export interface ScheduledPromptsStateLoadResult {
+  state: ScheduledPromptsState;
+  /** true when the state file is absent (fresh repo / nothing recorded yet). */
+  absent: boolean;
+  /** true when the state file exists but is unreadable/malformed (fail-closed). */
+  malformed: boolean;
+}
+
 /** Result of loading the config (entries are ALWAYS the valid subset). */
 export interface ScheduledPromptsLoadResult {
   entries: ScheduledPrompt[];
@@ -103,6 +137,8 @@ export interface ScheduledPromptsLoadResult {
   absent: boolean;
   /** true when the file existed but could not be parsed (fail-closed empty set, error logged). */
   malformed: boolean;
+  /** true when the run-data state file existed but was malformed (fail-closed). */
+  stateMalformed?: boolean;
 }
 
 /** Injectable logger (defaults to the plugin's stderr channel). */
@@ -122,6 +158,16 @@ export function defaultScheduledPromptLog(message: string): void {
 /** Resolve the config file path for a worklog ROOT (`<cwd>/.worklog/...`). */
 export function scheduledPromptsPath(cwd: string): string {
   return join(cwd, '.worklog', SCHEDULED_PROMPTS_FILE);
+}
+
+/** Resolve the run-data state file path for a worklog ROOT (`<cwd>/.worklog/...`). */
+export function scheduledPromptsStatePath(cwd: string): string {
+  return join(cwd, '.worklog', SCHEDULED_PROMPTS_STATE_FILE);
+}
+
+/** Empty run-data state ("nothing triggered yet"). */
+export function emptyScheduledPromptsState(): ScheduledPromptsState {
+  return { version: SCHEDULED_PROMPTS_STATE_VERSION, entries: {} };
 }
 
 /**
@@ -291,32 +337,23 @@ export function getDueScheduledPrompt(
   return entries.find((entry) => isDueScheduledPrompt(entry, now)) ?? null;
 }
 
-// ── Load (AC2: absent ⇒ empty + notice; malformed ⇒ empty + error) ────
+// ── Schedule raw read (shared by loader + migration) ──────────────────
 
-/**
- * Load the scheduled-prompts config for a worklog root, fail-closed:
- *
- *  - absent file ⇒ `{ entries: [], absent: true }` (silent — absence is the
- *    expected state; `wl init` is the provisioning path, no synthesis of
- *    defaults here),
- *  - unreadable/corrupt JSON/wrong shape ⇒ `{ entries: [], malformed: true }`
- *    with a logged error,
- *  - valid file ⇒ the VALID entries (invalid ones are skipped with a logged
- *    warning, AC7 — never a crash).
- *
- * Never throws.
- */
-export function loadScheduledPrompts(
-  cwd: string,
-  log: ScheduledPromptLog = defaultScheduledPromptLog,
-): ScheduledPromptsLoadResult {
+interface RawScheduleRead {
+  root: Record<string, unknown> | null;
+  entries: unknown[];
+  absent: boolean;
+  malformed: boolean;
+}
+
+function readScheduleRaw(cwd: string, log: ScheduledPromptLog): RawScheduleRead {
   const file = scheduledPromptsPath(cwd);
 
   if (!existsSync(file)) {
     // Silent fail-closed: absence is the expected/provisioned state for most
     // projects (WL-0MTF5UAJ4000LLZ9) — every poll cycle would otherwise spam
     // stderr. All error paths below (unreadable/corrupt/wrong-shape) still log.
-    return { entries: [], absent: true, malformed: false };
+    return { root: null, entries: [], absent: true, malformed: false };
   }
 
   let raw: string;
@@ -327,7 +364,7 @@ export function loadScheduledPrompts(
       `scheduled-prompts: unreadable config at ${file} (${(err as Error).message}) — ` +
         `no scheduled dispatch (fail-closed).`,
     );
-    return { entries: [], absent: false, malformed: true };
+    return { root: null, entries: [], absent: false, malformed: true };
   }
 
   let parsed: unknown;
@@ -337,7 +374,7 @@ export function loadScheduledPrompts(
     log(
       `scheduled-prompts: malformed JSON in ${file} — no scheduled dispatch (fail-closed).`,
     );
-    return { entries: [], absent: false, malformed: true };
+    return { root: null, entries: [], absent: false, malformed: true };
   }
 
   if (typeof parsed !== 'object' || parsed === null || !Array.isArray((parsed as { entries?: unknown }).entries)) {
@@ -345,12 +382,48 @@ export function loadScheduledPrompts(
       `scheduled-prompts: config at ${file} has no entries list — no scheduled ` +
         `dispatch (fail-closed).`,
     );
-    return { entries: [], absent: false, malformed: true };
+    return { root: null, entries: [], absent: false, malformed: true };
   }
 
+  const root = parsed as Record<string, unknown>;
+  return { root, entries: root.entries as unknown[], absent: false, malformed: false };
+}
+
+// ── Load schedule + run data (fail-closed) ────────────────────────────
+
+/**
+ * Load the scheduled-prompts config for a worklog root, fail-closed:
+ *
+ *  - absent schedule file ⇒ `{ entries: [], absent: true }` (silent — absence
+ *    is the expected state; `wl init` is the provisioning path, no synthesis
+ *    of defaults here),
+ *  - unreadable/corrupt schedule JSON/wrong shape ⇒ `{ entries: [], malformed: true }`
+ *    with a logged error,
+ *  - malformed run-data state file ⇒ `{ entries: [], malformed: true, stateMalformed: true }`
+ *    with a logged error (fail-closed: an untrusted run-data file never
+ *    re-dispatches an entry),
+ *  - valid files ⇒ the VALID entries (invalid ones are skipped with a logged
+ *    warning, AC7 — never a crash), with each entry's `lastTriggeredAt`
+ *    resolved as state entry → legacy schedule `lastTriggeredAt` → null.
+ *
+ * Never throws.
+ */
+export function loadScheduledPrompts(
+  cwd: string,
+  log: ScheduledPromptLog = defaultScheduledPromptLog,
+): ScheduledPromptsLoadResult {
+  const sched = readScheduleRaw(cwd, log);
+  if (sched.absent) return { entries: [], absent: true, malformed: false };
+  if (sched.malformed) return { entries: [], absent: false, malformed: true };
+
+  const stateResult = loadScheduledPromptsState(cwd, log);
+  if (stateResult.malformed) {
+    return { entries: [], absent: false, malformed: true, stateMalformed: true };
+  }
+
+  const file = scheduledPromptsPath(cwd);
   const entries: ScheduledPrompt[] = [];
-  const rawEntries = (parsed as { entries: unknown[] }).entries;
-  for (const [index, rawEntry] of rawEntries.entries()) {
+  for (const [index, rawEntry] of sched.entries.entries()) {
     const entry = parseScheduledPrompt(rawEntry);
     if (entry === null) {
       log(
@@ -360,42 +433,200 @@ export function loadScheduledPrompts(
       );
       continue;
     }
-    entries.push(entry);
+    // Run data precedence: state entry → legacy schedule lastTriggeredAt → null.
+    const stateLast = stateResult.state.entries[entry.id]?.lastTriggeredAt;
+    entries.push({
+      ...entry,
+      lastTriggeredAt: stateLast ?? entry.lastTriggeredAt ?? null,
+    });
   }
   return { entries, absent: false, malformed: false };
 }
 
-// ── Atomic persist (AC4: tmp+rename; failures fail closed) ───────────
+// ── Run data (ignored state file) ─────────────────────────────────────
 
-/**
- * Atomically write the config file: write to a unique tmp file in the same
- * directory, then rename over the target (a reader never sees a partial
- * write). Creates `.worklog/` when missing. Throws on failure — callers
- * (updateScheduledPromptLastTriggered) catch and fail closed.
- */
-export async function saveScheduledPrompts(cwd: string, config: ScheduledPromptsConfig): Promise<void> {
-  const dir = join(cwd, '.worklog');
-  const file = scheduledPromptsPath(cwd);
-  await mkdir(dir, { recursive: true });
-  const tmp = join(
-    dir,
-    `${SCHEDULED_PROMPTS_FILE}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-  );
-  await writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-  await rename(tmp, file);
+function normalizeScheduledPromptsState(raw: unknown): ScheduledPromptsState | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const root = raw as Record<string, unknown>;
+  if (root.version !== SCHEDULED_PROMPTS_STATE_VERSION) return null;
+  const rawEntries = root.entries;
+  if (typeof rawEntries !== 'object' || rawEntries === null || Array.isArray(rawEntries)) {
+    return null;
+  }
+  const entries: Record<string, ScheduledPromptRunData> = {};
+  for (const [id, value] of Object.entries(rawEntries as Record<string, unknown>)) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+    const last = (value as Record<string, unknown>).lastTriggeredAt;
+    if (typeof last !== 'string' || Number.isNaN(new Date(last).getTime())) return null;
+    entries[id] = { lastTriggeredAt: last };
+  }
+  return { version: SCHEDULED_PROMPTS_STATE_VERSION, entries };
 }
 
 /**
- * Persist a scheduled prompt's `lastTriggeredAt` (atomic tmp+rename) after a
- * successful dispatch, so a delayed dispatch never fires more often than its
- * frequency. Re-reads the RAW file immediately before writing
- * (last-writer-wins vs a concurrent user edit is the accepted risk) and
- * preserves ALL other fields verbatim — including entries the loader would
- * skip as invalid, so a runtime write never silently deletes user config.
+ * Load `.worklog/scheduled-prompts.state.json` fail-closed. An absent state
+ * file is the normal first-run state (empty entries); an unreadable/corrupt/
+ * wrong-shape state file is `malformed: true` and an empty state (logged).
+ * Never throws.
+ */
+export function loadScheduledPromptsState(
+  cwd: string,
+  log: ScheduledPromptLog = defaultScheduledPromptLog,
+): ScheduledPromptsStateLoadResult {
+  const file = scheduledPromptsStatePath(cwd);
+  if (!existsSync(file)) {
+    return { state: emptyScheduledPromptsState(), absent: true, malformed: false };
+  }
+
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (err) {
+    log(
+      `scheduled-prompts: unreadable run-data state at ${file} (${(err as Error).message}) — ` +
+        `no scheduled dispatch (fail-closed).`,
+    );
+    return { state: emptyScheduledPromptsState(), absent: false, malformed: true };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    log(
+      `scheduled-prompts: malformed JSON in run-data state ${file} — no scheduled ` +
+        `dispatch (fail-closed).`,
+    );
+    return { state: emptyScheduledPromptsState(), absent: false, malformed: true };
+  }
+
+  const normalized = normalizeScheduledPromptsState(parsed);
+  if (normalized === null) {
+    log(
+      `scheduled-prompts: run-data state at ${file} has an unexpected shape — no ` +
+        `scheduled dispatch (fail-closed).`,
+    );
+    return { state: emptyScheduledPromptsState(), absent: false, malformed: true };
+  }
+  return { state: normalized, absent: false, malformed: false };
+}
+
+// ── Atomic persist (tmp+rename; failures fail closed) ─────────────────
+
+async function writeFileAtomic(dir: string, fileName: string, payload: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  const tmp = join(
+    dir,
+    `${fileName}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  await writeFile(tmp, payload, 'utf8');
+  await rename(tmp, join(dir, fileName));
+}
+
+/** Strip run data (`lastTriggeredAt`) from an entry, keeping schedule fields. */
+function stripRunData(entry: unknown): unknown {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return entry;
+  const copy: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+  delete copy.lastTriggeredAt;
+  return copy;
+}
+
+/**
+ * Atomically write the SCHEDULE file: write to a unique tmp file in the same
+ * directory, then rename over the target (a reader never sees a partial
+ * write). Creates `.worklog/` when missing. Run data (`lastTriggeredAt`) is
+ * never written to the tracked schedule — it lives in the state file.
+ * Throws on failure — callers catch and fail closed.
+ */
+export async function saveScheduledPrompts(cwd: string, config: ScheduledPromptsConfig): Promise<void> {
+  const dir = join(cwd, '.worklog');
+  const root = config as unknown as Record<string, unknown>;
+  const sanitized = {
+    ...root,
+    entries: Array.isArray(root.entries)
+      ? (root.entries as unknown[]).map(stripRunData)
+      : root.entries,
+  };
+  await writeFileAtomic(dir, SCHEDULED_PROMPTS_FILE, `${JSON.stringify(sanitized, null, 2)}\n`);
+}
+
+/** Atomically write the run-data state file (tmp+rename). Throws on failure. */
+export async function saveScheduledPromptState(
+  cwd: string,
+  state: ScheduledPromptsState,
+): Promise<void> {
+  const dir = join(cwd, '.worklog');
+  await writeFileAtomic(
+    dir,
+    SCHEDULED_PROMPTS_STATE_FILE,
+    `${JSON.stringify(state, null, 2)}\n`,
+  );
+}
+
+/**
+ * First-run migration: seed run data from legacy `lastTriggeredAt` values in
+ * the tracked schedule file into the ignored state file (writing ONLY the
+ * state file — the tracked schedule is never rewritten). Existing state
+ * entries win; a malformed state file fails closed (`ok: false`, nothing
+ * written). Never throws.
+ */
+export async function migrateScheduledPromptState(
+  cwd: string,
+  log: ScheduledPromptLog = defaultScheduledPromptLog,
+): Promise<{ seeded: number; ok: boolean }> {
+  try {
+    // Silent read here: the subsequent loadScheduledPrompts reports a
+    // malformed schedule exactly once (no duplicate diagnostic).
+    const sched = readScheduleRaw(cwd, () => {});
+    if (sched.absent) return { seeded: 0, ok: true };
+    if (sched.malformed) return { seeded: 0, ok: true }; // loader fails closed
+
+    const stateResult = loadScheduledPromptsState(cwd, log);
+    if (stateResult.malformed) {
+      log(
+        `scheduled-prompts: cannot migrate legacy lastTriggeredAt — run-data state ` +
+          `malformed (fail-closed).`,
+      );
+      return { seeded: 0, ok: false };
+    }
+
+    const nextEntries: Record<string, ScheduledPromptRunData> = { ...stateResult.state.entries };
+    let seeded = 0;
+    for (const rawEntry of sched.entries) {
+      const entry = parseScheduledPrompt(rawEntry);
+      if (entry === null) continue;
+      if (entry.lastTriggeredAt === null) continue;
+      if (nextEntries[entry.id] !== undefined) continue;
+      nextEntries[entry.id] = { lastTriggeredAt: entry.lastTriggeredAt };
+      seeded += 1;
+    }
+    if (seeded === 0) return { seeded: 0, ok: true };
+
+    await saveScheduledPromptState(cwd, {
+      version: SCHEDULED_PROMPTS_STATE_VERSION,
+      entries: nextEntries,
+    });
+    return { seeded, ok: true };
+  } catch (err) {
+    log(
+      `scheduled-prompts: legacy lastTriggeredAt migration failed ` +
+        `(${(err as Error).message}) — no scheduled dispatch (fail-closed).`,
+    );
+    return { seeded: 0, ok: false };
+  }
+}
+
+/**
+ * Persist a scheduled prompt's `lastTriggeredAt` into the ignored RUN-DATA
+ * state file (atomic tmp+rename) after a successful dispatch, so a delayed
+ * dispatch never fires more often than its frequency. The tracked schedule
+ * file is only READ (to validate the entry id) and never written. Re-reads
+ * the state file immediately before writing (last-writer-wins vs a concurrent
+ * update is the accepted risk) and preserves other entries.
  *
- * Resolves FALSE on any failure (absent/malformed file, unknown id, I/O
- * error) — the caller ABORTS the spawn (an unrecorded dispatch never runs)
- * and the entry stays due for the next idle slot. Never throws.
+ * Resolves FALSE on any failure (absent/malformed schedule or state, unknown
+ * id, I/O error) — the caller ABORTS the spawn (an unrecorded dispatch never
+ * runs) and the entry stays due for the next idle slot. Never throws.
  */
 export async function updateScheduledPromptLastTriggered(
   cwd: string,
@@ -403,21 +634,24 @@ export async function updateScheduledPromptLastTriggered(
   at: string,
 ): Promise<boolean> {
   try {
-    const file = scheduledPromptsPath(cwd);
-    if (!existsSync(file)) return false; // removed while we looked — fail closed
-    const raw = readFileSync(file, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== 'object' || parsed === null) return false;
-    const root = parsed as Record<string, unknown>;
-    if (!Array.isArray(root.entries)) return false;
+    const sched = readScheduleRaw(cwd, () => {});
+    if (sched.absent || sched.malformed) return false;
 
-    const idx = (root.entries as unknown[]).findIndex(
+    const idx = sched.entries.findIndex(
       (entry) => typeof entry === 'object' && entry !== null && (entry as Record<string, unknown>).id === id,
     );
     if (idx < 0) return false; // unknown id — fail closed
-    (root.entries[idx] as Record<string, unknown>).lastTriggeredAt = at;
 
-    await saveScheduledPrompts(cwd, root as unknown as ScheduledPromptsConfig);
+    const stateResult = loadScheduledPromptsState(cwd, () => {});
+    if (stateResult.malformed) return false;
+
+    await saveScheduledPromptState(cwd, {
+      version: SCHEDULED_PROMPTS_STATE_VERSION,
+      entries: {
+        ...stateResult.state.entries,
+        [id]: { lastTriggeredAt: at },
+      },
+    });
     return true;
   } catch {
     // Fail-closed: any I/O/parse error means the state could not be

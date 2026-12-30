@@ -5,24 +5,21 @@
       "prompt": "/skill:test",
       "intervalDays": 1,
       "time": "07:00",
-      "priority": "high",
-      "lastTriggeredAt": null
+      "priority": "high"
     },
     {
       "id": "/skill:standup",
       "prompt": "/skill:standup",
       "intervalDays": 1,
       "time": "08:00",
-      "priority": "high",
-      "lastTriggeredAt": null
+      "priority": "high"
     },
     {
       "id": "/skill:refactor",
       "prompt": "/skill:refactor",
       "intervalDays": 1,
       "time": "09:00",
-      "priority": "high",
-      "lastTriggeredAt": null
+      "priority": "high"
     }
   ]
 }

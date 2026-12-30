@@ -789,10 +789,11 @@ export async function recordDispatchEnrichmentBestEffort(
  * worklog tiers there is NO work item: no pre-dispatch claim, no wl item
  * comment. Fixed pipeline, fail-closed at every boundary:
  *
- *  1. PERSIST first: `lastTriggeredAt` is written to the config (atomic
- *     tmp+rename) BEFORE anything else. A persist failure ABORTS the
- *     dispatch — an unrecorded dispatch never runs (AC4) — and the entry
- *     stays due for the next idle slot.
+ *  1. PERSIST first: `lastTriggeredAt` is written to the ignored run-data
+ *     state file `.worklog/scheduled-prompts.state.json` (atomic tmp+rename;
+ *     the tracked schedule is never written) BEFORE anything else. A persist
+ *     failure ABORTS the dispatch — an unrecorded dispatch never runs (AC4) —
+ *     and the entry stays due for the next idle slot.
  *  2. Rolling-log MARKER (kind `scheduled`) before the pane spawns: a
  *     marker failure ALSO aborts before the spawn (fail-closed).
  *  3. SPAWN the pane through the existing send-to-pi.sh path running the
@@ -852,7 +853,8 @@ export async function dispatchScheduledPrompt(
   }
   const anchorId = anchor?.paneId;
 
-  // 1. Persist lastTriggeredAt (atomic tmp+rename). A failure aborts BEFORE
+  // 1. Persist lastTriggeredAt to the ignored run-data state file (atomic
+  // tmp+rename). A failure aborts BEFORE
   // the log marker or the spawn — an unrecorded dispatch never runs and the
   // entry remains due (AC4 fail-closed).
   const persisted = await deps.recordScheduledPromptTrigger(opts.cwd, prompt.id, at);

@@ -28,9 +28,11 @@ Semantics (AC1/AC2):
   * a required routine whose entry has DRIFTED `intervalDays` / `time` /
     `priority` is corrected; a missing/blank `prompt` is repaired to the
     command itself, while a valid customised prompt is preserved,
-  * `lastTriggeredAt`, every unknown field, every foreign entry (and every
-    unrecognised raw list item) and every unknown root-level key are
-    preserved verbatim,
+  * a legacy `lastTriggeredAt` on an existing entry, every unknown field,
+    every foreign entry (and every unrecognised raw list item) and every
+    unknown root-level key are preserved verbatim (the live run data lives in
+    the separate ignored `scheduled-prompts.state.json`, so a legacy value is
+    inert and never newly written),
   * an already-canonical config is written not at all (byte-identical on a
     second run),
   * an ABSENT or MALFORMED config is refused fail-closed with a clear report
@@ -200,14 +202,17 @@ def _find_entry_index(entries: Sequence[Any], entry_id: str) -> int | None:
 
 
 def _new_entry(spec: dict[str, Any]) -> dict[str, Any]:
-    """Build a fresh config entry for *spec* (never run, canonical fields)."""
+    """Build a fresh SCHEDULE entry for *spec*.
+
+    Run data (`lastTriggeredAt`) is not part of the schedule: it lives in the
+    ignored `scheduled-prompts.state.json`, so a new entry never carries it.
+    """
     return {
         "id": spec["id"],
         "prompt": spec["prompt"],
         "intervalDays": spec["intervalDays"],
         "time": spec["time"],
         "priority": spec["priority"],
-        "lastTriggeredAt": None,
     }
 
 
