@@ -7,6 +7,14 @@ ordered acceptance-criteria rows).
 
 ## Why it exists
 
+**Not the finding identity.** This digest is the audit *content-freshness*
+fingerprint stored in `audit_results.fingerprint`. It is unrelated to the
+work-item finding identity `workitems.findingKey` (`WL-0MY632TU8006N7W7`), a
+stable key recording which code-quality/refactor/lint finding an item
+represents; see [`docs/migrations/finding_key.md`](../migrations/finding_key.md)
+and the `--finding-key` CLI reference. Changing a `findingKey` never affects
+audit freshness, and the digest is never used to identify findings.
+
 A stored audit (`audit_results.fingerprint`) is compared with the work item's
 *current* content by the single freshness predicate
 `isAuditFresh(auditedAt, updatedAt, storedFingerprint, currentFingerprint)` in

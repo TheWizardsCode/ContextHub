@@ -22,6 +22,19 @@ Existing rows keep every other column untouched and read `findingKey` as
 `null`/absent — there is no back-fill and no bulk row rewrite. Re-running the
 migration is a no-op.
 
+## Not the audit fingerprint
+
+`findingKey` is a **work-item finding identity** — the stable key for *which
+finding an item represents* (written with `wl create --finding-key` / `wl update
+--finding-key`, filtered with `wl list --finding-key`). It is **not** the audit
+freshness digest `audit_results.fingerprint` (`WL-0MUBVH5S0008NQ9K`), which
+hashes an item's current auditable content to decide whether a stored audit is
+fresh. The two fields are independent: this migration does not touch
+`audit_results`, and adding or changing a `findingKey` never affects audit
+freshness. See [`docs/dev/audit-fingerprint.md`](../dev/audit-fingerprint.md)
+for the freshness contract and [`CLI.md`](../../CLI.md#finding-identity-findingkey)
+for the flag reference.
+
 ## Additive repair on store open
 
 Opening an older store also repairs the missing column additively through the

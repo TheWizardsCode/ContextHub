@@ -290,6 +290,7 @@ Options:
 - `--deleted-by <deletedBy>` — Interoperability: deleted by (optional).
 - `--delete-reason <deleteReason>` — Interoperability: delete reason (optional).
 - `--start-on <ISO-8601>` — Earliest instant at which the item may be worked on (optional; default: the item's `createdAt`). A **full** ISO-8601 timestamp with an explicit timezone is required, e.g. `2026-11-19T10:25:00Z` or `2026-11-19T11:25:00+01:00`; an offset is accepted and normalised to UTC `Z` form before storage. A bare date (`2026-11-19`) or a time with no timezone is rejected because its instant would be ambiguous. Pass `--start-on ""` to keep the `createdAt` default. See *Scheduling with `startOn`* below.
+- `--finding-key <key>` — Machine-readable **finding identity** (WL-0MYA7R9K1006P6UQ; see *Finding identity (`findingKey`)* below). The accepted form is `<rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>]`, e.g. `complexity:src/foo.ts`. Three shapes are rejected with a clear error and never stored: an **absolute path**, a **`.worklog/worktrees/<id>/` prefix**, or a trailing **`:<line>` number**. Pass `--finding-key ""` to leave it unset (`null`).
 - `--needs-producer-review <true|false>` — Set needsProducerReview flag (true|false|yes|no) (optional).
 - `--audit-text <text>` — Set structured audit text when creating an item. The audit result is stored in the `audit_results` table (the sole source of truth for audit state). Prefer `--audit-file` for file-based input to avoid shell-escaping issues (see docs/AUDIT_STATUS.md).
 - `--audit-file <file>` — Read audit text from a file (recommended for large or shell-sensitive content).
@@ -344,9 +345,11 @@ Automatic re-sort:
 
 ### `update` [options] <id...>
 
-Update fields on one or more existing work items. Accepts multiple IDs. Options mirror `create` for updatable fields, plus `--description-file <file>` (read description from a file), `--if-status <status>`/`--if-stage <stage>`/`--if-assignee <assignee>` (atomic compare-and-swap guards; see *Conditional updates* below), `--audit-text <text>` and `--audit-file <file>` (read audit text from a file; writes to the `audit_results` table), `--audit-fingerprint <fingerprint>` (content fingerprint for the freshness gate; an explicit value wins over an embedded `Audit content fingerprint: <hex>` line), `--start-on <ISO-8601>` (set the earliest start instant — same validation as `create`; `--start-on ""` clears it back to the item's `createdAt`), `--force-start-on <reason>` (audited override of the `startOn` claim guard; see *Claiming a not-yet-started item* below), `--needs-producer-review <true|false>` (set needsProducerReview flag), `--preserve-lifecycle` (persist the audit verdict without reverting the item's lifecycle; cascade audits only), `--demote-delivered` (deliberately demote a delivered item on a `Ready to close: No` verdict — the explicit escape hatch past the delivered-evidence gate; no-op for `Yes`).
+Update fields on one or more existing work items. Accepts multiple IDs. Options mirror `create` for updatable fields, plus `--description-file <file>` (read description from a file), `--if-status <status>`/`--if-stage <stage>`/`--if-assignee <assignee>` (atomic compare-and-swap guards; see *Conditional updates* below), `--audit-text <text>` and `--audit-file <file>` (read audit text from a file; writes to the `audit_results` table), `--audit-fingerprint <fingerprint>` (content fingerprint for the freshness gate; an explicit value wins over an embedded `Audit content fingerprint: <hex>` line), `--start-on <ISO-8601>` (set the earliest start instant — same validation as `create`; `--start-on ""` clears it back to the item's `createdAt`), `--finding-key <key>` (set the machine-readable finding identity — same accepted form and validation as `create`; `--finding-key ""` clears it to `null`; editing title/description never alters or removes it), `--force-start-on <reason>` (audited override of the `startOn` claim guard; see *Claiming a not-yet-started item* below), `--needs-producer-review <true|false>` (set needsProducerReview flag), `--preserve-lifecycle` (persist the audit verdict without reverting the item's lifecycle; cascade audits only), `--demote-delivered` (deliberately demote a delivered item on a `Ready to close: No` verdict — the explicit escape hatch past the delivered-evidence gate; no-op for `Yes`).
 
 > **`--start-on` validation is global (WL-0MWMGEREG002L2YA):** the value is parsed once, before any id is written, so an invalid value fails the whole command with a non-zero exit and leaves **every** id in a batch update untouched. The rejection is a JSON object with `error: "invalid-start-on"` and a `message` that names the flag, the received value and an accepted example.
+
+> **`--finding-key` validation is global (WL-0MYA7R9K1006P6UQ):** the value is validated once, before any id is written, so an invalid value fails the whole command with a non-zero exit and leaves **every** id in a batch update untouched. The rejection is a JSON object with `error: "invalid-finding-key"` and a `message` that names the flag, the received value, why the shape is unstable and an accepted example. An absolute path, a `.worklog/worktrees/<id>/` prefix and a trailing `:<line>` component are the three rejected shapes; every accepted value is stored byte-identically. See *Finding identity (`findingKey`)* below.
 
 > **Soft-delete guard (SA-0MUJBLZC60085DI9):** a soft-deleted item (non-empty `deletedBy`) cannot be updated — `wl update` rejects it per-id with error `deleted-item` and a message naming the item, and exits non-zero. This prevents a stale status/stage update from resurrecting a deleted item for the dispatcher to re-select. An explicit change to the delete-attribution fields themselves (`--deleted-by` / `--delete-reason`) is still permitted.
 
@@ -539,6 +542,63 @@ The comment is visible in `wl show <id>` and survives export/import like any
 other comment. The override is only recorded when it actually bypasses a
 not-yet-reached instant, so passing the flag on an already-started item is a
 no-op.
+
+### Finding identity (`findingKey`)
+
+A work item can carry a machine-readable **finding identity** — the nullable
+`findingKey` field (WL-0MY632TU8006N7W7) — so a code-quality, refactor or lint
+finding keeps a stable identity across description rewrites, line shifts and
+worktree moves. It is set with `wl create --finding-key <key>` or
+`wl update --finding-key <key>`, returned on every work-item JSON surface
+(`wl show --json`, `wl list --json`), and filtered exactly with
+`wl list --finding-key <key>`.
+
+The accepted value is the stable content-based form
+`<rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>]`
+(for example `complexity:src/foo.ts`). It is stored byte-identically — never
+normalised or rewritten. Three shapes are rejected rather than silently
+stored, because each breaks identity stability:
+
+- an **absolute path** (e.g. `complexity:/home/user/project/src/foo.ts`) — ties
+  the identity to one machine's filesystem layout;
+- a **`.worklog/worktrees/<id>/` prefix** — ties it to one ephemeral worktree
+  whose id changes per item;
+- a trailing **`:<line>` number** — ties it to a line that shifts on every edit
+  above the finding.
+
+`--finding-key ""` is the clear form: it leaves the field unset on `wl create`,
+clears it to `null` on `wl update`, and selects the unkeyed items on
+`wl list`. Editing the title or description (including wholesale replacement
+via `--description-file`) never alters or removes a stored `findingKey`; it
+changes only through an explicit `wl update --finding-key`.
+
+> **`findingKey` is not the audit `fingerprint`.** It is a **work-item finding
+> identity** — a stable key for *which finding this item represents*.
+> `audit_results.fingerprint` is an unrelated **audit content-freshness
+> digest** (`WL-0MUBVH5S0008NQ9K`, schema 3; see
+> [docs/dev/audit-fingerprint.md](docs/dev/audit-fingerprint.md)) — a hash of
+> an item's *current auditable content* compared against the stored audit to
+> decide freshness. The two fields are never interchangeable and the audit
+> freshness gate is unchanged by `findingKey`.
+
+```sh
+# Record a finding identity, then update it or clear it
+wl create -t "Cognitive complexity in foo.ts" --finding-key "complexity:src/foo.ts"
+wl update WL-ABC123 --finding-key "complexity:src/foo.ts:fooBar"
+wl update WL-ABC123 --finding-key ""       # clear the identity
+
+# Exact-match filter (indexed lookup on workitems(findingKey))
+wl list --finding-key "complexity:src/foo.ts"
+wl list --finding-key ""                   # items with no finding key
+```
+
+`wl list --finding-key <key>` looks the value up through the indexed
+`workitems(findingKey)` column (`idx_workitems_findingKey`) rather than
+scanning description prose, so it finds matching items regardless of how the
+description has been edited. Legacy items created before the field existed read
+`findingKey` as `null`/absent. See
+[docs/migrations/finding_key.md](docs/migrations/finding_key.md) for the
+additive schema migration (column + index, schema 11 → 12).
 
 ### `reviewed` <id> [value]
 
@@ -1409,6 +1469,7 @@ Options:
 `--needs-producer-review [value]` (optional; defaults to `true` when omitted; accepts true|false|yes|no)
 `--include-not-started` (optional) — Include items whose `startOn` is in the future (excluded by default).
 `--starts-before <ISO-8601>` (optional) — Include not-yet-started items starting before this instant
+`--finding-key <key>` (optional) — Filter by exact machine-readable finding identity (WL-0MYA7R9K1006P6UQ): the same accepted form and validation as `create`/`update` (`<rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>]`). Served by the indexed lookup on `workitems(findingKey)` (`idx_workitems_findingKey`), not a description scan. Pass `--finding-key ""` to select the unkeyed items. See *Finding identity (`findingKey`)* above.
 `--prefix <prefix>` (optional)
 `--no-icons` (optional) — Disable icon rendering for clean text output. When icons are disabled, priority and status display as plain text (e.g., `[CRIT]`, `[OPEN]`) instead of emoji. This is useful for scripting or copy-paste operations.
 `--json` (optional)
