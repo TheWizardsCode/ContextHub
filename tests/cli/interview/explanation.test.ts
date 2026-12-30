@@ -211,3 +211,185 @@ describe('renderExplanation + buildFallbackExplanation + buildExplanationPrompt 
     expect(prompt).toContain('not ready to close');
   });
 });
+
+// ── Producer-review explanation evidence (test-first contract) ──────────
+// Parent: "Producer Interview fails to explain why a review is needed"
+// (SA-0MXV4BN2J004P5HD); test-first child SA-0MY368250000BC3Y.
+//
+// Contract the implementation child (SA-0MY36831R008TCFU) must satisfy:
+//
+//   buildExplanationPrompt(item, comments, auditResult, context?)
+//   buildFallbackExplanation(item, comments, auditResult, context?)
+//   ProducerReviewExplanationDeps gains optional
+//     acceptanceCriteria?: ReadonlyArray<AcceptanceCriterion>
+//     now?: number
+//   where context = { acceptanceCriteria?, now? }.
+//
+//   - Each context section (audit block, description, comments, unmet
+//     acceptance criteria) is byte-bounded INDEPENDENTLY so a 19 KB
+//     description cannot truncate away the audit block or the comments, and
+//     the total prompt stays within MAX_PROMPT_CONTEXT_BYTES.
+//   - Comment bodies are included (bounded) rather than reduced to their
+//     first line.
+//   - The prompt and the structured fallback name the unmet acceptance
+//     criteria (from the AC rows read from the store), the provenance
+//     source (`audit-reject`), the flag age rendered by the shared rule
+//     (`2d 3h` for a 51-hour-old audit) and the exact clearing command
+//     (`wl reviewed <id> false`).
+//
+// Every spec below is RED-pinned with `it.fails(` while the behaviour is
+// absent (the configured suite stays green); the implementation child flips
+// `it.fails(` → `it(`.
+
+const AUDITED_AT = '2026-12-21T10:38:04.335Z';
+const FLAG_AGE_MS = (2 * 24 + 3) * 60 * 60 * 1000; // 2d 3h
+const EVIDENCE_NOW = Date.parse(AUDITED_AT) + FLAG_AGE_MS;
+const UNMET_AC_TEXT =
+  'A driven child resolves its owning worklog store without a caller-side shim';
+
+/** The `SA-0MWROFAG800719G4` evidence shape: summary set, rawOutput null. */
+function summaryLessAudit(): any {
+  return {
+    readyToClose: false,
+    auditedAt: AUDITED_AT,
+    author: 'rgardler',
+    summary: 'Approved by manual review',
+    rawOutput: null,
+  };
+}
+
+function evidenceCriteria(): any[] {
+  return [
+    {
+      id: 'WL-TEST-A1',
+      workItemId: 'WL-TEST-1',
+      position: 0,
+      text: UNMET_AC_TEXT,
+      status: 'unmet',
+      originalText: null,
+      modificationJustification: null,
+    },
+    {
+      id: 'WL-TEST-A2',
+      workItemId: 'WL-TEST-1',
+      position: 1,
+      text: 'Same-project children keep resolving the repository store',
+      status: 'met',
+      originalText: null,
+      modificationJustification: null,
+    },
+  ];
+}
+
+function longDescription(length = 19740): string {
+  const head = '# Task\n\n';
+  return head + 'x'.repeat(Math.max(0, length - head.length));
+}
+
+function datedComment(author: string, body: string, createdAt: string): any {
+  return { ...comment(author, body), createdAt };
+}
+
+const recentComments = [
+  datedComment(
+    'reviewer',
+    'Deciding evidence: AC1 is unmet\nSecond line: the driven child cannot resolve its owning store',
+    '2026-12-21T12:00:00.000Z',
+  ),
+  datedComment(
+    'auditor',
+    'Audit report excerpt\nSecond line: audit-reject evidence lives here',
+    '2026-12-21T11:00:00.000Z',
+  ),
+];
+
+describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)', () => {
+  it.fails('keeps the audit block and recent comment bodies in a 19 KB-description prompt', async () => {
+    const m = await loadInterview();
+    expect(longDescription(19740).length).toBe(19740);
+    const prompt = m.buildExplanationPrompt(
+      flaggedItem(longDescription(19740)),
+      recentComments,
+      summaryLessAudit(),
+      { acceptanceCriteria: evidenceCriteria(), now: EVIDENCE_NOW },
+    );
+    expect(prompt).toContain('Latest audit result:');
+    expect(prompt).toContain('not ready to close');
+    expect(prompt).toContain('Description:');
+    expect(prompt).toContain('Most recent comments:');
+    expect(prompt).toContain('Second line: the driven child cannot resolve its owning store');
+    expect(prompt).toContain('Second line: audit-reject evidence lives here');
+    expect(Buffer.byteLength(prompt, 'utf8')).toBeLessThanOrEqual(m.MAX_PROMPT_CONTEXT_BYTES);
+  });
+
+  it.fails('names the unmet acceptance criteria in the prompt for a summary-less failing audit', async () => {
+    const m = await loadInterview();
+    const prompt = m.buildExplanationPrompt(
+      flaggedItem(longDescription()),
+      recentComments,
+      summaryLessAudit(),
+      { acceptanceCriteria: evidenceCriteria(), now: EVIDENCE_NOW },
+    );
+    expect(prompt).toMatch(/unmet/i);
+    expect(prompt).toContain(UNMET_AC_TEXT);
+  });
+
+  it.fails('names the unmet acceptance criteria in the structured fallback for a summary-less failing audit', async () => {
+    const m = await loadInterview();
+    const fallback = m.buildFallbackExplanation(
+      flaggedItem(longDescription()),
+      recentComments,
+      summaryLessAudit(),
+      { acceptanceCriteria: evidenceCriteria(), now: EVIDENCE_NOW },
+    );
+    expect(fallback).toMatch(/unmet/i);
+    expect(fallback).toContain(UNMET_AC_TEXT);
+  });
+
+  it.fails('structured fallback alone names the flag source, flag age and clearing command', async () => {
+    const m = await loadInterview();
+    const result = await m.buildProducerReviewExplanation(flaggedItem(longDescription()), {
+      comments: recentComments,
+      auditResult: summaryLessAudit(),
+      acceptanceCriteria: evidenceCriteria(),
+      now: EVIDENCE_NOW,
+      noLlm: true,
+    });
+    expect(typeof result).toBe('string');
+    expect(result).toContain('audit-reject');
+    expect(result).toContain('2d 3h');
+    expect(result).toContain('wl reviewed WL-TEST-1 false');
+    expect(result).toContain(UNMET_AC_TEXT);
+  });
+
+  it.fails('prompt names the flag source, flag age and clearing command', async () => {
+    const m = await loadInterview();
+    const prompt = m.buildExplanationPrompt(
+      flaggedItem(longDescription()),
+      recentComments,
+      summaryLessAudit(),
+      { acceptanceCriteria: evidenceCriteria(), now: EVIDENCE_NOW },
+    );
+    expect(prompt).toContain('audit-reject');
+    expect(prompt).toContain('2d 3h');
+    expect(prompt).toContain('wl reviewed WL-TEST-1 false');
+  });
+
+  it.fails('preserves bounded comment bodies rather than only their first line', async () => {
+    const m = await loadInterview();
+    const hugeBody =
+      'Opening evidence line\n' +
+      'body-content-'.repeat(2000) +
+      '\nClosing evidence line';
+    const comments = [datedComment('reviewer', hugeBody, '2026-12-21T12:00:00.000Z')];
+    const prompt = m.buildExplanationPrompt(
+      flaggedItem(longDescription()),
+      comments,
+      summaryLessAudit(),
+      { acceptanceCriteria: evidenceCriteria(), now: EVIDENCE_NOW },
+    );
+    expect(prompt).toContain('Opening evidence line');
+    expect(prompt).toContain('body-content-');
+    expect(Buffer.byteLength(prompt, 'utf8')).toBeLessThanOrEqual(m.MAX_PROMPT_CONTEXT_BYTES);
+  });
+});

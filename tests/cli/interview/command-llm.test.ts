@@ -345,3 +345,182 @@ describe('interview LLM progress feedback', () => {
     }
   });
 });
+
+// ── Interview explanation evidence through the command (test-first) ─────
+// Parent: "Producer Interview fails to explain why a review is needed"
+// (SA-0MXV4BN2J004P5HD); test-first child SA-0MY368250000BC3Y.
+//
+// Contract the implementation child (SA-0MY36831R008TCFU) must satisfy:
+//   - `wl interview <id> --no-llm` (here via `--json`) reads the acceptance-
+//     criterion rows from the store (`db.getAcceptanceCriteria`) and its
+//     structured fallback alone names the unmet criteria, the flag source
+//     (`audit-reject`), the flag age (`2d 3h`) and the clearing command
+//     (`wl reviewed <id> false`), without mutating the item.
+//   - The LLM prompt assembled by the command keeps the audit block, the
+//     unmet acceptance criteria and the comment bodies even when the
+//     description is 19 KB (the `SA-0MWROFAG800719G4` shape).
+//
+// Every spec below is RED-pinned with `it.fails(` while the behaviour is
+// absent (the configured suite stays green); the implementation child flips
+// `it.fails(` → `it(`.
+
+const UNMET_AC_TEXT =
+  'A driven child resolves its owning worklog store without a caller-side shim';
+
+function longDescription(length = 19740): string {
+  const head = '# Task\n\n';
+  return head + 'x'.repeat(Math.max(0, length - head.length));
+}
+
+function evidenceComments(): any[] {
+  return [
+    {
+      id: 'C-REVIEWER',
+      workItemId: 'WL-TEST-1',
+      author: 'reviewer',
+      comment:
+        'Deciding evidence: AC1 is unmet\nSecond line: the driven child cannot resolve its owning store',
+      createdAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      references: [],
+    },
+  ];
+}
+
+function evidenceCriteria(): any[] {
+  return [
+    {
+      id: 'WL-TEST-A1',
+      workItemId: 'WL-TEST-1',
+      position: 0,
+      text: UNMET_AC_TEXT,
+      status: 'unmet',
+      originalText: null,
+      modificationJustification: null,
+    },
+    {
+      id: 'WL-TEST-A2',
+      workItemId: 'WL-TEST-1',
+      position: 1,
+      text: 'Same-project children keep resolving the repository store',
+      status: 'met',
+      originalText: null,
+      modificationJustification: null,
+    },
+  ];
+}
+
+describe('interview explanation evidence (RED-pinned, SA-0MY368250000BC3Y)', () => {
+  function setupEvidence(options: {
+    description?: string;
+    comments?: any[];
+    auditResult?: any;
+    acceptanceCriteria?: any[];
+    chatClient?: any;
+    jsonOutput?: any[];
+  }) {
+    const ctx = createTestContext();
+    const messages: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: any[]) => { messages.push(args.join(' ')); };
+    if (options.jsonOutput) {
+      ctx.output = {
+        json: (data: any) => { options.jsonOutput!.push(data); },
+        success: () => {},
+        error: () => {},
+      };
+    }
+    const id = ctx.utils.createSampleItem({});
+    ctx.utils.db.update(id, {
+      description: options.description ?? '# Task\n\nNo clarifying section here.',
+      title: 'Evidence task',
+      needsProducerReview: true,
+    });
+    const baseGetDatabase = ctx.utils.getDatabase;
+    ctx.utils.getDatabase = (prefix?: string) => ({
+      ...baseGetDatabase(prefix),
+      getCommentsForWorkItem: () => options.comments ?? [],
+      getAuditResult: () => options.auditResult ?? null,
+      getAcceptanceCriteria: () => options.acceptanceCriteria ?? [],
+    });
+    registerInterview(ctx as any, {
+      chatClientFactory: () => options.chatClient ?? null,
+      progressOutStream: { write: () => undefined },
+      clearPrompt: async () => false,
+      promptLoopFactory: () => ({
+        next: async () => '',
+        close: () => {},
+      }),
+    });
+    return {
+      ctx,
+      id,
+      messages,
+      restore: () => { console.log = originalLog; },
+    };
+  }
+
+  it.fails('--json --no-llm fallback names unmet ACs, flag source, age and clearing command', async () => {
+    const jsonOutput: any[] = [];
+    const auditedAt = new Date(Date.now() - (2 * 24 + 3) * 60 * 60 * 1000).toISOString();
+    const t = setupEvidence({
+      description: longDescription(),
+      comments: evidenceComments(),
+      auditResult: {
+        readyToClose: false,
+        auditedAt,
+        author: 'rgardler',
+        summary: 'Approved by manual review',
+        rawOutput: null,
+      },
+      acceptanceCriteria: evidenceCriteria(),
+      jsonOutput,
+    });
+    try {
+      await t.ctx.runCli(['interview', t.id, '--json', '--no-llm']);
+      expect(jsonOutput).toHaveLength(1);
+      const payload = jsonOutput[0];
+      expect(payload.needsProducerReview).toBe(true);
+      const explanation = payload.producerReviewExplanation as string;
+      expect(typeof explanation).toBe('string');
+      expect(explanation).toMatch(/unmet/i);
+      expect(explanation).toContain(UNMET_AC_TEXT);
+      expect(explanation).toContain('audit-reject');
+      expect(explanation).toContain('2d 3h');
+      expect(explanation).toContain(`wl reviewed ${t.id} false`);
+      // Read-only in --json mode: the flag is untouched.
+      expect(t.ctx.utils.db.get(t.id).needsProducerReview).toBe(true);
+    } finally {
+      t.restore();
+    }
+  });
+
+  it.fails('LLM prompt from the command keeps audit detail and comment bodies with a 19 KB description', async () => {
+    const chat = fakeChatClient('LLM explanation');
+    const t = setupEvidence({
+      description: longDescription(),
+      comments: evidenceComments(),
+      auditResult: {
+        readyToClose: false,
+        auditedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+        author: 'rgardler',
+        summary: 'Approved by manual review',
+        rawOutput: null,
+      },
+      acceptanceCriteria: evidenceCriteria(),
+      chatClient: chat,
+    });
+    try {
+      await t.ctx.runCli(['interview', t.id]);
+      expect(chat.complete).toHaveBeenCalledTimes(1);
+      const prompt = chat.complete.mock.calls[0][0] as string;
+      expect(prompt).toContain('Latest audit result:');
+      expect(prompt).toContain('not ready to close');
+      expect(prompt).toContain('Second line: the driven child cannot resolve its owning store');
+      expect(prompt).toContain(UNMET_AC_TEXT);
+      expect(prompt).toContain('audit-reject');
+      expect(prompt).toContain(`wl reviewed ${t.id} false`);
+    } finally {
+      t.restore();
+    }
+  });
+});
