@@ -57,13 +57,30 @@ export const STALE_SINGLE_SIGTERM_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * Collect every Markdown file under `root` as absolute paths. The walk goes
+ * through the shared race-tolerant walker (`walkRepoMarkdownFiles` in
+ * `tests/helpers/repo-file-walk.ts`), whose exclusions are derived from the
+ * single-sourced `EXCLUDED_DIRS` set — so `.worklog/` (the worktree and
+ * tmp-worktree roots) is never returned and leftover worktree copies of
+ * checked-in documents at older base commits cannot be judged here
+ * (WL-0MY7YVG69006K8YK, AC1).
+ */
+export function allMarkdownFiles(root: string): string[] {
+  const files: string[] = [];
+  walkRepoMarkdownFiles(root, (filePath) => {
+    files.push(filePath);
+  });
+  return files.sort();
+}
+
+/**
  * Walk `root` for Markdown files carrying a stale single-SIGTERM claim and
- * return the offending paths relative to `root`. Walks through the shared
- * race-tolerant walker (`tests/helpers/repo-file-walk.ts`), whose
- * `EXCLUDED_DIRS` skips `.worklog/` — so leftover worktree copies of
- * checked-in documents at older base commits are never judged (WL-
- * 0MY7YVG69006K8YK). `exceptions` holds absolute paths of documents
- * allowed to quote the stale wording (only the authoritative page).
+ * return the offending paths relative to `root`. The Markdown collection is
+ * `allMarkdownFiles()` above, which ignores `.worklog/` — so leftover
+ * worktree copies of checked-in documents at older base commits are never
+ * judged (WL-0MY7YVG69006K8YK). `exceptions` holds absolute paths of
+ * documents allowed to quote the stale wording (only the authoritative
+ * page).
  *
  * Exported so the offender check can be exercised against a temporary
  * fixture tree instead of the host checkout's real worktrees.
@@ -73,12 +90,13 @@ export function findStaleSingleSigtermOffenders(
   exceptions: ReadonlySet<string> = new Set(),
 ): string[] {
   const offenders: string[] = [];
-  walkRepoMarkdownFiles(root, (filePath, content) => {
-    if (exceptions.has(filePath)) return;
+  for (const filePath of allMarkdownFiles(root)) {
+    if (exceptions.has(filePath)) continue;
+    const content = fs.readFileSync(filePath, 'utf8');
     if (STALE_SINGLE_SIGTERM_PATTERNS.some((pattern) => pattern.test(content))) {
       offenders.push(path.relative(root, filePath));
     }
-  });
+  }
   return offenders.sort();
 }
 
@@ -221,6 +239,22 @@ describe('stale single-SIGTERM offender detection (fixture tree)', () => {
 
     expect(findStaleSingleSigtermOffenders(root)).toEqual([
       path.join('docs', 'elsewhere.md'),
+    ]);
+  });
+
+  it('allMarkdownFiles() ignores .worklog/ copies (exclusion derived from EXCLUDED_DIRS)', () => {
+    mkdirSync(path.join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs'), { recursive: true });
+    mkdirSync(path.join(root, '.worklog', 'tmp-worktrees'), { recursive: true });
+    mkdirSync(path.join(root, 'docs'), { recursive: true });
+    writeFileSync(
+      path.join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs', 'PROCESS_LIFECYCLE.md'),
+      staleText,
+    );
+    writeFileSync(path.join(root, '.worklog', 'tmp-worktrees', 'PROCESS_LIFECYCLE.md'), staleText);
+    writeFileSync(path.join(root, 'docs', 'kept.md'), 'current wording');
+
+    expect(allMarkdownFiles(root).map((file) => path.relative(root, file))).toEqual([
+      path.join('docs', 'kept.md'),
     ]);
   });
 
