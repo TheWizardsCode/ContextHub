@@ -360,9 +360,8 @@ describe('interview LLM progress feedback', () => {
 //     unmet acceptance criteria and the comment bodies even when the
 //     description is 19 KB (the `SA-0MWROFAG800719G4` shape).
 //
-// Every spec below is RED-pinned with `it.fails(` while the behaviour is
-// absent (the configured suite stays green); the implementation child flips
-// `it.fails(` → `it(`.
+// These specs were RED-pinned with `it.fails(` while the behaviour was absent;
+// the implementation child (SA-0MY36831R008TCFU) flipped them to active `it(`.
 
 const UNMET_AC_TEXT =
   'A driven child resolves its owning worklog store without a caller-side shim';
@@ -459,7 +458,7 @@ describe('interview explanation evidence (RED-pinned, SA-0MY368250000BC3Y)', () 
     };
   }
 
-  it.fails('--json --no-llm fallback names unmet ACs, flag source, age and clearing command', async () => {
+  it('--json --no-llm fallback names unmet ACs, flag source, age and clearing command', async () => {
     const jsonOutput: any[] = [];
     const auditedAt = new Date(Date.now() - (2 * 24 + 3) * 60 * 60 * 1000).toISOString();
     const t = setupEvidence({
@@ -494,7 +493,7 @@ describe('interview explanation evidence (RED-pinned, SA-0MY368250000BC3Y)', () 
     }
   });
 
-  it.fails('LLM prompt from the command keeps audit detail and comment bodies with a 19 KB description', async () => {
+  it('LLM prompt from the command keeps audit detail and comment bodies with a 19 KB description', async () => {
     const chat = fakeChatClient('LLM explanation');
     const t = setupEvidence({
       description: longDescription(),

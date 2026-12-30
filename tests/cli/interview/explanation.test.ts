@@ -237,9 +237,8 @@ describe('renderExplanation + buildFallbackExplanation + buildExplanationPrompt 
 //     (`2d 3h` for a 51-hour-old audit) and the exact clearing command
 //     (`wl reviewed <id> false`).
 //
-// Every spec below is RED-pinned with `it.fails(` while the behaviour is
-// absent (the configured suite stays green); the implementation child flips
-// `it.fails(` → `it(`.
+// These specs were RED-pinned with `it.fails(` while the behaviour was absent;
+// the implementation child (SA-0MY36831R008TCFU) flipped them to active `it(`.
 
 const AUDITED_AT = '2026-12-21T10:38:04.335Z';
 const FLAG_AGE_MS = (2 * 24 + 3) * 60 * 60 * 1000; // 2d 3h
@@ -304,7 +303,7 @@ const recentComments = [
 ];
 
 describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)', () => {
-  it.fails('keeps the audit block and recent comment bodies in a 19 KB-description prompt', async () => {
+  it('keeps the audit block and recent comment bodies in a 19 KB-description prompt', async () => {
     const m = await loadInterview();
     expect(longDescription(19740).length).toBe(19740);
     const prompt = m.buildExplanationPrompt(
@@ -322,7 +321,7 @@ describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)
     expect(Buffer.byteLength(prompt, 'utf8')).toBeLessThanOrEqual(m.MAX_PROMPT_CONTEXT_BYTES);
   });
 
-  it.fails('names the unmet acceptance criteria in the prompt for a summary-less failing audit', async () => {
+  it('names the unmet acceptance criteria in the prompt for a summary-less failing audit', async () => {
     const m = await loadInterview();
     const prompt = m.buildExplanationPrompt(
       flaggedItem(longDescription()),
@@ -334,7 +333,7 @@ describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)
     expect(prompt).toContain(UNMET_AC_TEXT);
   });
 
-  it.fails('names the unmet acceptance criteria in the structured fallback for a summary-less failing audit', async () => {
+  it('names the unmet acceptance criteria in the structured fallback for a summary-less failing audit', async () => {
     const m = await loadInterview();
     const fallback = m.buildFallbackExplanation(
       flaggedItem(longDescription()),
@@ -346,7 +345,7 @@ describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)
     expect(fallback).toContain(UNMET_AC_TEXT);
   });
 
-  it.fails('structured fallback alone names the flag source, flag age and clearing command', async () => {
+  it('structured fallback alone names the flag source, flag age and clearing command', async () => {
     const m = await loadInterview();
     const result = await m.buildProducerReviewExplanation(flaggedItem(longDescription()), {
       comments: recentComments,
@@ -362,7 +361,7 @@ describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)
     expect(result).toContain(UNMET_AC_TEXT);
   });
 
-  it.fails('prompt names the flag source, flag age and clearing command', async () => {
+  it('prompt names the flag source, flag age and clearing command', async () => {
     const m = await loadInterview();
     const prompt = m.buildExplanationPrompt(
       flaggedItem(longDescription()),
@@ -375,7 +374,7 @@ describe('producer-review explanation evidence (RED-pinned, SA-0MY368250000BC3Y)
     expect(prompt).toContain('wl reviewed WL-TEST-1 false');
   });
 
-  it.fails('preserves bounded comment bodies rather than only their first line', async () => {
+  it('preserves bounded comment bodies rather than only their first line', async () => {
     const m = await loadInterview();
     const hugeBody =
       'Opening evidence line\n' +

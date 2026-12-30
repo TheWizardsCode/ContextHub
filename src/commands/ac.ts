@@ -33,6 +33,19 @@ import type {
 import { ACCEPTANCE_CRITERION_STATUSES } from '@worklog/shared/types';
 import { withStoreMutationLock } from '../mutation-lock.js';
 
+/**
+ * Criteria not yet met (display-only selection; acceptance-criterion status is
+ * advisory and no gate may branch on it — WL-0MWXJGTPD006MZ3R). Kept in this
+ * AC display module so `wl interview`'s explanation can name the unmet
+ * criteria without adding a status branch outside the display layer
+ * (SA-0MY36831R008TCFU).
+ */
+export function unmetAcceptanceCriteria(
+  criteria: ReadonlyArray<AcceptanceCriterion> | undefined,
+): AcceptanceCriterion[] {
+  return (criteria ?? []).filter((criterion) => criterion.status !== 'met');
+}
+
 /** One criterion rendered for human output. */
 function formatCriterion(criterion: AcceptanceCriterion, index?: number): string[] {
   const lines: string[] = [];

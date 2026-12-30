@@ -6,11 +6,26 @@
  * Responsibility: explain why `needsProducerReview` is set and what clears it,
  * using the LLM when available and structured evidence otherwise.
  *
+ * The flag provenance (source, deciding evidence, age) comes from the single
+ * shared rule in `@worklog/shared/producer-review-provenance` — the same rule
+ * the batched herdr interview uses — so the interactive and batched
+ * explanations cannot disagree (SA-0MY36831R008TCFU).
+ *
+ * Evidence sections (audit block, unmet acceptance criteria, comment bodies,
+ * description) are each byte-bounded independently so a long description can
+ * never truncate away the audit or comments; the whole prompt stays within
+ * `MAX_PROMPT_CONTEXT_BYTES`.
+ *
  * Extracted verbatim from src/commands/interview.ts (WL-0MVXY379W000CE8J).
  */
 
-import type { Comment, WorkItem } from '../types.js';
+import type { AcceptanceCriterion, Comment, WorkItem } from '../types.js';
 import type { ChatClient } from '../lib/llm.js';
+import {
+  classifyProducerReviewProvenance,
+  formatProducerReviewAge,
+} from '@worklog/shared/producer-review-provenance';
+import { unmetAcceptanceCriteria } from '../commands/ac.js';
 
 /**
  * Instruction sent to the LLM when explaining the `needsProducerReview`
@@ -24,7 +39,7 @@ export const PRODUCER_REVIEW_INSTRUCTION =
   'or the item description), and then explain what the producer needs to do ' +
   'in order to remove the needsProducerReview flag';
 
-/** Maximum size (bytes) of the item context embedded in the prompt. */
+/** Maximum size (bytes) of the whole explanation prompt. */
 export const MAX_PROMPT_CONTEXT_BYTES = 8192;
 
 /** Maximum bytes of the audit summary embedded in the explanation prompt. */
@@ -45,6 +60,27 @@ export const MAX_EXPLANATION_LINES = 512;
 
 /** Default timeout (ms) for the explanation LLM call. */
 export const EXPLANATION_TIMEOUT_MS = 15000;
+
+// Per-section byte budgets for the prompt. Their sum stays well inside
+// MAX_PROMPT_CONTEXT_BYTES once the instruction prefix and section labels are
+// added, so a single long section can never evict another (SA-0MY36831R008TCFU
+// AC2).
+const MAX_PROMPT_HEADER_BYTES = 384;
+const MAX_PROMPT_PROVENANCE_BYTES = 768;
+const MAX_PROMPT_AUDIT_BYTES = 2048;
+const MAX_PROMPT_CRITERIA_BYTES = 1024;
+const MAX_PROMPT_COMMENTS_BYTES = 1536;
+const MAX_PROMPT_DESCRIPTION_BYTES = 1536;
+
+// Effective audit sub-section caps (the exported constants keep their public
+// values; the combined audit block fits MAX_PROMPT_AUDIT_BYTES).
+const PROMPT_AUDIT_SUMMARY_BYTES = Math.min(MAX_AUDIT_SUMMARY_BYTES, 1024);
+const PROMPT_AUDIT_RAW_OUTPUT_BYTES = Math.min(MAX_AUDIT_RAW_OUTPUT_BYTES, 768);
+
+// Structured-fallback section budgets (renderExplanation bounds the total).
+const MAX_FALLBACK_AUDIT_BYTES = 2048;
+const MAX_FALLBACK_CRITERIA_BYTES = 1024;
+const MAX_FALLBACK_COMMENTS_BYTES = 1536;
 
 /**
  * The subset of a persisted audit result consumed by the explanation. This is
@@ -76,12 +112,22 @@ export interface ProducerReviewExplanationDeps {
    * prompt context and as the primary structured fallback signal.
    */
   auditResult?: ProducerReviewAuditContext | null;
+  /** Acceptance-criteria rows read from the store (for the unmet detail). */
+  acceptanceCriteria?: ReadonlyArray<AcceptanceCriterion>;
+  /** Evaluation instant (ms since epoch) for the flag age; defaults to now. */
+  now?: number;
   /** Chat client to use; `null`/`undefined` disables the LLM path. */
   chatClient?: ChatClient | null;
   /** When true, skip the LLM entirely and use the structured fallback. */
   noLlm?: boolean;
   /** Per-call timeout override in milliseconds. */
   timeoutMs?: number;
+}
+
+/** Optional evidence context shared by the prompt and the structured fallback. */
+interface ExplanationEvidenceContext {
+  acceptanceCriteria?: ReadonlyArray<AcceptanceCriterion>;
+  now?: number;
 }
 
 /**
@@ -125,25 +171,59 @@ export function renderExplanation(
   return result.length > 0 ? `${result}\n…` : '…';
 }
 
-/** First non-empty line of a comment body, trimmed. */
-function firstLine(text: string): string {
-  return text.split('\n').map(line => line.trim()).find(line => line.length > 0) ?? '';
-}
-
 /** Truncate `text` to at most `maxBytes` UTF-8 bytes without splitting a char. */
 function truncateBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let result = text;
-  while (result.length > 0 && Buffer.byteLength(result, 'utf8') > maxBytes) {
-    result = result.slice(0, -1);
-  }
-  return result;
+  const limit = Math.max(0, Math.floor(maxBytes));
+  if (!text || limit === 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+  const buf = Buffer.from(text, 'utf8');
+  let end = Math.min(limit, buf.length);
+  // Walk back over UTF-8 continuation bytes so the cut lands on a boundary.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/** Compute the shared provenance verdict for one flagged item. */
+function provenanceVerdict(
+  item: WorkItem,
+  comments: Comment[],
+  auditResult: ProducerReviewAuditContext | null | undefined,
+  now: number,
+) {
+  return classifyProducerReviewProvenance({
+    item,
+    comments: comments.map((c) => ({
+      id: c.id,
+      author: c.author,
+      comment: c.comment,
+      createdAt: c.createdAt,
+    })),
+    audit: auditResult
+      ? {
+          readyToClose: auditResult.readyToClose,
+          auditedAt: auditResult.auditedAt ?? null,
+        }
+      : null,
+    now,
+  });
+}
+
+/** The bounded provenance block: source, age, deciding evidence, clearing. */
+function formatProvenanceLines(
+  verdict: ReturnType<typeof provenanceVerdict>,
+): string[] {
+  return [
+    `Flag source: ${verdict.source}`,
+    `Flag age: ${formatProducerReviewAge(verdict.flagAgeMs)}`,
+    `Deciding evidence: ${verdict.evidence.reference}`,
+    `Clearing command: wl reviewed ${verdict.id} false`,
+  ];
 }
 
 /**
- * Format an audit result for the explanation prompt: verdict, provenance,
- * summary and a bounded raw-output excerpt. The summary/raw output are
- * individually bounded so a single large audit cannot dominate the prompt.
+ * Bound the audit block: verdict, provenance, summary and raw-output excerpt.
+ * The summary/raw output are individually capped so one large audit cannot
+ * dominate the prompt; the combined block is then capped as one section.
  */
 function formatAuditPromptContext(audit: ProducerReviewAuditContext): string {
   const lines = [
@@ -153,51 +233,100 @@ function formatAuditPromptContext(audit: ProducerReviewAuditContext): string {
   ];
   const summary = audit.summary?.trim();
   if (summary) {
-    lines.push('Summary:', truncateBytes(summary, MAX_AUDIT_SUMMARY_BYTES));
+    lines.push('Summary:', truncateBytes(summary, PROMPT_AUDIT_SUMMARY_BYTES));
   }
   const raw = audit.rawOutput?.trim();
   if (raw) {
     lines.push(
       'Raw output (excerpt):',
-      truncateBytes(raw, MAX_AUDIT_RAW_OUTPUT_BYTES),
+      truncateBytes(raw, PROMPT_AUDIT_RAW_OUTPUT_BYTES),
     );
   }
-  return lines.join('\n');
+  return truncateBytes(lines.join('\n'), MAX_PROMPT_AUDIT_BYTES);
+}
+
+/** Bounded unmet-AC section (partial/modified criteria are not yet met). */
+function formatAcceptanceCriteria(
+  criteria: ReadonlyArray<AcceptanceCriterion> | undefined,
+  maxBytes: number,
+): string {
+  const unmet = unmetAcceptanceCriteria(criteria);
+  if (unmet.length === 0) return '';
+  const lines = ['Unmet acceptance criteria:'];
+  for (const criterion of unmet) {
+    lines.push(`- [${criterion.status}] ${criterion.text}`);
+  }
+  return truncateBytes(lines.join('\n'), maxBytes);
+}
+
+/** Bounded recent comment bodies (full body, not just the first line). */
+function formatCommentBodies(comments: Comment[], maxBytes: number): string {
+  const recent = comments
+    .filter((c) => (c.comment ?? '').trim().length > 0)
+    .slice(0, 2);
+  if (recent.length === 0) return '';
+  const overhead =
+    recent.reduce((total, c) => total + Buffer.byteLength(`${c.author}: `, 'utf8'), 0) +
+    (recent.length - 1) * 2;
+  const perComment = Math.max(0, Math.floor((maxBytes - overhead) / recent.length));
+  const rendered = recent.map(
+    (c) =>
+      `${c.author}: ${truncateBytes((c.comment ?? '').trim(), perComment)}`,
+  );
+  return truncateBytes(rendered.join('\n\n'), maxBytes);
 }
 
 /**
- * Build the LLM prompt: the fixed instruction plus item context — the latest
- * audit result, the description and the two most recent comments — bounded to
- * {@link MAX_PROMPT_CONTEXT_BYTES}.
+ * Build the LLM prompt: the fixed instruction plus independently bounded item
+ * context — provenance, the latest audit result, unmet acceptance criteria,
+ * recent comment bodies and the description — with the whole prompt kept
+ * within {@link MAX_PROMPT_CONTEXT_BYTES}.
  *
- * The audit block is placed before the description so it survives the overall
- * byte-bounded truncation even when the description is very large: the audit
- * verdict/summary is the single most informative signal for flagging
- * (WL-0MUUAMP7M008Z4GK AC2).
+ * Every section has its own byte budget, so a very long description can never
+ * remove the audit block or the comments. The description is placed last so
+ * the final whole-prompt guard can only ever trim that section
+ * (SA-0MY36831R008TCFU AC2).
  */
 export function buildExplanationPrompt(
   item: WorkItem,
   comments: Comment[],
   auditResult?: ProducerReviewAuditContext | null,
+  context?: ExplanationEvidenceContext,
 ): string {
-  const recent = comments
-    .slice(0, 2)
-    .map(c => `${c.author}: ${firstLine(c.comment)}`)
-    .join('\n');
-  const sections: string[] = [`Work item: ${item.id} — ${item.title}`];
+  const now = context?.now ?? Date.now();
+  const verdict = provenanceVerdict(item, comments, auditResult, now);
+
+  const sections: string[] = [
+    truncateBytes(`Work item: ${item.id} — ${item.title}`, MAX_PROMPT_HEADER_BYTES),
+    '',
+    'Producer-review provenance:',
+    truncateBytes(formatProvenanceLines(verdict).join('\n'), MAX_PROMPT_PROVENANCE_BYTES),
+  ];
   if (auditResult) {
     sections.push('', 'Latest audit result:', formatAuditPromptContext(auditResult));
   }
+  const criteria = formatAcceptanceCriteria(
+    context?.acceptanceCriteria,
+    MAX_PROMPT_CRITERIA_BYTES,
+  );
+  if (criteria) {
+    sections.push('', criteria);
+  }
   sections.push(
     '',
-    'Description:',
-    item.description,
-    '',
     'Most recent comments:',
-    recent || '(none)',
+    formatCommentBodies(comments, MAX_PROMPT_COMMENTS_BYTES) || '(none)',
+    '',
+    'Description:',
+    truncateBytes(item.description ?? '', MAX_PROMPT_DESCRIPTION_BYTES),
   );
-  const context = sections.join('\n');
-  return `${PRODUCER_REVIEW_INSTRUCTION}.\n\n${truncateBytes(context, MAX_PROMPT_CONTEXT_BYTES)}`;
+
+  const prefix = `${PRODUCER_REVIEW_INSTRUCTION}.\n\n`;
+  const contextBudget = Math.max(
+    0,
+    MAX_PROMPT_CONTEXT_BYTES - Buffer.byteLength(prefix, 'utf8'),
+  );
+  return `${prefix}${truncateBytes(sections.join('\n'), contextBudget)}`;
 }
 
 /** The generic, last-resort actionable line. */
@@ -212,43 +341,69 @@ function genericFallback(item: WorkItem): string {
 /**
  * Structured fallback used when the LLM is unavailable/disabled.
  *
- * Reports the flag reason from structured signals first — the latest audit
- * verdict and summary, then a durable audit-gap waiver, then the two most
- * recent comments — and only falls back to the generic actionable line as a
- * last resort (WL-0MUUAMP7M008Z4GK AC4). Line breaks are preserved so the
- * caller can render multiple signals readably.
+ * Names the flag provenance (source, deciding evidence reference, flag age)
+ * from the shared rule, the deciding evidence itself — the latest audit
+ * verdict/summary/raw output, the unmet acceptance criteria, a durable
+ * audit-gap waiver and the bounded recent comment bodies — and the exact
+ * clearing command. This is sufficient on its own to satisfy the "why"
+ * requirement (SA-0MY36831R008TCFU AC1/AC5); LLM prose is additive.
  */
 export function buildFallbackExplanation(
   item: WorkItem,
   comments: Comment[],
   auditResult?: ProducerReviewAuditContext | null,
+  context?: ExplanationEvidenceContext,
 ): string {
+  const now = context?.now ?? Date.now();
+  const verdict = provenanceVerdict(item, comments, auditResult, now);
+  const lines: string[] = [
+    `Flag source: ${verdict.source}`,
+    `Flag age: ${formatProducerReviewAge(verdict.flagAgeMs)}`,
+    `Deciding evidence: ${verdict.evidence.reference}`,
+  ];
+
   if (auditResult) {
-    const verdict = auditResult.readyToClose
+    const verdictText = auditResult.readyToClose
       ? 'ready to close'
       : 'not ready to close';
     const attribution = auditResult.author ? ` (audited by ${auditResult.author})` : '';
-    const lines = [`Latest audit verdict: ${verdict}${attribution}.`];
+    lines.push(`Latest audit verdict: ${verdictText}${attribution}.`);
     if (auditResult.auditedAt) lines.push(`Audited at: ${auditResult.auditedAt}`);
     const summary = auditResult.summary?.trim();
-    if (summary) lines.push(summary);
-    return lines.join('\n');
+    if (summary) {
+      lines.push(truncateBytes(summary, MAX_FALLBACK_AUDIT_BYTES));
+    }
+    const raw = auditResult.rawOutput?.trim();
+    if (raw) {
+      lines.push(
+        'Raw output (excerpt):',
+        truncateBytes(raw, MAX_FALLBACK_AUDIT_BYTES),
+      );
+    }
+  } else {
+    const waiver = item.auditWaiver;
+    const waiverReason = waiver?.reason?.trim();
+    if (waiver && waiverReason) {
+      const author = waiver.author ? ` by ${waiver.author}` : '';
+      lines.push(`Audit gap waived${author}: ${waiverReason}`);
+    }
   }
 
-  const waiver = item.auditWaiver;
-  const waiverReason = waiver?.reason?.trim();
-  if (waiver && waiverReason) {
-    const author = waiver.author ? ` by ${waiver.author}` : '';
-    return `Audit gap waived${author}: ${waiverReason}`;
+  const criteria = formatAcceptanceCriteria(
+    context?.acceptanceCriteria,
+    MAX_FALLBACK_CRITERIA_BYTES,
+  );
+  if (criteria) lines.push('', criteria);
+
+  const recent = formatCommentBodies(comments, MAX_FALLBACK_COMMENTS_BYTES);
+  if (recent) lines.push('', 'Recent comments:', recent);
+
+  if (!auditResult && !recent && !item.auditWaiver?.reason?.trim()) {
+    lines.push('', genericFallback(item));
   }
 
-  const recent = comments
-    .slice(0, 2)
-    .map(c => `${c.author}: ${firstLine(c.comment)}`)
-    .filter(entry => entry.replace(/^[^:]*:\s*/, '').length > 0);
-  if (recent.length > 0) return recent.join('\n');
-
-  return genericFallback(item);
+  lines.push('', `Clearing command: wl reviewed ${item.id} false`);
+  return lines.join('\n');
 }
 
 /**
@@ -280,10 +435,15 @@ export async function buildProducerReviewExplanationResult(
 ): Promise<ProducerReviewExplanationResult | null> {
   if (!item.needsProducerReview) return null;
 
+  const evidenceContext: ExplanationEvidenceContext = {
+    acceptanceCriteria: deps.acceptanceCriteria,
+    now: deps.now,
+  };
+
   if (!deps.noLlm && deps.chatClient?.available) {
     try {
       const response = await deps.chatClient.complete(
-        buildExplanationPrompt(item, deps.comments, deps.auditResult),
+        buildExplanationPrompt(item, deps.comments, deps.auditResult, evidenceContext),
         { timeoutMs: deps.timeoutMs ?? EXPLANATION_TIMEOUT_MS },
       );
       const rendered = renderExplanation(response);
@@ -295,7 +455,7 @@ export async function buildProducerReviewExplanationResult(
 
   return {
     text: renderExplanation(
-      buildFallbackExplanation(item, deps.comments, deps.auditResult),
+      buildFallbackExplanation(item, deps.comments, deps.auditResult, evidenceContext),
     ),
     usedLlm: false,
   };
@@ -307,9 +467,10 @@ export async function buildProducerReviewExplanationResult(
  *
  * Returns `null` when the item is not flagged. Otherwise it calls the injected
  * chat client (unless `noLlm` is set or the client is unavailable) and falls
- * back silently to the structured evidence — audit verdict/summary, waiver,
- * comments — on any failure (network error, non-2xx, timeout or empty
- * response). The explanation is advisory: it never mutates the item.
+ * back silently to the structured evidence — audit verdict/summary, unmet
+ * acceptance criteria, waiver, bounded comments — on any failure (network
+ * error, non-2xx, timeout or empty response). The explanation is advisory: it
+ * never mutates the item.
  */
 export async function buildProducerReviewExplanation(
   item: WorkItem,

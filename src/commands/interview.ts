@@ -324,6 +324,8 @@ export default function register(
         const deps = {
           comments: db.getCommentsForWorkItem(item.id),
           auditResult: db.getAuditResult(item.id),
+          acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+          now: Date.now(),
           chatClient,
           noLlm,
         };
