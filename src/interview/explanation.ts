@@ -6,10 +6,14 @@
  * Responsibility: explain why `needsProducerReview` is set and what clears it,
  * using the LLM when available and structured evidence otherwise.
  *
- * The flag provenance (source, deciding evidence, age) comes from the single
- * shared rule in `@worklog/shared/producer-review-provenance` — the same rule
- * the batched herdr interview uses — so the interactive and batched
- * explanations cannot disagree (SA-0MY36831R008TCFU).
+ * Responsibility split: the flag provenance rule (source, deciding evidence,
+ * age, clearing command) belongs to the single shared implementation in
+ * `@worklog/shared/producer-review-provenance`, which the batched herdr
+ * interview and `wl interview` both consume. This module owns only the
+ * explanation surface — prompt construction, LLM call, structured fallback
+ * and rendering — and delegates every provenance verdict to that shared rule
+ * rather than re-deriving it, so the interactive and batched explanations
+ * cannot disagree (SA-0MY36831R008TCFU).
  *
  * Evidence sections (audit block, unmet acceptance criteria, comment bodies,
  * description) are each byte-bounded independently so a long description can
@@ -183,7 +187,10 @@ function truncateBytes(text: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
-/** Compute the shared provenance verdict for one flagged item. */
+/**
+ * Delegate to the one shared provenance rule for one flagged item. Kept as a
+ * thin adapter (input mapping only) so no provenance logic is duplicated here.
+ */
 function provenanceVerdict(
   item: WorkItem,
   comments: Comment[],

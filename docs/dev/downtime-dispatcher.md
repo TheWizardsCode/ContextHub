@@ -757,11 +757,16 @@ fallback in the 2026-11-22/23 run. This rule makes the flag auditable per item:
 **which evidence set it, how old that evidence is, whether a question is still
 unanswered, and therefore whether it can be cleared now.**
 
-`packages/shared/src/producer-review-provenance.ts` (subpath
-`@worklog/shared/producer-review-provenance`) is the single implementation of
-the rule (`classifyProducerReviewProvenance`), shared by the `wl` CLI and the
-batched herdr interview; `packages/herdr/src/downtime-worker.producer-review-provenance.ts`
-is a thin re-export of it.
+The module's home is `@worklog/shared`: source
+`packages/shared/src/producer-review-provenance.ts`, subpath
+`@worklog/shared/producer-review-provenance`. It is the single implementation of
+the rule (`classifyProducerReviewProvenance`), shared by the batched herdr
+interview and by `wl interview` (which exposes the payload as
+`producerReviewProvenance` under `wl interview --json` and embeds the same
+provenance in its explanation);
+`packages/herdr/src/downtime-worker.producer-review-provenance.ts` is a thin
+re-export of it, and no consumer re-derives the rule. This section remains the
+canonical statement of the rule.
 `downtime-worker.producer-review-provenance.test.ts` pins the rule, including
 this table, and `downtime-worker.producer-review-provenance.reexport.test.ts`
 asserts the single implementation (a second copy fails the suite). The source

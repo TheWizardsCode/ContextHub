@@ -31,6 +31,13 @@
  * back to the structured evidence otherwise; it is advisory and never mutates
  * the item (WL-0MUUAMP7M008Z4GK).
  *
+ * Responsibility split for producer-review provenance: the command is a
+ * consumer only. The provenance rule (source, deciding evidence, flag age,
+ * clearing command) lives once in `@worklog/shared/producer-review-provenance`
+ * — shared with the batched herdr interview — and this command passes its
+ * verdict straight into the `--json` payload; the explanation wording lives in
+ * `src/interview/explanation.ts`. Neither file re-derives the rule.
+ *
  * Multi-second LLM requests are made visible: the command prints a static
  * `Thinking…` status (plus a TTY-only spinner) before each request and clears
  * it before any subsequent output or prompt, suppressing all feedback in

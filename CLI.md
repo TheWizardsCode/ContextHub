@@ -2285,8 +2285,12 @@ The explanation is produced by the local LLM proxy's `compact` model, prompted
 with an instruction to first state the reason (citing the triggering evidence)
 and then the action, plus item context:
 
-- the **latest audit result** (verdict, provenance, summary and a bounded
-  raw-output excerpt) — the strongest signal for review-gated items;
+- the **producer-review provenance** from the single shared rule
+  (`@worklog/shared/producer-review-provenance`): **flag source**, **flag age**,
+  **deciding evidence** reference and the **clearing command**;
+- the **latest audit result** (verdict, summary and a bounded raw-output
+  excerpt) — the strongest signal for review-gated items;
+- the **unmet acceptance criteria**;
 - the description; and
 - the two most recent comments.
 
@@ -2300,10 +2304,13 @@ to the **structured evidence** (printing the `LLM unavailable — using
 structured evidence.` notice for the unreachable case, but not for an
 explicit `--no-llm` opt-out), in priority order:
 
-1. the latest audit result (verdict and summary);
-2. a durable audit-gap waiver (`auditWaiver`);
-3. the two most recent comments (`<author>: <first line>`);
-4. a generic actionable line (`wl reviewed <id> false`) as a last resort.
+1. the provenance block from the shared rule — `Flag source`, `Flag age`,
+   `Deciding evidence` and the `Clearing command` (`wl reviewed <id> false`);
+2. the latest audit result (verdict and summary);
+3. a durable audit-gap waiver (`auditWaiver`);
+4. the unmet acceptance criteria;
+5. the two most recent comments (`<author>: <first line>`);
+6. a generic actionable line (`wl reviewed <id> false`) as a last resort.
 
 The rendered explanation preserves intentional line breaks and short Markdown
 structure — it is no longer collapsed into a single line — but collapses runs
@@ -2327,8 +2334,17 @@ Options:
 - `--prefix <prefix>` — Operate on a specific prefix (optional).
 - `--json` — Non-interactive mode: prints JSON with
   `needsProducerReview` (boolean), `producerReviewExplanation` (string or
-  `null`; multi-line explanations are preserved), `noSection`,
-  `noQuestions`, `total`, `outstanding` and `allAnswered`. Performs no
+  `null`; multi-line explanations are preserved), `producerReviewProvenance`
+  (object or `null` when the item is not flagged), `noSection`,
+  `noQuestions`, `total`, `outstanding` and `allAnswered`. The
+  `producerReviewProvenance` object is built from the single shared rule
+  (`@worklog/shared/producer-review-provenance`, never re-derived in the
+  command) and carries `source` (the flag source, e.g. `audit-reject`,
+  `question-loop` or `ambiguous`), `flagAgeMs` (age measured from the deciding
+  evidence, or `null` when unknown), `flagAge` (human rendering such as
+  `2d 3h` or `unknown`), `evidenceKind`, `evidenceReference` (stable locator
+  such as `audit:<iso>` or `comment:<id>`) and `clearingCommand` (the exact
+  command that clears the flag, `wl reviewed <id> false`). Performs no
   prompts, no mutation, no progress/status output and (with `--no-llm`) no
   LLM call.
 - `--no-llm` — Disable all LLM use (the producer-review explanation and the

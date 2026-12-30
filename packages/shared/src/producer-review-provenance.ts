@@ -16,6 +16,17 @@
  * it is, whether a question is still unanswered, and therefore whether the flag
  * can be cleared now.**
  *
+ * ## Responsibility split
+ *
+ * This module owns the provenance rule itself — classification, flag age,
+ * deciding evidence and the clearing command — plus its structured payload.
+ * Its consumers own only how the verdict is presented: the batched herdr
+ * interview (via the thin re-export in
+ * `packages/herdr/src/downtime-worker.producer-review-provenance.ts`) and the
+ * `wl interview` CLI (`src/commands/interview.ts` `--json` payload and
+ * `src/interview/explanation.ts` prompt/fallback lines). The rule is shared so
+ * those consumers cannot disagree and no provenance logic is duplicated.
+ *
  * ## The rule (documented canonically in `docs/dev/downtime-dispatcher.md`)
  *
  * 1. A flag source is only claimed from durable evidence: the stored audit
