@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import * as childProcess from 'child_process'
+import { EventEmitter } from 'events'
 import { promisify } from 'util'
+import { initChildProcessMocks } from '../child-process-mocks.js'
 
 const exec = promisify(childProcess.exec)
 
@@ -38,6 +40,89 @@ async function pollUntilTrue(
 }
 
 /**
+ * Wait (bounded) for a tracked exec to register its child, returning the
+ * registered PIDs.
+ *
+ * Replaces the fixed `setTimeout(800)` registration window that flaked with
+ * `expected 0 to be greater than 0` (SA-0MYAGVN89004MBGU): the wait is bounded
+ * by `pollUntilTrue`, and when the command rejects before it ever registers
+ * (a failed spawn, e.g. fork EAGAIN under host contention) the *real* rejection
+ * error is thrown instead of a bare tracking-set assertion, so the failure names
+ * its cause rather than an empty set.
+ */
+async function waitForTrackedChild(
+  pidTrackingSet: Set<number>,
+  promise: Promise<unknown>,
+  timeoutMs = 10_000,
+  intervalMs = 25,
+): Promise<number[]> {
+  let failure: unknown = null
+  // Attached immediately (before any await) so an early rejection is captured,
+  // never surfaced as an unhandled rejection.
+  promise.catch((err) => {
+    failure = err
+  })
+  await pollUntilTrue(
+    () => (pidTrackingSet.size > 0 || failure ? true : null),
+    timeoutMs,
+    intervalMs,
+  )
+  if (failure) throw failure
+  return [...pidTrackingSet]
+}
+
+// ── Deferred-spawn fixtures (SA-0MYAJENKW002B2PC) ───────────────────────
+// The suite-wide child_process mock (tests/setup-tests.ts) delegates `spawn` to
+// the real implementation; these helpers swap in a fake for the registration
+// contract tests and restore the delegation afterwards.
+
+const { mockSpawn } = initChildProcessMocks()
+let realSpawn: ((...args: any[]) => any) | null = null
+
+/** Install *impl* as `spawn` for the duration of one test. */
+async function useFakeSpawn(impl: (...args: any[]) => any): Promise<void> {
+  if (!realSpawn) {
+    realSpawn = (await vi.importActual<typeof import('child_process')>('node:child_process')).spawn
+  }
+  mockSpawn.mockImplementation(impl)
+}
+
+/** Restore the delegating real `spawn` after a fake-spawn test. */
+function restoreRealSpawn(): void {
+  if (realSpawn) mockSpawn.mockImplementation(realSpawn)
+}
+
+/**
+ * A child whose `pid` is `undefined` at the moment the harness tracks it — the
+ * state a real `spawn` is in until the fork completes. `release()` publishes a
+ * PID and fires `spawn`, mirroring Node's deferred pid.
+ */
+function makeDeferredSpawnChild(): any {
+  const stream = (): any => {
+    const emitter: any = new EventEmitter()
+    emitter.setEncoding = () => {}
+    return emitter
+  }
+  const child: any = new EventEmitter()
+  child.stdout = stream()
+  child.stderr = stream()
+  child.stdin = { write: () => {}, end: () => {} }
+  child.pid = undefined
+  child.release = (pid: number) => {
+    child.pid = pid
+    child.emit('spawn')
+  }
+  child.fail = (error: Error) => {
+    child.emit('error', error)
+  }
+  child.finish = (code: number | null = 0) => {
+    child.emit('exit', code, null)
+    child.emit('close', code)
+  }
+  return child
+}
+
+/**
  * Return the PID of the first process whose command line EXACTLY matches the
  * pattern AND belongs to the given process group (pgid). Scoping the lookup
  * to our own spawned process group makes the assertion deterministic even
@@ -58,6 +143,25 @@ async function findPidByPatternInGroup(pattern: string, pgid: number): Promise<n
   } catch {
     return null
   }
+}
+
+/**
+ * Bounded poll for a process *pattern* inside a process group, replacing the
+ * fixed 800 ms window that used to guess when the grandchild had spawned.
+ */
+async function waitForGroupedProcess(
+  pattern: string,
+  pgid: number,
+  timeoutMs = 10_000,
+  intervalMs = 50,
+): Promise<number | null> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const pid = await findPidByPatternInGroup(pattern, pgid)
+    if (pid) return pid
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+  return null
 }
 
 /**
@@ -153,9 +257,11 @@ describe('pid tracking and killTrackedProcesses', () => {
     // Start a long-running process to verify tracking captures the PID
     // and killTrackedProcesses clears the set without throwing.
     const promise = execAsync('sleep 10', { timeout: 20000 })
+    promise.catch(() => {})
 
-    // Give it a moment to start
-    await new Promise(r => setTimeout(r, 300))
+    // Bounded poll for registration instead of a fixed "give it a moment"
+    // window (SA-0MYAJENKW002B2PC).
+    await waitForTrackedChild(pidTrackingSet, promise)
 
     // Check that the PID was tracked
     expect(pidTrackingSet.size).toBeGreaterThan(0)
@@ -186,6 +292,91 @@ describe('tracking set edge cases', () => {
   })
 })
 
+/**
+ * Registration-contract regression tests (SA-0MYAJENKW002B2PC, parent
+ * SA-0MYAGVN89004MBGU).
+ *
+ * The defect: `_trackChild` registered a child only when `proc.pid` was a
+ * number *at call time*. When `spawn` was deferred (or failed to fork under
+ * host contention) the registration was silently dropped and never retried, so
+ * the only symptom was a bare `expected 0 to be greater than 0` on the
+ * tracking set. These tests pin the contract: a child whose pid is unavailable
+ * when tracked is still registered once `spawn` fires and removed on exit, and
+ * a failed spawn rejects with its real error.
+ */
+describe('PID registration resilience (SA-0MYAJENKW002B2PC)', () => {
+  const FAKE_PID = 4_242_424
+
+  afterEach(async () => {
+    restoreRealSpawn()
+    // Drop the synthetic pid directly — never route it through
+    // killTrackedProcesses(), which would signal a real unrelated process.
+    const helpers = await import('./cli-helpers.js')
+    helpers.pidTrackingSet.delete(FAKE_PID)
+  })
+
+  it('registers a child whose pid is unavailable when tracked, and removes it on exit', async () => {
+    const helpers = await import('./cli-helpers.js')
+    const { execAsync, pidTrackingSet } = helpers
+
+    const child = makeDeferredSpawnChild()
+    await useFakeSpawn(() => child)
+
+    const promise = execAsync('true', { timeout: 5000 })
+
+    // Spawn has not completed: no pid exists at the moment the harness tracks
+    // the child, which is exactly when the old code dropped the registration.
+    expect(child.pid).toBeUndefined()
+
+    // Once `spawn` fires the pid is known and must be tracked — no silent drop.
+    child.release(FAKE_PID)
+    const registered = await pollUntilTrue(
+      () => (pidTrackingSet.has(FAKE_PID) ? true : null),
+      10_000,
+      25,
+    )
+    expect(
+      registered,
+      `child pid ${FAKE_PID} was never registered in pidTrackingSet after the spawn event`,
+    ).toBe(true)
+
+    // ...and the exit-removal handler attached to the spawned process removes it.
+    child.finish(0)
+    await expect(promise).resolves.toEqual({ stdout: '', stderr: '' })
+    expect(pidTrackingSet.has(FAKE_PID)).toBe(false)
+  })
+
+  it('surfaces the real spawn error when a tracked spawn fails', async () => {
+    const helpers = await import('./cli-helpers.js')
+    const { execAsync, pidTrackingSet } = helpers
+
+    const child = makeDeferredSpawnChild()
+    await useFakeSpawn(() => child)
+    const trackedBefore = pidTrackingSet.size
+
+    const promise = execAsync('true', { timeout: 5000 })
+    // Let the harness attach its child listeners before the failure fires.
+    await new Promise((r) => setImmediate(r))
+
+    const spawnError = Object.assign(new Error('spawn EAGAIN'), {
+      code: 'EAGAIN',
+      errno: -11,
+      syscall: 'spawn true',
+    })
+    child.fail(spawnError)
+
+    const rejection: any = await promise.catch((err) => err)
+    expect(rejection).toBeInstanceOf(Error)
+    expect(
+      `${rejection?.message} ${rejection?.code ?? ''}`,
+      'the caller must see the real spawn error, not a bare tracking-set assertion',
+    ).toMatch(/EAGAIN/)
+
+    // A spawn that never produced a pid leaves no phantom registration behind.
+    expect(pidTrackingSet.size).toBe(trackedBefore)
+  })
+})
+
 describe('orphaned process prevention (WL-0MSB447TJ000R3N8)', () => {
   beforeEach(async () => {
     // Kill any stale `sleep 30` left behind by a previous failed run. The
@@ -207,21 +398,20 @@ describe('orphaned process prevention (WL-0MSB447TJ000R3N8)', () => {
     // behind when the wrapping shell is killed.
     const marker = `sleep-marker-${Date.now()}`
     const promise = execAsync(`sleep 0.2 && sleep 30 && echo ${marker}`, { timeout: 30000 })
-    // Attach a noop catch immediately so the kill below doesn't surface an
-    // unhandled rejection before the test reaches its own try/catch.
-    promise.catch(() => {})
 
-    // Give it time to spawn the sleep grandchild
-    await new Promise((r) => setTimeout(r, 800))
+    // Wait (bounded) for the registration window instead of a fixed 800 ms
+    // sleep, surfacing the real spawn error if the child never registers
+    // (SA-0MYAJENKW002B2PC). The helper's catch also keeps a kill-induced
+    // rejection from becoming an unhandled rejection.
+    const tracked = await waitForTrackedChild(pidTrackingSet, promise)
 
     // Scope the lookup to OUR process group: execAsync spawns detached, so
     // the tracked shell PID is its own process-group leader and the sleep
     // grandchild shares that group. Never consult the global process table —
     // a foreign `sleep 30` (e.g. from a background queue watcher) would be
     // picked by head -1 and survive our group-kill, failing spuriously.
-    const tracked = [...pidTrackingSet]
     expect(tracked.length).toBeGreaterThan(0)
-    const sleepPid = await findPidByPatternInGroup('sleep 30', tracked[0])
+    const sleepPid = await waitForGroupedProcess('sleep 30', tracked[0])
     expect(sleepPid).not.toBeNull()
 
     // Kill the tracked shell PID only (old behaviour would leave sleep alive)
@@ -247,14 +437,14 @@ describe('orphaned process prevention (WL-0MSB447TJ000R3N8)', () => {
     // A command that spawns a long-lived grandchild and would hang forever
     // without a timeout. The 2s timeout must kill the sleep grandchild too.
     const promise = execAsync('sleep 0.2 && sleep 30', { timeout: 2000 })
-    promise.catch(() => {})
 
-    await new Promise((r) => setTimeout(r, 800))
+    // Bounded registration poll (no fixed 800 ms window) that rethrows the
+    // real spawn/timeout error rather than failing on an empty set.
     // Scope to our own process group (see the sibling test above): the
     // tracked shell PID is our detached spawn's group leader.
-    const tracked = [...pidTrackingSet]
+    const tracked = await waitForTrackedChild(pidTrackingSet, promise)
     expect(tracked.length).toBeGreaterThan(0)
-    const sleepPid = await findPidByPatternInGroup('sleep 30', tracked[0])
+    const sleepPid = await waitForGroupedProcess('sleep 30', tracked[0])
     expect(sleepPid).not.toBeNull()
 
     await expect(promise).rejects.toThrow()

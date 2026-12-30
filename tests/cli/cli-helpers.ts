@@ -82,17 +82,35 @@ _installSignalHandlers();
 /**
  * Track a child process PID unless tracking is disabled for this invocation
  * via process.env.WORKLOG_MOCK_PROCESS_TRACKING=0.
+ *
+ * `spawn()` returns before the fork completes, so `proc.pid` is routinely
+ * `undefined` at call time; it may also never appear (a failed fork, e.g.
+ * EAGAIN under host contention). Registration therefore happens on the
+ * child's `spawn` event when the PID is not known yet — a deferred
+ * registration is never silently dropped — and the exit-removal handler is
+ * attached to the spawned process so a registered PID is always released.
+ * A child that errors/exits before spawning is simply never registered.
  */
 function _trackChild(proc: childProcess.ChildProcess): void {
   const trackingDisabled = process.env.WORKLOG_MOCK_PROCESS_TRACKING === '0';
   if (trackingDisabled) return;
-  if (typeof proc.pid === 'number') {
-    pidTrackingSet.add(proc.pid);
+
+  const register = (): void => {
+    const pid = proc.pid;
+    if (typeof pid !== 'number') return;
+    pidTrackingSet.add(pid);
     // Remove from tracking set when the process exits
     proc.on('exit', () => {
-      pidTrackingSet.delete(proc.pid!);
+      pidTrackingSet.delete(pid);
     });
+  };
+
+  if (typeof proc.pid === 'number') {
+    register();
+    return;
   }
+
+  proc.once('spawn', register);
 }
 
 /**
