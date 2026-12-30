@@ -203,6 +203,43 @@ Tests are in:
 - `tests/process-lifecycle-auto-register.test.ts` — Auto-registration tests (16 tests)
 - `tests/sync-worktree-lifecycle.test.ts` — withTempWorktree integration tests (7 tests)
 - `tests/cleanup-worktree.test.ts` — CLI command tests (9 tests)
+- `tests/cli/process-lifecycle.test.ts` — CLI test-harness PID-tracking contract
+  and orphaned-process prevention (see below)
 
 All tests mock `process.kill` to verify the module's behavior without spawning
 real child processes.
+
+### Test-harness PID-tracking contract (CLI tests)
+
+The CLI test harness (`tests/cli/cli-helpers.ts`) tracks spawned child PIDs in
+`pidTrackingSet` so `killTrackedProcesses()` can clean them up on shutdown.
+This contract exists because the original implementation only registered a
+child when `proc.pid` was already a number at call time: a deferred fork (or
+a fork that failed, e.g. EAGAIN under host contention) silently dropped the
+child from tracking, and tests that waited a fixed `setTimeout(800)` for the
+registration then flaked with `expected 0 to be greater than 0`
+(SA-0MYAGVN89004MBGU). The rules below must be preserved so the flaky pattern
+cannot silently reappear:
+
+1. **Registration-on-spawn guarantee.** `_trackChild` registers the PID on the
+   child's `spawn` event when `proc.pid` is `undefined` at call time
+   (`spawn()` returns before the fork completes). A deferred registration is
+   never silently dropped; a child that errors/exits before spawning is simply
+   never registered.
+2. **Kill-on-exit cleanup.** The exit-removal handler is attached to the
+   *spawned process*, so every registered PID is released when the process
+   exits. Signal handlers (`SIGTERM`/`SIGINT`/`SIGHUP`/`beforeExit`) invoke
+   `killTrackedProcesses()`, and children are spawned detached (POSIX) so the
+   whole process tree — shell, command and grandchildren — is killed, never
+   orphaned.
+3. **Bounded polling, never fixed waits.** Tests wait for registration with
+   `pollUntilTrue` / `waitForTrackedChild` (bounded, default 10 s), not fixed
+   `setTimeout` windows. A fixed duration is a guess that flakes under host
+   contention.
+4. **Surface the real spawn error.** When a tracked command rejects before it
+   ever registers (failed spawn), the harness rethrows the *real* rejection
+   error so the failure names its cause rather than failing on an empty
+   tracking set.
+
+Escape hatch: setting `WORKLOG_MOCK_PROCESS_TRACKING=0` disables tracking for
+tests that deliberately exercise untracked behaviour.
