@@ -16,7 +16,7 @@
  *  - `''` is the documented clear form, not an error.
  *
  * Test-first: these specs are RED-pinned with `it.fails` until the module
- * lands; the implementation child flips `it.fails(` -> `it(` (never deletes a
+ * lands; the implementation child flips `it(` -> `it(` (never deletes a
  * scenario). The module is loaded dynamically via a variable specifier so this
  * suite collects cleanly while the file does not exist yet.
  */
@@ -45,7 +45,7 @@ const ACCEPTED: string[] = [
 ];
 
 describe('finding-key validator', () => {
-  it.fails('exposes the flag constant and an accepted example', async () => {
+  it('exposes the flag constant and an accepted example', async () => {
     const mod = await loadValidator();
     expect(mod.FINDING_KEY_FLAG).toBe('--finding-key');
     expect(typeof mod.FINDING_KEY_EXAMPLE).toBe('string');
@@ -56,7 +56,7 @@ describe('finding-key validator', () => {
     if (parsed.ok) expect(parsed.value).toBe(mod.FINDING_KEY_EXAMPLE);
   });
 
-  it.fails('accepts plain code:path keys byte-identically', async () => {
+  it('accepts plain code:path keys byte-identically', async () => {
     const mod = await loadValidator();
     const result = mod.parseFindingKeyOption(ACCEPTED[0]);
     expect(result.ok).toBe(true);
@@ -65,7 +65,7 @@ describe('finding-key validator', () => {
     expect(Buffer.from(result.value).equals(Buffer.from(ACCEPTED[0]))).toBe(true);
   });
 
-  it.fails('accepts a rule code containing a colon byte-identically', async () => {
+  it('accepts a rule code containing a colon byte-identically', async () => {
     const mod = await loadValidator();
     const key = 'sonarjs:cognitive-complexity:src/foo.ts';
     const result = mod.parseFindingKeyOption(key);
@@ -74,7 +74,7 @@ describe('finding-key validator', () => {
     expect(result.value).toBe(key);
   });
 
-  it.fails('accepts a normalised digest/symbol suffix byte-identically', async () => {
+  it('accepts a normalised digest/symbol suffix byte-identically', async () => {
     const mod = await loadValidator();
     for (const key of ['complexity:src/foo.ts:a1b2c3d4', 'complexity:src/foo.ts:mySymbol']) {
       const result = mod.parseFindingKeyOption(key);
@@ -84,7 +84,7 @@ describe('finding-key validator', () => {
     }
   });
 
-  it.fails('treats the empty string as the documented clear form', async () => {
+  it('treats the empty string as the documented clear form', async () => {
     const mod = await loadValidator();
     const result = mod.parseFindingKeyOption('');
     expect(result.ok).toBe(true);
@@ -93,7 +93,7 @@ describe('finding-key validator', () => {
     expect(result.value).toBe('');
   });
 
-  it.fails('rejects each forbidden shape with a distinct machine-readable reason', async () => {
+  it('rejects each forbidden shape with a distinct machine-readable reason', async () => {
     const mod = await loadValidator();
     const results = [];
     for (const { raw } of FORBIDDEN) {
@@ -119,7 +119,7 @@ describe('finding-key validator', () => {
     }
   });
 
-  it.fails('names a caller-supplied flag in rejection messages', async () => {
+  it('names a caller-supplied flag in rejection messages', async () => {
     const mod = await loadValidator();
     const result = mod.parseFindingKeyOption('complexity:src/foo.ts:42', '--other-key');
     expect(result.ok).toBe(false);
