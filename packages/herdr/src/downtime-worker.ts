@@ -187,6 +187,7 @@ export type { DowntimeSpawn, DowntimeSpawnResult } from './downtime-worker.pane.
 
 // ── Gates + stalled-resume (WL-0MVLIHZZI004D7EK) ───────────────────────
 export {
+  applyAuditFirstPrecedence,
   classifyItemForDispatch,
   computeAuditEligibleDepth,
   evaluateCriticalFirstGuard,
@@ -196,8 +197,14 @@ export {
   isAttemptBudgetExhausted,
   readReviewQueueGate,
   resolveAuditBatchStatus,
+  resolveOvernightAdmission,
 } from './downtime-worker.gates.js';
-export type { AuditBatchOutcomeShape, DowntimeGateDeps } from './downtime-worker.gates.js';
+export type {
+  AuditBatchOutcomeShape,
+  DowntimeGateDeps,
+  OvernightAdmission,
+  OvernightAdmissionSettings,
+} from './downtime-worker.gates.js';
 export { resumeStalledWorkIfAble } from './downtime-worker.stalled-resume.js';
 export { BLOCKED_QUESTIONS_INSTRUCTION, buildDowntimeDispatchComment, buildDowntimePrompt } from './downtime-worker.prompts.js';
 

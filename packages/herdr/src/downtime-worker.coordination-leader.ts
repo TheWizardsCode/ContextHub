@@ -86,6 +86,7 @@ import {
   isAttemptBudgetExhausted,
   isImplementHeldByReviewGate,
   readReviewQueueGate,
+  type OvernightAdmissionSettings,
   type ReviewQueueGateResult,
 } from './downtime-worker.gates.js';
 import {
@@ -221,7 +222,7 @@ export async function dispatchFromCoordination(
     /**
      * Resolved `downtimeWorklogRoots` roots the leader may sweep (WL-0MVR8GDJ3008WY3Y O1): already validated/normalised by `loadSettings`; absent/empty ⇒ no sweep (AC6).
      */
-    registeredRoots?: readonly string[]; registrationReconcileMinutes?: number },
+    registeredRoots?: readonly string[]; registrationReconcileMinutes?: number; overnightSettings?: OvernightAdmissionSettings },
   now: number = Date.now(),
 ): Promise<DowntimeDispatchOutcome> {
   // Depth-aware audit-batch surface (parent WL-0MVEDM8OT007WDRS AC1–AC5):
@@ -857,6 +858,7 @@ async function dispatchFromCoordinationGated(
     holds: ownHeadHolds,
     flaggedForBudget,
     dependencyRecheckMemo,
+    ...(opts.overnightSettings !== undefined ? { overnightSettings: opts.overnightSettings } : {}),
   };
   const scanOptions = {
     model: opts.model,

@@ -48,6 +48,7 @@ import { resolveHeadDependencyFrontier, selectCriticalFirstCandidates } from './
 import type { DowntimeDispatchDeps } from './downtime-worker.dispatch-contract.js';
 import {
   REVIEW_QUEUE_HOLD_REASON,
+  applyAuditFirstPrecedence,
   classifyItemForDispatchDetail,
   evaluateCriticalFirstGuard,
   fetchExtendedHerdrItems,
@@ -55,7 +56,9 @@ import {
   isAttemptBudgetExhausted,
   isImplementHeldByReviewGate,
   readReviewQueueGate,
+  resolveOvernightAdmission,
   type DowntimeGateDeps,
+  type OvernightAdmissionSettings,
   type ReviewQueueGateResult,
 } from './downtime-worker.gates.js';
 import {
@@ -198,6 +201,12 @@ export async function computeMostImportantItem(
    * behaviour byte-for-byte (the AC5 fail-open default).
    */
   ledgerDir?: string,
+  /**
+   * Overnight audit-only settings (WL-0MY1N7QTK0082BHZ). Optional and
+   * fail-closed when absent (mode OFF); the check-in / no-candidate probe
+   * thread the live settings snapshot here.
+   */
+  overnightSettings?: OvernightAdmissionSettings,
 ): Promise<MostImportantItemResult> {
   // The check-in (and the worker's no-candidate probe) requires the Herdr
   // head lookup: without it there is no canonical ranking to offer from —
@@ -251,6 +260,11 @@ export async function computeMostImportantItem(
     // record WHY the offer was empty.
     return { ok: true, noCandidate: true, attribution: summariseEmptyOffer({ windowSize: 0, rejections: [] }) };
   }
+
+  // Overnight audit-only admission gate + audit-first precedence
+  // (WL-0MY1N7QTK0082BHZ): depth derives from the ALREADY-FETCHED head (no
+  // extra `wl` read); absent/unusable settings fail closed (mode OFF).
+  const overnightAdmission = resolveOvernightAdmission(head.items, now, overnightSettings);
 
   // Per-candidate rejection attribution (WL-0MVR8FKMU009XTED AC1): every
   // refusal below records the STABLE gate token that produced it, in canonical
@@ -500,7 +514,7 @@ export async function computeMostImportantItem(
     state: typeof offerState,
   ): Promise<void> => {
     const { nomineesByBucket } = state;
-    for (const item of items) {
+    for (const item of applyAuditFirstPrecedence(items, now)) {
       // Early stop: the single offer is found AND (for the window) every
       // bucket has a nominee — no later item can render new service. The
       // stop is SUSPENDED while an active project is still being probed for
@@ -522,6 +536,13 @@ export async function computeMostImportantItem(
       }
       const k = classification.kind;
       const bucket = toOfferBucket(k);
+      // Overnight audit-only admission gate (WL-0MY1N7QTK0082BHZ): inside the
+      // band with audit-eligible depth >= 1, non-critical non-audit candidates
+      // are held and recorded; critical offers stay exempt at every hour.
+      if (overnightAdmission.mode && item.priority !== 'critical' && k !== 'audit') {
+        reject(item, 'overnight-audit-hold');
+        continue;
+      }
       // Dependency-frontier guard (F2): a critical item with a live `depends-on`
       // edge is never offered at itself. The critical-first scan above owns the
       // REDIRECT; here it is rejected so a chain-bottomed/blocked item can never

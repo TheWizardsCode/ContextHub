@@ -86,6 +86,11 @@ export type DispatchGateToken =
   | 'audit-slot-min'
   /** The root's review queue is deep (non-critical implement held). */
   | 'review-queue-hold'
+  /**
+   * The overnight audit-only admission gate held a non-critical non-audit
+   * candidate inside the configured band (WL-0MY1N7QTK0082BHZ).
+   */
+  | 'overnight-audit-hold'
   /** A live working pane already exists for the (critical) item. */
   | 'in-flight-pane'
   /**

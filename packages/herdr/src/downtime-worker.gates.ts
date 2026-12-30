@@ -36,6 +36,7 @@
  */
 
 import { isAuditFresh } from '@worklog/shared/icons';
+import { isHourInOvernightBand } from './overnight-band.js';
 import { isNotStarted } from '@worklog/shared/predicates';
 import {
   DEFAULT_BROWSE_ITEM_COUNT,
@@ -62,7 +63,6 @@ import type {
   CriticalFirstGuardDecision,
   DowntimeActiveAuditResult,
   DowntimeClaimExpected,
-  DowntimeDispatchKind,
   DowntimeHerdrItem,
   DowntimeHerdrListResult,
   DowntimeItemInfo,
@@ -120,19 +120,6 @@ export interface DowntimeGateDeps {
 }
 
 /**
- * The `DowntimeDispatchOutcome` slice {@link finalizeAuditBatchOutcome} reads
- * and writes, named structurally so this module never imports the barrel
- * (`DowntimeDispatchOutcome` lives in `downtime-worker.ts`). The generic
- * preserves the caller's full outcome type at every call site.
- */
-export interface AuditBatchOutcomeShape {
-  dispatched: boolean;
-  kind?: DowntimeDispatchKind;
-  reason?: string;
-  auditBatch?: DowntimeAuditBatchStatus;
-}
-
-/**
  * Decide whether a critical-first candidate may be escalated, given the
  * item-scoped in-flight state and the dispatched-marker age.
  *
@@ -176,24 +163,6 @@ export function evaluateCriticalFirstGuard(
   return fresh
     ? { escalate: false, reason: 'in-flight-unverified' }
     : { escalate: true, reason: 'marker-stale-escalation' };
-}
-
-/**
- * Depth-aware audit-batch status (parent WL-0MVEDM8OT007WDRS AC1/AC2/AC3).
- *
- * `depth` is the audit-eligible depth derived from the ALREADY-FETCHED Herdr
- * head (no extra `wl` subprocess); `cap` is the clamped
- * `downtimeAuditBatchMax`; `remaining` is the number of continuation audits
- * still available AFTER the dispatch that produced this status (0 when the
- * batch is inactive or its cap is consumed). `active` is true only while
- * batching is engaged: `depth >= browseItemCount`, `cap > 1` and a
- * continuation budget was available before the dispatch.
- */
-export interface DowntimeAuditBatchStatus {
-  active: boolean;
-  depth: number;
-  cap: number;
-  remaining: number;
 }
 
 /**
@@ -650,81 +619,106 @@ export function computeAuditEligibleDepth(
 }
 
 /**
- * Resolve the depth-aware audit-batch status for a DISPATCHED audit outcome
- * (parent WL-0MVEDM8OT007WDRS AC1). The batch is engaged only while the
- * audit-eligible depth is at/over `browseItemCount`, the clamped cap is above
- * 1 (`1` = legacy/off) and a continuation budget was available BEFORE this
- * dispatch (absent `auditBatchRemaining` initialises the budget to the cap —
- * the first dispatch of a batch). `remaining` is the budget AFTER this
- * dispatch; an inactive batch always reports `remaining: 0`.
+ * Settings slice the overnight audit-only admission gate reads. Structural so
+ * this module never imports `settings.ts` (which imports the barrel).
  */
-export function resolveAuditBatchStatus(
-  cap: number,
-  depth: number,
-  threshold: number,
-  remainingBefore: number,
-): DowntimeAuditBatchStatus {
-  const active = cap > 1 && depth >= threshold && remainingBefore > 0;
-  return {
-    active,
-    depth,
-    cap,
-    remaining: active ? Math.max(0, remainingBefore - 1) : 0,
-  };
+export interface OvernightAdmissionSettings {
+  downtimeOvernightAuditOnly: boolean;
+  downtimeOvernightStartHour: number;
+  downtimeOvernightEndHour: number;
 }
 
-// Hard post-selection failures that END an audit batch without a continuation
-// surface (parent WL-0MVEDM8OT007WDRS AC3): the item was claimed/marked and
-// the dispatch failed — the caller's strike/skip semantics decide. These
-// outcomes keep the historical shape (no `auditBatch` field at all), the same
-// signal a non-continuation dispatch uses.
-const AUDIT_BATCH_HARD_FAILURE_REASONS = new Set([
-  'spawn-failed',
-  'wl-error',
-  'marker-write-failed',
-  'claim-rolled-back',
-  'anchor-unavailable',
-]);
+/** Result of the overnight audit-only admission gate. */
+export interface OvernightAdmission {
+  mode: boolean;
+  depth: number;
+}
 
 /**
- * Attach the audit-batch surface to one dispatch outcome (parent
- * WL-0MVFE1BTB0084T17):
+ * Resolve the overnight audit-only admission gate (parent
+ * WL-0MY1K4TY0004R02W AC2/AC3, work item WL-0MY1N7QTK0082BHZ).
  *
- *  - a dispatched AUDIT outcome gets its resolved status (active only when
- *    the depth/cap/budget conditions hold);
- *  - a dispatched NON-audit outcome never carries `auditBatch` (regression
- *    safety — non-audit dispatch resets the tracker and never arms a batch);
- *  - a hard failure (spawn-failed / marker-write-failed / claim-rolled-back /
- *    anchor-unavailable / wl-error) keeps today's shape — no `auditBatch`;
- *  - every other non-dispatched outcome (a gate refused a continuation)
- *    reports an explicit INACTIVE status so the worker knows the batch is
- *    over without relaxing any gate.
+ * `mode` is ON only when the switch is ON, the UTC hour of `now` lies inside
+ * the configured `[start, end)` band AND the audit-eligible depth derived from
+ * the ALREADY-FETCHED items is at least 1. The helper is pure and total:
+ * unusable settings, a non-boolean switch, an unparseable clock or
+ * unresolvable band bounds all fail CLOSED (mode OFF) without throwing.
+ * `depth` always comes from `computeAuditEligibleDepth` — the one eligibility
+ * predicate — so no second eligibility definition exists.
  */
-export function finalizeAuditBatchOutcome<Outcome extends AuditBatchOutcomeShape>(
-  outcome: Outcome,
-  ctx: { depth: number; cap: number; threshold: number; remainingBefore: number },
-): Outcome {
-  if (outcome.dispatched) {
-    if (outcome.kind !== 'audit') return outcome;
-    return {
-      ...outcome,
-      auditBatch: resolveAuditBatchStatus(
-        ctx.cap,
-        ctx.depth,
-        ctx.threshold,
-        ctx.remainingBefore,
-      ),
-    };
+export function resolveOvernightAdmission(
+  items: DowntimeHerdrItem[],
+  now: number = Date.now(),
+  settings?: OvernightAdmissionSettings | null,
+): OvernightAdmission {
+  const depth = Array.isArray(items) ? computeAuditEligibleDepth(items, now) : 0;
+  if (settings === null || settings === undefined || typeof settings !== 'object') {
+    return { mode: false, depth };
   }
-  if (outcome.auditBatch !== undefined) return outcome;
-  if (outcome.reason !== undefined && AUDIT_BATCH_HARD_FAILURE_REASONS.has(outcome.reason)) {
-    return outcome;
+  const {
+    downtimeOvernightAuditOnly,
+    downtimeOvernightStartHour,
+    downtimeOvernightEndHour,
+  } = settings;
+  if (downtimeOvernightAuditOnly !== true) return { mode: false, depth };
+  if (!Number.isFinite(now)) return { mode: false, depth };
+  if (
+    typeof downtimeOvernightStartHour !== 'number' ||
+    typeof downtimeOvernightEndHour !== 'number' ||
+    !Number.isFinite(downtimeOvernightStartHour) ||
+    !Number.isFinite(downtimeOvernightEndHour)
+  ) {
+    return { mode: false, depth };
   }
-  return {
-    ...outcome,
-    auditBatch: { active: false, depth: ctx.depth, cap: ctx.cap, remaining: 0 },
-  };
+  const hour = new Date(now).getUTCHours();
+  const inBand = isHourInOvernightBand(hour, {
+    startHour: downtimeOvernightStartHour,
+    endHour: downtimeOvernightEndHour,
+  });
+  return { mode: inBand && depth >= 1, depth };
 }
+
+/**
+ * Apply the explicit audit-first precedence rule (parent WL-0MY1K4TY0004R02W
+ * AC1, producer decision `a`, work item WL-0MY1N7QTK0082BHZ) to an ordered
+ * candidate list: `critical` first, then audit-eligible items (the SAME
+ * `classifyItemForDispatch` predicate — no second eligibility definition),
+ * then every other candidate. The partition is stable, so canonical order is
+ * preserved inside each band; this expresses the precedence rule around the
+ * existing band placement without introducing a second ranking
+ * (`COORDINATION_TIER_ORDER` / `coordinationTierRank` stay retired).
+ */
+export function applyAuditFirstPrecedence<T extends DowntimeHerdrItem>(
+  items: T[],
+  now: number = Date.now(),
+): T[] {
+  const critical: T[] = [];
+  const audit: T[] = [];
+  const rest: T[] = [];
+  let hasAudit = false;
+  for (const item of items) {
+    if (item.priority === 'critical') critical.push(item);
+    else if (classifyItemForDispatch(item, now) === 'audit') {
+      audit.push(item);
+      hasAudit = true;
+    } else rest.push(item);
+  }
+  // No audit-eligible candidate: the precedence rule does not fire, so the
+  // canonical order is returned byte-for-byte unchanged (never a second
+  // ranking). When one exists, the partition expresses the explicit rule
+  // critical > audit > every other candidate, stable inside each band.
+  if (!hasAudit) return items;
+  return [...critical, ...audit, ...rest];
+}
+
+// Depth-aware audit-batch status + outcome finalisation live in their own
+// split-family module to keep this module under the 1,000-line ceiling; the
+// re-export preserves every existing import path unchanged.
+export { finalizeAuditBatchOutcome, resolveAuditBatchStatus } from './downtime-worker.audit-batch.js';
+export type {
+  AuditBatchOutcomeShape,
+  DowntimeAuditBatchStatus,
+} from './downtime-worker.audit-batch.js';
 
 /**
  * Apply the gate to one classified candidate: TRUE only for a NON-CRITICAL

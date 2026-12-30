@@ -636,6 +636,7 @@ export async function performDispatch(
               // scan reserves the relaxed slot for that audit item and no
               // single-pane tier can consume it.
               ...(pinnedAuditItemId !== undefined ? { pinnedAuditItemId } : {}),
+              ...(cfg.overnightSettings !== undefined ? { overnightSettings: cfg.overnightSettings } : {}),
               leaseTtlMs: ctx.opts.leaseTtlSeconds
                 ? ctx.opts.leaseTtlSeconds * 1000
                 : DEFAULT_LEASE_TTL_SECONDS * 1000,
@@ -669,7 +670,7 @@ export async function performDispatch(
             // Non-terminal pane-close cooldown (WL-0MUKYERLZ006ELL5).
             nonTerminalCooldownMs: cfg.nonTerminalCooldownMs,
             // Per-item/per-kind dispatch-attempt cap (WL-0MUKYEXMK0033MFK).
-            maxAttempts: cfg.maxAttempts,
+            maxAttempts: cfg.maxAttempts, ...(cfg.overnightSettings !== undefined ? { overnightSettings: cfg.overnightSettings } : {}),
             // Stalled-work scan before new-item selection
             // (WL-0MUYMBSA90092QV2).
             stallScanEnabled: cfg.stallScanEnabled,
@@ -900,7 +901,7 @@ export async function performDispatch(
       //    and reset the idle tracker (fresh full idle period required
       //    after the pause).
       if (ctx.opts.coordinationDir && typeof ctx.opts.deps.fetchItem === 'function') {
-        const probe = await computeMostImportantItem(ctx.opts.deps, cfg.cwd, Date.now(), cfg.browseItemCount, cfg.markerStaleWindowMs, cfg.nonTerminalCooldownMs, cfg.maxAttempts, cfg.stallScanEnabled, cfg.stallScanThresholdMs, cfg.cpuGatePercent, ctx.opts.coordinationDir);
+        const probe = await computeMostImportantItem(ctx.opts.deps, cfg.cwd, Date.now(), cfg.browseItemCount, cfg.markerStaleWindowMs, cfg.nonTerminalCooldownMs, cfg.maxAttempts, cfg.stallScanEnabled, cfg.stallScanThresholdMs, cfg.cpuGatePercent, ctx.opts.coordinationDir, cfg.overnightSettings);
         if (probe.ok && 'noCandidate' in probe && probe.noCandidate) {
           ctx.errorStrikes = 0; // the CLI answered — it is healthy
           // Empty-leader hand-off (parent WL-0MVP7QHUB003ZA2A AC1): a

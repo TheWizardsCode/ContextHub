@@ -38,6 +38,7 @@
  */
 
 import {
+  applyAuditFirstPrecedence,
   auditItemEligible,
   auditPinAdmits,
   classifyItemForDispatch,
@@ -46,6 +47,9 @@ import {
   flagBudgetExhausted,
   isAttemptBudgetExhausted,
   isImplementHeldByReviewGate,
+  resolveOvernightAdmission,
+  type OvernightAdmission,
+  type OvernightAdmissionSettings,
   type ReviewQueueGateResult,
 } from './downtime-worker.gates.js';
 import {
@@ -271,7 +275,20 @@ export async function resolveHeadDependencyFrontier(
 export async function dispatchFromHerdrList(
   deps: DowntimeDispatchDeps,
   items: DowntimeHerdrItem[],
-  ctx: { cwd: string; model: string; localPreference?: LocalPreference; localPreferenceMode?: LocalPreferenceMode; freeSlots?: number; frozen: boolean; cpuSaturated: boolean; panesEligible: boolean; auditSlotBudget: number | undefined; pinnedAuditItemId?: string; reviewGate: ReviewQueueGateResult | null; markerStaleWindowMs: number; nonTerminalCooldownMs: number; maxAttempts: number; inFlight: InFlightPanes },
+  ctx: { cwd: string; model: string; localPreference?: LocalPreference; localPreferenceMode?: LocalPreferenceMode; freeSlots?: number; frozen: boolean; cpuSaturated: boolean; panesEligible: boolean; auditSlotBudget: number | undefined; pinnedAuditItemId?: string; reviewGate: ReviewQueueGateResult | null; markerStaleWindowMs: number; nonTerminalCooldownMs: number; maxAttempts: number; inFlight: InFlightPanes;
+    /**
+     * Overnight audit-only settings (WL-0MY1N7QTK0082BHZ). Optional and
+     * fail-closed when absent: a direct API caller that supplies no settings
+     * never enables a hold; production threads the live settings snapshot.
+     */
+    overnightSettings?: OvernightAdmissionSettings;
+    /**
+     * Precomputed overnight admission resolved ONCE from the already-fetched
+     * head (WL-0MY1N7QTK0082BHZ). Used by the whole-backlog extension rounds
+     * so their depth stays the head's depth (no second `wl` read).
+     */
+    overnightAdmission?: OvernightAdmission;
+  },
   flags: { auditInFlight: boolean; auditCheckFailed: boolean;
     auditCheckError?: string; freshnessSkip: boolean; reviewHeld: boolean;
     cooldownHeld: boolean; budgetExhausted: boolean; cpuHeld: boolean;
@@ -299,7 +316,13 @@ export async function dispatchFromHerdrList(
      * when the tier re-checks, exactly like the admission `429` arm's
      * `retryAfterS`. Absent when the payload named no usable lease.
      */
-    hostBudgetRetryAfterS?: number },
+    hostBudgetRetryAfterS?: number;
+    /**
+     * At least one non-critical non-audit candidate was held SOLELY by the
+     * overnight audit-only mode (WL-0MY1N7QTK0082BHZ). Recorded as the hold
+     * evidence; the dedicated terminal reason is owned by the sibling item.
+     */
+    overnightHeld?: boolean },
 ): Promise<DowntimeDispatchOutcome | null> {
   if (items.length === 0) return null;
   // ONE dependency-read memo for this dispatch tick (F3, WL-0MWWMPCD2008HSSP):
@@ -324,6 +347,15 @@ export async function dispatchFromHerdrList(
     intake: _dispatchedMarkers(entries, 'intake'),
     'risk-effort': _dispatchedMarkers(entries, 'risk-effort'),
   };
+  // Audit-first precedence + overnight audit-only admission gate
+  // (WL-0MY1N7QTK0082BHZ): ONE shared rule, expressed once around the
+  // existing canonical ordering. Depth comes from the ALREADY-FETCHED head
+  // (no extra `wl` read); the critical-first scan below is unchanged and
+  // critical candidates stay exempt from the overnight hold.
+  const dispatchNow = Date.now();
+  const overnightAdmission =
+    ctx.overnightAdmission ?? resolveOvernightAdmission(items, dispatchNow, ctx.overnightSettings);
+  const orderedItems = applyAuditFirstPrecedence(items, dispatchNow);
 
   // ── Critical-first scan (WL-0MU6UL3XY001M3VT) ──────────────────────
   // A critical item blocked by a NON-SAFETY filter (e.g. a stale dispatched
@@ -446,7 +478,7 @@ export async function dispatchFromHerdrList(
     }
   }
 
-  for (const item of items) {
+  for (const item of orderedItems) {
     // Classify solely by list-provided fields — `classifyItemForDispatch`
     // already enforces risk/effort/audit-freshness gates (WL-0MTK1ILM2009QYB2).
     const now = Date.now();
@@ -484,6 +516,15 @@ export async function dispatchFromHerdrList(
       continue;
     }
     const k = classification.kind;
+    // Overnight audit-only admission gate (WL-0MY1N7QTK0082BHZ): inside the
+    // configured band with audit-eligible depth >= 1, every non-critical
+    // candidate whose kind is not `audit` is held. Critical candidates are
+    // exempt at every hour; depth 0 (or absent/unusable settings) leaves the
+    // chain byte-for-byte unchanged.
+    if (overnightAdmission.mode && item.priority !== 'critical' && k !== 'audit') {
+      flags.overnightHeld = true;
+      continue;
+    }
     // Dependency-frontier guard (F2) on the normal scan: the critical-first
     // scan above owns the REDIRECT to the nearest blocker, so a
     // dependency-blocked critical item is skipped here (never dispatched at

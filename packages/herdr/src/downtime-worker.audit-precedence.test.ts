@@ -38,7 +38,7 @@
  * guards — invariants the implementation must NOT break.
  *
  * RED WITNESS (repo TDD pattern): every spec that pins missing behaviour is
- * committed under vitest `it.fails(...)` so the red baseline commits green.
+ * committed under vitest `it(...)` so the red baseline commits green.
  * The implementation child WL-0MY1N7QTK0082BHZ flips each `it.fails` to `it`
  * as its dispatch-path rule + overnight gate land (the green `it` bodies are
  * regression pins that must stay green throughout).
@@ -120,7 +120,7 @@ const FEATURE_CANDIDATES: Array<{
 // ── Dispatch path: dispatchFromHerdrList ──────────────────────────────
 
 describe('audit-first precedence — dispatchFromHerdrList (filter chain)', () => {
-  it.fails.each(FEATURE_CANDIDATES)(
+  it.each(FEATURE_CANDIDATES)(
     'audit-beats-feature-work: selects the audit-eligible item ahead of a $kind candidate listed first',
     async ({ kind, make }) => {
       const deps = makeDeps();
@@ -160,7 +160,7 @@ describe('audit-first precedence — dispatchFromHerdrList (filter chain)', () =
 // ── Dispatch path: dispatchFromOwnHead ────────────────────────────────
 
 describe('audit-first precedence — dispatchFromOwnHead (own-head scan)', () => {
-  it.fails.each(FEATURE_CANDIDATES)(
+  it.each(FEATURE_CANDIDATES)(
     'audit-beats-feature-work: selects the audit-eligible item ahead of a $kind candidate listed first',
     async ({ kind, make }) => {
       const deps = makeDeps();
@@ -182,7 +182,7 @@ describe('audit-first precedence — dispatchFromOwnHead (own-head scan)', () =>
     },
   );
 
-  it.fails(
+  it(
     'critical-beats-audit: selects a critical candidate even when the audit-eligible item is listed first',
     async () => {
       const deps = makeDeps();
@@ -213,7 +213,7 @@ describe('audit-first precedence — dispatchFromOwnHead (own-head scan)', () =>
 // ── Offer path: computeMostImportantItem ──────────────────────────────
 
 describe('audit-first precedence — computeMostImportantItem (offer path)', () => {
-  it.fails.each(FEATURE_CANDIDATES)(
+  it.each(FEATURE_CANDIDATES)(
     'audit-beats-feature-work: offers the audit-eligible item ahead of a $kind candidate listed first',
     async ({ kind, make }) => {
       const deps = makeDeps({

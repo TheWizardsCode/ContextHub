@@ -69,6 +69,7 @@ import {
   type DependencyRecheckMemo,
 } from './downtime-worker.claim-dependency-guard.js';
 import {
+  applyAuditFirstPrecedence,
   auditItemEligible,
   auditPinAdmits,
   classifyItemForDispatch,
@@ -76,7 +77,10 @@ import {
   flagBudgetExhausted,
   isAttemptBudgetExhausted,
   isImplementHeldByReviewGate,
+  resolveOvernightAdmission,
   type DowntimeGateDeps,
+  type OvernightAdmission,
+  type OvernightAdmissionSettings,
   type ReviewQueueGateResult,
 } from './downtime-worker.gates.js';
 import {
@@ -148,6 +152,12 @@ export interface HeadScanHolds {
    * `no-candidate` rung in the caller's terminal chain.
    */
   dependencyLookup?: { reason: string };
+  /**
+   * At least one non-critical non-audit candidate was held by the overnight
+   * audit-only admission gate (WL-0MY1N7QTK0082BHZ). Neutral hold; the
+   * dedicated terminal reason is owned by the sibling item.
+   */
+  overnight?: boolean;
 }
 
 /**
@@ -192,6 +202,17 @@ export interface HeadScanBase {
    * charge (and advance the run ledger) in ONE lock hold (WL-0MWT54AR8005LMKN).
    */
   coordinationDir?: string;
+  /**
+   * Overnight audit-only settings threaded from the live settings snapshot
+   * (WL-0MY1N7QTK0082BHZ). Optional; absent is fail-closed (mode OFF), so
+   * direct API callers and legacy test scaffolding are unchanged.
+   */
+  overnightSettings?: OvernightAdmissionSettings;
+  /**
+   * Precomputed overnight admission for THIS root's window, when the caller
+   * already resolved it from the same already-fetched head (no second read).
+   */
+  overnightAdmission?: OvernightAdmission;
 }
 
 /** A fully-resolved scan over exactly ONE root's canonical window. */
@@ -305,7 +326,17 @@ export async function dispatchFromOwnHead(
   // Own-backlog/continuation scans start at the extension; the sweep scans the
   // whole window because no offer owner exists for a registered root.
   const ranked: DowntimeHerdrItem[] = ctx.includeHead ? [...head, ...tail] : tail;
-  const candidates = ranked.filter(item => !ctx.excludeIds.has(item.id));
+  const windowItems: DowntimeHerdrItem[] = [...head, ...tail];
+  // Audit-first precedence + overnight audit-only admission gate
+  // (WL-0MY1N7QTK0082BHZ): depth from the ALREADY-FETCHED window (no extra
+  // `wl` read); precedence is expressed around the existing canonical order
+  // and criticals stay first and exempt from the hold.
+  const overnightAdmission =
+    ctx.overnightAdmission ?? resolveOvernightAdmission(windowItems, now, ctx.overnightSettings);
+  const candidates = applyAuditFirstPrecedence(
+    ranked.filter(item => !ctx.excludeIds.has(item.id)),
+    now,
+  );
   if (candidates.length === 0) return null;
   const ownEntries = await ctx.cooldownEntriesForRoot(ctx.root);
   const ownMarkerMaps: Record<DowntimeSkillKind, Map<string, DispatchMarker>> = {
@@ -325,6 +356,14 @@ export async function dispatchFromOwnHead(
     const kind = classifyItemForDispatch(item, now);
     if (kind === null) continue;
     if (ctx.kinds !== null && !ctx.kinds.includes(kind)) continue;
+    // Overnight audit-only admission gate (WL-0MY1N7QTK0082BHZ): inside the
+    // band with audit-eligible depth >= 1, non-critical non-audit candidates
+    // are held and recorded. Criticals are exempt; the audit-batch
+    // continuation (`kinds: ['audit']`) is unaffected.
+    if (overnightAdmission.mode && item.priority !== 'critical' && kind !== 'audit') {
+      ctx.holds.overnight = true;
+      continue;
+    }
     // Dependency-frontier guard (F2, WL-0MWWMPBL8003X59M): a dependency-blocked
     // critical item is never dispatched at itself. The head/offer paths own the
     // redirect to the nearest open blocker; this scan (own-backlog fallback,

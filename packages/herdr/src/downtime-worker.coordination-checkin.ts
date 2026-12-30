@@ -34,6 +34,7 @@ import {
   computeMostImportantItem,
   type CoordinationDeps,
 } from './downtime-worker.coordination.js';
+import type { OvernightAdmissionSettings } from './downtime-worker.gates.js';
 import type { EmptyOfferAttribution, EmptyOfferReason } from './downtime-worker.offer-attribution.js';
 
 /**
@@ -101,6 +102,11 @@ export async function runCoordinationCheckIn(
      * `DEFAULT_HELD_DEMAND_TTL_MS`. Injectable for deterministic tests.
      */
     heldEntryTtlMs?: number;
+    /**
+     * Overnight audit-only admission settings (WL-0MY1N7QTK0082BHZ), threaded
+     * from the live settings snapshot; absent is fail-closed (mode OFF).
+     */
+    overnightSettings?: OvernightAdmissionSettings;
   },
   now: number = Date.now(),
 ): Promise<{ offered: string | null; updated: boolean }> {
@@ -131,6 +137,7 @@ export async function runCoordinationCheckIn(
     // writes to, so the activity read is one local file read — no extra
     // `wl`/`herdr` spawn.
     coordinator.coordinationDir,
+    coordinator.overnightSettings,
   );
   if (!result.ok) {
     // wl/CLI errors — keep the existing entry (fail-open), retry next check-in.

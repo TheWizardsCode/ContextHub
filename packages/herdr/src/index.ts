@@ -2368,6 +2368,14 @@ export async function main(): Promise<void> {
         // instance still checks in and offers its root to the fleet leader
         // (never polling/claiming/spawning).
         offerOnly: s.downtimeOfferOnly,
+        // Overnight audit-only admission gate (parent WL-0MY1K4TY0004R02W
+        // AC4, work item WL-0MY1N7QTK0082BHZ): re-read each tick like the
+        // other downtime settings so band/switch edits apply live.
+        overnightSettings: {
+          downtimeOvernightAuditOnly: s.downtimeOvernightAuditOnly,
+          downtimeOvernightStartHour: s.downtimeOvernightStartHour,
+          downtimeOvernightEndHour: s.downtimeOvernightEndHour,
+        },
         browseItemCount: s.browseItemCount,
         // Registered-root discovery (parent WL-0MVR8GDJ3008WY3Y O1): the
         // already-clamped/validated `downtimeWorklogRoots` registry, re-read

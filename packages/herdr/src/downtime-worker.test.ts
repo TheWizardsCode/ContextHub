@@ -1259,7 +1259,9 @@ describe('stalled-work scan before new-item dispatch (WL-0MUYMBSA90092QV2)', () 
       300_000,
     );
 
-    expect(result).toMatchObject({ ok: true, candidate: { id: 'WL-1' } });
+    // Audit-first precedence (WL-0MY1N7QTK0082BHZ): the audit-eligible item
+    // ranks ahead of the non-critical implement offer.
+    expect(result).toMatchObject({ ok: true, candidate: { id: 'WL-AUD-1' } });
     expect(deps.getHerdrListHead).toHaveBeenCalledTimes(1);
   });
 });

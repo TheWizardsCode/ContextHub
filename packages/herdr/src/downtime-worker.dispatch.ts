@@ -38,10 +38,11 @@ import {
   REVIEW_QUEUE_HOLD_REASON,
   auditItemEligible,
   auditPinAdmits,
-  computeAuditEligibleDepth,
   fetchExtendedHerdrItems,
   finalizeAuditBatchOutcome,
   readReviewQueueGate,
+  resolveOvernightAdmission,
+  type OvernightAdmissionSettings,
   type ReviewQueueGateResult,
 } from './downtime-worker.gates.js';
 import { resolveInFlightPanes } from './downtime-worker.pane.js';
@@ -306,6 +307,8 @@ export async function dispatchDowntimeWork(
      * Absent = no relaxation (today's behaviour, byte-for-byte).
      */
     pinnedAuditItemId?: string;
+    /** Overnight audit-only admission settings (WL-0MY1N7QTK0082BHZ); absent = fail-closed (mode OFF). */
+    overnightSettings?: OvernightAdmissionSettings;
   },
 ): Promise<DowntimeDispatchOutcome> {
   // Per-process PIPELINE single-flight gate (F3, WL-0MT50LKAK001EF5Q): at
@@ -494,7 +497,17 @@ export async function dispatchDowntimeWork(
         // extra `wl` subprocess) and resolve the batch surface on every
         // outcome of this path. The head path is the production ranking, so
         // the batch decision never introduces a second eligibility definition.
-        const auditDepth = computeAuditEligibleDepth(head.items, Date.now());
+        // Overnight admission + audit depth from the SAME already-fetched head
+        // (WL-0MY1N7QTK0082BHZ): no extra `wl` read and no second eligibility
+        // predicate; the admission is reused by the extension rounds below so
+        // their depth stays the head's depth.
+        const dispatchNow = Date.now();
+        const overnightAdmission = resolveOvernightAdmission(
+          head.items,
+          dispatchNow,
+          opts.overnightSettings,
+        );
+        const auditDepth = overnightAdmission.depth;
         const finalize = (outcome: DowntimeDispatchOutcome): DowntimeDispatchOutcome =>
           finalizeAuditBatchOutcome(outcome, {
             depth: auditDepth,
@@ -508,7 +521,7 @@ export async function dispatchDowntimeWork(
         // spawn. `resolveInFlightPanes` never throws — an unavailable query
         // degrades to the marker-TTL fallback inside the decision table.
         const inFlight = await resolveInFlightPanes(deps, opts.cwd);
-        const ctx = { cwd: opts.cwd, model: opts.model, localPreference: opts.localPreference, localPreferenceMode: opts.localPreferenceMode, freeSlots, frozen, cpuSaturated, panesEligible, auditSlotBudget, pinnedAuditItemId, reviewGate, markerStaleWindowMs: opts.markerStaleWindowMs ?? DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS, nonTerminalCooldownMs: opts.nonTerminalCooldownMs ?? DEFAULT_DOWNTIME_NON_TERMINAL_COOLDOWN_MS, maxAttempts: opts.maxAttempts ?? DEFAULT_DOWNTIME_MAX_ATTEMPTS, inFlight };
+        const ctx = { cwd: opts.cwd, model: opts.model, localPreference: opts.localPreference, localPreferenceMode: opts.localPreferenceMode, freeSlots, frozen, cpuSaturated, panesEligible, auditSlotBudget, pinnedAuditItemId, reviewGate, markerStaleWindowMs: opts.markerStaleWindowMs ?? DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS, nonTerminalCooldownMs: opts.nonTerminalCooldownMs ?? DEFAULT_DOWNTIME_NON_TERMINAL_COOLDOWN_MS, maxAttempts: opts.maxAttempts ?? DEFAULT_DOWNTIME_MAX_ATTEMPTS, inFlight, ...(opts.overnightSettings !== undefined ? { overnightSettings: opts.overnightSettings } : {}), overnightAdmission };
         const herdrOutcome = await dispatchFromHerdrList(deps, head.items, ctx, flags);
         if (herdrOutcome !== null) return finalize(herdrOutcome);
 

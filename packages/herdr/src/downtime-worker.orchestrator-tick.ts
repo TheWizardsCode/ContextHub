@@ -167,7 +167,7 @@ async function runCheckInCycle(
       browseItemCount: cfg.browseItemCount,
       markerStaleWindowMs: cfg.markerStaleWindowMs,
       nonTerminalCooldownMs: cfg.nonTerminalCooldownMs,
-      maxAttempts: cfg.maxAttempts,
+      maxAttempts: cfg.maxAttempts, ...(cfg.overnightSettings !== undefined ? { overnightSettings: cfg.overnightSettings } : {}),
       coordinationLogPolicy: coordinationLogPolicyFromConfig(cfg),
     }, tickNow);
     ctx.lastOfferEmpty = checkIn.offered === null;

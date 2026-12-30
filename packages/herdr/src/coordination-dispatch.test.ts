@@ -1810,7 +1810,7 @@ describe('per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X)', ()
     const logged = await lastCheckinEntry();
     expect(logged.suppressedImplementOrAudit).toEqual({
       gate: 'active-implement-or-audit-in-project',
-      itemIds: ['WL-IMP', 'WL-AUD'],
+      itemIds: ['WL-AUD', 'WL-IMP'],
     });
     // The empty-offer attribution is untouched: this check-in offered work.
     expect(logged.reason).toBeUndefined();
@@ -1850,7 +1850,7 @@ describe('per-project implement/audit offer spreading (WL-0MXBZ1O7K001WI0X)', ()
     expect(result.nominees).toEqual([{ kind: 'prep', workItemId: 'WL-PREP' }]);
     expect(result.suppressedImplementOrAudit).toEqual({
       gate: 'active-implement-or-audit-in-project',
-      itemIds: ['WL-IMP', 'WL-AUD'],
+      itemIds: ['WL-AUD', 'WL-IMP'],
     });
   });
 
@@ -5915,7 +5915,9 @@ describe('per-bucket widening beyond the visible window (WL-0MWFJ8R1P005G1H1)', 
     const result = await computeMostImportantItem(deps, '/repo', Date.now(), 20);
     expect(result.ok).toBe(true);
     if (!('candidate' in result)) throw new Error('expected candidate');
-    expect(result.candidate.id).toBe('WL-IMP-1');
+    // Audit-first precedence (WL-0MY1N7QTK0082BHZ): the audit-eligible item
+    // ranks ahead of the non-critical implement offer.
+    expect(result.candidate.id).toBe('WL-AUD-1');
     expect(nomineesOf(result)).toEqual([
       { kind: 'implement', workItemId: 'WL-IMP-1' },
       { kind: 'audit', workItemId: 'WL-AUD-1' },

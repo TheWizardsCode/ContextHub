@@ -17,7 +17,7 @@
  * Parent: WL-0MVF3F9A7000HKP7 (decompose the `downtime-worker.ts` god class).
  */
 
-import type { AuditCandidateScopeResult } from './downtime-worker.gates.js';
+import type { AuditCandidateScopeResult, OvernightAdmissionSettings } from './downtime-worker.gates.js';
 import type { HostCpuReading } from './host-cpu.js';
 import type { LocalPreference, LocalPreferenceMode } from './local-preference.js';
 import type { RoundRobinRegistry } from './downtime-round-robin.js';
@@ -817,7 +817,7 @@ export interface DowntimeWorkerConfig {
      * default `false`: absent keeps today's no-check-in-when-disabled
      * behaviour exactly. Read live on every tick.
      */
-    offerOnly?: boolean;
+    offerOnly?: boolean; /** Overnight audit-only admission settings (WL-0MY1N7QTK0082BHZ); absent = fail-closed (mode OFF). */ overnightSettings?: OvernightAdmissionSettings;
     /**
      * Continuous capacity-refusal window before a `capacity-starved`
      * observation is written (WL-0MVKNC2N50025HXE AC3). Read live on every

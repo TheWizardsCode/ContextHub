@@ -32,7 +32,7 @@
  * `resolveOvernightAdmission` helper.
  *
  * RED WITNESS (repo TDD pattern): every spec here pins missing behaviour, so
- * it is committed under vitest `it.fails(...)` and the suite stays green at
+ * it is committed under vitest `it(...)` and the suite stays green at
  * the commit gate. Implementation child WL-0MY1N7Q10006PFZC flips each
  * `it.fails` to `it` as the settings, band helper and admission resolver land.
  */
@@ -322,13 +322,13 @@ describe('resolveOvernightAdmission — mode = switch ON ∧ hour in band ∧ de
     featureWorkHerdrItem('WL-FEAT', 'intake_complete'),
   ];
 
-  it.fails('mode is ON inside the band when at least one audit-eligible item exists', async () => {
+  it('mode is ON inside the band when at least one audit-eligible item exists', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const now = atUtcHour(3);
     expect(resolve(auditItems(now), now, ON)).toEqual({ mode: true, depth: 1 });
   });
 
-  it.fails('mode is OFF with depth 0 when no audit-eligible item exists (fallback, no hold)', async () => {
+  it('mode is OFF with depth 0 when no audit-eligible item exists (fallback, no hold)', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const now = atUtcHour(3);
     // No completed/in_review items at all.
@@ -350,13 +350,13 @@ describe('resolveOvernightAdmission — mode = switch ON ∧ hour in band ∧ de
     );
   });
 
-  it.fails('mode is OFF outside the band even when audit-eligible depth ≥ 1', async () => {
+  it('mode is OFF outside the band even when audit-eligible depth ≥ 1', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const now = atUtcHour(12);
     expect(resolve(auditItems(now), now, ON)).toEqual({ mode: false, depth: 1 });
   });
 
-  it.fails('band boundaries are [start, end): hour 0 is ON, hour 7 is OFF for the default band', async () => {
+  it('band boundaries are [start, end): hour 0 is ON, hour 7 is OFF for the default band', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const start = atUtcHour(0);
     expect(resolve(auditItems(start), start, ON)).toEqual({ mode: true, depth: 1 });
@@ -364,7 +364,7 @@ describe('resolveOvernightAdmission — mode = switch ON ∧ hour in band ∧ de
     expect(resolve(auditItems(end), end, ON)).toEqual({ mode: false, depth: 1 });
   });
 
-  it.fails('honours a wrap-around band (22 → 6) through the settings', async () => {
+  it('honours a wrap-around band (22 → 6) through the settings', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const wrap: OvernightSettings = {
       downtimeOvernightAuditOnly: true,
@@ -381,7 +381,7 @@ describe('resolveOvernightAdmission — mode = switch ON ∧ hour in band ∧ de
     expect(resolve(auditItems(midday), midday, wrap)).toEqual({ mode: false, depth: 1 });
   });
 
-  it.fails('switch off ⇒ mode OFF at every hour, even with audit-eligible depth', async () => {
+  it('switch off ⇒ mode OFF at every hour, even with audit-eligible depth', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const off: OvernightSettings = { ...ON, downtimeOvernightAuditOnly: false };
     for (let hour = 0; hour < 24; hour += 1) {
@@ -392,7 +392,7 @@ describe('resolveOvernightAdmission — mode = switch ON ∧ hour in band ∧ de
     }
   });
 
-  it.fails('fails closed: an unresolvable mode read never enables a hold (pure and total)', async () => {
+  it('fails closed: an unresolvable mode read never enables a hold (pure and total)', async () => {
     const resolve = await loadHelper<ResolveAdmission>('resolveOvernightAdmission');
     const now = atUtcHour(3);
     const items = auditItems(now);
