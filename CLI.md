@@ -290,14 +290,15 @@ Options:
 - `--deleted-by <deletedBy>` — Interoperability: deleted by (optional).
 - `--delete-reason <deleteReason>` — Interoperability: delete reason (optional).
 - `--start-on <ISO-8601>` — Earliest instant at which the item may be worked on (optional; default: the item's `createdAt`). A **full** ISO-8601 timestamp with an explicit timezone is required, e.g. `2026-11-19T10:25:00Z` or `2026-11-19T11:25:00+01:00`; an offset is accepted and normalised to UTC `Z` form before storage. A bare date (`2026-11-19`) or a time with no timezone is rejected because its instant would be ambiguous. Pass `--start-on ""` to keep the `createdAt` default. See *Scheduling with `startOn`* below.
-- `--finding-key <key>` — Machine-readable **finding identity** (WL-0MYA7R9K1006P6UQ; see *Finding identity (`findingKey`)* below). The accepted form is `<rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>]`, e.g. `complexity:src/foo.ts`. Three shapes are rejected with a clear error and never stored: an **absolute path**, a **`.worklog/worktrees/<id>/` prefix**, or a trailing **`:<line>` number**. Pass `--finding-key ""` to leave it unset (`null`).
+- `--finding-key <key>` — Machine-readable **finding identity** (WL-0MYA7R9K1006P6UQ; see *Finding identity (`findingKey`)* below) and the **identity-dedupe key**: a create whose key matches an existing item is resolved before the title guard (see *Dedup guard* below). The accepted form is `<rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>]`, e.g. `complexity:src/foo.ts`. Three shapes are rejected with a clear error and never stored: an **absolute path**, a **`.worklog/worktrees/<id>/` prefix**, or a trailing **`:<line>` number**. Pass `--finding-key ""` to leave it unset (`null`).
 - `--needs-producer-review <true|false>` — Set needsProducerReview flag (true|false|yes|no) (optional).
 - `--audit-text <text>` — Set structured audit text when creating an item. The audit result is stored in the `audit_results` table (the sole source of truth for audit state). Prefer `--audit-file` for file-based input to avoid shell-escaping issues (see docs/AUDIT_STATUS.md).
 - `--audit-file <file>` — Read audit text from a file (recommended for large or shell-sensitive content).
 - `--audit-fingerprint <fingerprint>` — Content fingerprint for the freshness gate (WL-0MUBVH5S0008NQ9K); an explicit value wins over an embedded `Audit content fingerprint: <hex>` line.
 - `--prefix <prefix>` — Override default ID prefix (repo-local scope) (optional).
-- `--allow-duplicate` — Bypass the dedup guard: create a new item even when a recent non-terminal item with the same title exists (optional).
-- `--dedup-window <duration>` — Dedup match window, e.g. `30s`, `5m`, `1h` or raw milliseconds (optional; default: `5m`).
+- `--occurrence-comment <text>` — Occurrence/evidence comment appended **once** to a matched item (identity or title dedupe); an identical comment already on the item is not duplicated (idempotent). JSON reports `matchedAction: "occurrence-comment-appended"` or `"occurrence-comment-unchanged"`. Ignored when a new item is created (optional).
+- `--allow-duplicate` — Bypass **both** dedup guards and create deliberately: the identity (`--finding-key`) guard and the recent same-title guard are both skipped, and the JSON `outcome` is `created` (optional).
+- `--dedup-window <duration>` — Title-guard match window (applies **after** identity dedupe): recent non-terminal same-title items created within this window are reused instead of creating a twin, e.g. `30s`, `5m`, `1h` or raw milliseconds (optional; default: `5m`). Identity (`--finding-key`) dedupe is status-agnostic and ignores this window.
 - `--json` — Output JSON (optional).
 
 When `--parent <id>` attaches a child to a `completed`/`in_review` parent, the
@@ -322,7 +323,18 @@ changed.
 
 Dedup guard:
 
-- Retrying an identical `wl create` (common when agents lose the tool result to output trimming) returns the existing recent non-terminal item with a `duplicateOf` marker instead of creating a byte-identical twin. Only items created within the `--dedup-window` (default 5 minutes) whose title matches case- and whitespace-insensitively are reused; completed/deleted items are never matched. Pass `--allow-duplicate` when a genuinely new item is needed. In JSON mode the response carries a top-level `id` field first and a `duplicateOf` field on a dedup hit; human mode prints an `ID: <id>` line first.
+`wl create` runs two dedupe guards in a fixed order; `--allow-duplicate` bypasses **both guards** and creates a new item deliberately.
+
+1. **Identity dedupe (first).** When `--finding-key <key>` is supplied, a create whose key matches an existing item is resolved before the title guard (`--dedup-window` does not apply):
+   - a non-deleted match in **any** status (open, blocked, in-progress or completed) is **reused** — no new item is created, and the JSON response carries `outcome: "reused"` with `id`/`duplicateOf` set to the matched id and `matchedStatus` set to its status;
+   - a **deleted** match is **refused** unless `--allow-duplicate` is passed: the JSON outcome is `duplicate-suppressed` and no new item is created;
+   - with no match, a new item is created and the JSON response carries `outcome: "created"`.
+   `--finding-key` is a work-item finding identity, distinct from the audit `fingerprint` freshness digest (see *Finding identity (`findingKey`)* below).
+2. **Title guard (second, unchanged behaviour).** Retrying an identical `wl create` (common when agents lose the tool result to output trimming) returns the existing recent non-terminal item with a `duplicateOf` marker instead of creating a byte-identical twin. Only items created within the `--dedup-window` (default 5 minutes) whose title matches case- and whitespace-insensitively are reused; completed/deleted items are never matched. This guard is evaluated only when identity dedupe did not match.
+
+`--occurrence-comment <text>` appends the occurrence/evidence comment once to a matched item (identity or title match); an identical comment already present is not duplicated (idempotent). It is ignored when a new item is created.
+
+In JSON mode the response carries a top-level `id` field first, a top-level `outcome` (`created`, `reused` or `duplicate-suppressed`), and a `duplicateOf` field on a dedup hit; human mode prints an `ID: <id>` line first. Pass `--allow-duplicate` when a genuinely new item is needed.
 
 Examples:
 
