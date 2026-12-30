@@ -57,6 +57,13 @@ import {
   MAX_DOWNTIME_WORKLOG_ROOTS,
 } from './downtime-worker.js';
 import {
+  clampDowntimeOvernightEndHour,
+  clampDowntimeOvernightStartHour,
+  DEFAULT_DOWNTIME_OVERNIGHT_AUDIT_ONLY,
+  DEFAULT_DOWNTIME_OVERNIGHT_END_HOUR,
+  DEFAULT_DOWNTIME_OVERNIGHT_START_HOUR,
+} from './overnight-band.js';
+import {
   clampPaneCloseGracePeriodMinutes,
   clampPaneCloseIdleThresholdMinutes,
   DEFAULT_PANE_CLOSE_ENABLED,
@@ -172,6 +179,26 @@ export interface PluginSettings {
    * behaviour). Non-finite/missing/invalid values fall back to the default.
    */
   downtimeAuditBatchMax: number;
+  /**
+   * Overnight audit-only mode (parent WL-0MY1K4TY0004R02W AC4): while the
+   * UTC hour is inside the configured band and audit-eligible work exists,
+   * the dispatcher holds non-audit candidates. Enabled by default; a
+   * non-boolean value falls back to the default `true`.
+   */
+  downtimeOvernightAuditOnly: boolean;
+  /**
+   * Start hour (0–23, UTC, inclusive) of the overnight audit-only band.
+   * Default `0` (the documented 00:00–07:00 UTC quiet band); non-integer
+   * values are rounded and clamped, non-finite values fall back to default.
+   */
+  downtimeOvernightStartHour: number;
+  /**
+   * End hour (0–23, UTC, exclusive) of the overnight audit-only band.
+   * Default `7`; `start > end` wraps midnight, `start === end` is empty.
+   * Non-integer values are rounded and clamped, non-finite values fall back
+   * to default.
+   */
+  downtimeOvernightEndHour: number;
   /**
    * Dispatched success-marker staleness window (WL-0MU6UL0RJ008IHGT): a
    * SUCCESS dispatch marker whose item is still at the marker's dispatched-at
@@ -358,6 +385,9 @@ export const defaultSettings: PluginSettings = {
   downtimeNonTerminalCooldownMs: DEFAULT_DOWNTIME_NON_TERMINAL_COOLDOWN_MS,
   downtimeMaxAttempts: DEFAULT_DOWNTIME_MAX_ATTEMPTS,
   downtimeAuditBatchMax: DEFAULT_DOWNTIME_AUDIT_BATCH_MAX,
+  downtimeOvernightAuditOnly: DEFAULT_DOWNTIME_OVERNIGHT_AUDIT_ONLY,
+  downtimeOvernightStartHour: DEFAULT_DOWNTIME_OVERNIGHT_START_HOUR,
+  downtimeOvernightEndHour: DEFAULT_DOWNTIME_OVERNIGHT_END_HOUR,
   downtimeMarkerStaleWindowMs: DEFAULT_DOWNTIME_MARKER_STALE_WINDOW_MS,
   // Dead-coordination-entry staleness window (WL-0MWFJTULD005DTQI).
   downtimeCoordinationEntryStaleMs: DEFAULT_DOWNTIME_COORDINATION_ENTRY_STALE_MS,
@@ -553,6 +583,17 @@ export function loadSettings(settingsPath?: string): PluginSettings {
       downtimeAuditBatchMax: typeof parsed.downtimeAuditBatchMax === 'number'
         ? clampDowntimeAuditBatchMax(parsed.downtimeAuditBatchMax)
         : defaultSettings.downtimeAuditBatchMax,
+      // Overnight audit-only band (parent WL-0MY1K4TY0004R02W AC4): the
+      // boolean follows the existing guard (only literal booleans accepted),
+      // the hours follow the browseItemCount clamp-on-read pattern.
+      downtimeOvernightAuditOnly: typeof parsed.downtimeOvernightAuditOnly === 'boolean'
+        ? parsed.downtimeOvernightAuditOnly : defaultSettings.downtimeOvernightAuditOnly,
+      downtimeOvernightStartHour: typeof parsed.downtimeOvernightStartHour === 'number'
+        ? clampDowntimeOvernightStartHour(parsed.downtimeOvernightStartHour)
+        : defaultSettings.downtimeOvernightStartHour,
+      downtimeOvernightEndHour: typeof parsed.downtimeOvernightEndHour === 'number'
+        ? clampDowntimeOvernightEndHour(parsed.downtimeOvernightEndHour)
+        : defaultSettings.downtimeOvernightEndHour,
       downtimeMarkerStaleWindowMs: typeof parsed.downtimeMarkerStaleWindowMs === 'number'
         ? clampDowntimeMarkerStaleWindowMs(parsed.downtimeMarkerStaleWindowMs)
         : defaultSettings.downtimeMarkerStaleWindowMs,

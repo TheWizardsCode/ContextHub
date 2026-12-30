@@ -1043,6 +1043,19 @@ pacing* below).
   legacy path — see *Single-active-audit guarantee* below); the cap only drains
   a deep queue faster. `1` disables batching and restores the legacy
   single-dispatch-per-idle-window behaviour (default: `2`, clamped to 1 – 5)
+- `downtimeOvernightAuditOnly` — Configures the overnight audit-only band
+  (default: `true`, enabled by default). A non-boolean value falls back to the
+  default. The band hours below decide *when* it applies; the dispatch gate that
+  reads these settings is a separate change (WL-0MY1K4TY0004R02W), so today
+  this is the configuration layer only
+- `downtimeOvernightStartHour` — Start hour (UTC) of the overnight band,
+  inclusive (default: `0`, reproducing the documented 00:00–07:00 UTC quiet
+  band). Non-integer values are rounded, out-of-range values clamped to `0` –
+  `23`, non-finite/missing values fall back to the default
+- `downtimeOvernightEndHour` — End hour (UTC) of the overnight band,
+  **exclusive** (default: `7`). Same rounding/clamping rules as
+  `downtimeOvernightStartHour`. `start > end` wraps midnight (e.g. `22` → `6`),
+  `start === end` is an empty band; membership is half-open `[start, end)`
 - `downtimeStallScanEnabled` — Enable the pre-dispatch stalled-work scan
   (default: `true`). When on, the dispatcher prefers resuming an existing
   stalled pane over opening a new one (see the *Stalled-work scan and

@@ -122,7 +122,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
     return path;
   }
 
-  it.fails('exposes the three keys in defaultSettings with the documented defaults (true, 0, 7)', () => {
+  it('exposes the three keys in defaultSettings with the documented defaults (true, 0, 7)', () => {
     const defaults = defaultSettings as unknown as Record<string, unknown>;
     expect(
       defaults.downtimeOvernightAuditOnly,
@@ -138,7 +138,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
     ).toBe(7);
   });
 
-  it.fails('the defaults reproduce the documented 00:00–07:00 UTC quiet band', () => {
+  it('the defaults reproduce the documented 00:00–07:00 UTC quiet band', () => {
     const defaults = defaultSettings as unknown as Record<string, unknown>;
     // The band is half-open [start, end): 00:00 in, 07:00 out.
     expect(
@@ -151,7 +151,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
     ).toBe(7);
   });
 
-  it.fails('loadSettings reads valid overnight-band values back', () => {
+  it('loadSettings reads valid overnight-band values back', () => {
     const path = writeConfig({
       downtimeOvernightAuditOnly: false,
       downtimeOvernightStartHour: 22,
@@ -172,7 +172,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
     ).toBe(6);
   });
 
-  it.fails('loadSettings clamps out-of-range and non-integer hours to 0–23 (browseItemCount pattern)', () => {
+  it('loadSettings clamps out-of-range and non-integer hours to 0–23 (browseItemCount pattern)', () => {
     const low = writeConfig({ downtimeOvernightStartHour: -5, downtimeOvernightEndHour: -1 });
     const high = writeConfig({ downtimeOvernightStartHour: 99, downtimeOvernightEndHour: 42 });
     const fractional = writeConfig({
@@ -208,7 +208,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
     ).toBe(6);
   });
 
-  it.fails('loadSettings falls back to the defaults for missing or invalid-typed values', () => {
+  it('loadSettings falls back to the defaults for missing or invalid-typed values', () => {
     const missing = writeConfig({ browseItemCount: 12 });
     const invalid = writeConfig({
       downtimeOvernightAuditOnly: 'false',
@@ -244,7 +244,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
     ).toBe(7);
   });
 
-  it.fails('loadSettings falls back to the defaults for non-finite hours (JSON 1e999 ⇒ Infinity)', () => {
+  it('loadSettings falls back to the defaults for non-finite hours (JSON 1e999 ⇒ Infinity)', () => {
     const path = writeRawConfig(
       '{"downtimeOvernightStartHour": 1e999, "downtimeOvernightEndHour": -1e999}',
     );
@@ -265,7 +265,7 @@ describe('overnight band settings parsing (settings.ts)', () => {
 describe('isHourInOvernightBand — [start, end) membership with wrap-around', () => {
   const DEFAULT_BAND: OvernightBand = { startHour: 0, endHour: 7 };
 
-  it.fails('the default band 0 → 7 admits 00:00–06:59 UTC and excludes 07:00', async () => {
+  it('the default band 0 → 7 admits 00:00–06:59 UTC and excludes 07:00', async () => {
     const isInBand = await loadHelper<BandHelper>('isHourInOvernightBand');
     expect(isInBand(0, DEFAULT_BAND)).toBe(true); // start inclusive
     expect(isInBand(3, DEFAULT_BAND)).toBe(true);
@@ -275,7 +275,7 @@ describe('isHourInOvernightBand — [start, end) membership with wrap-around', (
     expect(isInBand(23, DEFAULT_BAND)).toBe(false);
   });
 
-  it.fails('wrap-around (start > end, e.g. 22 → 6) spans midnight', async () => {
+  it('wrap-around (start > end, e.g. 22 → 6) spans midnight', async () => {
     const isInBand = await loadHelper<BandHelper>('isHourInOvernightBand');
     const band: OvernightBand = { startHour: 22, endHour: 6 };
     expect(isInBand(22, band)).toBe(true); // start inclusive
@@ -287,14 +287,14 @@ describe('isHourInOvernightBand — [start, end) membership with wrap-around', (
     expect(isInBand(12, band)).toBe(false);
   });
 
-  it.fails('start === end is an empty band (no hour is in it)', async () => {
+  it('start === end is an empty band (no hour is in it)', async () => {
     const isInBand = await loadHelper<BandHelper>('isHourInOvernightBand');
     for (let hour = 0; hour < 24; hour += 1) {
       expect(isInBand(hour, { startHour: 5, endHour: 5 })).toBe(false);
     }
   });
 
-  it.fails('fails closed on invalid inputs (never admits an invalid hour or band)', async () => {
+  it('fails closed on invalid inputs (never admits an invalid hour or band)', async () => {
     const isInBand = await loadHelper<BandHelper>('isHourInOvernightBand');
     expect(isInBand(Number.NaN, DEFAULT_BAND)).toBe(false);
     expect(isInBand(24, DEFAULT_BAND)).toBe(false);
