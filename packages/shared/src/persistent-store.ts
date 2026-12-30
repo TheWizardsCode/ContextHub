@@ -117,7 +117,13 @@ export interface LastExportTimestamps {
 // `fingerprint` so a consumer can re-derive the digest under the same schema.
 // It is repaired on open by REQUIRED_COLUMNS below and applied to older stores
 // by the `20261213-add-audit-fingerprint-schema` doctor migration.
-const SCHEMA_VERSION = 11;
+//
+// Version 12 adds the nullable `workitems.findingKey` finding-identity column
+// (WL-0MYA7R7E0002LAEW, parent WL-0MY632TU8006N7W7) and its index; it is
+// repaired on open by REQUIRED_COLUMNS and applied by the
+// `20261230-add-finding-key` doctor migration. Must stay in step with
+// `CURRENT_SCHEMA_VERSION` in `src/migrations/index.ts`.
+const SCHEMA_VERSION = 12;
 
 /**
  * Tables the current code queries without a guard. A store whose `schemaVersion`
@@ -235,6 +241,17 @@ const REQUIRED_COLUMNS: RequiredColumn[] = [
     column: 'startOn',
     ddl: 'ALTER TABLE workitems ADD COLUMN startOn TEXT',
     sentinel: 'startOn_added',
+  },
+  // findingKey (WL-0MYA7R7E0002LAEW): nullable machine-readable finding
+  // identity. Additive only — an older database keeps working the moment it
+  // is opened, with legacy rows reading as `null`/absent and no bulk rewrite.
+  // The sentinel mirrors the `20261230-add-finding-key` doctor migration so
+  // the two paths converge.
+  {
+    table: 'workitems',
+    column: 'findingKey',
+    ddl: 'ALTER TABLE workitems ADD COLUMN findingKey TEXT',
+    sentinel: 'findingKey_added',
   },
 ];
 
@@ -599,6 +616,7 @@ export class SqlitePersistentStore {
         updatedAt TEXT NOT NULL,
         activityAt TEXT,
         startOn TEXT,
+        findingKey TEXT,
         tags TEXT NOT NULL,
         assignee TEXT NOT NULL,
         stage TEXT NOT NULL,
@@ -799,6 +817,17 @@ export class SqlitePersistentStore {
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_workitems_startOn ON workitems(startOn)'
     );
+
+    // findingKey index (WL-0MYA7R7E0002LAEW) — created AFTER the additive
+    // column repair above, for the same reason as `startOn`: on a store that
+    // predates the column, an index statement inside the earlier batch would
+    // fail with "no such column". Idempotent and cheap; the doctor migration
+    // creates the same index so a store upgraded by `wl doctor upgrade` alone
+    // is complete. The finding-key lookup query uses this index instead of
+    // scanning the table.
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_workitems_findingKey ON workitems(findingKey)'
+    );
   }
 
   /**
@@ -937,8 +966,8 @@ export class SqlitePersistentStore {
     // Use INSERT ... ON CONFLICT DO UPDATE to avoid triggering DELETE (which would cascade and remove comments)
     const stmt = this.db.prepare(`
       INSERT INTO workitems
-      (id, title, description, status, priority, sortIndex, parentId, createdAt, updatedAt, activityAt, startOn, tags, assignee, stage, issueType, createdBy, deletedBy, deleteReason, risk, effort, githubIssueNumber, githubIssueId, githubIssueUpdatedAt, needsProducerReview, auditWaiver)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, title, description, status, priority, sortIndex, parentId, createdAt, updatedAt, activityAt, startOn, findingKey, tags, assignee, stage, issueType, createdBy, deletedBy, deleteReason, risk, effort, githubIssueNumber, githubIssueId, githubIssueUpdatedAt, needsProducerReview, auditWaiver)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         description = excluded.description,
@@ -950,6 +979,7 @@ export class SqlitePersistentStore {
         updatedAt = excluded.updatedAt,
         activityAt = excluded.activityAt,
         startOn = excluded.startOn,
+        findingKey = excluded.findingKey,
         tags = excluded.tags,
         assignee = excluded.assignee,
         stage = excluded.stage,
@@ -996,6 +1026,9 @@ export class SqlitePersistentStore {
     // (`startOn ?? createdAt`, WL-0MWMGEPY2004EDZ8) so scheduling queries
     // compare one non-null column and never need COALESCE over two.
     const startOnVal = normalizeStartOn(item.startOn, item.createdAt);
+    // `findingKey` is nullable: an absent or empty value stores NULL so
+    // `--finding-key ""` clears it (WL-0MYA7R7E0002LAEW).
+    const findingKeyVal = item.findingKey ? item.findingKey : null;
     const values: any[] = [
       item.id,
       titleVal,
@@ -1008,6 +1041,7 @@ export class SqlitePersistentStore {
       item.updatedAt,
       activityAtVal,
       startOnVal,
+      findingKeyVal,
       tagsVal,
       item.assignee ?? '',
       item.stage ?? '',
@@ -2698,6 +2732,7 @@ export class SqlitePersistentStore {
         // back-compat is the default, never "blocked"
         // (WL-0MWMGEPY2004EDZ8).
         startOn: normalizeStartOn(row.startOn, row.createdAt) ?? undefined,
+        findingKey: row.findingKey ?? undefined,
         tags: JSON.parse(row.tags),
         assignee: row.assignee,
         stage: row.stage,
@@ -2729,6 +2764,7 @@ export class SqlitePersistentStore {
         updatedAt: row.updatedAt,
         activityAt: row.activityAt || row.updatedAt,
         startOn: normalizeStartOn(row.startOn, row.createdAt) ?? undefined,
+        findingKey: row.findingKey ?? undefined,
         tags: [],
         assignee: row.assignee,
         stage: row.stage,

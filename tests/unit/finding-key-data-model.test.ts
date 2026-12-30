@@ -24,9 +24,12 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import * as path from 'path';
 import Database from 'better-sqlite3';
 import { WorklogDatabase } from '../../src/database.js';
 import { CURRENT_SCHEMA_VERSION, runMigrations } from '../../src/migrations/index.js';
+import { SqlitePersistentStore } from '@worklog/shared/persistent-store';
+import type { WorkItem } from '@worklog/shared/types';
 import { VALID_FIELDS, pickFields } from '@worklog/shared/fields';
 import {
   cliPath,
@@ -94,6 +97,17 @@ describe('findingKey data model', () => {
     );
   }
 
+  function hasFindingKeyIndex(): boolean {
+    return raw(
+      (conn) =>
+        (
+          conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+            .all('idx_workitems_findingKey') as Array<{ name: string }>
+        ).length > 0,
+    );
+  }
+
   /**
    * Simulate a store written before `findingKey` existed: drop any index and
    * the column itself, clear finding sentinels and rewind the recorded schema
@@ -126,6 +140,72 @@ describe('findingKey data model', () => {
 
     expect((item as any).findingKey ?? null).toBeNull();
     expect((db.get(item.id) as any)?.findingKey ?? null).toBeNull();
+  });
+
+  it('round-trips findingKey through the persistent-store row mapping and reads legacy rows as absent', () => {
+    const storeDbPath = path.join(tempDir, 'finding-key-store.db');
+    const fixed = '2026-01-01T00:00:00.000Z';
+    const base: WorkItem = {
+      id: 'TEST-FK-KEYED',
+      title: 'Stored finding',
+      description: '',
+      status: 'open',
+      priority: 'medium',
+      sortIndex: 0,
+      parentId: null,
+      createdAt: fixed,
+      updatedAt: fixed,
+      tags: [],
+      assignee: '',
+      stage: 'idea',
+      issueType: '',
+      createdBy: '',
+      deletedBy: '',
+      deleteReason: '',
+      risk: '',
+      effort: '',
+    };
+
+    const store = new SqlitePersistentStore(storeDbPath);
+    try {
+      store.saveWorkItem({ ...base, findingKey: KEY });
+      store.saveWorkItem({ ...base, id: 'TEST-FK-LEGACY' });
+    } finally {
+      store.close();
+    }
+
+    const rawConn = new Database(storeDbPath);
+    let storedValue: string | null | undefined;
+    try {
+      storedValue = (rawConn
+        .prepare('SELECT findingKey FROM workitems WHERE id = ?')
+        .get('TEST-FK-KEYED') as { findingKey: string | null } | undefined)?.findingKey;
+    } finally {
+      rawConn.close();
+    }
+    expect(storedValue).toBe(KEY);
+
+    const reader = new SqlitePersistentStore(storeDbPath);
+    try {
+      expect(reader.getWorkItem('TEST-FK-KEYED')?.findingKey).toBe(KEY);
+      expect(reader.getWorkItem('TEST-FK-LEGACY')?.findingKey ?? null).toBeNull();
+    } finally {
+      reader.close();
+    }
+
+    // A legacy row with SQL NULL in the additive column reads as null/absent.
+    const nullConn = new Database(storeDbPath);
+    try {
+      nullConn.prepare('UPDATE workitems SET findingKey = NULL WHERE id = ?').run('TEST-FK-KEYED');
+    } finally {
+      nullConn.close();
+    }
+    const legacyReader = new SqlitePersistentStore(storeDbPath);
+    try {
+      expect(legacyReader.getWorkItem('TEST-FK-KEYED')?.findingKey ?? null).toBeNull();
+    } finally {
+      legacyReader.close();
+    }
   });
 
   it.fails('updates findingKey explicitly and clears it to null with an empty string', () => {
@@ -197,7 +277,7 @@ describe('findingKey data model', () => {
     expect(plan.join(' | ')).toContain('idx_workitems_findingKey');
   });
 
-  it.fails('adds findingKey additively on store open, preserving every other column', () => {
+  it('adds findingKey additively on store open, preserving every other column', () => {
     const created = db.create({
       title: 'Pre-migration finding',
       description: 'Original description',
@@ -227,6 +307,15 @@ describe('findingKey data model', () => {
     // Opening the store repairs the additive column.
     db = new WorklogDatabase('TEST', dbPath, jsonlPath, false, false);
     expect(hasFindingKeyColumn()).toBe(true);
+    expect(hasFindingKeyIndex()).toBe(true);
+    expect(
+      raw(
+        (conn) =>
+          (conn
+            .prepare("SELECT value FROM metadata WHERE key = 'findingKey_added'")
+            .get() as { value?: string } | undefined)?.value,
+      ),
+    ).toBe('1');
 
     const reloaded = db.get(created.id) as any;
     expect(reloaded).toBeTruthy();
@@ -249,7 +338,7 @@ describe('findingKey data model', () => {
     expect(reloaded.updatedAt).toBe(created.updatedAt);
   });
 
-  it.fails('adds findingKey and its index via the wl doctor upgrade migration path', () => {
+  it('adds findingKey and its index via the wl doctor upgrade migration path', () => {
     const created = db.create({
       title: 'Doctor-migrated finding',
       description: 'Kept intact',

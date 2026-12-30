@@ -15,7 +15,7 @@ import {
 } from '@worklog/shared/persistent-store';
 
 /** The schema version this build writes once every migration is applied. */
-export const CURRENT_SCHEMA_VERSION = '11';
+export const CURRENT_SCHEMA_VERSION = '12';
 
 /**
  * The preservation store for legacy `workitems.audit` text that cannot be
@@ -522,6 +522,30 @@ export const MIGRATION_CATALOG: MigrationEntry[] = [
         '1',
       );
     }
+  },
+  {
+    id: '20261230-add-finding-key',
+    description:
+      'Add the nullable workitems.findingKey finding-identity column and index it (WL-0MYA7R7E0002LAEW)',
+    safe: true,
+    // The column lives in `workitems`, but the pending check keys on the
+    // sentinel: the persistent store adds a missing `findingKey` column
+    // additively on open (recording `findingKey_added`), and the migration
+    // writes the same sentinel so the two paths converge.
+    requiredColumn: '__meta:findingKey_added',
+    apply: (db: Database.Database) => {
+      if (tablePresent(db, 'workitems')) {
+        const cols = db.prepare(`PRAGMA table_info('workitems')`).all() as any[];
+        if (!cols.some((c) => String(c.name) === 'findingKey')) {
+          db.exec(`ALTER TABLE workitems ADD COLUMN findingKey TEXT`);
+        }
+        // Same index the store creates, so a database upgraded by
+        // `wl doctor upgrade` alone is complete.
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_workitems_findingKey ON workitems(findingKey)`);
+      }
+      const mark = db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)');
+      mark.run('findingKey_added', '1');
+    },
   }
 ];
 

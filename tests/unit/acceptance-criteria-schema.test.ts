@@ -268,7 +268,7 @@ describe('acceptance_criteria schema', () => {
   });
 
   it('bumps the paired version constants by exactly one step', () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe('11');
+    expect(CURRENT_SCHEMA_VERSION).toBe('12');
     const stored = raw(
       (conn) =>
         (conn.prepare("SELECT value FROM metadata WHERE key = 'schemaVersion'").get() as {

@@ -150,6 +150,12 @@ export interface WorkItem {
    */
   startOn?: string;
   /**
+   * First-class machine-readable finding identity (WL-0MYA7R7E0002LAEW, parent
+   * WL-0MYA632TU8006N7W7). Nullable and additive: legacy rows without a value
+   * read as `null`/absent. Empty string clears the field on update.
+   */
+  findingKey?: string | null;
+  /**
    * Last-activity timestamp — moves for any write that touches the item,
    * including comment create/update/delete.
    *
@@ -210,6 +216,9 @@ export interface CreateWorkItemInput {
   /** Earliest instant this item may proceed (ISO-8601); defaults to `createdAt`. */
   startOn?: string;
 
+  /** Machine-readable finding identity; nullable/absent when unset. */
+  findingKey?: string | null;
+
   issueType?: string;
   createdBy?: string;
   deletedBy?: string;
@@ -248,6 +257,11 @@ export interface UpdateWorkItemInput {
    * (WL-0MWMGEPY2004EDZ8).
    */
   startOn?: string;
+  /**
+   * Machine-readable finding identity. An omitted field keeps the stored value;
+   * an explicit empty string clears it to `null`.
+   */
+  findingKey?: string | null;
   /** When present, sets the needsProducerReview flag */
   needsProducerReview?: boolean;
   /**
@@ -288,6 +302,8 @@ export interface WorkItemQuery {
   tags?: string[];
   assignee?: string;
   stage?: string;
+  /** Exact-match filter on the stored `findingKey` (nullable field). */
+  findingKey?: string | null;
 
   issueType?: string;
   createdBy?: string;
