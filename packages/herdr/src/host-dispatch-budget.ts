@@ -1290,6 +1290,43 @@ const DEFAULT_AUDIT_REASON: Readonly<Record<BudgetAuditOp, string>> = {
   heartbeat: 'lease-renewed',
 };
 
+/**
+ * Earliest epoch-ms instant the audit trail accepts as a real wall clock
+ * (`2000-01-01T00:00:00Z`).
+ *
+ * The trail is a wall-clock record: a value below this floor (zero, negative,
+ * NaN, or a small monotonic/faked figure such as `10_000_000` ms) is not a
+ * timestamp, it is a clock defect. The live `~/.herdr/downtime/dispatch-budget.log`
+ * carried `sweep` rows dated `1970-01-01` from vitest fake-timer harnesses
+ * driving a worker tick against the real machine ledger (WL-0MXPECNEM001ZNG8).
+ */
+export const BUDGET_AUDIT_EARLIEST_PLAUSIBLE_MS = Date.UTC(2000, 0, 1);
+
+/** True when `ms` is a plausible wall-clock instant for the audit trail. */
+function isPlausibleAuditInstant(ms: number): boolean {
+  return Number.isFinite(ms) && ms >= BUDGET_AUDIT_EARLIEST_PLAUSIBLE_MS;
+}
+
+/**
+ * The wall-clock instant to stamp on this mutation's audit lines.
+ *
+ * An explicit `opts.now` is honoured only when it is a plausible wall clock;
+ * otherwise the real `Date.now()` is used, and when THAT is implausible too
+ * (a fake-timer harness running against the live ledger — the 1970-row bug)
+ * `null` is returned so the caller writes NO fictional timestamp.
+ */
+function auditInstantOf(opts: HostBudgetOptions): string | null {
+  const supplied = opts.now;
+  if (supplied !== undefined && isPlausibleAuditInstant(supplied)) {
+    return new Date(supplied).toISOString();
+  }
+  const wallClock = Date.now();
+  if (isPlausibleAuditInstant(wallClock)) {
+    return new Date(wallClock).toISOString();
+  }
+  return null;
+}
+
 /** Entries of `kind` (or the whole document for `all`) — the trail's evidence. */
 function auditCountOf(
   entries: readonly HostBudgetEntry[],
@@ -1328,7 +1365,11 @@ function emitBudgetAudit(
 ): void {
   if (emissions.length === 0) return;
   try {
-    const at = new Date(opts.now ?? Date.now()).toISOString();
+    // Never write a fictional (epoch-1970) timestamp: an implausible clock is
+    // normalised to the wall clock, and when no plausible wall clock exists at
+    // all the line is dropped (the trail is fail-open, not a gate).
+    const at = auditInstantOf(opts);
+    if (at === null) return;
     const actor = opts.actor ?? `herdr:${process.pid}`;
     for (const emission of emissions) {
       appendBudgetAuditLine(dir, {

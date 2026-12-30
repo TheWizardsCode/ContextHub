@@ -294,6 +294,13 @@ function lockFilePath(worklogDir: string): string {
  * this SAME function, so a tmp-root worker's first-tick reconcile is
  * sandboxed to its own root instead of mutating the shared machine
  * ledger (WL-0MWJPVWB6002208H) — one policy, one source of truth.
+ *
+ * Non-existent roots are sandboxed too (WL-0MXPECNEM001ZNG8): a
+ * `worklogDir` that does not exist on disk cannot be a production worklog
+ * root, it is a harness placeholder (`/repo`). Resolving it to the machine
+ * dir let fake-timer tests sweep the live dispatch-budget ledger and write
+ * 1970-dated audit rows. Only an explicit `HERDR_COORDINATION_DIR` pin
+ * overrides this.
  */
 export function resolveEffectiveDir(worklogDir: string): string | null {
   const envSet = typeof process.env.HERDR_COORDINATION_DIR === 'string'
@@ -306,6 +313,14 @@ export function resolveEffectiveDir(worklogDir: string): string | null {
   // home file. The AC1 proof test sets HERDR_COORDINATION_DIR so sharing
   // is still proven.
   if (!envSet && isTmpWorklog) return worklogDir;
+  // A worklog root that does not exist on disk is never a production worklog
+  // root — it is a test harness placeholder (`/repo` in the worker harnesses).
+  // Keep it sandboxed to itself instead of resolving to the live machine
+  // coordination dir: otherwise a fake-timer harness tick (`vi.setSystemTime`)
+  // reconciles the REAL budget ledger, sweeps its confirmed entries against
+  // mocked pane lists and writes epoch-1970 audit rows (WL-0MXPECNEM001ZNG8).
+  // An explicit HERDR_COORDINATION_DIR pin still wins (above).
+  if (!envSet && !fs.existsSync(worklogDir)) return worklogDir;
   const machineDir = getMachineCoordinationDir();
   if (machineDir !== null) {
     // Provision the machine dir idempotently; a provisioning failure is

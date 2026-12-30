@@ -23,7 +23,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   DISPATCH_BUDGET_LOG_FILE,
@@ -408,6 +408,83 @@ describe('fail-open — a broken trail never changes a dispatch outcome', () => 
         liveAfter: 1,
       });
       expect(result).toEqual({ ok: false, reason: 'io-error' });
+    });
+  });
+});
+
+// ── Audit timestamps are wall-clock (WL-0MXPECNEM001ZNG8) ──────────────
+//
+// The live trail carried `sweep` rows dated 1970-01-01(02:46:40Z / 00:16:40Z):
+// vitest fake-timer harnesses (`vi.setSystemTime(10_000_000)` / `1_000_000`)
+// drove a worker tick whose reconcile pass resolved the real machine ledger
+// (the harnesses' placeholder cwd `/repo` is not tmp), and the audit writer
+// faithfully serialised the faked clock. These tests pin the writer against
+// that whole class of defect: a sweep row's `at` is the wall-clock instant of
+// the mutation, and no absent or implausible clock (zero, negative, NaN or a
+// fake 10 000 000 ms reading) can ever emit an epoch-1970 row.
+
+describe('audit timestamps are wall-clock (WL-0MXPECNEM001ZNG8)', () => {
+  const NOW = Date.parse('2026-12-30T12:00:00.000Z');
+
+  it('a sweep row records the wall-clock instant of the sweep', async () => {
+    await withMachineDir((dir) => {
+      seedBudgetLedger(dir, [makeBudgetEntry({ itemId: 'WL-SWEPT', paneId: 'p:gone' })]);
+
+      expect(sweepClosedPanes([], { dir, now: NOW })).toMatchObject({ ok: true, reaped: 1 });
+
+      const [swept] = trail(dir);
+      expect(swept.op).toBe('sweep');
+      expect(swept.at).toBe(new Date(NOW).toISOString());
+    });
+  });
+
+  it('an absent now uses the current wall clock', async () => {
+    await withMachineDir((dir) => {
+      seedBudgetLedger(dir, [makeBudgetEntry({ itemId: 'WL-SWEPT', paneId: 'p:gone' })]);
+      const before = Date.now();
+
+      expect(sweepClosedPanes([], { dir })).toMatchObject({ ok: true, reaped: 1 });
+
+      const after = Date.now();
+      const at = Date.parse(trail(dir)[0].at);
+      expect(at).toBeGreaterThanOrEqual(before);
+      expect(at).toBeLessThanOrEqual(after);
+    });
+  });
+
+  it.each([0, -1, 10_000_000, Number.NaN])(
+    'an implausible now (%s) is normalised to the wall clock, never a 1970 row',
+    async (badNow) => {
+      await withMachineDir((dir) => {
+        seedBudgetLedger(dir, [makeBudgetEntry({ itemId: 'WL-SWEPT', paneId: 'p:gone' })]);
+        const before = Date.now();
+
+        expect(sweepClosedPanes([], { dir, now: badNow })).toMatchObject({ ok: true, reaped: 1 });
+
+        const after = Date.now();
+        const line = trail(dir)[0];
+        expect(line.at.startsWith('1970-')).toBe(false);
+        const at = Date.parse(line.at);
+        expect(at).toBeGreaterThanOrEqual(before);
+        expect(at).toBeLessThanOrEqual(after);
+      });
+    },
+  );
+
+  it('a faked clock (vi.setSystemTime(10_000_000)) emits NO 1970 sweep row', async () => {
+    await withMachineDir((dir) => {
+      seedBudgetLedger(dir, [makeBudgetEntry({ itemId: 'WL-SWEPT', paneId: 'p:gone' })]);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(10_000_000);
+
+        // The ledger mutation still happens — the trail is fail-open, not a gate.
+        expect(sweepClosedPanes([], { dir })).toMatchObject({ ok: true, reaped: 1 });
+        // ...but a clock that cannot be wall-clock records no fictional 1970 row.
+        expect(trail(dir)).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

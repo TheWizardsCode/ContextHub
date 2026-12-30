@@ -20,14 +20,17 @@
  * instead of swallowed, and nothing here can change a dispatch decision: the
  * pass never gates and never throws.
  *
- * Test isolation (WL-0MWJPVWB6002208H): the ledger is resolved through the
- * SAME policy as the coordination file (`resolveEffectiveDir`) — a tmp-root
- * worker (every unit-test harness) reconciles its OWN root ledger, so the
- * first-tick pass can never contend with the real worker or parallel vitest
- * workers on the shared `~/.herdr/downtime` lock, and never sweeps real
- * entries against the test mocks' pane list. Production worklog roots
- * resolve to the machine dir exactly as before.
+ * Test isolation (WL-0MWJPVWB6002208H, WL-0MXPECNEM001ZNG8): the ledger is
+ * resolved from the worker's OWN coordination dir when it is coordinated
+ * (`ctx.opts.coordinationDir` — production: the machine dir; harnesses: their
+ * tmp dir), and a legacy uncoordinated worker falls back to
+ * `resolveEffectiveDir(cfg.cwd)`. That resolver sandboxes tmp roots AND
+ * non-existent placeholder roots (`/repo`) to themselves, so a harness tick
+ * with a fake clock never sweeps real entries nor writes epoch-1970 audit
+ * rows; a resolved dir that does not exist is skipped outright.
  */
+
+import { existsSync } from 'node:fs';
 
 import { HOST_BUDGET_RECONCILE_INTERVAL_MS } from './host-dispatch-budget.reconcile.js';
 import { recordDecision } from './downtime-worker.orchestrator-dispatch.js';
@@ -74,11 +77,43 @@ export function maybeRunBudgetReconcilePass(
   ctx.lastBudgetReconcileAt = tickNow;
   void reconcileHostBudgetPass(ctx, cfg, warn);
 }
+/**
+ * Which ledger this reconcile pass targets.
+ *
+ * A COORDINATED worker reconciles the ledger in its OWN coordination dir —
+ * production wiring points that at the machine dir, a unit-test harness at
+ * its tmp dir. It must never be re-derived from the per-dispatch `cfg.cwd`:
+ * the worker harnesses use the non-tmp placeholder `/repo`, which
+ * `resolveEffectiveDir` resolved to the LIVE machine ledger — so a fake-timer
+ * tick (`vi.setSystemTime(10_000_000)`) swept real confirmed entries off it
+ * and wrote epoch-1970 `reconcile-sweep` rows (WL-0MXPECNEM001ZNG8).
+ *
+ * A LEGACY (uncoordinated) worker has only `cfg.cwd`; production wiring
+ * always passes a `coordinationDir`. A `cfg.cwd` that does not exist on disk
+ * is a harness placeholder: `resolveEffectiveDir` sandboxes it to itself and
+ * `null` is returned here (no reconcile at all), so it can never address the
+ * machine ledger.
+ */
+function resolveBudgetReconcileDir(
+  ctx: OrchestratorContext,
+  cfg: OrchestratorConfig,
+): string | null {
+  const dir = ctx.opts.coordinationDir !== undefined
+    ? ctx.opts.coordinationDir
+    : resolveEffectiveDir(cfg.cwd);
+  if (dir === null || !existsSync(dir)) return null;
+  return dir;
+}
+
 export async function reconcileHostBudgetPass(
   ctx: OrchestratorContext,
   cfg: OrchestratorConfig,
   warn: (message: string) => void,
 ): Promise<void> {
+  const dir = resolveBudgetReconcileDir(ctx, cfg);
+  // Nowhere to reconcile (an unresolvable dir, or a placeholder root that is
+  // not a ledger location): skip the whole pass — no pane read, no write.
+  if (dir === null) return;
   const deps = ctx.opts.deps;
   let panes: HostBudgetLivePane[] | undefined;
   let presentPaneIds: Set<string> | undefined;
@@ -115,17 +150,14 @@ export async function reconcileHostBudgetPass(
 
   let outcome;
   try {
-    // Target the SAME dir the coordination file resolves to, not the machine
-    // ledger unconditionally: a tmp-root worker (every unit-test harness) is
-    // sandboxed to its own root, so the first-tick pass can never contend
-    // with the real worker / parallel vitest workers on the shared
-    // `~/.herdr/downtime` lock and never sweeps real ledger entries against
-    // the test mocks' pane list (WL-0MWJPVWB6002208H). Production worklog
-    // roots resolve to the machine dir exactly as before.
+    // Target the worker's own coordination dir (see
+    // `resolveBudgetReconcileDir`): production resolves to the machine dir
+    // exactly as before, while a tmp-root harness stays sandboxed to its own
+    // root and never sweeps the live machine ledger.
     outcome = reconcileBudgetLedger(
       panes,
       {
-        dir: resolveEffectiveDir(cfg.cwd),
+        dir,
         actor: `herdr:${process.pid}`,
       },
       finishedPaneIds,

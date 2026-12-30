@@ -5815,6 +5815,29 @@ which item or pane, or why. Every mutation now writes one JSONL line to
 - `liveBefore` / `liveAfter` — entries of that `kind` before and after the
   mutation; `-1` means unknowable (a repair over unreadable bytes).
 
+**Timestamps are wall-clock only (WL-0MXPECNEM001ZNG8).** `at` is written
+from a plausibility-checked clock: an explicit `now` is honoured only when it
+is a plausible wall-clock epoch-ms value, otherwise `Date.now()` is used, and
+when no plausible wall clock exists at all the line is dropped (the trail is
+fail-open, a row with a fictional timestamp is worse than no row). A
+non-wall-clock `now` (zero, negative, NaN, or a small monotonic/faked figure
+such as `10_000_000` ms) can therefore never emit an epoch-1970 row.
+
+*Historical artefacts:* `~/.herdr/downtime/dispatch-budget.log` (and its
+rotated `.1`…`.3` siblings) contains `sweep` rows dated
+`1970-01-01T02:46:40.000Z` (= 10 000 000 ms) and
+`1970-01-01T00:16:40.000Z` (= 1 000 000 ms) with `reason: "reconcile-sweep"`.
+They are pre-fix history, not live rows: vitest fake-timer harnesses
+(`vi.setSystemTime(10_000_000)` / `1_000_000`) drove a worker tick whose
+reconcile pass resolved the real machine ledger (the harness placeholder cwd
+`/repo` is not tmp) and the audit writer faithfully serialised the faked
+clock. The reconcile pass now targets the worker's own `coordinationDir` (and
+never resolves a non-existent legacy placeholder cwd to the machine ledger),
+and the audit writer refuses implausible clocks. The old rows are **not**
+rewritten in place — they are retained as documented pre-fix artefacts;
+discard any such row when reading the trail as evidence about wall-clock
+timing.
+
 Retention reuses the coordination-log policy (500 lines per file, 3 numbered
 siblings ⇒ 1 501–2 000 retained lines) through the shared rolling-write plan in
 `downtime-log-storage.ts`, so the trail cannot grow without bound. The write is

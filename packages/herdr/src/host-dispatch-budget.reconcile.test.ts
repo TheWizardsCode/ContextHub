@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { getMachineCoordinationDir } from './machine-coordination.js';
+import { resolveEffectiveDir } from './coordination.js';
 
 import {
   HOST_BUDGET_RECONCILE_INTERVAL_MS,
@@ -265,9 +266,13 @@ describe('the worker tick runs the reconciliation at a bounded cadence (AC1)', (
       count?: number;
       records?: { paneId: string; label?: string }[];
     }>,
+    coordinationDir?: string,
   ): OrchestratorContext {
     return {
-      opts: { deps: { getRunningDowntimePanes } },
+      opts: {
+        deps: { getRunningDowntimePanes },
+        ...(coordinationDir !== undefined ? { coordinationDir } : {}),
+      },
       instanceId: 'instance-test',
       lastPaneMonitorAt: 0,
       lastPaneCloseReaperAt: 0,
@@ -275,7 +280,8 @@ describe('the worker tick runs the reconciliation at a bounded cadence (AC1)', (
     } as unknown as OrchestratorContext;
   }
 
-  const cfg = { cwd: '/repo', paneClose: undefined } as unknown as OrchestratorConfig;
+  const cfgFor = (cwd: string): OrchestratorConfig =>
+    ({ cwd, paneClose: undefined }) as unknown as OrchestratorConfig;
 
   it('runs a pass when the cadence has elapsed, and not before', async () => {
     await withMachineDir(async (dir) => {
@@ -286,6 +292,7 @@ describe('the worker tick runs the reconciliation at a bounded cadence (AC1)', (
         records: [{ paneId: 'p:2', label: implementPane('WL-EXTRA') }],
       }));
       const ctx = makeContext(listing);
+      const cfg = cfgFor(dir);
       const firstTick = HOST_BUDGET_RECONCILE_INTERVAL_MS;
 
       runPaneMaintenance(ctx, cfg, firstTick);
@@ -315,11 +322,55 @@ describe('the worker tick runs the reconciliation at a bounded cadence (AC1)', (
       const before = readFileSync(budgetLedgerPath(dir), 'utf8');
       const ctx = makeContext(async () => ({ ok: false }));
 
-      runPaneMaintenance(ctx, cfg, HOST_BUDGET_RECONCILE_INTERVAL_MS);
+      runPaneMaintenance(ctx, cfgFor(dir), HOST_BUDGET_RECONCILE_INTERVAL_MS);
       await new Promise((resolve) => setTimeout(resolve, 20));
 
       expect(readFileSync(budgetLedgerPath(dir), 'utf8')).toBe(before);
     });
+  });
+
+  it('a coordinated worker reconciles its own coordination dir, never the machine ledger (WL-0MXPECNEM001ZNG8)', async () => {
+    // The harness pattern that produced the live epoch-1970 `sweep` rows: a
+    // worker in coordination mode with a tmp `coordinationDir` (+ a mocked
+    // empty/other pane list) but the non-tmp placeholder `cwd: '/repo'`.
+    // Re-deriving the ledger dir from `cfg.cwd` resolved to the LIVE machine
+    // ledger and swept its real confirmed entries, recording the fake-timer
+    // `at` (1970-01-01). The pass must target the worker's coordination dir.
+    await withMachineDir(async (machineDir) => {
+      const coordDir = mkdtempSync(join(tmpdir(), 'reconcile-coord-dir-'));
+      try {
+        writeBudgetLedger(machineDir, [
+          makeBudgetEntry({ itemId: 'WL-MACHINE', paneId: 'p:machine' }),
+        ]);
+        writeBudgetLedger(coordDir, [makeBudgetEntry({ itemId: 'WL-COORD', paneId: 'p:coord' })]);
+        const ctx = makeContext(
+          async () => ({
+            ok: true,
+            count: 1,
+            records: [{ paneId: 'p:other', label: implementPane('WL-EXTRA') }],
+          }),
+          coordDir,
+        );
+
+        runPaneMaintenance(ctx, cfgFor('/repo'), HOST_BUDGET_RECONCILE_INTERVAL_MS);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        // The worker's OWN coordination-dir ledger was reconciled...
+        expect(readBudgetLedger(coordDir)?.entries.some((e) => e.itemId === 'WL-COORD')).toBe(false);
+        // ...and the machine ledger was never the target.
+        expect(readBudgetLedger(machineDir)?.entries.map((e) => e.itemId)).toEqual(['WL-MACHINE']);
+      } finally {
+        rmSync(coordDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('a non-existent placeholder root never resolves to the machine ledger (WL-0MXPECNEM001ZNG8)', () => {
+    // Legacy/unpinned harness: `/repo` does not exist on disk, so it is not a
+    // production worklog root — resolveEffectiveDir keeps it sandboxed to
+    // itself instead of resolving the live machine ledger (where a fake-clock
+    // tick swept real entries and wrote 1970-dated reconcile-sweep rows).
+    expect(resolveEffectiveDir('/repo')).toBe('/repo');
   });
 
   it('a tmp worker root is sandboxed: the pass reconciles the ROOT ledger, never the machine ledger (test isolation)', async () => {
