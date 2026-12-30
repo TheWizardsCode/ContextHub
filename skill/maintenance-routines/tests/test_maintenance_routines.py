@@ -28,10 +28,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-# Make the skill's scripts importable regardless of the invocation directory.
-_SKILL_DIR = Path(__file__).resolve().parent.parent
-if str(_SKILL_DIR / "scripts") not in sys.path:
-    sys.path.insert(0, str(_SKILL_DIR / "scripts"))
+# The skill's scripts directory must be on sys.path before the module under
+# test is imported, so the tests run regardless of the invocation directory.
+# The path is spelled out inline (no module-level assignment before the import)
+# so the import below stays in the import block for linter E402.
+if str(Path(__file__).resolve().parent.parent / "scripts") not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import maintenance_routines as mr
 
