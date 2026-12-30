@@ -56,6 +56,11 @@ import { assertParentAssignmentAcyclicWithLookup } from './parent-cycles.js';
 
 export { PARENT_CYCLE_ERROR_CODE } from './parent-cycles.js';
 
+/** Absent, `null` and `""` all mean "no finding key" and collapse to `null` (WL-0MYA7R8UE000XEXW). */
+function normalizeFindingKey(value: string | null | undefined): string | null {
+  return value === undefined || value === null || value === '' ? null : value;
+}
+
 function assertParentAssignmentAcyclic(
   ctx: WorklogDatabaseContext,
   itemId: string,
@@ -115,6 +120,10 @@ export function create(
     githubIssueUpdatedAt: undefined,
     // default for the new flag
     needsProducerReview: input.needsProducerReview ?? false,
+    // Finding identity (WL-0MYA7R8UE000XEXW): nullable and additive — only
+    // present on the record when supplied with a non-empty value, so a legacy
+    // create keeps the exact pre-findingKey shape.
+    ...(input.findingKey ? { findingKey: input.findingKey } : {}),
   };
 
   ctx.store.saveWorkItem(item);
@@ -295,6 +304,10 @@ export function update(
     startOn: Object.prototype.hasOwnProperty.call(input, 'startOn')
       ? normalizeStartOn(input.startOn, item.createdAt) ?? undefined
       : normalizeStartOn(item.startOn, item.createdAt) ?? undefined,
+    // An omitted `findingKey` keeps the stored value; `""`/null clears it (WL-0MYA7R8UE000XEXW).
+    findingKey: Object.prototype.hasOwnProperty.call(input, 'findingKey')
+      ? normalizeFindingKey(input.findingKey)
+      : item.findingKey,
     githubIssueNumber: item.githubIssueNumber,
     githubIssueId: item.githubIssueId,
     githubIssueUpdatedAt: item.githubIssueUpdatedAt,
@@ -314,6 +327,8 @@ export function update(
     // A scheduling change is a content change: it must bump `updatedAt` so
     // the sync merge sees it as the newest write (WL-0MWMGEPY2004EDZ8).
     'startOn',
+    // A finding-identity change is a real content edit (WL-0MYA7R8UE000XEXW).
+    'findingKey',
   ];
   const fieldsToCompare: (keyof WorkItem)[] = [
     ...contentFieldsToCompare,
@@ -573,6 +588,10 @@ export function list(ctx: WorklogDatabaseContext, query?: WorkItemQuery): WorkIt
     if (query.needsProducerReview !== undefined) {
       items = items.filter(item => Boolean(item.needsProducerReview) === Boolean(query.needsProducerReview));
     }
+    if (query.findingKey !== undefined) {
+      const wanted = normalizeFindingKey(query.findingKey); // null selects unkeyed items
+      items = items.filter(item => normalizeFindingKey(item.findingKey) === wanted);
+    }
   }
 
   return items;
@@ -592,17 +611,27 @@ export function list(ctx: WorklogDatabaseContext, query?: WorkItemQuery): WorkIt
  *  - `startOn`: compared through its *effective* instant (`startOn ??
  *    createdAt`), so a legacy record that omits the field matches a row whose
  *    value was back-filled to `createdAt` (WL-0MWMGEPY2004EDZ8).
+ *  - `findingKey`: normalised through `normalizeFindingKey` (absent/null/blank
+ *    all mean "no key"), so absent-versus-`null` is never a change while a
+ *    key-only edit is a real edit (WL-0MYA7R8UE000XEXW).
  *  - arrays (tags) are compared by value; all other fields use strict
  *    equality.
  *
- * Shared by {@link hasWorkItemChanged} (19-field tracked set, used by
- * import()/upsertItems()) and the no-op guard in {@link update} (18-field
- * set, excluding the GitHub metadata fields).
+ * Shared by {@link hasWorkItemChanged} (the {@link WORK_ITEM_TRACKED_FIELDS}
+ * tracked set, used by import()/upsertItems()) and the no-op guard in
+ * {@link update} (the content field set, excluding the GitHub metadata
+ * fields).
  */
 export function compareTrackedFields(oldItem: WorkItem, newItem: WorkItem, fields: (keyof WorkItem)[]): boolean {
   return fields.some(f => {
     const oldVal = oldItem[f];
     const newVal = newItem[f];
+    if (f === 'findingKey') {
+      // Absent/null/blank all normalise to null: no legacy re-stamp churn, and
+      // a key-only edit IS a real edit (WL-0MYA7R8UE000XEXW).
+      return normalizeFindingKey(oldVal as string | null | undefined) !==
+        normalizeFindingKey(newVal as string | null | undefined);
+    }
     if (f === 'title' || f === 'description') {
       // Whitespace-only differences (trailing newline strip/normalization)
       // are not semantic changes — compare normalized text only.
@@ -650,6 +679,8 @@ export const WORK_ITEM_TRACKED_FIELDS: (keyof WorkItem)[] = [
   // (WL-0MWMGEPY2004EDZ8): without it a `startOn`-only edit is invisible to
   // `import()`/`upsertItems()` and never propagates.
   'startOn',
+  // Keeps a finding-identity edit part of the sync/import delta (WL-0MYA7R8UE000XEXW).
+  'findingKey',
 ];
 
 /**

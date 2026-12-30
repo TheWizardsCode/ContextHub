@@ -503,11 +503,14 @@ export class WorklogDatabase {
     return workItemsModule.getRecentDuplicate(this.ctx, title, windowMs, prefix);
   }
 
-  /**
-   * Get a work item by ID
-   */
+  /** Get a work item by ID. */
   get(id: string): WorkItem | null {
     return workItemsModule.get(this.ctx, id);
+  }
+
+  /** Find items by exact `findingKey` via `idx_workitems_findingKey` (WL-0MYA7R8UE000XEXW). */
+  getByFindingKey(findingKey: string): WorkItem[] {
+    return this.ctx.store.getByFindingKey(findingKey);
   }
 
   /** Conditional update (compare-and-swap). Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML). */
@@ -520,11 +523,7 @@ export class WorklogDatabase {
     return workItemsModule.updateIfMatches(this.ctx, this.ctx.itemHooks, id, input, expected, options);
   }
 
-  /**
-   * Update a work item
-   *
-   * Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML).
-   */
+  /** Update a work item. Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML). */
   update(id: string, input: UpdateWorkItemInput, options: UpdateOptions = {}): WorkItem | null {
     return workItemsModule.update(this.ctx, this.ctx.itemHooks, id, input, options);
   }

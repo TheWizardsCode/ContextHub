@@ -89,8 +89,10 @@ function mergeSameTimestampItems(
   // `startOn` participates exactly like the other mutable fields
   // (WL-0MWMGEPY2004EDZ8): the effective value is resolved by the same
   // default/newest-write-wins rules, so two-way sync can never resurrect a
-  // stale scheduling instant.
-  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'sortIndex', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn'];
+  // stale scheduling instant. `findingKey` joins the same way
+  // (WL-0MYA7R8UE000XEXW): an explicit `null` clear and a set key resolve by
+  // the same default/newest-write-wins rules, so sync never loses a key edit.
+  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'sortIndex', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn', 'findingKey'];
   const mergedFields: string[] = [];
   const fieldDetails: ConflictFieldDetail[] = [];
 
@@ -377,8 +379,10 @@ function mergeDifferentTimestampItems(
   // `startOn` participates exactly like the other mutable fields
   // (WL-0MWMGEPY2004EDZ8): the effective value is resolved by the same
   // default/newest-write-wins rules, so two-way sync can never resurrect a
-  // stale scheduling instant.
-  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'sortIndex', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn'];
+  // stale scheduling instant. `findingKey` joins the same way
+  // (WL-0MYA7R8UE000XEXW): a newer key edit propagates and an older one never
+  // overrides the newer value.
+  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'sortIndex', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn', 'findingKey'];
   const mergedFields: string[] = [];
   const conflictedFields: string[] = [];
   const fieldDetails: ConflictFieldDetail[] = [];

@@ -10,9 +10,8 @@
  *  - an absent value versus an explicit `null` does NOT read as a change
  *    (no legacy re-stamp churn).
  *
- * Test-first: new-behaviour specs are RED-pinned with `it.fails` until the
- * schema/store items land; the compatibility specs that already hold stay
- * normal `it` so a regression is caught immediately.
+ * Test-first: these specs were RED-pinned with `it.fails` until the schema and
+ * store items landed (WL-0MYA7R8UE000XEXW); all are now green normal `it`.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -98,7 +97,7 @@ describe('findingKey JSONL export/import', () => {
     cleanupTempDir(tempDir);
   });
 
-  it.fails('exports findingKey and round-trips it unchanged through import', () => {
+  it('exports findingKey and round-trips it unchanged through import', () => {
     const keyed = db.create({ title: 'Keyed finding', findingKey: KEY } as any);
     const exportPath = createTempJsonlPath(tempDir);
 
@@ -120,7 +119,7 @@ describe('findingKey JSONL export/import', () => {
     expect((items[0] as KeyedItem).findingKey ?? null).toBeNull();
   });
 
-  it.fails('propagates a findingKey-only edit through db.import', () => {
+  it('propagates a findingKey-only edit through db.import', () => {
     const original = makeItem({ id: 'TEST-IMPORT', findingKey: null });
     db.import([original as WorkItem]);
     expect((db.get(original.id) as KeyedItem | null)?.findingKey ?? null).toBeNull();
@@ -157,7 +156,7 @@ describe('findingKey JSONL export/import', () => {
 });
 
 describe('findingKey two-way sync merge', () => {
-  it.fails('propagates a newer remote findingKey-only edit', () => {
+  it('propagates a newer remote findingKey-only edit', () => {
     const local = makeItem({
       id: 'TEST-SYNC',
       findingKey: null,
@@ -176,7 +175,7 @@ describe('findingKey two-way sync merge', () => {
     expect(merged[0].updatedAt).toBe(remote.updatedAt);
   });
 
-  it.fails('resolves a same-timestamp findingKey divergence by strategy', () => {
+  it('resolves a same-timestamp findingKey divergence by strategy', () => {
     const local = makeItem({ id: 'TEST-TIE', findingKey: KEY });
     const remote = makeItem({ id: 'TEST-TIE', findingKey: KEY_ALT });
 
@@ -191,7 +190,7 @@ describe('findingKey two-way sync merge', () => {
     expect((localWins.merged[0] as KeyedItem).findingKey).toBe(KEY);
   });
 
-  it.fails('propagates a findingKey-only edit through merge, export and import', () => {
+  it('propagates a findingKey-only edit through merge, export and import', () => {
     const local = makeItem({
       id: 'TEST-ROUND',
       findingKey: null,

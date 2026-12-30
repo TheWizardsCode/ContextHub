@@ -19,7 +19,9 @@
  *
  * Test-first: new-behaviour specs are RED-pinned with `it.fails` until the
  * schema/store/CLI children land; each implementation child flips the
- * applicable `it.fails(` -> `it(`. Legacy-compatibility specs that already
+ * applicable `it.fails(` -> `it(`. The schema and store specs are green; the
+ * `wl show --json` CLI spec stays `it.fails` until the CLI child
+ * (WL-0MYA7R9K1006P6UQ) lands. Legacy-compatibility specs that already
  * hold stay normal `it` so a regression is caught immediately.
  */
 
@@ -128,7 +130,7 @@ describe('findingKey data model', () => {
     conn.prepare("UPDATE metadata SET value = '11' WHERE key = 'schemaVersion'").run();
   }
 
-  it.fails('round-trips findingKey through create and get', () => {
+  it('round-trips findingKey through create and get', () => {
     const item = db.create({ title: 'Keyed finding', findingKey: KEY } as any);
 
     expect((item as any).findingKey).toBe(KEY);
@@ -208,7 +210,7 @@ describe('findingKey data model', () => {
     }
   });
 
-  it.fails('updates findingKey explicitly and clears it to null with an empty string', () => {
+  it('updates findingKey explicitly and clears it to null with an empty string', () => {
     const item = db.create({ title: 'Mutable finding' });
 
     const updated = db.update(item.id, { findingKey: KEY } as any);
@@ -220,7 +222,7 @@ describe('findingKey data model', () => {
     expect((db.get(item.id) as any)?.findingKey ?? null).toBeNull();
   });
 
-  it.fails('leaves findingKey byte-identical across title and description updates', () => {
+  it('leaves findingKey byte-identical across title and description updates', () => {
     const item = db.create({ title: 'Immutable finding', findingKey: KEY_DIGEST } as any);
 
     db.update(item.id, { title: 'Renamed finding' });
@@ -233,7 +235,7 @@ describe('findingKey data model', () => {
     expect(Buffer.from(stored.findingKey).equals(Buffer.from(KEY_DIGEST))).toBe(true);
   });
 
-  it.fails('exposes findingKey through VALID_FIELDS and pickFields', () => {
+  it('exposes findingKey through VALID_FIELDS and pickFields', () => {
     expect(VALID_FIELDS).toContain('findingKey');
 
     const item = db.create({ title: 'Projected finding', findingKey: KEY } as any);
@@ -242,7 +244,7 @@ describe('findingKey data model', () => {
     expect(projected).toEqual({ id: item.id, findingKey: KEY });
   });
 
-  it.fails('filters db.list by findingKey', () => {
+  it('filters db.list by findingKey', () => {
     const keyed = db.create({ title: 'Keyed', findingKey: KEY } as any);
     db.create({ title: 'Unkeyed' });
     const other = db.create({ title: 'Other keyed', findingKey: KEY_DIGEST } as any);
@@ -252,7 +254,7 @@ describe('findingKey data model', () => {
     expect(matches.map((item) => item.id)).not.toContain(other.id);
   });
 
-  it.fails('getByFindingKey returns matching items through idx_workitems_findingKey', () => {
+  it('getByFindingKey returns matching items through idx_workitems_findingKey', () => {
     const first = db.create({ title: 'First keyed', findingKey: KEY } as any);
     const second = db.create({ title: 'Second keyed', findingKey: KEY } as any);
     const other = db.create({ title: 'Other keyed', findingKey: KEY_DIGEST } as any);

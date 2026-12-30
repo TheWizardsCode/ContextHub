@@ -139,14 +139,15 @@ describe('pickFields', () => {
         'parentId',
         'needsProducerReview',
         'sortIndex',
+        'findingKey',
       ])
     );
   });
 
   it('VALID_FIELDS has no unexpected entries', () => {
-    // 15 after `startOn` was added as a first-class stored field
-    // (WL-0MWMGEPY2004EDZ8).
-    expect(VALID_FIELDS).toHaveLength(15);
+    // 16 after `findingKey` was added as a first-class stored field
+    // (WL-0MYA7R8UE000XEXW).
+    expect(VALID_FIELDS).toHaveLength(16);
   });
 
   it('error message for unknown fields excludes id from valid fields list', () => {

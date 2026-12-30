@@ -1139,6 +1139,27 @@ export class SqlitePersistentStore {
   }
 
   /**
+   * Find the work items whose stored `findingKey` equals `findingKey`.
+   *
+   * Queries the indexed `findingKey` column directly (`idx_workitems_findingKey`)
+   * rather than loading every row and filtering in memory, so the lookup stays
+   * an index seek (WL-0MYA7R8UE000XEXW). Ordered by id for a deterministic
+   * result. Soft-deleted rows are included — filtering those is a caller
+   * policy (`isSoftDeleted`), not a property of the lookup.
+   *
+   * @param findingKey - Exact stored key; an empty string matches nothing.
+   * @returns The matching work items (possibly more than one).
+   */
+  getByFindingKey(findingKey: string): WorkItem[] {
+    if (!findingKey) return [];
+    const stmt = this.db.prepare(
+      'SELECT * FROM workitems WHERE findingKey = ? ORDER BY id'
+    );
+    const rows = stmt.all(findingKey) as any[];
+    return rows.map(row => this.rowToWorkItem(row));
+  }
+
+  /**
    * Count work items
    */
   countWorkItems(): number {
