@@ -30,6 +30,7 @@ import {
   PRODUCER_REVIEW_GROUPS,
   PRODUCER_REVIEW_SOURCES,
   assembleProducerReviewProvenance,
+  buildProducerReviewProvenancePayload,
   classifyProducerReviewProvenance,
   formatProducerReviewAge,
   isProducerReviewAnswer,
@@ -283,6 +284,49 @@ describe('assembleProducerReviewProvenance', () => {
     expect(table.groups['needs-producer-input']).toEqual(['WL-B', 'WL-C']);
     expect(table.counts).toEqual({ 'can-clear-now': 1, 'needs-producer-input': 2 });
     expect(table.total).toBe(3);
+  });
+});
+
+describe('buildProducerReviewProvenancePayload (structured provenance)', () => {
+  it('returns the structured fields for an audit-reject flag', () => {
+    const auditedAt = new Date(NOW - (2 * 24 + 3) * HOUR).toISOString();
+    const payload = buildProducerReviewProvenancePayload(
+      itemInput({ audit: { readyToClose: false, auditedAt } }),
+    );
+    expect(payload).toEqual({
+      source: 'audit-reject',
+      flagAgeMs: (2 * 24 + 3) * HOUR,
+      flagAge: '2d 3h',
+      evidenceKind: 'audit',
+      evidenceReference: `audit:${auditedAt}`,
+      clearingCommand: 'wl reviewed WL-TEST00000000000 false',
+    });
+  });
+
+  it('fails closed for a no-evidence flag (manual/none, unknown age)', () => {
+    const payload = buildProducerReviewProvenancePayload(itemInput());
+    expect(payload).toEqual({
+      source: 'manual',
+      flagAgeMs: null,
+      flagAge: 'unknown',
+      evidenceKind: 'none',
+      evidenceReference: 'none',
+      clearingCommand: 'wl reviewed WL-TEST00000000000 false',
+    });
+  });
+
+  it('fails closed for an ambiguous (untimeable) verdict', () => {
+    const payload = buildProducerReviewProvenancePayload(
+      itemInput({ audit: { readyToClose: false, auditedAt: null } }),
+    );
+    expect(payload).toEqual({
+      source: 'ambiguous',
+      flagAgeMs: null,
+      flagAge: 'unknown',
+      evidenceKind: 'audit',
+      evidenceReference: 'audit:(no timestamp)',
+      clearingCommand: 'wl reviewed WL-TEST00000000000 false',
+    });
   });
 });
 

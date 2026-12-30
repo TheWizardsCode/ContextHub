@@ -520,3 +520,42 @@ export function formatProducerReviewAge(flagAgeMs: number | null): string {
   const hours = totalHours % 24;
   return `${days}d ${hours}h`;
 }
+
+/**
+ * The structured provenance payload for one flagged item — the machine-
+ * readable counterpart of the explanation's provenance lines
+ * (SA-0MY3683YZ008T21G). Every field comes from the ONE rule above: `source`,
+ * `flagAgeMs` and the deciding evidence (`evidenceKind` / `evidenceReference`)
+ * are the verdict's own values, `flagAge` is {@link formatProducerReviewAge}
+ * and `clearingCommand` is the recorded clearing action. Read-only: no I/O,
+ * no mutation of the input.
+ */
+export interface ProducerReviewProvenancePayload {
+  /** The flag source (`audit-reject`, `question-loop`, `ambiguous`, …). */
+  source: ProducerReviewProvenanceKind;
+  /** Age measured from the deciding evidence; `null` = unknown (fail-closed). */
+  flagAgeMs: number | null;
+  /** `flagAgeMs` rendered for humans (e.g. `2d 3h`, `unknown`). */
+  flagAge: string;
+  /** Which evidence field the verdict keys on. */
+  evidenceKind: ProducerReviewEvidence['kind'];
+  /** Stable evidence locator (`audit:<iso>`, `comment:<id>`, `none`, …). */
+  evidenceReference: string;
+  /** The exact command that clears the flag. */
+  clearingCommand: string;
+}
+
+/** Build the structured provenance payload from the ONE provenance rule. */
+export function buildProducerReviewProvenancePayload(
+  input: ProducerReviewProvenanceInput,
+): ProducerReviewProvenancePayload {
+  const verdict = classifyProducerReviewProvenance(input);
+  return {
+    source: verdict.source,
+    flagAgeMs: verdict.flagAgeMs,
+    flagAge: formatProducerReviewAge(verdict.flagAgeMs),
+    evidenceKind: verdict.evidence.kind,
+    evidenceReference: verdict.evidence.reference,
+    clearingCommand: `wl reviewed ${verdict.id} false`,
+  };
+}

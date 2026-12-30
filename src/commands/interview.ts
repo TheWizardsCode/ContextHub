@@ -98,6 +98,7 @@ import {
   type ProducerReviewExplanationResult,
 } from '../interview/explanation.js';
 import { EXTRACTION_TIMEOUT_MS } from '../interview/extraction.js';
+import { buildProducerReviewProvenancePayload } from '@worklog/shared/producer-review-provenance';
 import {
   runInterview,
   type InterviewOutcome,
@@ -318,17 +319,22 @@ export default function register(
         fallbackNoticeEmitted = true;
       };
 
+      /** Read the explanation evidence once so explanation and provenance share `now`. */
+      const explanationDeps = () => ({
+        comments: db.getCommentsForWorkItem(item.id),
+        auditResult: db.getAuditResult(item.id),
+        acceptanceCriteria: db.getAcceptanceCriteria(item.id),
+        now: Date.now(),
+        chatClient,
+        noLlm,
+      });
+
       /** Explanation for the flagged no-question cases, else null. */
-      const explanationFor = async (): Promise<string | null> => {
+      const explanationFor = async (
+        providedDeps?: ReturnType<typeof explanationDeps>,
+      ): Promise<string | null> => {
         if (!item.needsProducerReview || !(noSection || noQuestions)) return null;
-        const deps = {
-          comments: db.getCommentsForWorkItem(item.id),
-          auditResult: db.getAuditResult(item.id),
-          acceptanceCriteria: db.getAcceptanceCriteria(item.id),
-          now: Date.now(),
-          chatClient,
-          noLlm,
-        };
+        const deps = providedDeps ?? explanationDeps();
         // `--json` must remain byte-for-byte valid: never emit progress.
         if (jsonMode) {
           const result = await buildProducerReviewExplanationResult(item, deps);
@@ -350,12 +356,24 @@ export default function register(
 
       // ── Non-interactive JSON mode: no prompts, no mutation ───────────
       if (jsonMode) {
-        const explanation = await explanationFor();
+        const evidence = item.needsProducerReview ? explanationDeps() : null;
+        const explanation = await explanationFor(evidence ?? undefined);
+        // Structured provenance from the ONE shared rule
+        // (SA-0MY3683YZ008T21G): never re-derived in this command.
+        const producerReviewProvenance = evidence
+          ? buildProducerReviewProvenancePayload({
+              item,
+              comments: evidence.comments,
+              audit: evidence.auditResult,
+              now: evidence.now,
+            })
+          : null;
         output.json({
           success: true,
           workItemId: item.id,
           needsProducerReview: item.needsProducerReview,
           producerReviewExplanation: explanation,
+          producerReviewProvenance,
           noSection,
           noQuestions,
           total: pairs.length,

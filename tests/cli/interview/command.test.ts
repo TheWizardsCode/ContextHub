@@ -154,6 +154,137 @@ describe('interview --json (non-interactive)', () => {
   });
 });
 
+describe('interview --json structured provenance (SA-0MY3683YZ008T21G)', () => {
+  /** Register the command with a JSON-capturing output and mocked evidence. */
+  function setupProvenance(options: {
+    needsProducerReview?: boolean;
+    comments?: any[];
+    auditResult?: any;
+    description?: string;
+  } = {}) {
+    const ctx = createTestContext();
+    const jsonOutput: any[] = [];
+    ctx.output = {
+      json: (data: any) => { jsonOutput.push(data); },
+      success: () => {},
+      error: () => {},
+    };
+    const id = ctx.utils.createSampleItem({});
+    ctx.utils.db.update(id, {
+      description: options.description ?? '# Task\n\nNo clarifying section here.',
+      title: 'Provenance task',
+      needsProducerReview: options.needsProducerReview ?? true,
+    });
+    const baseGetDatabase = ctx.utils.getDatabase;
+    ctx.utils.getDatabase = (prefix?: string) => ({
+      ...baseGetDatabase(prefix),
+      getCommentsForWorkItem: () => options.comments ?? [],
+      getAuditResult: () => options.auditResult ?? null,
+      getAcceptanceCriteria: () => [],
+    });
+    registerInterview(ctx as any, {
+      chatClientFactory: () => null,
+      progressOutStream: { write: () => undefined },
+    });
+    return { ctx, id, jsonOutput };
+  }
+
+  it('exposes structured provenance for a flagged audit-reject item', async () => {
+    const auditedAt = new Date(
+      Date.now() - (2 * 24 + 3) * 60 * 60 * 1000,
+    ).toISOString();
+    const { ctx, id, jsonOutput } = setupProvenance({
+      auditResult: { readyToClose: false, auditedAt },
+    });
+
+    const before = Date.now();
+    await ctx.runCli(['interview', id, '--json', '--no-llm']);
+    const after = Date.now();
+
+    expect(jsonOutput).toHaveLength(1);
+    const payload = jsonOutput[0];
+    // Existing fields are unchanged.
+    expect(payload.success).toBe(true);
+    expect(payload.workItemId).toBe(id);
+    expect(payload.needsProducerReview).toBe(true);
+    expect(typeof payload.producerReviewExplanation).toBe('string');
+    // Structured provenance from the shared rule.
+    const provenance = payload.producerReviewProvenance;
+    expect(provenance).toMatchObject({
+      source: 'audit-reject',
+      flagAge: '2d 3h',
+      evidenceKind: 'audit',
+      evidenceReference: `audit:${auditedAt}`,
+      clearingCommand: `wl reviewed ${id} false`,
+    });
+    const expectedMin = before - Date.parse(auditedAt);
+    const expectedMax = after - Date.parse(auditedAt);
+    expect(provenance.flagAgeMs).toBeGreaterThanOrEqual(expectedMin);
+    expect(provenance.flagAgeMs).toBeLessThanOrEqual(expectedMax);
+    // The payload is valid JSON and the item is not mutated.
+    expect(JSON.parse(JSON.stringify(payload))).toEqual(payload);
+    const stored = ctx.utils.db.get(id);
+    expect(stored.needsProducerReview).toBe(true);
+    expect(stored.description).toContain('No clarifying section here.');
+  });
+
+  it('fails closed for an ambiguous (untimeable) provenance verdict', async () => {
+    const { ctx, id, jsonOutput } = setupProvenance({
+      auditResult: { readyToClose: false, auditedAt: null },
+    });
+
+    await ctx.runCli(['interview', id, '--json', '--no-llm']);
+
+    expect(jsonOutput).toHaveLength(1);
+    const payload = jsonOutput[0];
+    expect(payload.needsProducerReview).toBe(true);
+    expect(typeof payload.producerReviewExplanation).toBe('string');
+    expect(payload.producerReviewProvenance).toEqual({
+      source: 'ambiguous',
+      flagAgeMs: null,
+      flagAge: 'unknown',
+      evidenceKind: 'audit',
+      evidenceReference: 'audit:(no timestamp)',
+      clearingCommand: `wl reviewed ${id} false`,
+    });
+    expect(JSON.parse(JSON.stringify(payload))).toEqual(payload);
+    expect(ctx.utils.db.get(id).needsProducerReview).toBe(true);
+  });
+
+  it('fails closed for a flagged item with no evidence at all', async () => {
+    const { ctx, id, jsonOutput } = setupProvenance({ auditResult: null });
+
+    await ctx.runCli(['interview', id, '--json', '--no-llm']);
+
+    expect(jsonOutput).toHaveLength(1);
+    expect(jsonOutput[0].producerReviewProvenance).toEqual({
+      source: 'manual',
+      flagAgeMs: null,
+      flagAge: 'unknown',
+      evidenceKind: 'none',
+      evidenceReference: 'none',
+      clearingCommand: `wl reviewed ${id} false`,
+    });
+    expect(ctx.utils.db.get(id).needsProducerReview).toBe(true);
+  });
+
+  it('returns null provenance for an unflagged item', async () => {
+    const { ctx, id, jsonOutput } = setupProvenance({
+      needsProducerReview: false,
+    });
+
+    await ctx.runCli(['interview', id, '--json', '--no-llm']);
+
+    expect(jsonOutput).toHaveLength(1);
+    const payload = jsonOutput[0];
+    expect(payload.needsProducerReview).toBe(false);
+    expect(payload.producerReviewExplanation).toBeNull();
+    expect(payload.producerReviewProvenance).toBeNull();
+    expect(JSON.parse(JSON.stringify(payload))).toEqual(payload);
+    expect(ctx.utils.db.get(id).needsProducerReview).toBe(false);
+  });
+});
+
 describe('interview no-questions interactive path', () => {
   function setupInteractive(options: {
     description?: string;
