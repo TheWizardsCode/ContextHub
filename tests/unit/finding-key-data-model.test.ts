@@ -17,12 +17,12 @@
  *    rewriting existing rows, and the `wl doctor upgrade` migration path adds
  *    the column + index too.
  *
- * Test-first: new-behaviour specs are RED-pinned with `it.fails` until the
- * schema/store/CLI children land; each implementation child flips the
- * applicable `it.fails(` -> `it(`. The schema and store specs are green; the
- * `wl show --json` CLI spec stays `it.fails` until the CLI child
- * (WL-0MYA7R9K1006P6UQ) lands. Legacy-compatibility specs that already
- * hold stay normal `it` so a regression is caught immediately.
+ * Test-first: new-behaviour specs were RED-pinned with `it.fails` until the
+ * schema/store/CLI children landed; each implementation child flipped the
+ * applicable `it.fails(` -> `it(`. The `wl show --json` CLI spec was flipped
+ * by the CLI child (WL-0MYA7R9K1006P6UQ) once the flags and filter landed.
+ * Legacy-compatibility specs that already hold stay normal `it` so a
+ * regression is caught immediately.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -389,7 +389,7 @@ describe('findingKey on wl show --json', () => {
     leaveTempDir(state);
   });
 
-  it.fails('returns findingKey from wl show --json for a created item', async () => {
+  it('returns findingKey from wl show --json for a created item', async () => {
     const created = JSON.parse(
       (await execAsync(
         `tsx ${cliPath} --json create -t "Keyed finding" --finding-key "${KEY}"`,

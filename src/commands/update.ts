@@ -31,6 +31,7 @@ import { applyAuditLifecycle, type AuditLifecyclePreservedReason } from '../audi
 import { loadStatusStageRules, normalizeStatusValue } from '../status-stage-rules.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
+import { parseFindingKeyOption, FINDING_KEY_FLAG } from '../validators/finding-key.js';
 import { downgradeCriticalIfTerminal, isTerminalState } from '../terminal-priority.js';
 import { withStoreMutationLock } from '../mutation-lock.js';
 // Shared soft-delete predicate (WL-0MW7S20IC001F3AP): the write-side guard must
@@ -63,6 +64,7 @@ export default function register(ctx: PluginContext): void {
     .option('--deleted-by <deletedBy>', 'New deleted by (interoperability field)')
     .option('--delete-reason <deleteReason>', 'New delete reason (interoperability field)')
     .option('--start-on <ISO-8601>', `New earliest instant the item may be worked on (WL-0MWM0FDZK007BAD0): a full ISO-8601 timestamp with an explicit timezone, e.g. ${START_ON_UTC_EXAMPLE} or ${START_ON_TIMEZONE_EXAMPLE}; an offset is accepted and normalised to UTC. Pass "" to clear it back to the item's createdAt.`)
+    .option(`${FINDING_KEY_FLAG} <key>`, `New machine-readable finding identity (WL-0MYA7R9K1006P6UQ): the stable content-based form <rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>], e.g. "complexity:src/foo.ts". Rejected shapes: an absolute path, a .worklog/worktrees/<id>/ prefix, or a trailing :<line> number. Pass "" to clear it to null.`)
     .option('--force-start-on <reason>', 'Override the startOn claim guard (WL-0MWMGEUT10056MUI): claim an item whose startOn has not been reached. The claim proceeds and a comment records the actor, this reason and the overridden startOn. Only meaningful on a claim (--status in-progress or a non-empty --assignee).')
     .option('--needs-producer-review <true|false>', 'Set needsProducerReview flag (true|false|yes|no)')
     .option('--audit <text>', 'Legacy alias for --audit-text')
@@ -79,14 +81,14 @@ export default function register(ctx: PluginContext): void {
       // --no-re-sort: skip auto re-sort
       // --re-sort-sync: force synchronous re-sort (blocking)
       // Normalize re-sort flags from commander/options
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','findingKey','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync']);
       // Robust detection of --no-re-sort that accepts multiple forms Commander
       // may expose (`noReSort`, `reSort: false`) and also checks raw argv.
       const cliNoReSort = process.argv.includes('--no-re-sort') || process.argv.includes('--noReSort');
       const reSortNo = (((normalized.options as any)?.noReSort === true) || ((normalized.options as any)?.reSort === false) || cliNoReSort);
       const reSortSync = Boolean((normalized.options as any)?.reSortSync);
       const knownOptionKeys = [
-        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync'
+        'title','description','descriptionFile','status','ifStatus','ifStage','ifAssignee','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','forceStartOn','findingKey','needsProducerReview','audit','auditText','auditFile','auditFingerprint','preserveLifecycle','demoteDelivered','prefix','noReSort','reSortSync'
       ];
       const argsHint = rawArgs.map(a => Array.isArray(a) ? `array(${a.length})` : `${typeof a}:${String(a).slice(0,100)}`);
       if (process.env.WL_DEBUG_UPDATE_ACTION) {
@@ -226,6 +228,26 @@ export default function register(ctx: PluginContext): void {
         }
         startOnCandidate = parsedStartOn.value;
       }
+      // `--finding-key` (WL-0MYA7R9K1006P6UQ): validated once, globally, before
+      // any id is written — an invalid identity fails the whole command and
+      // leaves every item untouched. The clear form (`""`) is a meaningful
+      // value: the store turns it into `null`.
+      let findingKeyCandidate: string | null | undefined;
+      if (hasProvided('findingKey')) {
+        const parsedFindingKey = parseFindingKeyOption(String(options.findingKey ?? ''));
+        if (!parsedFindingKey.ok) {
+          output.error(parsedFindingKey.message, {
+            success: false,
+            error: 'invalid-finding-key',
+            message: parsedFindingKey.message,
+            flag: FINDING_KEY_FLAG,
+            value: parsedFindingKey.value,
+            reason: parsedFindingKey.reason,
+          });
+          process.exit(1);
+        }
+        findingKeyCandidate = parsedFindingKey.clear ? null : parsedFindingKey.value;
+      }
       const auditCandidate = hasProvided('auditText') ? options.auditText : (hasProvided('audit') ? options.audit : undefined);
       // `--force-start-on <reason>` (WL-0MWMGEUT10056MUI): the audited override
       // of the startOn claim guard. Read only when the flag was actually
@@ -326,6 +348,7 @@ export default function register(ctx: PluginContext): void {
         if (deletedByCandidate !== undefined) updates.deletedBy = deletedByCandidate;
         if (deleteReasonCandidate !== undefined) updates.deleteReason = deleteReasonCandidate;
         if (startOnCandidate !== undefined) updates.startOn = startOnCandidate;
+        if (findingKeyCandidate !== undefined) updates.findingKey = findingKeyCandidate;
         if (needsProducerReviewCandidate !== undefined) updates.needsProducerReview = needsProducerReviewCandidate;
 
         // Soft-delete guard (SA-0MUJBLZC60085DI9 AC1): a soft-deleted work

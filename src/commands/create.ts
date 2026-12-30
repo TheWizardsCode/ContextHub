@@ -13,6 +13,7 @@ import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMe
 import { AUDIT_CONTENT_FINGERPRINT_SCHEMA, computeContentFingerprint, resolveFingerprintAcceptanceCriteria } from '../audit-fingerprint.js';
 import { normalizePriority, CANONICAL_PRIORITIES } from '../validators/priority.js';
 import { parseStartOnOption, START_ON_FLAG, START_ON_TIMEZONE_EXAMPLE, START_ON_UTC_EXAMPLE } from '../validators/start-on.js';
+import { parseFindingKeyOption, FINDING_KEY_FLAG } from '../validators/finding-key.js';
 import { isAutomationAuthoredChild } from '../automation.js';
 import {
   IN_REVIEW_STAGE,
@@ -77,6 +78,7 @@ export default function register(ctx: PluginContext): void {
     .option('--deleted-by <deletedBy>', 'Deleted by (interoperability field)')
     .option('--delete-reason <deleteReason>', 'Delete reason (interoperability field)')
     .option('--start-on <ISO-8601>', `Earliest instant the item may be worked on (WL-0MWM0FDZK007BAD0): a full ISO-8601 timestamp with an explicit timezone, e.g. ${START_ON_UTC_EXAMPLE} or ${START_ON_TIMEZONE_EXAMPLE}; an offset is accepted and normalised to UTC. Default: the item's createdAt. Pass "" to keep the createdAt default.`)
+    .option(`${FINDING_KEY_FLAG} <key>`, `Machine-readable finding identity (WL-0MYA7R9K1006P6UQ): the stable content-based form <rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>], e.g. "complexity:src/foo.ts". Rejected shapes: an absolute path, a .worklog/worktrees/<id>/ prefix, or a trailing :<line> number. Pass "" to leave it unset.`)
     .option('--needs-producer-review <true|false>', 'Set needsProducerReview flag for the new item (true|false|yes|no)')
     .option('--audit <text>', 'Legacy alias for --audit-text')
     .option('--audit-text <text>', 'Set structured audit text. First non-empty line must be "Ready to close: Yes" or "Ready to close: No" (see docs/AUDIT_STATUS.md)')
@@ -89,7 +91,7 @@ export default function register(ctx: PluginContext): void {
     .option('--dedup-window <duration>', 'Dedup match window: recent non-terminal same-title items created within this window are reused instead of creating a twin (e.g. 30s, 5m, 1h; default 5m)')
     .action(async (...rawArgs: any[]) =>
       withStoreMutationLock(ctx.dataPath, async () => {
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync','allowDuplicate','dedupWindow']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','findingKey','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync','allowDuplicate','dedupWindow']);
       let options: CreateOptions = normalized.options as any || {};
       utils.requireInitialized();
       const db = utils.getDatabase(options.prefix);
@@ -193,6 +195,26 @@ export default function register(ctx: PluginContext): void {
           process.exit(1);
         }
         startOnValue = parsedStartOn.clear ? undefined : parsedStartOn.value;
+      }
+
+      // `--finding-key` (WL-0MYA7R9K1006P6UQ): acceptance-shape validation runs
+      // before any write, so a malformed identity never creates an item. The
+      // clear form (`""`) simply leaves the new item unkeyed.
+      let findingKeyValue: string | undefined;
+      if (normalized.provided.has('findingKey')) {
+        const parsedFindingKey = parseFindingKeyOption(String(options.findingKey ?? ''));
+        if (!parsedFindingKey.ok) {
+          output.error(parsedFindingKey.message, {
+            success: false,
+            error: 'invalid-finding-key',
+            message: parsedFindingKey.message,
+            flag: FINDING_KEY_FLAG,
+            value: parsedFindingKey.value,
+            reason: parsedFindingKey.reason,
+          });
+          process.exit(1);
+        }
+        findingKeyValue = parsedFindingKey.clear ? undefined : parsedFindingKey.value;
       }
 
       let auditTextInput = options.auditText ?? options.audit;
@@ -334,6 +356,7 @@ export default function register(ctx: PluginContext): void {
           deletedBy: options.deletedBy || '',
           deleteReason: options.deleteReason || '',
           startOn: startOnValue,
+          findingKey: findingKeyValue,
           needsProducerReview: (options.needsProducerReview !== undefined) ?
             (['true','yes','1'].includes(String(options.needsProducerReview).toLowerCase())) :
             false,

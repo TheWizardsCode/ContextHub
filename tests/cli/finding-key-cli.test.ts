@@ -16,9 +16,9 @@
  *    changes it;
  *  - `--help` for create/update/list documents the flag/filter.
  *
- * Test-first: new-behaviour specs are RED-pinned with `it.fails` until the
- * CLI/validator/store children land; each implementation child flips the
- * applicable `it.fails(` -> `it(`.
+ * Test-first: these specs were RED-pinned with `it.fails` and flipped to
+ * plain `it(` by the CLI child (WL-0MYA7R9K1006P6UQ) once the flags and filter
+ * landed.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -82,7 +82,7 @@ describe('wl --finding-key CLI', () => {
     return `${failure.stdout ?? ''}${failure.stderr ?? ''}`;
   }
 
-  it.fails('persists --finding-key on create and returns it from show/list JSON', async () => {
+  it('persists --finding-key on create and returns it from show/list JSON', async () => {
     const created = await createItem('Keyed finding', `--finding-key "${KEY}"`);
     expect(created.findingKey).toBe(KEY);
 
@@ -94,7 +94,7 @@ describe('wl --finding-key CLI', () => {
     expect(listedItem.findingKey).toBe(KEY);
   });
 
-  it.fails('sets --finding-key on update and clears it to null with ""', async () => {
+  it('sets --finding-key on update and clears it to null with ""', async () => {
     const created = await createItem('Mutable finding');
 
     const set = await runJson(`update ${created.id} --finding-key "${KEY}"`);
@@ -108,7 +108,7 @@ describe('wl --finding-key CLI', () => {
     expect((await showItem(created.id)).findingKey ?? null).toBeNull();
   });
 
-  it.fails('filters wl list --finding-key to only the matching item(s)', async () => {
+  it('filters wl list --finding-key to only the matching item(s)', async () => {
     const keyed = await createItem('Keyed finding', `--finding-key "${KEY}"`);
     const keyedTwin = await createItem('Second keyed finding', `--finding-key "${KEY}"`);
     const other = await createItem('Other keyed finding', `--finding-key "${KEY_ALT}"`);
@@ -121,7 +121,7 @@ describe('wl --finding-key CLI', () => {
     expect(ids).not.toContain(unkeyed.id);
   });
 
-  it.fails('rejects each malformed key on create without creating anything', async () => {
+  it('rejects each malformed key on create without creating anything', async () => {
     for (const { raw, reason } of FORBIDDEN) {
       const text = await expectFailure(`create -t "Bad key item" --finding-key "${raw}"`);
       expect(text, raw).toContain('--finding-key');
@@ -132,7 +132,7 @@ describe('wl --finding-key CLI', () => {
     expect(JSON.parse(stdout).count).toBe(0);
   });
 
-  it.fails('rejects each malformed key on update and leaves the item untouched', async () => {
+  it('rejects each malformed key on update and leaves the item untouched', async () => {
     const created = await createItem('Stable finding', `--finding-key "${KEY}"`);
     const before = await showItem(created.id);
 
@@ -147,7 +147,7 @@ describe('wl --finding-key CLI', () => {
     expect(after.updatedAt).toBe(before.updatedAt);
   });
 
-  it.fails('keeps findingKey byte-identical across title and --description-file edits', async () => {
+  it('keeps findingKey byte-identical across title and --description-file edits', async () => {
     const descPath = path.join(state.tempDir, 'description.md');
     fs.writeFileSync(descPath, '## Summary\nOriginal description.\n');
 
@@ -175,7 +175,7 @@ describe('wl --finding-key CLI', () => {
     expect((await showItem(created.id)).findingKey).toBe(KEY_ALT);
   });
 
-  it.fails('documents --finding-key in create/update/list --help', async () => {
+  it('documents --finding-key in create/update/list --help', async () => {
     for (const command of ['create', 'update', 'list']) {
       const { stdout } = await execAsync(`tsx ${cliPath} ${command} --help`);
       expect(stdout, `${command} --help`).toContain('--finding-key');

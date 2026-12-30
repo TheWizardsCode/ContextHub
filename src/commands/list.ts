@@ -20,6 +20,7 @@ import {
 } from '../not-started.js';
 import { displayItemTree, displayItemTreeWithFormat, humanFormatWorkItem, humanFormatProjected, resolveFormat, createHierarchyOrderComparator } from './helpers.js';
 import { compareInReviewItems } from './grouping.js';
+import { parseFindingKeyOption, FINDING_KEY_FLAG } from '../validators/finding-key.js';
 
 export default function register(ctx: PluginContext): void {
   const { program, output, utils } = ctx;
@@ -40,6 +41,7 @@ export default function register(ctx: PluginContext): void {
     .option('--stage <stage>', 'Filter by stage')
     .option(INCLUDE_NOT_STARTED_FLAG, 'Include items whose startOn is in the future (excluded by default)')
     .option(`${STARTS_BEFORE_FLAG} <iso>`, 'Include not-yet-started items starting before this ISO-8601 instant')
+    .option(`${FINDING_KEY_FLAG} <key>`, `Filter by exact machine-readable finding identity (WL-0MYA7R9K1006P6UQ): the stable content-based form <rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>], e.g. "complexity:src/foo.ts". Rejected shapes: an absolute path, a .worklog/worktrees/<id>/ prefix, or a trailing :<line> number. Pass "" to select unkeyed items.`)
     .option('--needs-producer-review [value]', 'Filter by needsProducerReview flag (true|false|yes|no; default true when omitted)')
     .option('-f, --fields <fields>', 'Comma-separated list of fields to include in output (id always included)')
     .option('--prefix <prefix>', 'Override the default prefix')
@@ -104,6 +106,32 @@ export default function register(ctx: PluginContext): void {
       }
       if (options.assignee) query.assignee = options.assignee;
       if (options.stage) query.stage = options.stage;
+      // `--finding-key` (WL-0MYA7R9K1006P6UQ, parent AC4): exact-match filter on
+      // the stored `findingKey`. Validated through the shared validator so a
+      // malformed value fails loudly instead of matching nothing; a concrete
+      // key is resolved through the store's indexed lookup rather than a scan.
+      let findingKeyCandidates: WorkItem[] | undefined;
+      if (options.findingKey !== undefined) {
+        const parsedFindingKey = parseFindingKeyOption(String(options.findingKey ?? ''));
+        if (!parsedFindingKey.ok) {
+          output.error(parsedFindingKey.message, {
+            success: false,
+            error: 'invalid-finding-key',
+            message: parsedFindingKey.message,
+            flag: FINDING_KEY_FLAG,
+            value: parsedFindingKey.value,
+            reason: parsedFindingKey.reason,
+          });
+          process.exit(1);
+        }
+        if (parsedFindingKey.clear) {
+          // Blank selects the unkeyed items (stored `findingKey` null).
+          query.findingKey = null;
+        } else {
+          // Served by the indexed store lookup (`idx_workitems_findingKey`).
+          findingKeyCandidates = db.getByFindingKey(parsedFindingKey.value);
+        }
+      }
       if (options.needsProducerReview !== undefined) {
         if (options.needsProducerReview === true) {
           query.needsProducerReview = true;
@@ -121,7 +149,22 @@ export default function register(ctx: PluginContext): void {
         }
       }
       
-      let items = db.list(query);
+      let items: WorkItem[];
+      if (findingKeyCandidates !== undefined) {
+        // The indexed lookup supplied the candidates; the remaining query
+        // predicates (status, priority, tags, …) still apply, applied through
+        // the store's own `list` so both paths agree on every filter.
+        const { findingKey: _omitFindingKey, ...otherQuery } = query;
+        const hasOtherPredicates = Object.values(otherQuery).some(v => v !== undefined);
+        if (hasOtherPredicates) {
+          const allowedIds = new Set(db.list(otherQuery).map(item => item.id));
+          items = findingKeyCandidates.filter(item => allowedIds.has(item.id));
+        } else {
+          items = findingKeyCandidates;
+        }
+      } else {
+        items = db.list(query);
+      }
 
       // Default exclusion of not-yet-started items (`startOn` in the future),
       // with `--include-not-started` / `--starts-before` as the opt-in

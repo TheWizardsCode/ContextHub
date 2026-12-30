@@ -30,6 +30,8 @@ export interface CreateOptions {
   deleteReason?: string;
   /** Earliest instant the item may proceed (full ISO-8601; offset accepted, normalised to UTC). Omit for the `createdAt` default; "" keeps the default. */
   startOn?: string;
+  /** Machine-readable finding identity (`--finding-key`); "" leaves it unset */
+  findingKey?: string;
   /** Accepts true|false|yes|no to set needsProducerReview flag for the new item */
   needsProducerReview?: string;
   /** Legacy audit flag (kept for compatibility) */
@@ -60,6 +62,8 @@ export interface ListOptions {
   tags?: string;
   assignee?: string;
   stage?: string;
+  /** Exact-match filter on the stored findingKey (`--finding-key`); "" selects unkeyed items */
+  findingKey?: string;
   /** 'true'|'false'|'yes'|'no' (string form from CLI); parsed to boolean by command */
   needsProducerReview?: string | boolean;
   /** Include deleted items in list output when present */
@@ -112,6 +116,8 @@ export interface UpdateOptions {
   tags?: string;
   assignee?: string;
   stage?: string;
+  /** New machine-readable finding identity (`--finding-key`); "" clears it to null */
+  findingKey?: string;
   /** Accepts true|false|yes|no to set needsProducerReview flag */
   needsProducerReview?: string;
   risk?: string;
