@@ -78,7 +78,7 @@ export default function register(ctx: PluginContext): void {
     .option('--deleted-by <deletedBy>', 'Deleted by (interoperability field)')
     .option('--delete-reason <deleteReason>', 'Delete reason (interoperability field)')
     .option('--start-on <ISO-8601>', `Earliest instant the item may be worked on (WL-0MWM0FDZK007BAD0): a full ISO-8601 timestamp with an explicit timezone, e.g. ${START_ON_UTC_EXAMPLE} or ${START_ON_TIMEZONE_EXAMPLE}; an offset is accepted and normalised to UTC. Default: the item's createdAt. Pass "" to keep the createdAt default.`)
-    .option(`${FINDING_KEY_FLAG} <key>`, `Machine-readable finding identity (WL-0MYA7R9K1006P6UQ): the stable content-based form <rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>], e.g. "complexity:src/foo.ts". Rejected shapes: an absolute path, a .worklog/worktrees/<id>/ prefix, or a trailing :<line> number. Pass "" to leave it unset.`)
+    .option(`${FINDING_KEY_FLAG} <key>`, `Machine-readable finding identity (WL-0MYA7R9K1006P6UQ): the stable content-based form <rule-or-smell-code>:<repository-relative-path>[:<normalised symbol or code-span digest>], e.g. "complexity:src/foo.ts". Rejected shapes: an absolute path, a .worklog/worktrees/<id>/ prefix, or a trailing :<line> number. Pass "" to leave it unset. Identity dedupe runs BEFORE the title guard (WL-0MY9AWG2U0085U4Q): a create whose key matches an existing item reuses it in any status (JSON outcome "reused"); a deleted match is refused with JSON outcome "duplicate-suppressed" and no new item. --allow-duplicate bypasses both guards.`)
     .option('--needs-producer-review <true|false>', 'Set needsProducerReview flag for the new item (true|false|yes|no)')
     .option('--audit <text>', 'Legacy alias for --audit-text')
     .option('--audit-text <text>', 'Set structured audit text. First non-empty line must be "Ready to close: Yes" or "Ready to close: No" (see docs/AUDIT_STATUS.md)')
@@ -87,11 +87,12 @@ export default function register(ctx: PluginContext): void {
     .option('--prefix <prefix>', 'Override the default prefix')
     .option('--no-re-sort', 'Skip automatic re-sort after creating the item')
     .option('--re-sort-sync', 'Force a synchronous re-sort after creating the item', false)
-    .option('--allow-duplicate', 'Allow creating a new item even when a recent non-terminal item with the same title exists (bypasses the dedup guard)')
-    .option('--dedup-window <duration>', 'Dedup match window: recent non-terminal same-title items created within this window are reused instead of creating a twin (e.g. 30s, 5m, 1h; default 5m)')
+    .option('--occurrence-comment <text>', 'Occurrence/evidence comment appended ONCE to a matched item (identity or title dedupe); an identical comment already on the item is not duplicated (idempotent, WL-0MY9AWG2U0085U4Q). JSON reports matchedAction: "occurrence-comment-appended" or "occurrence-comment-unchanged". Ignored when a new item is created.')
+    .option('--allow-duplicate', 'Bypass BOTH dedupe guards and create deliberately (WL-0MY9AWG2U0085U4Q): identity (finding-key) dedupe and the recent same-title guard below are both skipped, and the JSON outcome is "created".')
+    .option('--dedup-window <duration>', 'Title-guard match window (applies AFTER identity dedupe): recent non-terminal same-title items created within this window are reused instead of creating a twin (e.g. 30s, 5m, 1h; default 5m). Identity (finding-key) dedupe is status-agnostic and ignores this window.')
     .action(async (...rawArgs: any[]) =>
       withStoreMutationLock(ctx.dataPath, async () => {
-      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','findingKey','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync','allowDuplicate','dedupWindow']);
+      const normalized = normalizeActionArgs(rawArgs, ['title','description','descriptionFile','status','priority','parent','tags','assignee','stage','risk','effort','issueType','createdBy','deletedBy','deleteReason','startOn','findingKey','needsProducerReview','audit','auditText','auditFile','auditFingerprint','prefix','noReSort','reSortSync','occurrenceComment','allowDuplicate','dedupWindow']);
       let options: CreateOptions = normalized.options as any || {};
       utils.requireInitialized();
       const db = utils.getDatabase(options.prefix);
@@ -303,44 +304,24 @@ export default function register(ctx: PluginContext): void {
 
       const parentId = utils.normalizeParentId(options.parent, options.prefix);
 
-      // ── Dedup guard (WL-0MSTNG2QF0049B97) ──────────────────────────
-      // Retrying an identical `wl create` (common when agents lose the tool
-      // result to output trimming) must return the existing recent
-      // non-terminal same-title item instead of creating a byte-identical
-      // twin. Only the title is compared (case/whitespace-insensitive) — a
-      // match is reused regardless of other flags. Bypass with
-      // `--allow-duplicate` when a genuinely new item is needed.
+      // ── Identity-first dedupe (WL-0MY9AWG2U0085U4Q, WL-0MSTNG2QF0049B97) ──
+      // A single atomic store entry point (BEGIN IMMEDIATE) runs identity
+      // (finding-key) dedupe BEFORE the recent same-title guard, then creates:
+      //  - identity match, non-deleted → reused (any status)
+      //  - identity match, deleted → duplicate-suppressed (no new item)
+      //  - recent same-title match → reused (title guard unchanged)
+      //  - otherwise → created
+      // `--allow-duplicate` bypasses both guards and creates deliberately.
       const dedupWindowMs = parseDedupWindowMs(options.dedupWindow ?? DEFAULT_DEDUP_WINDOW_MS);
       if (Number.isNaN(dedupWindowMs) || dedupWindowMs < 0) {
         const message = `Invalid --dedup-window value "${options.dedupWindow}". Expected a duration like "30s", "5m", "1h" or raw milliseconds.`;
         output.error(message, { success: false, error: 'invalid-dedup-window' });
         process.exit(1);
       }
-      if (!options.allowDuplicate) {
-        const existing = db.getRecentDuplicate(options.title, dedupWindowMs);
-        if (existing) {
-          if (utils.isJsonMode()) {
-            output.json({
-              id: existing.id,
-              success: true,
-              duplicate: true,
-              duplicateOf: existing.id,
-              workItem: existing,
-            });
-          } else {
-            // ID first so output trimming (tail / E2BIG) cannot hide it
-            // (RCA fix #2, WL-0MSU8E2YA0059GEA).
-            console.log(`ID: ${existing.id}`);
-            console.log(`Duplicate of ${existing.id} (title matched)`);
-            console.log(humanFormatWorkItem(existing, db, resolveFormat(program)));
-          }
-          return;
-        }
-      }
 
-      let item: WorkItem;
+      let result: ReturnType<typeof db.createWithDedupe>;
       try {
-        item = db.createWithNextSortIndex({
+        result = db.createWithDedupe({
           title: options.title,
           description: description,
           status: normalizedStatus as WorkItemStatus,
@@ -360,7 +341,7 @@ export default function register(ctx: PluginContext): void {
           needsProducerReview: (options.needsProducerReview !== undefined) ?
             (['true','yes','1'].includes(String(options.needsProducerReview).toLowerCase())) :
             false,
-        });
+        }, { allowDuplicate: Boolean(options.allowDuplicate), dedupWindowMs });
       } catch (error) {
         if (!isParentCycleError(error)) {
           throw error;
@@ -373,6 +354,58 @@ export default function register(ctx: PluginContext): void {
         });
         process.exit(1);
       }
+
+      // ── Matched outcomes: reused / duplicate-suppressed ─────────────
+      if (result.outcome !== 'created') {
+        const matched = result.workItem;
+        // An identity match is only possible when a finding key was supplied
+        // (the identity guard runs first), so a match under a keyed create is
+        // an identity match; an unkeyed create can only match on title.
+        const identityMatched = Boolean(findingKeyValue);
+
+        // `--occurrence-comment` (WL-0MY9AWG2U0085U4Q): append the evidence
+        // comment once to the matched item; an identical comment already
+        // present means no duplicate is appended (idempotent).
+        let matchedAction: 'occurrence-comment-appended' | 'occurrence-comment-unchanged' | undefined;
+        const occurrenceComment = typeof options.occurrenceComment === 'string' ? options.occurrenceComment : undefined;
+        if (occurrenceComment) {
+          const existingComments = db.getCommentsForWorkItem(matched.id) || [];
+          if (existingComments.some((c) => c.comment === occurrenceComment)) {
+            matchedAction = 'occurrence-comment-unchanged';
+          } else {
+            db.createComment({ workItemId: matched.id, author: 'wl', comment: occurrenceComment });
+            matchedAction = 'occurrence-comment-appended';
+          }
+        }
+
+        if (utils.isJsonMode()) {
+          output.json({
+            id: matched.id,
+            success: true,
+            duplicate: true,
+            outcome: result.outcome,
+            duplicateOf: result.duplicateOf,
+            matchedStatus: result.matchedStatus,
+            ...(matchedAction ? { matchedAction } : {}),
+            workItem: matched,
+          });
+        } else {
+          // ID first so output trimming (tail / E2BIG) cannot hide it
+          // (RCA fix #2, WL-0MSU8E2YA0059GEA).
+          console.log(`ID: ${matched.id}`);
+          if (result.outcome === 'duplicate-suppressed') {
+            console.log(`Duplicate suppressed: item ${matched.id} (status: ${result.matchedStatus}) already carries this identity; use --allow-duplicate to create a new item anyway`);
+          } else if (identityMatched) {
+            console.log(`Reused existing item ${matched.id} (identity matched)`);
+          } else {
+            console.log(`Duplicate of ${matched.id} (title matched — item reused)`);
+          }
+          console.log(humanFormatWorkItem(matched, db, resolveFormat(program)));
+        }
+        return;
+      }
+
+      const item: WorkItem = result.workItem;
 
       // Back-fill the criteria extracted from the description before the
       // audit is persisted, so a create-time audit hashes the same rows the
@@ -450,6 +483,7 @@ export default function register(ctx: PluginContext): void {
         output.json({
           id: item.id,
           success: true,
+          outcome: 'created',
           workItem: refreshed,
           ...(promotedAncestors.length > 0 ? { promotedAncestors } : {}),
           ...(demotedParent ? { demotedParent } : {}),

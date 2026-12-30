@@ -110,7 +110,9 @@ describe('wl --finding-key CLI', () => {
 
   it('filters wl list --finding-key to only the matching item(s)', async () => {
     const keyed = await createItem('Keyed finding', `--finding-key "${KEY}"`);
-    const keyedTwin = await createItem('Second keyed finding', `--finding-key "${KEY}"`);
+    // Identity dedupe (WL-0MY9AWG2U0085U4Q) reuses an existing keyed item, so a
+    // deliberate same-key twin requires --allow-duplicate.
+    const keyedTwin = await createItem('Second keyed finding', `--finding-key "${KEY}" --allow-duplicate`);
     const other = await createItem('Other keyed finding', `--finding-key "${KEY_ALT}"`);
     const unkeyed = await createItem('Unkeyed finding');
 

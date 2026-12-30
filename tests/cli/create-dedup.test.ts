@@ -12,11 +12,10 @@
  * ## Identity-keyed dedupe contract (WL-0MY9AWD9T000NHYR)
  *
  * Test-first slice for parent WL-0MY632V5D0062V8D. The new-behaviour specs at
- * the bottom are **RED-pinned with `it.fails(...)`** (repo convention, cf.
- * `tests/unit/finding-key-data-model.test.ts`): they fail until the CLI child
- * (`WL-0MY9AWG2U0085U4Q`) and its store dependency land, keeping the tree
- * green for the finish and dev-push gates. The CLI child flips `it.fails(`
- * -> `it(`.
+ * the bottom were RED-pinned with `it.fails(...)` (repo convention, cf.
+ * `tests/unit/finding-key-data-model.test.ts`) until the CLI child
+ * (`WL-0MY9AWG2U0085U4Q`) landed; the CLI child flipped `it.fails(` -> `it(`
+ * and the specs are now live.
  *
  * Pinned CLI surface:
  *
@@ -241,7 +240,7 @@ describe('wl create dedup guard', () => {
   // ── Identity-keyed dedupe (RED-pinned, WL-0MY9AWD9T000NHYR) ────────────
 
   for (const status of ['open', 'blocked', 'in-progress', 'completed'] as const) {
-    it.fails(`identity dedupe reuses a ${status} match without creating a new item`, async () => {
+    it(`identity dedupe reuses a ${status} match without creating a new item`, async () => {
       const first = await createKeyedItem(status, `First ${status}`);
       const retry = await createJson(`Retry ${status}`, `--finding-key "${IDENTITY_KEY}"`);
       expect(retry.success).toBe(true);
@@ -256,7 +255,7 @@ describe('wl create dedup guard', () => {
     });
   }
 
-  it.fails('identity dedupe suppresses a deleted match without creating a new item', async () => {
+  it('identity dedupe suppresses a deleted match without creating a new item', async () => {
     const first = await createKeyedItem('deleted', 'Deleted finding');
     const retry = await createJson('Retry deleted', `--finding-key "${IDENTITY_KEY}"`);
     expect(retry.success).toBe(true);
@@ -268,7 +267,7 @@ describe('wl create dedup guard', () => {
     expect(list.count).toBe(1);
   });
 
-  it.fails('--allow-duplicate overrides both identity and title dedupe', async () => {
+  it('--allow-duplicate overrides both identity and title dedupe', async () => {
     const first = await createJson('Same Finding', `--finding-key "${IDENTITY_KEY}"`);
     expect(first.outcome).toBe('created');
     const second = await createJson(
@@ -281,7 +280,7 @@ describe('wl create dedup guard', () => {
     expect(list.count).toBe(2);
   });
 
-  it.fails('an identity match wins when a title match also exists', async () => {
+  it('an identity match wins when a title match also exists', async () => {
     const titleMatch = await createJson('Shared Title');
     expect(titleMatch.outcome).toBe('created');
     const identityMatch = await createJson('Other Title', `--finding-key "${IDENTITY_KEY}"`);
@@ -295,7 +294,7 @@ describe('wl create dedup guard', () => {
     expect(list.count).toBe(2);
   });
 
-  it.fails('appends one occurrence comment on a match and is idempotent on repeat', async () => {
+  it('appends one occurrence comment on a match and is idempotent on repeat', async () => {
     const first = await createJson('Occurrence Finding', `--finding-key "${IDENTITY_KEY}"`);
     expect(first.outcome).toBe('created');
     const occurrence = 'observed again at rev abc123';
@@ -322,7 +321,7 @@ describe('wl create dedup guard', () => {
     expect(list.count).toBe(1);
   });
 
-  it.fails('human mode prints the matched ID first and names --allow-duplicate when suppressed', async () => {
+  it('human mode prints the matched ID first and names --allow-duplicate when suppressed', async () => {
     const created = await createJson('Human Finding', `--finding-key "${IDENTITY_KEY}"`);
     expect(created.outcome).toBe('created');
     const id = created.workItem.id;
@@ -342,7 +341,7 @@ describe('wl create dedup guard', () => {
     expect(suppressed.stdout).toContain('--allow-duplicate');
   });
 
-  it.fails('identity dedupe works against an external --worklog-dir store', async () => {
+  it('identity dedupe works against an external --worklog-dir store', async () => {
     const externalRoot = createTempDir();
     try {
       writeConfig(externalRoot, 'External Project', 'EXT');

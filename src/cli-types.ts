@@ -47,9 +47,11 @@ export interface CreateOptions {
   noReSort?: boolean;
   /** Force a synchronous re-sort when run (blocks until complete) */
   reSortSync?: boolean;
-  /** Bypass the dedup guard: create a new item even when a recent non-terminal same-title item exists */
+  /** Occurrence/evidence comment appended once to a matched item (idempotent) */
+  occurrenceComment?: string;
+  /** Bypass both dedupe guards (identity/finding-key and recent same-title): create deliberately */
   allowDuplicate?: boolean;
-  /** Dedup match window duration (e.g. "30s", "5m", "1h", or raw ms); default "5m" */
+  /** Title-guard match window duration (e.g. "30s", "5m", "1h", or raw ms); default "5m" — applies after identity dedupe */
   dedupWindow?: string;
 }
 
