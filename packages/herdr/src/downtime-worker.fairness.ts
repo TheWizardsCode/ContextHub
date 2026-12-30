@@ -116,6 +116,8 @@ export interface HeldEntryTerminalHold {
   cooldown: boolean;
   budget: boolean;
   inFlight: boolean;
+  overnight: boolean;
+  auditEligibleDepth?: number;
 }
 
 /** Map a retained held-demand entry's `heldReason` onto the terminal hold flags. */
@@ -126,6 +128,10 @@ export function heldEntryTerminalHold(entry: CoordinationEntry): HeldEntryTermin
     cooldown: reason === 'non-terminal-cooldown',
     budget: reason === 'attempt-budget-exhausted',
     inFlight: reason === 'in-flight-hold' || reason === 'in-flight-pane',
+    overnight: reason === 'overnight-audit-hold',
+    ...(typeof entry.auditEligibleDepth === 'number'
+      ? { auditEligibleDepth: entry.auditEligibleDepth }
+      : {}),
   };
 }
 

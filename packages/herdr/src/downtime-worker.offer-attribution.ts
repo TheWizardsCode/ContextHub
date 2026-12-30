@@ -183,6 +183,8 @@ export type EmptyOfferReason =
   | 'code-freeze'
   /** Every rejection was the deep review-queue hold. */
   | 'review-queue-hold'
+  /** Every rejection was the overnight audit-only hold. */
+  | 'overnight-audit-hold'
   /** Every rejection was the per-item/per-kind attempt budget. */
   | 'attempt-budget-exhausted'
   /** Every rejection was the critical in-flight guard. */
@@ -236,6 +238,8 @@ export interface EmptyOfferAttribution {
   dominantGate?: DispatchGateToken;
   /** Per-gate rejection counts, so "which gate dominated" is exact. */
   gateCounts?: Partial<Record<DispatchGateToken, number>>;
+  /** Audit-eligible depth that armed the overnight audit-only hold (evidence). */
+  auditEligibleDepth?: number;
 }
 
 /**
@@ -246,6 +250,7 @@ export interface EmptyOfferAttribution {
 const SOLE_GATE_REASON: Partial<Record<DispatchGateToken, EmptyOfferReason>> = {
   'code-freeze': 'code-freeze',
   'review-queue-hold': 'review-queue-hold',
+  'overnight-audit-hold': 'overnight-audit-hold',
   'attempt-budget-exhausted': 'attempt-budget-exhausted',
   'in-flight-pane': 'in-flight-hold',
   'non-terminal-cooldown': 'non-terminal-cooldown',

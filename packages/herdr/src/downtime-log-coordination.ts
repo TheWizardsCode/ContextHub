@@ -172,6 +172,8 @@ export interface CoordinationLogEntry {
   heldAssignees?: string[];
   dominantGate?: string;
   gateCounts?: Record<string, number>;
+  /** Audit-eligible depth that armed an overnight audit-only hold (evidence). */
+  auditEligibleDepth?: number;
   /**
    * Per-offer dispatch-time rejections (WL-0MVR8FKMU009XTED AC2): recorded on
    * the terminal decision entry so every coordination entry the leader

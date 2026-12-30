@@ -35,7 +35,7 @@ import { clampDowntimeAuditBatchMax } from './downtime-worker.clamps.js';
 import { HOST_BUDGET_AUDIT_REASON } from './downtime-log-budget.js';
 import { CHILD_READINESS_HOLD_REASON } from './child-readiness-hold.js';
 import {
-  REVIEW_QUEUE_HOLD_REASON,
+  OVERNIGHT_AUDIT_HOLD_REASON, REVIEW_QUEUE_HOLD_REASON,
   auditItemEligible,
   auditPinAdmits,
   fetchExtendedHerdrItems,
@@ -488,7 +488,7 @@ export async function dispatchDowntimeWork(
     // work exists, so the fallback is unreachable there and will be removed
     // once the suite is fully on Herdr-head stubs.
     {
-      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, childrenHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
+      const flags = { auditInFlight, auditCheckFailed, auditCheckError: undefined, freshnessSkip, reviewHeld: false, cooldownHeld: false, budgetExhausted: false, cpuHeld: false, overnightHeld: false, childrenHeld: false, auditHostSaturated, hostBudgetReason: auditHostBudgetReason, hostBudget: auditHostBudget, hostBudgetDetail: auditHostBudgetDetail, hostBudgetRetryAfterS: auditHostRetryAfterS, dependencyLookupReason: undefined as string | undefined };
       const head = await deps.getHerdrListHead(opts.cwd, sprintWindow);
       if (!head.ok) return { dispatched: false, reason: 'wl-error', error: (head as { error?: string }).error, command: 'getHerdrListHead' };
       if (head.items.length > 0) {
@@ -557,6 +557,7 @@ export async function dispatchDowntimeWork(
         const auditCheckError = flags.auditCheckError;
         freshnessSkip = flags.freshnessSkip;
         const reviewHeld = flags.reviewHeld;
+        const overnightHeld = flags.overnightHeld;
         const cooldownHeld = flags.cooldownHeld;
         const budgetExhausted = flags.budgetExhausted;
         const childrenHeld = flags.childrenHeld;
@@ -602,6 +603,7 @@ export async function dispatchDowntimeWork(
           return finalize({ dispatched: false, reason: 'audit-in-flight' });
         }
         if (auditCheckFailed) return finalize({ dispatched: false, reason: 'wl-error', error: auditCheckError, command: 'getActiveAudit' });
+        if (overnightHeld) return finalize({ dispatched: false, reason: OVERNIGHT_AUDIT_HOLD_REASON, auditEligibleDepth: auditDepth }); // documented rung: after CPU, before review-queue
         // Deep review queue held the only remaining (non-critical implement)
         // candidates: neutral 'review-queue-hold', NEVER 'no-candidate' — no
         // cooldown while audits drain the queue (WL-0MTTSWC1X005P4VD AC2).

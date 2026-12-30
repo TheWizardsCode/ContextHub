@@ -475,7 +475,7 @@ async function dispatchFromCoordinationGated(
   let lastEntryWorkItemId: string | undefined; // WL-0MTJPYM53003ORCV
   // True when at least one non-critical implement offer was held this cycle
   // by the review-queue depth gate (drives the terminal reason).
-  let reviewHold = false;
+  let reviewHold = false; let overnightHold = false; let overnightAuditDepth: number | undefined;
   const ownHeadHolds: HeadScanHolds = {
     budget: false,
     cooldown: false,
@@ -498,7 +498,7 @@ async function dispatchFromCoordinationGated(
   for (const entry of orderedEntries) {
     if (entry.instanceId.length === 0) continue;
     const offers = entryOffers(entry);
-    if (offers.length === 0) { const h = heldEntryTerminalHold(entry); reviewHold ||= h.review; cooldownHold ||= h.cooldown; budgetHold ||= h.budget; inFlightHold ||= h.inFlight; continue; }
+    if (offers.length === 0) { const h = heldEntryTerminalHold(entry); reviewHold ||= h.review; cooldownHold ||= h.cooldown; budgetHold ||= h.budget; inFlightHold ||= h.inFlight; overnightHold ||= h.overnight; if (overnightAuditDepth === undefined) overnightAuditDepth = h.auditEligibleDepth; continue; }
     const worklogRoot = entry.worklogRoot ?? entry.directory;
     // Rejections are per OFFER but the SUCCESS outcome describes one entry's
     // decision, so only THIS entry's slice rides along with a dispatch: a peer
@@ -968,9 +968,9 @@ async function dispatchFromCoordinationGated(
   // its neutral reason.
   //
   // TERMINAL-REASON PRECEDENCE (module contract; WL-0MWBT76WY00298AY AC5,
-  // extended by WL-0MWDDHVF2004PTYX AC2): `code-freeze` → CPU →
-  // review-queue → non-terminal cooldown → attempt budget → in-flight →
-  // leaf-audit pin → AUDIT budget → host budget → `no-candidate` (the full
+  // extended by WL-0MWDDHVF2004PTYX AC2, WL-0MY1N7RMH000PCOR): `code-freeze` → CPU →
+  // overnight-audit-hold → review-queue → non-terminal cooldown → attempt budget →
+  // in-flight → leaf-audit pin → AUDIT budget → host budget → `no-candidate` (the full
   // ordering, and why the audit rung sits above the host rung, lives in
   // `resolveTerminalOutcome`). This call site only hands it the holds the tick
   // recorded; the offer path's holds are reported first for the same rung.
@@ -979,7 +979,7 @@ async function dispatchFromCoordinationGated(
     cpuHold,
     cpuEvidence,
     ownHeadHolds,
-    reviewHold,
+    reviewHold, overnightHold, overnightAuditDepth,
     cooldownHold,
     budgetHold,
     inFlightHold,

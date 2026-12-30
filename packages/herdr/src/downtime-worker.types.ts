@@ -699,6 +699,7 @@ export type MostImportantItemResult =
   | { ok: true; noCandidate: true; attribution?: EmptyOfferAttribution }
   /** Deep review queue + only held non-critical implements remain: nothing offerable NOW, but the backlog is NOT empty — the caller must not pause (WL-0MTTSWC1X005P4VD AC2). */
   | { ok: true; reviewQueueHold: true; attribution?: EmptyOfferAttribution }
+  | { ok: true; overnightAuditHold: true; attribution?: EmptyOfferAttribution }
   /** Every remaining offerable candidate is a critical item already in flight (live working pane): nothing offerable NOW, but the backlog is NOT empty — the caller must not pause or drop the entry (WL-0MUBVKYH5009CGBI / F4). */
   | { ok: true; inFlightHold: true; attribution?: EmptyOfferAttribution }
   /** The only remaining offerable candidates are held by the non-terminal pane-close cooldown (WL-0MUKYERLZ006ELL5): nothing offerable NOW, but the backlog is NOT empty — the caller must not pause or drop the entry. */

@@ -824,6 +824,8 @@ export interface DowntimeDispatchOutcome {
 
   /** Dry-run admission-probe evidence (see `CapacityProbeEvidence`). */
   capacityProbe?: CapacityProbeEvidence;
+  /** Overnight hold evidence (WL-0MY1N7RMH000PCOR): audit-eligible depth that armed the hold. */
+  auditEligibleDepth?: number;
 
   /**
    * Host-CPU gate evidence (WL-0MVK0UO3Q002TXW6 AC4): present on a

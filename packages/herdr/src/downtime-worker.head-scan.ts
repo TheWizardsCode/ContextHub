@@ -155,9 +155,11 @@ export interface HeadScanHolds {
   /**
    * At least one non-critical non-audit candidate was held by the overnight
    * audit-only admission gate (WL-0MY1N7QTK0082BHZ). Neutral hold; the
-   * dedicated terminal reason is owned by the sibling item.
+   * dedicated terminal reason is `overnight-audit-hold` (WL-0MY1N7RMH000PCOR).
+   * `overnightAuditDepth` carries the audit-eligible depth that armed it.
    */
   overnight?: boolean;
+  overnightAuditDepth?: number;
 }
 
 /**
@@ -362,6 +364,7 @@ export async function dispatchFromOwnHead(
     // continuation (`kinds: ['audit']`) is unaffected.
     if (overnightAdmission.mode && item.priority !== 'critical' && kind !== 'audit') {
       ctx.holds.overnight = true;
+      ctx.holds.overnightAuditDepth ??= overnightAdmission.depth;
       continue;
     }
     // Dependency-frontier guard (F2, WL-0MWWMPBL8003X59M): a dependency-blocked

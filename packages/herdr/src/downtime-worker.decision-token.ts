@@ -41,6 +41,11 @@ export function decisionHeaderToken(reason: string): string {
       return 'contention';
     case 'review-queue-hold':
       return 'review-queue';
+    case 'overnight-audit-hold':
+      // Mirrors OVERNIGHT_AUDIT_HOLD_REASON in downtime-worker.gates.ts (a
+      // leaf module cannot import the gate module without a cycle). The raw
+      // reason is logged; only the header segment is abbreviated.
+      return 'overnight';
     case 'slots-unavailable':
       // ONE token for every unusable per-slot detail, deliberately
       // (WL-0MW1VITA8009RLHQ AC4, recorded in follow-up WL-0MW2F2B5W004V57W).

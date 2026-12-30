@@ -187,6 +187,7 @@ export type { DowntimeSpawn, DowntimeSpawnResult } from './downtime-worker.pane.
 
 // ── Gates + stalled-resume (WL-0MVLIHZZI004D7EK) ───────────────────────
 export {
+  OVERNIGHT_AUDIT_HOLD_REASON,
   applyAuditFirstPrecedence,
   classifyItemForDispatch,
   computeAuditEligibleDepth,

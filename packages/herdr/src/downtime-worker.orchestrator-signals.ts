@@ -70,6 +70,9 @@ export function refusalDecisionFields(
       ? { itemId: outcome.workItemId }
       : {}),
     ...(outcome.offerRejections !== undefined ? { offerRejections: outcome.offerRejections } : {}),
+    ...(outcome.auditEligibleDepth !== undefined
+      ? { auditEligibleDepth: outcome.auditEligibleDepth }
+      : {}),
     ...(outcome.budget !== undefined ? { budget: outcome.budget } : {}),
     // Audit-budget clarity (WL-0MX1UYPAH006C0BU): the silent implement-cap hold
     // and the advertised buckets ride with the audit rung so the no-dispatch

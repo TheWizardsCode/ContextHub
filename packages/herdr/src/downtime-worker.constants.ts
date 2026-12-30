@@ -351,6 +351,8 @@ export interface DecisionEntryFields extends CapacityEvidence {
   candidateRootCount?: number; heldRoots?: Array<{ root: string; heldReason: string; windowSize?: number; heldUntil?: string }>; heldReason?: string; // WL-0MXPE7FAE006263S held-demand denominator evidence (absent when no root held)
   /** Depth-aware audit-batch metadata (parent WL-0MVEDM8OT007WDRS AC5). */
   auditBatchDepth?: number;
+  /** Overnight hold evidence (WL-0MY1N7RMH000PCOR): audit-eligible depth that armed the hold. */
+  auditEligibleDepth?: number;
   auditBatchCap?: number;
   auditBatchRemaining?: number;
   /** Why an armed batch ended (`cap` reached / `depth` dropped, AC5). */

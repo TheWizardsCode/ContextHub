@@ -10,10 +10,13 @@
  * sibling of the offer-selection module rather than a second gate definition.
  *
  * Precedence (module contract; WL-0MWBT76WY00298AY AC5, extended by
- * WL-0MWDDHVF2004PTYX AC2, WL-0MWJE9MIR005SBQK AC4 and
- * WL-0MXFE9MVF002AX4Y AC3): `code-freeze` → CPU → review-queue → non-terminal
- * cooldown → attempt budget → in-flight → leaf-audit pin → AUDIT budget →
- * host budget → dependency lookup → lease-capability-absent → `no-candidate`.
+ * WL-0MWDDHVF2004PTYX AC2, WL-0MWJE9MIR005SBQK AC4, WL-0MXFE9MVF002AX4Y AC3
+ * and WL-0MY1N7RMH000PCOR): `code-freeze` → CPU → overnight-audit-hold →
+ * review-queue → non-terminal cooldown → attempt budget → in-flight →
+ * leaf-audit pin → AUDIT budget → host budget → dependency lookup →
+ * lease-capability-absent → `no-candidate`.
+ * The overnight hold is NEUTRAL: it names the audit-eligible depth that armed
+ * it and never collapses into `no-candidate` or a cooldown reason.
  * The audit-budget rung sits ABOVE the host-budget
  * rung because an audit refusal with `detail: 'http-404'` is a BROKEN PROXY
  * CONTRACT, not the weakest ambient statement — it must never be masked by
@@ -34,7 +37,10 @@ import { collectAuditBudgetClarity } from './downtime-worker.audit-budget-clarit
 import type { CoordinationEntry } from './coordination.js';
 import type { DowntimeDispatchOutcome } from './downtime-worker.dispatch-contract.js';
 import { CPU_SATURATED_REASON } from './downtime-worker.dispatch-cpu-gate.js';
-import { REVIEW_QUEUE_HOLD_REASON } from './downtime-worker.gates.js';
+import {
+  OVERNIGHT_AUDIT_HOLD_REASON,
+  REVIEW_QUEUE_HOLD_REASON,
+} from './downtime-worker.gates.js';
 import { DEPENDENCY_BLOCKED_REASON } from './downtime-worker.claim-dependency-guard.js';
 import type { HeadScanHolds } from './downtime-worker.head-scan.js';
 
@@ -44,6 +50,10 @@ export interface TerminalReasonInput {
   cpuHold: boolean;
   /** CPU gate evidence spread into the refusal (empty when the gate is open). */
   cpuEvidence: object;
+  /** Overnight audit-only hold recorded on the offer/held-entry path. */
+  overnightHold?: boolean;
+  /** Audit-eligible depth that armed the overnight hold (evidence). */
+  overnightAuditDepth?: number;
   /** Holds recorded by the own-head scan (fallback, sweep, batch continuation). */
   ownHeadHolds: HeadScanHolds;
   reviewHold: boolean;
@@ -107,6 +117,18 @@ export function resolveTerminalOutcome(input: TerminalReasonInput): DowntimeDisp
   if (input.frozen) return { dispatched: false, reason: 'code-freeze' };
   if (input.cpuHold || ownHeadHolds.cpu) {
     return { ...input.cpuEvidence, dispatched: false, reason: CPU_SATURATED_REASON };
+  }
+  // Overnight audit-only admission hold (WL-0MY1N7RMH000PCOR AC1/AC3): ONE
+  // documented rung below the safety gates (code-freeze/CPU) and above the
+  // review-queue hold and every later neutral rung. Neutral: names the
+  // audit-eligible depth that armed it; never `no-candidate` / cooldown.
+  if (input.overnightHold || ownHeadHolds.overnight) {
+    const depth = input.overnightAuditDepth ?? ownHeadHolds.overnightAuditDepth;
+    return {
+      dispatched: false,
+      reason: OVERNIGHT_AUDIT_HOLD_REASON,
+      ...(depth !== undefined ? { auditEligibleDepth: depth } : {}),
+    };
   }
   if (input.reviewHold || ownHeadHolds.review) {
     return { dispatched: false, reason: REVIEW_QUEUE_HOLD_REASON };

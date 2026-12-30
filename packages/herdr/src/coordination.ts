@@ -163,6 +163,8 @@ export interface CoordinationEntry {
   heldReason?: string;
   /** Held-demand retention: the dispatch window size that produced the hold. */
   windowSize?: number;
+  /** Held-demand retention: audit-eligible depth that armed an overnight hold. */
+  auditEligibleDepth?: number;
   /** Held-demand retention: ISO-8601 deadline after which the entry is removed. */
   heldUntil?: string;
 }
@@ -373,6 +375,10 @@ export function readCoordinationFile(worklogDir: string): CoordinationData | nul
         typeof entry.heldUntil === 'string' && entry.heldUntil.length > 0
           ? entry.heldUntil
           : undefined;
+      const auditEligibleDepth =
+        typeof entry.auditEligibleDepth === 'number' && Number.isFinite(entry.auditEligibleDepth) && entry.auditEligibleDepth >= 0
+          ? entry.auditEligibleDepth
+          : undefined;
       const explicitEmptyOffers = Array.isArray(entry.offers) && entry.offers.length === 0;
       const base = {
         instanceId: entry.instanceId,
@@ -385,6 +391,7 @@ export function readCoordinationFile(worklogDir: string): CoordinationData | nul
         ...(explicitEmptyOffers ? { offers: [] } : {}),
         ...(heldReason !== undefined ? { heldReason } : {}),
         ...(windowSize !== undefined ? { windowSize } : {}),
+        ...(auditEligibleDepth !== undefined ? { auditEligibleDepth } : {}),
         ...(heldUntil !== undefined ? { heldUntil } : {}),
       } as CoordinationEntry;
       if (Array.isArray(entry.offers) && entry.offers.length > 0) {

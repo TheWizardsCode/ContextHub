@@ -541,6 +541,8 @@ export function auditPinAdmits(pinnedItemId: string | undefined, candidateId: st
 
 /** Neutral outcome reason when a deep review queue holds the only candidates. */
 export const REVIEW_QUEUE_HOLD_REASON = 'review-queue-hold';
+/** Neutral outcome reason when the overnight audit-only mode holds non-audit work. */
+export const OVERNIGHT_AUDIT_HOLD_REASON = 'overnight-audit-hold';
 
 /** Result of one bounded review-queue depth read. */
 export interface ReviewQueueGateResult {

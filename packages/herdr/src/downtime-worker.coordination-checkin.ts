@@ -49,6 +49,7 @@ function emptyOfferLogFields(attribution: EmptyOfferAttribution | undefined): {
   heldAssignees?: string[];
   dominantGate?: string;
   gateCounts?: Record<string, number>;
+  auditEligibleDepth?: number;
 } {
   const resolved: EmptyOfferAttribution = attribution ?? {
     reason: 'empty-window',
@@ -60,6 +61,9 @@ function emptyOfferLogFields(attribution: EmptyOfferAttribution | undefined): {
     ...(resolved.heldAssignees !== undefined ? { heldAssignees: resolved.heldAssignees } : {}),
     ...(resolved.dominantGate !== undefined ? { dominantGate: resolved.dominantGate } : {}),
     ...(resolved.gateCounts !== undefined ? { gateCounts: resolved.gateCounts } : {}),
+    ...(resolved.auditEligibleDepth !== undefined
+      ? { auditEligibleDepth: resolved.auditEligibleDepth }
+      : {}),
   };
 }
 
@@ -167,7 +171,9 @@ export async function runCoordinationCheckIn(
     // demand from no demand. Once the TTL elapses the entry reverts to
     // removal (pre-feature behaviour).
     const heldReason: EmptyOfferReason | null =
-      'reviewQueueHold' in result && result.reviewQueueHold
+      'overnightAuditHold' in result && result.overnightAuditHold
+        ? 'overnight-audit-hold'
+        : 'reviewQueueHold' in result && result.reviewQueueHold
         ? 'review-queue-hold'
         : 'nonTerminalCooldownHold' in result && result.nonTerminalCooldownHold
           ? 'non-terminal-cooldown'
@@ -218,6 +224,9 @@ export async function runCoordinationCheckIn(
         offers: [],
         heldReason,
         windowSize,
+        ...(typeof attribution.auditEligibleDepth === 'number'
+          ? { auditEligibleDepth: attribution.auditEligibleDepth }
+          : {}),
         heldUntil: heldUntilIso,
         capabilities: [AUDIT_LEASE_CAPABILITY],
       };

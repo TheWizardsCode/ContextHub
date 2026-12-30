@@ -47,6 +47,7 @@ import { resolveCpuGate, type HostCpuGateDeps } from './downtime-worker.dispatch
 import { resolveHeadDependencyFrontier, selectCriticalFirstCandidates } from './downtime-worker.dispatch-filter.js';
 import type { DowntimeDispatchDeps } from './downtime-worker.dispatch-contract.js';
 import {
+  OVERNIGHT_AUDIT_HOLD_REASON,
   REVIEW_QUEUE_HOLD_REASON,
   applyAuditFirstPrecedence,
   classifyItemForDispatchDetail,
@@ -313,6 +314,9 @@ export async function computeMostImportantItem(
     return reviewGate;
   };
   let heldByReviewQueue = false;
+  // Overnight audit-only admission hold (WL-0MY1N7RMH000PCOR): neutral — the
+  // backlog is not empty, so the caller must not treat this as no-candidate.
+  let heldByOvernight = false;
   // Non-terminal pane-close cooldown (WL-0MUKYERLZ006ELL5): neutral hold —
   // the backlog is not empty, so the caller must not pause.
   let heldByCooldown = false;
@@ -540,7 +544,8 @@ export async function computeMostImportantItem(
       // band with audit-eligible depth >= 1, non-critical non-audit candidates
       // are held and recorded; critical offers stay exempt at every hour.
       if (overnightAdmission.mode && item.priority !== 'critical' && k !== 'audit') {
-        reject(item, 'overnight-audit-hold');
+        heldByOvernight = true;
+        reject(item, OVERNIGHT_AUDIT_HOLD_REASON);
         continue;
       }
       // Dependency-frontier guard (F2): a critical item with a live `depends-on`
@@ -864,13 +869,24 @@ export async function computeMostImportantItem(
   // is added. A dedicated hold reason overrides the aggregate, because the
   // union already publishes that token.
   const windowSize = head.items.length + extendedTotal;
-  const attribute = (reason?: EmptyOfferReason): EmptyOfferAttribution => {
+  const attribute = (
+    reason?: EmptyOfferReason,
+    extra?: Partial<EmptyOfferAttribution>,
+  ): EmptyOfferAttribution => {
     const summary = summariseEmptyOffer({ windowSize, rejections: [...rejections.values()] });
-    return reason === undefined ? summary : { ...summary, reason };
+    return reason === undefined ? summary : { ...summary, reason, ...extra };
   };
-  return heldByReviewQueue
-    ? { ok: true, reviewQueueHold: true, attribution: attribute('review-queue-hold') }
-    : heldByCooldown
+  return heldByOvernight
+    ? {
+        ok: true,
+        overnightAuditHold: true,
+        attribution: attribute(OVERNIGHT_AUDIT_HOLD_REASON, {
+          auditEligibleDepth: overnightAdmission.depth,
+        }),
+      }
+    : heldByReviewQueue
+      ? { ok: true, reviewQueueHold: true, attribution: attribute('review-queue-hold') }
+      : heldByCooldown
       ? { ok: true, nonTerminalCooldownHold: true, attribution: attribute('non-terminal-cooldown') }
       : heldByBudget
         ? { ok: true, attemptBudgetHold: true, attribution: attribute('attempt-budget-exhausted') }
