@@ -340,6 +340,26 @@ export interface UpdateIfMatchesResult {
   item?: WorkItem;
 }
 
+/** Options for `createWithDedupe` (WL-0MY9AWEOK00000HI). */
+export interface CreateWithDedupeOptions {
+  /** Bypass both identity and title dedupe guards and create deliberately. */
+  allowDuplicate?: boolean;
+  /** Title-guard look-back window in ms (default 5 minutes). */
+  dedupWindowMs?: number;
+  /** Id prefix scope for both guards (default: this database's prefix). */
+  prefix?: string;
+}
+
+/** Discriminated result of `createWithDedupe`. */
+export interface CreateWithDedupeResult {
+  outcome: 'created' | 'reused' | 'duplicate-suppressed';
+  workItem: WorkItem;
+  /** Matched item id when an existing item was reused or suppressed. */
+  duplicateOf?: string;
+  /** Matched item status when an existing item was reused or suppressed. */
+  matchedStatus?: WorkItem['status'];
+}
+
 // ── Façade write hooks (sort / audit modules) ──────────────────────────
 
 /**

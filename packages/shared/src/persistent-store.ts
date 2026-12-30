@@ -1160,6 +1160,38 @@ export class SqlitePersistentStore {
   }
 
   /**
+   * Find the single work item carrying `findingKey` in ANY status (including
+   * soft-deleted), optionally scoped to ids starting `<prefix>-`
+   * (WL-0MY9AWEOK00000HI). A non-deleted match is preferred over a deleted
+   * one; within the same class the newest `createdAt` wins. An empty key
+   * matches nothing.
+   *
+   * @param findingKey - Exact stored key; an empty string matches nothing.
+   * @param prefix - Optional id prefix scope (`<prefix>-`).
+   * @returns The preferred matching item, or null when none matches.
+   */
+  findByFindingKey(findingKey: string, prefix?: string): WorkItem | null {
+    if (!findingKey) return null;
+    const params: string[] = [findingKey];
+    let prefixClause = '';
+    if (prefix) {
+      prefixClause = " AND id LIKE ? ESCAPE '\\'";
+      params.push(`${this.escapeLikePattern(prefix)}-%`);
+    }
+    const stmt = this.db.prepare(`
+      SELECT * FROM workitems
+      WHERE findingKey = ?${prefixClause}
+      ORDER BY
+        CASE WHEN status = 'deleted' OR COALESCE(deletedBy, '') != '' THEN 1 ELSE 0 END ASC,
+        createdAt DESC,
+        id DESC
+      LIMIT 1
+    `);
+    const row = stmt.get(...params) as any;
+    return row ? this.rowToWorkItem(row) : null;
+  }
+
+  /**
    * Count work items
    */
   countWorkItems(): number {

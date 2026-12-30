@@ -53,6 +53,8 @@ const OWNERSHIP: ReadonlyArray<{
       ['create', 'create'],
       ['createWithNextSortIndex', 'createWithNextSortIndex'],
       ['getRecentDuplicate', 'getRecentDuplicate'],
+      ['findByFindingKey', 'findByFindingKey'],
+      ['createWithDedupe', 'createWithDedupe'],
       ['get', 'get'],
       ['updateIfMatches', 'updateIfMatches'],
       ['update', 'update'],

@@ -170,7 +170,7 @@ describe('WorklogDatabase.findByFindingKey (status-agnostic identity lookup)', (
   const STATUSES: WorkItemStatus[] = ['open', 'blocked', 'in-progress', 'completed', 'deleted'];
 
   for (const status of STATUSES) {
-    it.fails(`finds a ${status} item carrying the finding key`, () => {
+    it(`finds a ${status} item carrying the finding key`, () => {
       db.import([makeItem({ id: 'TEST-0001', status, findingKey: KEY })]);
       const match = (db as any).findByFindingKey(KEY);
       expect(match).not.toBeNull();
@@ -179,27 +179,27 @@ describe('WorklogDatabase.findByFindingKey (status-agnostic identity lookup)', (
     });
   }
 
-  it.fails('returns null for an unknown finding key', () => {
+  it('returns null for an unknown finding key', () => {
     db.import([makeItem({ id: 'TEST-0001', findingKey: KEY })]);
     expect((db as any).findByFindingKey('complexity:src/app/unknown.ts')).toBeNull();
   });
 
-  it.fails('returns null for an empty finding key', () => {
+  it('returns null for an empty finding key', () => {
     db.import([makeItem({ id: 'TEST-0001', findingKey: KEY })]);
     expect((db as any).findByFindingKey('')).toBeNull();
   });
 
-  it.fails('scopes the lookup to the database prefix by default', () => {
+  it('scopes the lookup to the database prefix by default', () => {
     db.import([makeItem({ id: 'OTHER-0001', findingKey: KEY })]);
     expect((db as any).findByFindingKey(KEY)).toBeNull();
   });
 
-  it.fails('honours an explicit prefix override', () => {
+  it('honours an explicit prefix override', () => {
     db.import([makeItem({ id: 'OTHER-0001', findingKey: KEY })]);
     expect((db as any).findByFindingKey(KEY, 'OTHER')?.id).toBe('OTHER-0001');
   });
 
-  it.fails('prefers a non-deleted match over a newer deleted match', () => {
+  it('prefers a non-deleted match over a newer deleted match', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -212,7 +212,7 @@ describe('WorklogDatabase.findByFindingKey (status-agnostic identity lookup)', (
     expect((db as any).findByFindingKey(KEY)?.id).toBe('TEST-0001');
   });
 
-  it.fails('returns the newest non-deleted match when several are live', () => {
+  it('returns the newest non-deleted match when several are live', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -225,7 +225,7 @@ describe('WorklogDatabase.findByFindingKey (status-agnostic identity lookup)', (
     expect((db as any).findByFindingKey(KEY)?.id).toBe('TEST-0002');
   });
 
-  it.fails('returns a deleted match when it is the only match', () => {
+  it('returns a deleted match when it is the only match', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -318,7 +318,7 @@ async function raceCreateWithDedupe(key: string, workers: number): Promise<Spawn
 }
 
 describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () => {
-  it.fails('creates a new item when neither identity nor title matches', () => {
+  it('creates a new item when neither identity nor title matches', () => {
     const result = (db as any).createWithDedupe({ title: 'Fresh Finding', findingKey: KEY });
     expect(result.outcome).toBe('created');
     expect(result.workItem.title).toBe('Fresh Finding');
@@ -327,7 +327,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     expect(db.list({ findingKey: KEY })).toHaveLength(1);
   });
 
-  it.fails('reuses a matching finding key without inserting a twin', () => {
+  it('reuses a matching finding key without inserting a twin', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -346,7 +346,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
   });
 
   for (const status of ['open', 'blocked', 'in-progress', 'completed'] as WorkItemStatus[]) {
-    it.fails(`reuses a ${status} identity match without inserting`, () => {
+    it(`reuses a ${status} identity match without inserting`, () => {
       db.import([
         makeItem({
           id: 'TEST-0001',
@@ -365,7 +365,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     });
   }
 
-  it.fails('suppresses a deleted identity match without inserting a twin', () => {
+  it('suppresses a deleted identity match without inserting a twin', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -383,7 +383,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     expect(db.getAll()).toHaveLength(1);
   });
 
-  it.fails('creates deliberately when allowDuplicate is set', () => {
+  it('creates deliberately when allowDuplicate is set', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -402,7 +402,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     expect(db.getAll()).toHaveLength(2);
   });
 
-  it.fails('prefers an identity match over a title match', () => {
+  it('prefers an identity match over a title match', () => {
     db.import([
       makeItem({
         id: 'TEST-0001',
@@ -425,7 +425,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     expect(db.getAll()).toHaveLength(2);
   });
 
-  it.fails('keeps the title guard for creates without a finding key', () => {
+  it('keeps the title guard for creates without a finding key', () => {
     const first = (db as any).createWithDedupe({ title: 'Same Title' });
     expect(first.outcome).toBe('created');
     const second = (db as any).createWithDedupe({ title: 'same  title' });
@@ -435,7 +435,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     expect(db.getAll()).toHaveLength(1);
   });
 
-  it.fails('scopes identity dedupe to the requested prefix', () => {
+  it('scopes identity dedupe to the requested prefix', () => {
     db.import([makeItem({ id: 'OTHER-0001', title: 'Other Finding', findingKey: KEY })]);
     const created = (db as any).createWithDedupe({ title: 'Fresh Finding', findingKey: KEY });
     expect(created.outcome).toBe('created');
@@ -449,7 +449,7 @@ describe('WorklogDatabase.createWithDedupe (atomic identity-first create)', () =
     expect(db.getAll()).toHaveLength(2);
   });
 
-  it.fails(
+  it(
     'serialises concurrent creates so only one item is minted',
     async () => {
       const workers = 3;

@@ -1,40 +1,29 @@
 /**
- * packages/shared/src/database/work-items.ts — work-item CRUD and the
- * tracked-field diff helpers for the `database.ts` decomposition.
- *
- * Parent: WL-0MVGKGHNR0019OLT (decompose the `database.ts` god class).
- * Slice: WL-0MVOBP4J6003ZKML (extract work-item and hierarchy modules).
+ * packages/shared/src/database/work-items.ts — work-item CRUD, dedupe and
+ * tracked-field diff helpers for the `database.ts` decomposition
+ * (WL-0MVOBP4J6003ZKML, parent WL-0MVGKGHNR0019OLT).
  *
  * ## Responsibility
  *
- * The single home of the work-item record lifecycle and of duplicate
- * detection: `create`, `createWithNextSortIndex`, `getRecentDuplicate`
- * (title-normalised dedup guard), `get`, `updateIfMatches` (the CAS claim),
- * `update` (with the no-op / metadata-only `updatedAt` rules),
- * `delete`/`deleteSingle` (recursive soft delete with attribution), `list`
- * (query filtering), and the tracked-field diff helpers they share
- * (`compareTrackedFields`, `hasWorkItemChanged`).
+ * The work-item record lifecycle and duplicate detection: `create`,
+ * `createWithNextSortIndex`, `getRecentDuplicate`, `findByFindingKey`,
+ * `createWithDedupe`, `get`, `updateIfMatches`, `update`, `delete`/`deleteSingle`,
+ * `list`, and the tracked-field diff helpers (`compareTrackedFields`,
+ * `hasWorkItemChanged`).
  *
  * ## Boundary
  *
- * **Belongs here.** Every read/write of a single work-item row, plus the
- * semantic "did this change?" predicates that decide whether `updatedAt` and
- * the sync delta are bumped. Reads and writes the store through
- * `WorklogDatabaseContext`; write-side collaborators that are not (yet) part
- * of this slice — semantic indexing, dependency reconciliation, and the tree
- * walk `delete()` performs — are reached through `ItemHooks` (wired by the
- * façade), never by importing the façade or a sibling module.
+ * **Belongs here.** Every read/write of a single work-item row plus the
+ * semantic "did this change?" predicates. Uses the store through
+ * `WorklogDatabaseContext`; non-slice collaborators (semantic indexing,
+ * dependency reconciliation, tree walk) come through `ItemHooks`, never the
+ * façade or a sibling module.
  *
  * **Does NOT belong here.** Tree traversal, child counts, priority cascade and
- * parent demotion (`hierarchy.ts`, which imports `get`/`update` from here);
- * dependency-edge CRUD and blocker reconciliation (`dependencies`, still on the
- * façade); comments, audits, search, sync, import/export. No knowledge of the
- * `WorklogDatabase` façade; the graph stays acyclic.
- *
- * `WorklogDatabase` keeps a thin delegating member per function so the façade
- * surface is unchanged (parent AC — public API untouched). `delete` exports as
- * `deleteWorkItem` because `delete` is a reserved word; the façade member keeps
- * the original public name and signature.
+ * parent demotion (`hierarchy.ts`); dependency edges, comments, audits, search,
+ * sync, import/export. No façade knowledge; the graph stays acyclic. The façade
+ * keeps thin delegating members; `delete` exports as `deleteWorkItem` (reserved
+ * word) with the original public name.
  */
 
 import {
@@ -46,6 +35,8 @@ import {
 import { normalizeStatusValue } from '../status-stage-rules.js';
 import { normalizeStartOn } from '../start-on.js';
 import {
+  CreateWithDedupeOptions,
+  CreateWithDedupeResult,
   ItemHooks,
   UpdateIfMatchesResult,
   WorklogDatabaseContext,
@@ -74,12 +65,8 @@ function assertParentAssignmentAcyclic(
 }
 
 /**
- * Create a new work item.
- *
- * Status is normalised to its canonical hyphenated form on write (so
- * `in_progress` and `in-progress` never coexist in the store), the FTS entry is
- * upserted, comment caches that the semantic-index trigger may have populated
- * with stale data are cleared, and auto-sync (when enabled) is triggered.
+ * Create a new work item: status normalised to hyphenated form, FTS upserted,
+ * stale comment caches cleared, and auto-sync (when enabled) triggered.
  */
 export function create(
   ctx: WorklogDatabaseContext,
@@ -156,23 +143,10 @@ export function createWithNextSortIndex(
 }
 
 /**
- * Find the most recent non-terminal work item whose title matches `title`
- * under case/whitespace normalization and was created within `windowMs`.
- *
- * Backs the `wl create` dedup guard (WL-0MSTNG2QF0049B97): retrying an
- * identical create command (common when agents lose the tool result to
- * output trimming) must return the existing item instead of creating a
- * byte-identical twin. Only non-terminal items (open/in-progress/blocked)
- * within the recent window are considered — completed items and stale
- * same-title items are deliberately unrelated.
- *
- * @param title - The candidate title (compared case- and whitespace-
- *   insensitively against stored titles).
- * @param windowMs - Look-back window in milliseconds; only items created
- *   strictly after `now - windowMs` match.
- * @param prefix - Prefix scope; defaults to this database's prefix. Only
- *   items whose id starts with `<prefix>-` are considered.
- * @returns The newest matching item, or null when no match exists.
+ * Most recent non-terminal (`open`/`in-progress`/`blocked`) item whose title
+ * matches `title` case/whitespace-insensitively and was created strictly after
+ * `now - windowMs`, scoped to `prefix` (default: this database's prefix).
+ * Backs the `wl create` title dedup guard (WL-0MSTNG2QF0049B97).
  */
 export function getRecentDuplicate(
   ctx: WorklogDatabaseContext,
@@ -186,6 +160,34 @@ export function getRecentDuplicate(
     windowMs,
     effectivePrefix,
   );
+}
+
+/** Status-agnostic finding-key lookup; prefers a live match over deleted. */
+export function findByFindingKey(ctx: WorklogDatabaseContext, findingKey: string | null | undefined, prefix?: string): WorkItem | null {
+  const key = normalizeFindingKey(findingKey);
+  if (!key) return null;
+  return ctx.store.findByFindingKey(key, (prefix ?? ctx.prefix).toUpperCase());
+}
+
+/** Atomic identity-first dedupe-and-create inside BEGIN IMMEDIATE. */
+export function createWithDedupe(
+  ctx: WorklogDatabaseContext, hooks: ItemHooks,
+  input: CreateWorkItemInput, options: CreateWithDedupeOptions = {},
+): CreateWithDedupeResult {
+  return ctx.store.transactionImmediate<CreateWithDedupeResult>(() => {
+    if (!options.allowDuplicate) {
+      const identityMatch = findByFindingKey(ctx, input.findingKey, options.prefix);
+      if (identityMatch) {
+        const outcome = isSoftDeleted(identityMatch) ? 'duplicate-suppressed' : 'reused';
+        return { outcome, workItem: identityMatch, duplicateOf: identityMatch.id, matchedStatus: identityMatch.status };
+      }
+      const titleMatch = getRecentDuplicate(ctx, input.title, options.dedupWindowMs ?? 5 * 60 * 1000, options.prefix);
+      if (titleMatch) {
+        return { outcome: 'reused', workItem: titleMatch, duplicateOf: titleMatch.id, matchedStatus: titleMatch.status };
+      }
+    }
+    return { outcome: 'created', workItem: createWithNextSortIndex(ctx, hooks, input) };
+  });
 }
 
 /**

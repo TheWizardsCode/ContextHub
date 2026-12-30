@@ -31,7 +31,7 @@ import {
   setPrefix,
   laterTimestamp,
   buildEdgeCache as _buildEdgeCache,
-  UpdateIfMatchesResult,
+  UpdateIfMatchesResult, CreateWithDedupeOptions, CreateWithDedupeResult,
 } from './database/context.js';
 // `wl next` selection modules — thin-delegate targets (WL-0MVOBP0U5007BAZD).
 // Method implementations moved here; the class members below delegate.
@@ -481,12 +481,7 @@ export class WorklogDatabase {
   }
 
   // ── Work-item and hierarchy delegates ──────────────────────────────
-  // This cluster now lives in ./database/{work-items,hierarchy}.js
-  // (WL-0MVOBP4J6003ZKML). Every member below keeps its ORIGINAL signature
-  // and delegates to the extracted function, so the class surface is
-  // unchanged. Members with no remaining in-façade caller are retained
-  // deliberately: the split is move-only, and the delegating member documents
-  // where the implementation went.
+  // Lives in ./database/{work-items,hierarchy}.js (WL-0MVOBP4J6003ZKML); members keep signatures + delegate.
 
   /** Create a new work item. Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML). */
   create(input: CreateWorkItemInput): WorkItem {
@@ -511,6 +506,16 @@ export class WorklogDatabase {
   /** Find items by exact `findingKey` via `idx_workitems_findingKey` (WL-0MYA7R8UE000XEXW). */
   getByFindingKey(findingKey: string): WorkItem[] {
     return this.ctx.store.getByFindingKey(findingKey);
+  }
+
+  /** Status-agnostic finding-key match, preferring a live match over deleted. */
+  findByFindingKey(key: string, prefix?: string): WorkItem | null {
+    return workItemsModule.findByFindingKey(this.ctx, key, prefix);
+  }
+
+  /** Atomic identity-before-title dedupe + create inside BEGIN IMMEDIATE. */
+  createWithDedupe(input: CreateWorkItemInput, options: CreateWithDedupeOptions = {}): CreateWithDedupeResult {
+    return workItemsModule.createWithDedupe(this.ctx, this.ctx.itemHooks, input, options);
   }
 
   /** Conditional update (compare-and-swap). Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML). */
@@ -538,11 +543,7 @@ export class WorklogDatabase {
     return workItemsModule.deleteSingle(this.ctx, this.ctx.itemHooks, id, opts);
   }
 
-  /**
-   * Soft-delete predicate: `status === 'deleted'` or a non-empty `deletedBy`,
-   * keeping visibility and mutability in agreement (WL-0MW7S20IC001F3AP).
-   * Implementation in `./database/work-items.js` (WL-0MVOBP4J6003ZKML).
-   */
+  /** Soft-delete predicate: `status === 'deleted'` or non-empty `deletedBy` (WL-0MW7S20IC001F3AP). */
   isSoftDeleted(item: Pick<WorkItem, 'status' | 'deletedBy'>): boolean {
     return workItemsModule.isSoftDeleted(item);
   }
