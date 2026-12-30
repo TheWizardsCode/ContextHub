@@ -263,6 +263,78 @@ No `wl next`/database scoring change is required; the observable contract is
 `browseItemCount`** limit (clamped 1–50) as its *initial* window — see
 *Whole-backlog dispatch window* below.
 
+### Audit-first precedence and the overnight audit-only mode (parent WL-0MY1K4TY0004R02W)
+
+**The precedence rule (producer decision `a`).** Audit-eligible items rank
+**above every non-`critical` dispatchable item and below `critical`** — using
+the same `classifyItemForDispatch` predicate that classifies dispatch, so no
+second eligibility definition exists. The rule is applied as a **stable
+partition** (`applyAuditFirstPrecedence`, `downtime-worker.gates.ts`) over the
+head order: `critical` first, audit-eligible next, every other candidate last,
+canonical order preserved inside each band. When no audit-eligible candidate
+exists the partition does not fire and the canonical order is returned
+byte-for-byte — it expresses the precedence rule around the existing head
+placement and never introduces a second ranking
+(`COORDINATION_TIER_ORDER` / `coordinationTierRank` stay retired). All three
+candidate walks apply it: the direct head scan
+(`dispatchFromHerdrList`/`dispatch-filter.ts`), the registered-root scan
+(`head-scan.ts`) and the coordination offer computation (`coordination.ts`).
+
+**The overnight band.** Three settings (defaults in `overnight-band.ts`,
+shared by `settings.ts` clamps and the gate):
+
+| Setting | Default | Range / rules |
+|---|---|---|
+| `downtimeOvernightAuditOnly` | `true` (enabled) | boolean; non-boolean falls back to the default |
+| `downtimeOvernightStartHour` | `0` (00:00 UTC, inclusive) | integer 0–23; non-integers round, out-of-range clamps, non-finite falls back to the default |
+| `downtimeOvernightEndHour` | `7` (07:00 UTC, **exclusive**) | same rules as the start hour |
+
+Hours are UTC and the band is **half-open `[start, end)`**. `start > end`
+wraps midnight (e.g. `22` → `6` spans 22:00–06:59 UTC); `start === end` is an
+empty band. The default band reproduces the documented 00:00–07:00 UTC quiet
+band from `quiet-hour-gate-report.ts`.
+
+**When the mode turns ON.** `resolveOvernightAdmission`
+(`downtime-worker.gates.ts`) turns the mode ON only when **all three** hold:
+the switch is ON, the UTC hour of the tick lies inside the configured band, and
+the **audit-eligible depth is at least 1**. The depth is derived from the
+ALREADY-FETCHED head (`computeAuditEligibleDepth`, the one eligibility
+predicate — no extra `wl` subprocess) and is reused by the audit-batch
+finalisation, so admission and batching always agree on the same depth. Every
+other input — a non-boolean switch, unusable settings, an unparseable clock, a
+depth of 0 — fails **closed** (mode OFF) without throwing, leaving the
+dispatch chain byte-for-byte unchanged.
+
+**What the mode does inside the band.** In every candidate walk, any candidate
+whose priority is not `critical` and whose kind is not `audit` is **held** (the
+head-scan `overnightHeld` flag). Critical work is exempt at every hour; audits
+— the review-queue drain — flow normally. Depth 0 never arms the mode, so a
+night with nothing to audit changes nothing.
+
+**The decision reason: `overnight-audit-hold`.** When a tick dispatched
+nothing because the overnight gate held the only candidates, the terminal
+reason is the dedicated neutral `overnight-audit-hold`
+(`OVERNIGHT_AUDIT_HOLD_REASON`), carrying the arming depth as
+`auditEligibleDepth` evidence. In the shared terminal-reason chain
+(`downtime-worker.terminal-reason.ts`, `resolveTerminalOutcome`) it sits **one
+documented rung below the safety gates and above the review-queue hold**: `code-freeze`
+→ CPU → `overnight-audit-hold` → `review-queue-hold` → … . On the direct
+dispatch path it is composed after the audit-skip rungs (`fresh-audit-skip`,
+`audit-in-flight`, `wl-error`) and immediately before `review-queue-hold`.
+Neutral like every hold rung: never `no-candidate`, never arming the
+empty-backlog cooldown, never a strike — polling resumes the moment the band
+ends or the depth drains.
+
+**Interaction with the existing gates.** The overnight rung is evaluated
+**before** the review-queue depth gate, so during the band a deep review queue
+whose only remaining candidates are non-audit implements reports
+`overnight-audit-hold` rather than `review-queue-hold` — the audits the queue
+gate wants are exactly what the mode dispatches, and the two gates can never
+contradict. The depth-aware audit batching (`downtimeAuditBatchMax`) is
+unchanged by the mode: inside the band the batch cap keeps draining the audit
+queue across consecutive idle windows exactly as it does outside it, and both
+paths read the same head-derived depth.
+
 ### Derived epic readiness — inherited through `wl next` (WL-0MXHSMQH40011TG4)
 
 An epic's readiness is derived from its children inside `wl next`'s shared

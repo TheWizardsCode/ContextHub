@@ -1045,9 +1045,18 @@ pacing* below).
   single-dispatch-per-idle-window behaviour (default: `2`, clamped to 1 – 5)
 - `downtimeOvernightAuditOnly` — Configures the overnight audit-only band
   (default: `true`, enabled by default). A non-boolean value falls back to the
-  default. The band hours below decide *when* it applies; the dispatch gate that
-  reads these settings is a separate change (WL-0MY1K4TY0004R02W), so today
-  this is the configuration layer only
+  default. The band hours below decide *when* it applies. **What an overnight
+  run does differently:** while the current UTC hour is inside the band and at
+  least one audit-eligible `completed`/`in_review` item exists, the downtime
+  dispatcher holds every non-`critical` candidate whose kind is not `audit` —
+  critical work is exempt at every hour, and audits (the review-queue drain)
+  flow normally. A held tick reports the neutral `overnight-audit-hold`
+  decision reason with the audit-eligible depth, never `no-candidate`, so no
+  cooldown is armed and polling simply resumes when the band ends. With depth
+  0, or the switch off, or the hour outside the band the dispatch chain is
+  byte-for-byte unchanged. See
+  [docs/dev/downtime-dispatcher.md](../../../docs/dev/downtime-dispatcher.md)
+  § *Audit-first precedence and the overnight audit-only mode*
 - `downtimeOvernightStartHour` — Start hour (UTC) of the overnight band,
   inclusive (default: `0`, reproducing the documented 00:00–07:00 UTC quiet
   band). Non-integer values are rounded, out-of-range values clamped to `0` –
