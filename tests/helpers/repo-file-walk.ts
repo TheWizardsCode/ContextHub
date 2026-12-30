@@ -11,6 +11,22 @@
  * The pre-existing `readdirSync` + `statSync` + `readFileSync` walk turned
  * that into a spurious `ENOENT` failure of the guard (WL-0MVSLXT79008D4X6).
  *
+ * Two walkers share the traversal and the exclusion set:
+ *
+ *  - `walkRepoSourceFiles(root, visit, fs?)` — source files
+ *    (`/\.(?:ts|js|mjs|cjs)$/`);
+ *  - `walkRepoMarkdownFiles(root, visit, fs?)` — Markdown documents
+ *    (`*.md`), used by repo-wide docs guards such as
+ *    `tests/docs/process-lifecycle-docs.test.ts` (WL-0MY7YVG69006K8YK).
+ *
+ * The Markdown walker matters because implementation worktrees and tmp
+ * worktrees live under `.worklog/` and hold copies of every checked-in
+ * document at older base commits; a docs guard that walks those copies
+ * judges stale snapshots of documents other agents have already fixed, and
+ * fails the full-suite gate for everyone. Both walkers therefore derive
+ * their exclusions from the single-sourced `EXCLUDED_DIRS` set — which
+ * includes `.worklog` — rather than re-typing a skip list.
+ *
  * Rules this helper implements:
  *
  * 1. Directories whose *name* is excluded (`node_modules`, `dist`, `.git`,
@@ -95,17 +111,21 @@ function classify(full: string, entry: RepoWalkDirent, fs: RepoWalkFs): EntryKin
   }
 }
 
+/** File extensions considered Markdown documents by the docs guards. */
+const MARKDOWN_FILE_RE = /\.md$/;
+
 /**
- * Walk `root` depth-first, invoking `visit(path, content)` for every source
- * file found, and return the visited paths.
+ * Walk `root` depth-first, invoking `visit(path, content)` for every file
+ * whose name matches `matches`, and return the visited paths.
  *
  * Vanished paths are skipped; other errors are rethrown. `fs` is injectable so
  * the concurrent-removal behaviour can be tested deterministically.
  */
-export function walkRepoSourceFiles(
+function walkRepoFiles(
   root: string,
+  matches: (fileName: string) => boolean,
   visit: (filePath: string, content: string) => void,
-  fs: RepoWalkFs = nodeFs,
+  fs: RepoWalkFs,
 ): string[] {
   const visited: string[] = [];
 
@@ -134,7 +154,7 @@ export function walkRepoSourceFiles(
         case 'file':
           break;
       }
-      if (!SOURCE_FILE_RE.test(entry.name)) continue;
+      if (!matches(entry.name)) continue;
 
       let content: string;
       try {
@@ -150,4 +170,32 @@ export function walkRepoSourceFiles(
 
   walk(root);
   return visited;
+}
+
+/**
+ * Walk `root` depth-first, invoking `visit(path, content)` for every source
+ * file found, and return the visited paths.
+ *
+ * Vanished paths are skipped; other errors are rethrown. `fs` is injectable so
+ * the concurrent-removal behaviour can be tested deterministically.
+ */
+export function walkRepoSourceFiles(
+  root: string,
+  visit: (filePath: string, content: string) => void,
+  fs: RepoWalkFs = nodeFs,
+): string[] {
+  return walkRepoFiles(root, (name) => SOURCE_FILE_RE.test(name), visit, fs);
+}
+
+/**
+ * Markdown counterpart of `walkRepoSourceFiles`: visits every `*.md` file,
+ * sharing the same `EXCLUDED_DIRS` (so `.worklog/` worktree copies are never
+ * judged), symlink and vanish-tolerance rules.
+ */
+export function walkRepoMarkdownFiles(
+  root: string,
+  visit: (filePath: string, content: string) => void,
+  fs: RepoWalkFs = nodeFs,
+): string[] {
+  return walkRepoFiles(root, (name) => MARKDOWN_FILE_RE.test(name), visit, fs);
 }

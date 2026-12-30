@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 
 import {
   walkRepoSourceFiles,
+  walkRepoMarkdownFiles,
   type RepoWalkFs,
   type RepoWalkDirent,
 } from '../helpers/repo-file-walk.js';
@@ -148,5 +149,106 @@ describe('walkRepoSourceFiles', () => {
     };
 
     expect(() => walkRepoSourceFiles(root, () => undefined, injected)).toThrow(/EIO/);
+  });
+});
+
+describe('walkRepoMarkdownFiles', () => {
+  // Regression pin (WL-0MY7YVG69006K8YK): the process-lifecycle docs guard
+  // hand-rolled a Markdown walk that skipped only `node_modules`, `.git` and
+  // `dist`, so leftover `.worklog/worktrees/**` copies of checked-in
+  // documents (at older base commits) were judged as offenders and failed
+  // the full-suite gate. The Markdown walker must share `EXCLUDED_DIRS`.
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'wl-repo-md-walk-'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('visits only .md files recursively and passes their contents', () => {
+    mkdirSync(join(root, 'docs', 'dev'), { recursive: true });
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'README.md'), 'top');
+    writeFileSync(join(root, 'docs', 'dev', 'notes.md'), 'nested');
+    writeFileSync(join(root, 'docs', 'not-markdown.txt'), 'ignored');
+    writeFileSync(join(root, 'src', 'app.ts'), 'ignored too');
+
+    const visited: Array<[string, string]> = [];
+    walkRepoMarkdownFiles(root, (file, content) => visited.push([file, content]));
+
+    expect(visited.map(([file]) => file.replace(`${root}/`, '')).sort()).toEqual([
+      'README.md',
+      'docs/dev/notes.md',
+    ]);
+    expect(Object.fromEntries(visited.map(([file, content]) => [file.replace(`${root}/`, ''), content]))).toEqual({
+      'README.md': 'top',
+      'docs/dev/notes.md': 'nested',
+    });
+  });
+
+  it('never enters .worklog, so worktree copies of checked-in documents are excluded', () => {
+    mkdirSync(join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs'), { recursive: true });
+    mkdirSync(join(root, '.worklog', 'tmp-worktrees'), { recursive: true });
+    writeFileSync(
+      join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs', 'PROCESS_LIFECYCLE.md'),
+      'stale copy from an older base commit',
+    );
+    writeFileSync(
+      join(root, '.worklog', 'tmp-worktrees', 'PROCESS_LIFECYCLE.md'),
+      'stale tmp-worktree copy',
+    );
+    mkdirSync(join(root, 'docs'), { recursive: true });
+    writeFileSync(join(root, 'docs', 'PROCESS_LIFECYCLE.md'), 'the checked-in document');
+
+    const visited: string[] = [];
+    walkRepoMarkdownFiles(root, (file) => visited.push(file.replace(`${root}/`, '')));
+
+    expect(visited).toEqual(['docs/PROCESS_LIFECYCLE.md']);
+  });
+
+  it('tolerates a directory that is removed after being listed', () => {
+    const injected: RepoWalkFs = {
+      readdirSync: (dir) => {
+        if (dir === root) return [dirent('worktree', 'dir'), dirent('keep.md', 'file')];
+        throw fsError('ENOENT');
+      },
+      readFileSync: () => 'checked',
+      lstatSync: () => {
+        throw fsError('ENOENT');
+      },
+    };
+
+    const visited: string[] = [];
+    expect(() => walkRepoMarkdownFiles(root, (file) => visited.push(file), injected)).not.toThrow();
+    expect(visited).toEqual([join(root, 'keep.md')]);
+  });
+
+  it('tolerates a Markdown file that is removed after being listed', () => {
+    const injected: RepoWalkFs = {
+      readdirSync: () => [dirent('vanished.md', 'file')],
+      readFileSync: () => {
+        throw fsError('ENOENT');
+      },
+      lstatSync: () => ({ isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true }),
+    };
+
+    const visited: string[] = [];
+    expect(() => walkRepoMarkdownFiles(root, (file) => visited.push(file), injected)).not.toThrow();
+    expect(visited).toEqual([]);
+  });
+
+  it('still surfaces genuine filesystem errors instead of silently passing', () => {
+    const injected: RepoWalkFs = {
+      readdirSync: () => {
+        throw fsError('EIO');
+      },
+      readFileSync: () => 'checked',
+      lstatSync: () => ({ isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true }),
+    };
+
+    expect(() => walkRepoMarkdownFiles(root, () => undefined, injected)).toThrow(/EIO/);
   });
 });

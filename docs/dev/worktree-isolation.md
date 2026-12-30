@@ -447,11 +447,18 @@ failing while a sibling `implement.py finish` removed its worktree).
 
 Rules for repo-wide guard tests:
 
-- Walk through `tests/helpers/repo-file-walk.ts` (`walkRepoSourceFiles`)
-rather than re-implementing the traversal. It never enters `node_modules`,
-`dist`, `.git`, `.worklog` or `coverage`, never follows symlinks, skips
-entries that vanish mid-walk (`ENOENT`/`ENOTDIR`) and rethrows any other
-error so a genuine filesystem problem still fails the guard.
+- Walk through `tests/helpers/repo-file-walk.ts` — `walkRepoSourceFiles`
+for source files, `walkRepoMarkdownFiles` for `*.md` documents — rather than
+re-implementing the traversal. Both share one traversal and the single-sourced
+`EXCLUDED_DIRS` set, so they never enter `node_modules`, `dist`, `.git`,
+`.worklog` or `coverage`, never follow symlinks, skip entries that vanish
+mid-walk (`ENOENT`/`ENOTDIR`) and rethrow any other error so a genuine
+filesystem problem still fails the guard. The `.worklog` exclusion also keeps
+docs guards from judging leftover worktrees' copies of checked-in documents,
+which sit at older base commits and may legitimately carry wording the
+checkout has since fixed (WL-0MY7YVG69006K8YK — the process-lifecycle docs
+guard failing the full-suite gate on nine stale `PROCESS_LIFECYCLE.md`
+copies).
 - Never assert on files that another agent may be mutating; prefer the
 reader-visitor API so the checked content and its path stay together.
 
@@ -471,5 +478,6 @@ propagation).
 | Store-sandbox resolution, fail-loud diagnostics and opt-out | `tests/cli/cli-store-sandbox.test.ts` |
 | Guard: no unsandboxed CLI store in fixtures | `tests/unit/no-unsandboxed-cli-store.test.ts` |
 | Sync-family layering, size ceiling and frozen barrel surface | `tests/sync/split-guard.test.ts` |
-| Race-tolerant repo-wide walker (concurrent worktree churn) | `tests/unit/repo-file-walk.test.ts` |
-| Icons repo-wide import guard (uses the walker) | `tests/unit/icons.test.ts` |
+| Race-tolerant repo-wide walker, source and Markdown variants (concurrent worktree churn, `.worklog` exclusion) | `tests/unit/repo-file-walk.test.ts` |
+| Icons repo-wide import guard (uses the source walker) | `tests/unit/icons.test.ts` |
+| Watchdog contract docs guard incl. stale single-SIGTERM offender check (uses the Markdown walker) | `tests/docs/process-lifecycle-docs.test.ts` |

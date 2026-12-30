@@ -15,10 +15,13 @@
  *  - no other documentation still states the old single-SIGTERM contract
  *    (including the RCA note `docs/dev/wl-process-spawning-investigation.md`).
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { walkRepoMarkdownFiles } from '../helpers/repo-file-walk.js';
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -44,20 +47,39 @@ function sourceIntegerConstant(name: string): number {
   return Number(match![1].replace(/_/g, ''));
 }
 
-/** All Markdown documents outside dependency/build directories. */
-function allMarkdownFiles(dir = REPO_ROOT, acc: string[] = []): string[] {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') {
-      continue;
+/** Stale watchdog-contract claims that must not survive in any document. */
+export const STALE_SINGLE_SIGTERM_PATTERNS: readonly RegExp[] = [
+  /single\s+SIGTERM/i,
+  /kills?\s+PIDs?\s+exceeding/i,
+  /PIDs\s+that\s+exceed\s+the\s+threshold\s+are\s+killed/i,
+  /exceed\s+the\s+threshold\s+are\s+killed\s+automatically/i,
+  /only\s+(?:sends?|issues?)\s+(?:a\s+)?SIGTERM/i,
+];
+
+/**
+ * Walk `root` for Markdown files carrying a stale single-SIGTERM claim and
+ * return the offending paths relative to `root`. Walks through the shared
+ * race-tolerant walker (`tests/helpers/repo-file-walk.ts`), whose
+ * `EXCLUDED_DIRS` skips `.worklog/` — so leftover worktree copies of
+ * checked-in documents at older base commits are never judged (WL-
+ * 0MY7YVG69006K8YK). `exceptions` holds absolute paths of documents
+ * allowed to quote the stale wording (only the authoritative page).
+ *
+ * Exported so the offender check can be exercised against a temporary
+ * fixture tree instead of the host checkout's real worktrees.
+ */
+export function findStaleSingleSigtermOffenders(
+  root: string,
+  exceptions: ReadonlySet<string> = new Set(),
+): string[] {
+  const offenders: string[] = [];
+  walkRepoMarkdownFiles(root, (filePath, content) => {
+    if (exceptions.has(filePath)) return;
+    if (STALE_SINGLE_SIGTERM_PATTERNS.some((pattern) => pattern.test(content))) {
+      offenders.push(path.relative(root, filePath));
     }
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      allMarkdownFiles(full, acc);
-    } else if (entry.isFile() && entry.name.endsWith('.md')) {
-      acc.push(full);
-    }
-  }
-  return acc;
+  });
+  return offenders.sort();
 }
 
 describe('watchdog contract documentation', () => {
@@ -129,34 +151,86 @@ describe('watchdog contract documentation', () => {
   });
 
   it('leaves no stale single-SIGTERM description in any other document', () => {
-    const stalePatterns = [
-      /single\s+SIGTERM/i,
-      /kills?\s+PIDs?\s+exceeding/i,
-      /PIDs\s+that\s+exceed\s+the\s+threshold\s+are\s+killed/i,
-      /exceed\s+the\s+threshold\s+are\s+killed\s+automatically/i,
-      /only\s+(?:sends?|issues?)\s+(?:a\s+)?SIGTERM/i,
-    ];
-
     const exceptions = new Set([
       path.join(REPO_ROOT, 'docs/PROCESS_LIFECYCLE.md'),
     ]);
 
-    const offenders: string[] = [];
-    for (const file of allMarkdownFiles()) {
-      if (exceptions.has(file)) continue;
-      const text = fs.readFileSync(file, 'utf8');
-      if (stalePatterns.some((pattern) => pattern.test(text))) {
-        offenders.push(path.relative(REPO_ROOT, file));
-      }
-    }
+    const offenders = findStaleSingleSigtermOffenders(REPO_ROOT, exceptions);
     expect(offenders).toEqual([]);
 
     // The RCA note was checked and carries no stale watchdog-contract claim.
     const rca = read('docs/dev/wl-process-spawning-investigation.md');
-    expect(stalePatterns.some((pattern) => pattern.test(rca))).toBe(false);
+    expect(STALE_SINGLE_SIGTERM_PATTERNS.some((pattern) => pattern.test(rca))).toBe(false);
     // Any mention of the teardown kill in worktree-isolation.md stays factual:
     // it must not claim the kill is silent/unreported.
     expect(worktreeIsolationDoc).toContain('killProcessesForWorktree');
     expect(worktreeIsolationDoc).not.toMatch(/silently swallowed|silent pass/i);
+  });
+});
+
+describe('stale single-SIGTERM offender detection (fixture tree)', () => {
+  // Regression pin (WL-0MY7YVG69006K8YK): leftover worktrees under
+  // `.worklog/` hold copies of every checked-in document at older base
+  // commits, where the pre-fix "single SIGTERM" wording still legitimately
+  // appears. The guard must judge only the checkout's own documents.
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), 'wl-stale-sigterm-'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const staleText =
+    'Historical note: the watchdog kills PIDs exceeding the threshold with a single SIGTERM.';
+
+  it('does not report stale copies under .worklog/ worktree and tmp-worktree roots', () => {
+    mkdirSync(path.join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs'), { recursive: true });
+    mkdirSync(path.join(root, '.worklog', 'tmp-worktrees'), { recursive: true });
+    writeFileSync(
+      path.join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs', 'PROCESS_LIFECYCLE.md'),
+      staleText,
+    );
+    writeFileSync(
+      path.join(root, '.worklog', 'tmp-worktrees', 'PROCESS_LIFECYCLE.md'),
+      staleText,
+    );
+
+    expect(findStaleSingleSigtermOffenders(root)).toEqual([]);
+  });
+
+  it('still reports the same phrase elsewhere in the repository tree', () => {
+    mkdirSync(path.join(root, 'docs'), { recursive: true });
+    writeFileSync(path.join(root, 'docs', 'elsewhere.md'), staleText);
+
+    expect(findStaleSingleSigtermOffenders(root)).toEqual([
+      path.join('docs', 'elsewhere.md'),
+    ]);
+  });
+
+  it('reports both when the fixture tree holds one stale copy in each place', () => {
+    mkdirSync(path.join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs'), { recursive: true });
+    mkdirSync(path.join(root, 'docs'), { recursive: true });
+    writeFileSync(
+      path.join(root, '.worklog', 'worktrees', 'wl-FAKE-item', 'docs', 'PROCESS_LIFECYCLE.md'),
+      staleText,
+    );
+    writeFileSync(path.join(root, 'docs', 'elsewhere.md'), staleText);
+
+    expect(findStaleSingleSigtermOffenders(root)).toEqual([
+      path.join('docs', 'elsewhere.md'),
+    ]);
+  });
+
+  it('honours the exception set for the authoritative document', () => {
+    mkdirSync(path.join(root, 'docs'), { recursive: true });
+    writeFileSync(path.join(root, 'docs', 'PROCESS_LIFECYCLE.md'), staleText);
+
+    expect(
+      findStaleSingleSigtermOffenders(root, new Set([path.join(root, 'docs', 'PROCESS_LIFECYCLE.md')])),
+    ).toEqual([]);
+    expect(findStaleSingleSigtermOffenders(root)).toEqual([path.join('docs', 'PROCESS_LIFECYCLE.md')]);
   });
 });
