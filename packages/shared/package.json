@@ -45,6 +45,10 @@
     "./acceptance-criteria": {
       "types": "./dist/acceptance-criteria.d.ts",
       "import": "./dist/acceptance-criteria.js"
+    },
+    "./producer-review-provenance": {
+      "types": "./dist/producer-review-provenance.d.ts",
+      "import": "./dist/producer-review-provenance.js"
     }
   },
   "files": [

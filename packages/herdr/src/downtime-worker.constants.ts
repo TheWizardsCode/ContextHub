@@ -584,7 +584,7 @@ export const DOWNTIME_NON_TERMINAL_COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
  * from the observed pattern (2–4 non-terminal retries before human
  * intervention is warranted).
  */
-export const DEFAULT_DOWNTIME_MAX_ATTEMPTS = 3;
+export { PRODUCER_REVIEW_DEFAULT_MAX_ATTEMPTS as DEFAULT_DOWNTIME_MAX_ATTEMPTS } from '@worklog/shared/producer-review-provenance';
 /** Hard floor for `maxAttempts` (1): at least one automatic attempt is always allowed. */
 export const DOWNTIME_MAX_ATTEMPTS_MIN = 1;
 /** Hard ceiling for `maxAttempts` (10): above this the cap is effectively disabled. */

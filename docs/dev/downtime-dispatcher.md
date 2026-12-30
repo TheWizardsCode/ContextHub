@@ -757,11 +757,16 @@ fallback in the 2026-11-22/23 run. This rule makes the flag auditable per item:
 **which evidence set it, how old that evidence is, whether a question is still
 unanswered, and therefore whether it can be cleared now.**
 
-`packages/herdr/src/downtime-worker.producer-review-provenance.ts` implements
-the rule (`classifyProducerReviewProvenance`);
-`downtime-worker.producer-review-provenance.test.ts` pins it, including this
-table. The source names are the exported `PRODUCER_REVIEW_SOURCES` constant and
-are asserted against this table — drift in either fails the suite.
+`packages/shared/src/producer-review-provenance.ts` (subpath
+`@worklog/shared/producer-review-provenance`) is the single implementation of
+the rule (`classifyProducerReviewProvenance`), shared by the `wl` CLI and the
+batched herdr interview; `packages/herdr/src/downtime-worker.producer-review-provenance.ts`
+is a thin re-export of it.
+`downtime-worker.producer-review-provenance.test.ts` pins the rule, including
+this table, and `downtime-worker.producer-review-provenance.reexport.test.ts`
+asserts the single implementation (a second copy fails the suite). The source
+names are the exported `PRODUCER_REVIEW_SOURCES` constant and are asserted
+against this table — drift in either fails the suite.
 
 **The rule.** A flag source is claimed only from durable evidence; the
 **newest** such evidence wins, and ties break by authority order (audit >
