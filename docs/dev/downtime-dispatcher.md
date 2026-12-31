@@ -7445,6 +7445,21 @@ night's per-project distribution is auditable from
 | `dispatchingRoot` | the root whose offer was consumed | **absent** (never fabricated) |
 | `consecutiveRunLength` | the dispatching root's run length INCLUDING this dispatch (`1` = the previous dispatch went to a different root) | absent |
 | `candidateRootCount` / `heldRoots` / `heldReason` | present only when a retained held-demand root exists (WL-0MXPE7FAE006263S) | same |
+| `rootOfferSummary` | absent | present only when the tick's snapshot names at least one root (WL-0MXSUUC15006LB1J) |
+
+**No-dispatch attribution telemetry (verdict 3 of WL-0MXSI72TJ002NNH5,
+WL-0MXSUUC15006LB1J).** A `no-dispatch` refusal carries `rootOfferSummary`:
+one `{ root, offerCount, heldReason? }` entry per known root, in snapshot
+order, with the number of offers that root advertised (`0` for a retained
+held-demand root, which also carries its `heldReason`) and entries for the
+same root aggregated. It is **purely additive and optional** — the key is
+absent when the snapshot is empty or names no root (never fabricated), so an
+empty or rootless snapshot leaves the decision row byte-compatible with the
+pre-feature shape. The summary is derived from the tick's **existing**
+coordination-entry snapshot read inside `performDispatch` — no extra probe,
+no extra lock and no dispatch delay; it never gates, reorders or admits a
+dispatch, and an older reader simply ignores it. Dispatched rows keep their
+existing shape and do not carry the field.
 
 A successful dispatch is written as a non-refusal **observation**
 (`blocking: false`, so the header token and the starvation tracker are
@@ -7462,7 +7477,7 @@ replaying the dispatcher. Take this chronological excerpt from one root's
 {"outcome":"dispatched","selectedRoot":"/p/alpha","dispatchingRoot":"/p/alpha","consecutiveRunLength":1,"reason":"dispatched"}
 {"outcome":"dispatched","selectedRoot":"/p/alpha","dispatchingRoot":"/p/alpha","consecutiveRunLength":2,"reason":"dispatched"}
 {"outcome":"dispatched","selectedRoot":"/p/beta","dispatchingRoot":"/p/beta","consecutiveRunLength":1,"reason":"dispatched"}
-{"outcome":"no-dispatch","selectedRoot":"/p/alpha","reason":"review-queue-hold"}
+{"outcome":"no-dispatch","selectedRoot":"/p/alpha","rootOfferSummary":[{"root":"/p/alpha","offerCount":1},{"root":"/p/beta","offerCount":2}],"reason":"review-queue-hold"}
 {"outcome":"dispatched","selectedRoot":"/p/beta","dispatchingRoot":"/p/beta","consecutiveRunLength":2,"reason":"dispatched"}
 {"outcome":"dispatched","selectedRoot":"/p/alpha","dispatchingRoot":"/p/alpha","consecutiveRunLength":1,"reason":"dispatched"}
 {"outcome":"dispatched","selectedRoot":"/p/gamma","dispatchingRoot":"/p/gamma","consecutiveRunLength":1,"reason":"dispatched"}
@@ -7489,7 +7504,9 @@ Three facts make the audit trustworthy:
   after `alpha` reached two.
 - **A held root is visible and uncharged.** Row 4 selects `/p/alpha` yet
   dispatches nothing, so no cursor charge and no `dispatchingRoot` were
-  fabricated; the reason names the gate that held it. A root that appears only
+  fabricated; the reason names the gate that held it, and its
+  `rootOfferSummary` shows which roots advertised offers (and how many) on that
+  refusal tick. A root that appears only
   in `selectedRoot` rows was selected but never served — because a successful
   dispatch now records the served root as `selectedRoot` (AC5), a permanently
   held root can appear in `selectedRoot` only on `no-dispatch` rows.
