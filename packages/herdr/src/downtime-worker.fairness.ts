@@ -95,6 +95,21 @@ export interface FairnessDecisionEvidence {
   candidateRootCount?: number;
   heldRoots?: HeldRootEvidence[];
   heldReason?: string;
+  /**
+   * No-dispatch attribution telemetry (WL-0MXSUUAVW0075ENX /
+   * WL-0MXSUUC15006LB1J, verdict 3 of WL-0MXSI72TJ002NNH5): a per-root offer
+   * summary derived purely from the tick's coordination-entry snapshot read.
+   * Present only when at least one root is known; absent (never fabricated)
+   * when the snapshot is empty, so earlier row shapes stay byte-compatible.
+   */
+  rootOfferSummary?: RootOfferSummaryEntry[];
+}
+
+/** One root's offer summary as a no-dispatch decision entry records it. */
+export interface RootOfferSummaryEntry {
+  root: string;
+  offerCount: number;
+  heldReason?: string;
 }
 
 /** One retained held-demand root as the fairness evidence records it. */
@@ -169,6 +184,53 @@ export function heldDemandFairnessFields(
     heldRoots,
     heldReason: heldRoots[0].heldReason,
   };
+}
+
+/**
+ * Per-root offer summary over an entry snapshot (WL-0MXSUUAVW0075ENX /
+ * WL-0MXSUUC15006LB1J, verdict 3): one entry per known root, in snapshot order,
+ * with the number of offers it advertised (0 for a retained held-demand root)
+ * and its stable hold reason when present. Entries without a root identity are
+ * skipped — a root is never fabricated.
+ */
+export function rootOfferSummary(
+  entries: readonly CoordinationEntry[],
+): RootOfferSummaryEntry[] {
+  const byRoot = new Map<string, RootOfferSummaryEntry>();
+  for (const entry of entries) {
+    if (entry.instanceId.length === 0) continue;
+    const root = entry.worklogRoot ?? entry.directory;
+    if (typeof root !== 'string' || root.length === 0) continue;
+    const held = isHeldDemandEntry(entry);
+    const offerCount = entryOffers(entry).length;
+    if (offerCount === 0 && !held) continue;
+    const existing = byRoot.get(root);
+    if (existing === undefined) {
+      byRoot.set(root, {
+        root,
+        offerCount,
+        ...(held ? { heldReason: entry.heldReason as string } : {}),
+      });
+    } else {
+      existing.offerCount += offerCount;
+      if (existing.heldReason === undefined && held) {
+        existing.heldReason = entry.heldReason as string;
+      }
+    }
+  }
+  return [...byRoot.values()];
+}
+
+/**
+ * Fairness evidence carrying the per-root offer summary: returns the field
+ * only when the snapshot names at least one root, so an empty or rootless
+ * snapshot leaves the decision row byte-compatible (`{}`).
+ */
+export function rootOfferSummaryFields(
+  entries: readonly CoordinationEntry[],
+): Pick<FairnessDecisionEvidence, 'rootOfferSummary'> {
+  const summary = rootOfferSummary(entries);
+  return summary.length === 0 ? {} : { rootOfferSummary: summary };
 }
 
 /**

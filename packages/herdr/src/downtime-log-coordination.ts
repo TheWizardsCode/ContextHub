@@ -337,6 +337,19 @@ export interface CoordinationLogEntry {
   }>;
   heldReason?: string;
   /**
+   * No-dispatch attribution telemetry (WL-0MXSUUAVW0075ENX /
+   * WL-0MXSUUC15006LB1J, verdict 3 of WL-0MXSI72TJ002NNH5): a per-root offer
+   * summary derived from the tick's coordination-entry snapshot read, so peer
+   * offers refused at a gate are attributable to a root from the log alone.
+   * Additive and optional: absent when the snapshot is empty or no root is
+   * known, leaving earlier entry shapes byte-compatible.
+   */
+  rootOfferSummary?: Array<{
+    root: string;
+    offerCount: number;
+    heldReason?: string;
+  }>;
+  /**
    * Tick outcome token (WL-0MWKY141H002LULI, AC3): `dispatched` on a
    * successful dispatch decision, `no-dispatch` on a refusal. Older entries
    * (and non-decision records) omit it; `operation` and `reason` continue to

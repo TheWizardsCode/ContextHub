@@ -22,7 +22,11 @@
  *  6. an unreadable run-length source degrades to `1` and the dispatch still
  *     happens (fail-open);
  *  7. the on-disk `downtime-round-robin-by-root.json` format is unchanged (the
- *     run state lives in a SEPARATE `downtime-run-by-root.json` record).
+ *     run state lives in a SEPARATE `downtime-run-by-root.json` record);
+ *  8. a `no-dispatch` decision row carries the additive per-root offer summary
+ *     derived from the tick's coordination-entry snapshot (WL-0MXSUUAVW0075ENX,
+ *     verdict 3 of WL-0MXSI72TJ002NNH5), absent/byte-compatible when the
+ *     snapshot is empty or no root is known.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -45,6 +49,7 @@ import {
 } from './downtime-log-coordination.js';
 import {
   dispatchDecisionFairness,
+  rootOfferSummaryFields,
 } from './downtime-worker.fairness.js';
 import {
   RUN_LEDGER_FILE_NAME,
@@ -711,5 +716,198 @@ describe('worker integration', () => {
       dispatchingRoot: '/repo/peer',
       consecutiveRunLength: 1,
     });
+  });
+});
+
+// ── 8. No-dispatch attribution telemetry (WL-0MXSUUAVW0075ENX) ──────────
+//
+// Verdict 3 of WL-0MXSI72TJ002NNH5 (comment WL-C0MYBQT4BW006OPMT): attribution
+// telemetry ADOPTED. A `no-dispatch` decision row gains an ADDITIVE per-root
+// offer summary derived purely from the tick's existing coordination-entry
+// snapshot read — no extra probe, no extra lock, no dispatch delay — and
+// fails open to an ABSENT field (existing row shape byte-compatible) when the
+// snapshot is empty or no root is known. No root is ever fabricated.
+
+describe('no-dispatch attribution telemetry (verdict 3)', () => {
+  /** An entry advertising several offers (the v2 offer payload, one per bucket). */
+  function makeMultiOfferEntry(
+    instanceId: string,
+    root: string,
+    workItemIds: string[],
+  ): CoordinationEntry {
+    const buckets = ['implement', 'audit', 'prep'] as const;
+    return {
+      ...makeEntry(instanceId, workItemIds[0] ?? 'WL-X', root),
+      offers: workItemIds.map((id, i) => ({ kind: buckets[i % buckets.length], workItemId: id })),
+    };
+  }
+
+  /** An entry whose snapshot carries no root identity at all. */
+  function makeRootlessEntry(instanceId: string, workItemId: string): CoordinationEntry {
+    return {
+      ...makeEntry(instanceId, workItemId, ''),
+      worklogRoot: '',
+      directory: '',
+    };
+  }
+
+  /** A retained held-demand entry (offers: [], stable hold reason). */
+  function makeHeldEntry(instanceId: string, root: string): CoordinationEntry {
+    return {
+      ...makeEntry(instanceId, '', root),
+      workItemId: '',
+      offers: [],
+      heldReason: 'review-queue-hold',
+      windowSize: 3,
+    };
+  }
+
+  it('summarises each known root and its offer count from the snapshot alone', () => {
+    // Deterministic, in-process snapshot — no coordination-directory read.
+    const entries: CoordinationEntry[] = [
+      makeEntry('inst-a', 'WL-A', '/repo/a'),
+      makeMultiOfferEntry('inst-b', '/repo/b', ['WL-B1', 'WL-B2']),
+      makeHeldEntry('inst-h', '/repo/held'),
+      makeEntry('inst-a2', 'WL-A2', '/repo/a'), // same root aggregates
+      makeRootlessEntry('inst-x', 'WL-X'), // no root: skipped, never fabricated
+    ];
+
+    expect(rootOfferSummaryFields(entries)).toEqual({
+      rootOfferSummary: [
+        { root: '/repo/a', offerCount: 2 },
+        { root: '/repo/b', offerCount: 2 },
+        { root: '/repo/held', offerCount: 0, heldReason: 'review-queue-hold' },
+      ],
+    });
+  });
+
+  it('omits the field entirely when the snapshot is empty or no root is known', () => {
+    // Fail-open: no field key at all, so the serialised decision row is
+    // byte-compatible with the pre-feature shape.
+    expect(rootOfferSummaryFields([])).toEqual({});
+    expect(JSON.stringify(rootOfferSummaryFields([]))).toBe('{}');
+    expect(rootOfferSummaryFields([makeRootlessEntry('inst-x', 'WL-X')])).toEqual({});
+    // An entry that advertises nothing is not a root offer either.
+    const silent: CoordinationEntry = {
+      ...makeEntry('inst-silent', '', '/repo/silent'),
+      workItemId: '',
+    };
+    expect(rootOfferSummaryFields([silent])).toEqual({});
+  });
+
+  /** Run two ticks over a seeded coordination file and collect decision rows. */
+  async function runTwoTicks(
+    coordDir: string,
+    entries: CoordinationEntry[],
+  ): Promise<CoordinationLogEntry[]> {
+    writeCoordinationFile(coordDir, { version: 2, entries });
+    const recordDecisionSpy = vi.fn().mockResolvedValue(undefined);
+    // Every advertised offer is a non-critical implement candidate, and the
+    // review queue is unreadable (fail-closed `deep`), so the tick refuses
+    // with `review-queue-hold` and keeps the offers without consuming anything.
+    const deps = makeDeps({
+      recordDecision: recordDecisionSpy,
+      getReviewQueueCount: vi.fn().mockResolvedValue(null),
+      fetchItem: vi.fn(async () => ({
+        ok: true,
+        info: itemInfo({
+          id: 'WL-HELD',
+          status: 'open',
+          stage: 'plan_complete',
+          risk: 'Low',
+          effort: 'S',
+        }),
+      })),
+    });
+    const fetcher = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        llama_server_running: true,
+        local_active_query: false,
+        model_switch_in_progress: false,
+        local_lease_active: false,
+        available_slots: 4,
+        total_slots: 4,
+        slots: [
+          { slot_id: 'slot-1', is_processing: false },
+          { slot_id: 'slot-2', is_processing: false },
+          { slot_id: 'slot-3', is_processing: false },
+          { slot_id: 'slot-4', is_processing: false },
+        ],
+      }),
+    }));
+    const worker = createDowntimeWorker({
+      coordinationDir: coordDir,
+      instanceId: 'inst-leader',
+      poller: createDowntimePoller('http://localhost:8000', fetcher as never, 5000),
+      deps,
+      config: () => ({
+        enabled: true,
+        thresholdMs: 60_000,
+        requiredFreeSlots: 1,
+        model: 'plan',
+        cwd: leaderCwd,
+        noCandidateCooldownMs: 3_600_000,
+      }),
+      leaseTtlSeconds: 300,
+      checkInIntervalMs: 30 * 60 * 1000,
+      leaderCheckInIntervalMs: 4 * 60 * 1000,
+    });
+
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000_000);
+    try {
+      await worker.tick();
+      vi.setSystemTime(10_000_000 + 60_001);
+      const result = await worker.tick();
+      expect(result.dispatched).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    return recordDecisionSpy.mock.calls.map(
+      (call) => (call as [CoordinationLogEntry])[0],
+    );
+  }
+
+  it('records the per-root offer summary on a no-dispatch decision row', async () => {
+    const coordDir = join(root, 'attrib-coord');
+    mkdirSync(coordDir, { recursive: true });
+    const rows = await runTwoTicks(coordDir, [
+      makeEntry('inst-a', 'WL-HELD', '/repo/a'),
+      makeMultiOfferEntry('inst-b', '/repo/b', ['WL-HELD', 'WL-HELD-2']),
+    ]);
+
+    const noDispatch = rows.filter(
+      (entry) => entry.kind === 'decision' && entry.reason === 'review-queue-hold',
+    );
+    expect(noDispatch.length).toBeGreaterThan(0);
+    const row = noDispatch[noDispatch.length - 1];
+    expect(row.operation).toBe('no-dispatch');
+    expect(row.outcome).toBe('no-dispatch');
+    // Derived from the tick's snapshot read: one entry per root, in snapshot
+    // order, with the number of offers that root advertised.
+    expect(row.rootOfferSummary).toEqual([
+      { root: '/repo/a', offerCount: 1 },
+      { root: '/repo/b', offerCount: 2 },
+    ]);
+  });
+
+  it('keeps the no-dispatch row byte-compatible when no root is known', async () => {
+    const coordDir = join(root, 'attrib-empty-coord');
+    mkdirSync(coordDir, { recursive: true });
+    // Seed a snapshot whose only entry carries no root identity: the field
+    // must stay absent (fail-open, never a fabricated root).
+    const rows = await runTwoTicks(coordDir, [makeRootlessEntry('inst-x', 'WL-HELD')]);
+
+    const noDispatch = rows.filter(
+      (entry) => entry.kind === 'decision' && entry.operation === 'no-dispatch',
+    );
+    expect(noDispatch.length).toBeGreaterThan(0);
+    for (const row of noDispatch) {
+      expect(Object.hasOwn(row, 'rootOfferSummary')).toBe(false);
+      expect(JSON.stringify(row)).not.toContain('rootOfferSummary');
+    }
   });
 });
