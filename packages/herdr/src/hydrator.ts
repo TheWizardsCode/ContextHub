@@ -415,6 +415,21 @@ export interface HydrationResult {
   demoted: number;
   /** Number of items left untouched (matching pane, non-candidate, or failure). */
   skipped: number;
+  /**
+   * Candidates a PER-CANDIDATE step (dep lookup, demotion write) timed out on
+   * (SA-0MXQ4925A008HPOP AC2). A per-candidate timeout no longer aborts the
+   * cycle: the candidate is left untouched and the queue moves on, so this
+   * counter is reported separately from `skipped` — each timed-out candidate
+   * is ALSO counted in `skipped` (it was left untouched).
+   */
+  timedOut: number;
+  /**
+   * Candidates whose per-candidate step threw (SA-0MXQ4925A008HPOP AC2).
+   * Like `timedOut` these never abort the cycle, and each is also counted in
+   * `skipped`. A demotion that merely returned `false` stays a plain `skipped`
+   * (the pre-existing contract).
+   */
+  failed: number;
   /** Human-readable failure reason when `ok` is false. */
   reason?: string;
 }
@@ -1011,9 +1026,64 @@ export function createHydratorRunner(
 }
 
 /**
+ * Cadence (ms) of the non-visibility-gated stale-claim safety sweep
+ * (SA-0MXQ4925A008HPOP AC3).
+ *
+ * Twice the hydrator tick: while the Work Items pane is visible the ordinary
+ * 30 s tick already re-decides every candidate, so the sweep only has to
+ * guarantee that a HIDDEN pane cannot strand a claim for long.
+ */
+export const HYDRATOR_SWEEP_INTERVAL_MS = 60_000;
+
+/**
+ * Build the STALE-CLAIM SAFETY SWEEP: the same hydration cycle as
+ * {@link createHydratorRunner}, with NO visibility gate (SA-0MXQ4925A008HPOP
+ * AC3).
+ *
+ * Production evidence (2026-12-31): the visibility-gated hydrator stopped at
+ * 11:50 the moment focus left the Work Items pane, so every claim whose pane
+ * died while the operator looked elsewhere stayed `in-progress` until focus
+ * returned. The safety sweep is therefore driven by a timer that does not
+ * consult visibility at all — it is the same {@link runHydrationOnce} cycle,
+ * so BOTH busy signals are unchanged: a matching pane title and a live claim
+ * holder each still suppress the release, as does the claim grace window.
+ *
+ * Single-flight: an overlapping tick returns `null` instead of queueing a
+ * second cycle behind a slow one (the scheduler task is single-flight too;
+ * this keeps the guarantee inside the runner so a caller cannot lose it).
+ */
+export function createStaleClaimSweep(
+  deps: HydratorDeps,
+  opts: {
+    workspaceId?: string;
+    /** Claim grace window override (ms); defaults to HYDRATOR_CLAIM_GRACE_MS. */
+    claimGraceMs?: number;
+  } = {},
+): () => Promise<HydrationResult | null> {
+  const sweepDeps =
+    opts.claimGraceMs !== undefined
+      ? { ...deps, claimGraceMs: opts.claimGraceMs }
+      : deps;
+  let inFlight: Promise<HydrationResult> | null = null;
+  return async () => {
+    if (inFlight !== null) return null; // overlapping tick — never queued
+    const run = runHydrationOnce(sweepDeps, opts.workspaceId);
+    inFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (inFlight === run) inFlight = null;
+    }
+  };
+}
+
+/**
  * Run one hydration cycle: fetch in-progress items + workspace panes, decide a
  * demotion per item, and apply it. Fail-open at every boundary — an
- * unavailable lookup aborts the cycle without demoting.
+ * unavailable lookup aborts the cycle without demoting. A per-candidate step
+ * failure (dep lookup, demotion write) never aborts the cycle — the candidate
+ * is left untouched and counted (`timedOut`/`failed`, SA-0MXQ4925A008HPOP
+ * AC2) and the candidates behind it are still processed.
  *
  * @param deps        Injectable seams (production or test fakes).
  * @param workspaceId Current herdr workspace id (undefined → all panes).
@@ -1042,6 +1112,8 @@ export async function runHydrationOnce(
       considered: 0,
       demoted: 0,
       skipped: 0,
+      timedOut: 0,
+      failed: 0,
       reason: `in-progress-list step timeout after ${stepTimeoutMs}ms`,
     };
   }
@@ -1051,6 +1123,8 @@ export async function runHydrationOnce(
       considered: 0,
       demoted: 0,
       skipped: 0,
+      timedOut: 0,
+      failed: 0,
       reason: 'in-progress list unavailable',
     };
   }
@@ -1075,6 +1149,8 @@ export async function runHydrationOnce(
       considered,
       demoted: 0,
       skipped: 0,
+      timedOut: 0,
+      failed: 0,
       reason: 'pane-list step timeout (no demotion on ambiguous evidence)',
     };
   }
@@ -1084,6 +1160,8 @@ export async function runHydrationOnce(
       considered,
       demoted: 0,
       skipped: 0,
+      timedOut: 0,
+      failed: 0,
       reason: 'pane list unavailable (no demotion on ambiguous evidence)',
     };
   }
@@ -1153,6 +1231,8 @@ export async function runHydrationOnce(
         considered,
         demoted: 0,
         skipped: 0,
+        timedOut: 0,
+        failed: 0,
         reason: 'dep-list step timeout (batched dependency read)',
       };
     }
@@ -1184,6 +1264,8 @@ export async function runHydrationOnce(
         considered,
         demoted: 0,
         skipped: 0,
+        timedOut: 0,
+        failed: 0,
         reason: 'claim-probe step timeout (no demotion on ambiguous evidence)',
       };
     }
@@ -1193,6 +1275,8 @@ export async function runHydrationOnce(
         considered,
         demoted: 0,
         skipped: 0,
+        timedOut: 0,
+        failed: 0,
         reason: 'claim-probe step unavailable (no demotion on ambiguous evidence)',
       };
     }
@@ -1202,6 +1286,11 @@ export async function runHydrationOnce(
   let demoted = 0;
   let skipped = 0;
   let processed = 0;
+  // SA-0MXQ4925A008HPOP AC2: per-candidate timeouts and errors are counted
+  // separately and NEVER abort the cycle (the production regression: one hung
+  // `wl update` aborted every 30 s tick and starved every candidate behind it).
+  let timedOut = 0;
+  let failed = 0;
   for (const item of items) {
     if (processed >= maxItemsPerTick) break;
     if (!item || typeof item.id !== 'string' || item.id.length === 0) continue;
@@ -1228,16 +1317,16 @@ export async function runHydrationOnce(
           () => deps.listOutboundDeps(item.id),
         );
         if (depStep.status === 'timeout') {
-          // Abort the run: a hung dependency check is ambiguous evidence, so
-          // the remaining candidates (and their demotions) are deferred to the
-          // next tick rather than releasing on an incomplete check.
-          return {
-            ok: false,
-            considered: processed,
-            demoted,
-            skipped,
-            reason: `dep-list step timeout for ${item.id}`,
-          };
+          // Skip THIS candidate: a hung dependency check is ambiguous evidence,
+          // so it is never released on an incomplete read — but the cycle goes
+          // on for the candidates behind it (SA-0MXQ4925A008HPOP AC2). They are
+          // picked up by a later tick.
+          timedOut += 1;
+          skipped += 1;
+          log(
+            `[hydrator] dep-list step timeout for ${item.id} (candidate left untouched, cycle continues)`,
+          );
+          continue;
         }
         // A seam failure stays fail-open toward release (pre-existing
         // behaviour): an unavailable dep lookup never blocks a demotion.
@@ -1321,13 +1410,24 @@ export async function runHydrationOnce(
         }),
     );
     if (applyStep.status === 'timeout') {
-      return {
-        ok: false,
-        considered: processed,
-        demoted,
-        skipped,
-        reason: `demotion-apply step timeout for ${item.id}`,
-      };
+      // The write may or may not have landed, so the candidate is left
+      // untouched and counted — but the cycle continues (the CAS guard on the
+      // assignee makes a late-landing write stale rather than destructive,
+      // and the next tick re-decides from fresh evidence).
+      timedOut += 1;
+      skipped += 1;
+      log(
+        `[hydrator] demotion-apply step timeout for ${item.id} (left untouched, cycle continues)`,
+      );
+      continue;
+    }
+    if (applyStep.status === 'error') {
+      // A throwing write is counted separately (AC2) but still leaves the item
+      // untouched and still lets the cycle continue.
+      failed += 1;
+      skipped += 1;
+      log(`[hydrator] demotion failed for ${item.id} (left unchanged)`);
+      continue;
     }
     if (applyStep.status === 'ok' && applyStep.value === true) {
       demoted += 1;
@@ -1346,7 +1446,7 @@ export async function runHydrationOnce(
     }
   }
 
-  return { ok: true, considered: processed, demoted, skipped };
+  return { ok: true, considered: processed, demoted, skipped, timedOut, failed };
 }
 
 // ── Production wiring ─────────────────────────────────────────────────
@@ -1643,6 +1743,12 @@ export function createProductionHydratorDeps(
         stage,
         '--assignee',
         '',
+        // SA-0MXQ4925A008HPOP AC1: opt out of the automatic re-sort. On a
+        // loaded store the re-sort rewrote hundreds of rows for a sortIndex-only
+        // change, pushing the demotion past HYDRATOR_STEP_TIMEOUT_MS (5 s) and
+        // aborting the whole cycle every tick. A demotion moves ONE row and has
+        // no business re-sorting the queue.
+        '--no-re-sort',
       ];
       const previousAssignee = opts.previousAssignee;
       if (typeof previousAssignee === 'string' && previousAssignee.length > 0) {

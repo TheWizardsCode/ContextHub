@@ -26,6 +26,7 @@ import {
   createHydratorFileLog,
   createHydratorRunner,
   createProductionHydratorDeps,
+  createStaleClaimSweep,
   decideDemotion,
   extractWorkItemIdsFromPaneTitles,
   extractWorkItemIdsFromText,
@@ -1347,6 +1348,10 @@ describe('release clears the scheduling hold', () => {
       'intake_complete',
       '--assignee',
       '',
+      // SA-0MXQ4925A008HPOP AC1: the demotion write opts out of the automatic
+      // re-sort (an unbounded write on a loaded store blew the 5 s step budget
+      // and aborted the whole hydrate cycle).
+      '--no-re-sort',
       '--if-assignee',
       'implement',
       '--json',
@@ -1389,6 +1394,7 @@ describe('release clears the scheduling hold', () => {
       'intake_complete',
       '--assignee',
       '',
+      '--no-re-sort',
       '--json',
     ]);
     expect(update!.args).not.toContain('--if-assignee');
@@ -2559,14 +2565,31 @@ describe('per-step timeouts (AC2)', () => {
     expect(applyDemotion).not.toHaveBeenCalled();
   });
 
-  it('stops the item loop when a per-item dep-list step times out', async () => {
+  it('skips only the candidate whose per-item dep-list step times out, and continues', async () => {
+    // SA-0MXQ4925A008HPOP AC2: a per-candidate timeout no longer aborts the
+    // whole cycle — the queue behind the hung candidate is still processed.
     const items: HydratorItem[] = [
-      { id: 'WL-AAA0000000001', status: 'in-progress', stage: 'plan_complete' },
-      { id: 'WL-BBB0000000002', status: 'in-progress', stage: 'plan_complete' },
+      {
+        id: 'WL-AAA0000000001',
+        status: 'in-progress',
+        stage: 'plan_complete',
+        updatedAt: PAST_WINDOW_ISO,
+        activityAt: PAST_WINDOW_ISO,
+      },
+      {
+        id: 'WL-BBB0000000002',
+        status: 'in-progress',
+        stage: 'plan_complete',
+        updatedAt: PAST_WINDOW_ISO,
+        activityAt: PAST_WINDOW_ISO,
+      },
     ];
-    const listOutboundDeps = vi.fn(
-      () => new Promise<HydratorDepTarget[]>(() => {}),
-    );
+    const listOutboundDeps = vi.fn(async (id: string) => {
+      if (id === 'WL-AAA0000000001') {
+        return new Promise<HydratorDepTarget[]>(() => {});
+      }
+      return [];
+    });
     const applyDemotion = vi.fn(async () => true);
     const { deps } = makeDeps({
       listInProgressItems: async () => items,
@@ -2584,12 +2607,20 @@ describe('per-step timeouts (AC2)', () => {
 
     await vi.advanceTimersByTimeAsync(501);
 
-    expect(result?.ok).toBe(false);
-    expect(result?.reason ?? '').toContain('dep-list');
-    // The loop stopped after the timed-out item: one dep-list, no demotion,
-    // and the deferred second item was never looked up.
-    expect(listOutboundDeps).toHaveBeenCalledTimes(1);
-    expect(applyDemotion).not.toHaveBeenCalled();
+    expect(result?.ok).toBe(true);
+    expect(result?.reason).toBeUndefined();
+    // Both candidates were looked up: only the hung one was left untouched.
+    expect(listOutboundDeps).toHaveBeenCalledTimes(2);
+    expect(result?.timedOut).toBe(1);
+    expect(result?.skipped).toBe(1);
+    expect(result?.demoted).toBe(1);
+    expect(applyDemotion).toHaveBeenCalledTimes(1);
+    expect(applyDemotion).toHaveBeenCalledWith(
+      'WL-BBB0000000002',
+      'open',
+      'plan_complete',
+      expect.anything(),
+    );
   });
 });
 
@@ -2711,5 +2742,234 @@ describe('per-tick processing cap (AC5)', () => {
     const result = await runHydrationOnce(deps);
 
     expect(result.demoted).toBeLessThanOrEqual(50);
+  });
+});
+
+// ── SA-0MXQ4925A008HPOP: bounded demotion write, per-candidate isolation
+//    and a non-visibility-gated stale-claim sweep ─────────────────────
+//
+// Production evidence (2026-12-31, `.worklog/logs/hydrator.log` on the loaded
+// SorraAgents DB): `demotion-apply timeout elapsed 5000ms` fired on 19
+// consecutive 30 s ticks and the step timeout ABORTED the whole cycle, so
+// every candidate behind the head item starved while its claim stayed
+// `in-progress`. The three limbs below pin the fix: the demotion write opts
+// out of the automatic re-sort that blew the 5 s budget (AC1), a slow or
+// failing candidate no longer takes the rest of the queue with it (AC2), and
+// the safety sweep no longer stops when the Work Items pane is hidden (AC3).
+
+describe('demotion write opts out of the automatic re-sort (SA-0MXQ4925A008HPOP AC1)', () => {
+  it('passes --no-re-sort on the update alongside the CAS assignee clear', async () => {
+    resetWorklogDir();
+    const { calls, exec } = hydratorExecRouter();
+    setExecFileAsync(exec as never);
+    const deps = createProductionHydratorDeps({ log: () => {} });
+
+    const applied = await deps.applyDemotion(WL, 'open', 'plan_complete', {
+      previousAssignee: 'Implement (D)',
+      reason: 'released because no matching pane',
+    });
+
+    expect(applied).toBe(true);
+    const update = calls.find((call) => call.args.includes('update'));
+    expect(update).toBeDefined();
+    expect(update!.args).toContain('--no-re-sort');
+    // The bounded write keeps the whole release contract: status, stage, the
+    // hold clear and its CAS guard.
+    expect(update!.args).toEqual([
+      'update',
+      WL,
+      '--status',
+      'open',
+      '--stage',
+      'plan_complete',
+      '--assignee',
+      '',
+      '--no-re-sort',
+      '--if-assignee',
+      'Implement (D)',
+      '--json',
+    ]);
+  });
+
+  it('keeps --no-re-sort when there is no holder to guard', async () => {
+    resetWorklogDir();
+    const { calls, exec } = hydratorExecRouter();
+    setExecFileAsync(exec as never);
+    const deps = createProductionHydratorDeps({ log: () => {} });
+
+    await deps.applyDemotion(WL, 'open', 'plan_complete', {
+      reason: 'released because no matching pane',
+    });
+
+    const update = calls.find((call) => call.args.includes('update'));
+    expect(update!.args).not.toContain('--if-assignee');
+    expect(update!.args).toContain('--no-re-sort');
+  });
+});
+
+describe('per-candidate isolation (SA-0MXQ4925A008HPOP AC2)', () => {
+  const delay = (ms: number): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('a timed-out demotion does not abort the cycle: later candidates are still released', async () => {
+    const slow = 'WL-0MSLOW000000001';
+    const items = [
+      staleItem({ id: slow }),
+      staleItem({ id: 'WL-0MFAST000000002' }),
+      staleItem({ id: 'WL-0MFAST000000003' }),
+    ];
+    const applied: string[] = [];
+    const deps: HydratorDeps = {
+      listInProgressItems: async () => items,
+      listActivePanes: async () => [],
+      listOutboundDeps: async () => [],
+      applyDemotion: async (id) => {
+        if (id === slow) {
+          await delay(200);
+          return true;
+        }
+        applied.push(id);
+        return true;
+      },
+      stepTimeoutMs: 20,
+      log: () => {},
+    };
+
+    const result = await runHydrationOnce(deps);
+
+    // The cycle completes and the candidates BEHIND the hung write are still
+    // processed — the regression that starved the whole queue.
+    expect(result.ok).toBe(true);
+    expect(result.demoted).toBe(2);
+    expect(applied).toEqual(['WL-0MFAST000000002', 'WL-0MFAST000000003']);
+    // The timeout is reported separately from the plain skips.
+    expect(result.timedOut).toBe(1);
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('a throwing applyDemotion is counted and the cycle continues', async () => {
+    const boom = 'WL-0MBOOM000000001';
+    const items = [staleItem({ id: boom }), staleItem({ id: 'WL-0MNEXT000000002' })];
+    const applied: string[] = [];
+    const deps: HydratorDeps = {
+      listInProgressItems: async () => items,
+      listActivePanes: async () => [],
+      listOutboundDeps: async () => [],
+      applyDemotion: async (id) => {
+        if (id === boom) throw new Error('wl update exploded');
+        applied.push(id);
+        return true;
+      },
+      log: () => {},
+    };
+
+    const result = await runHydrationOnce(deps);
+
+    expect(result.ok).toBe(true);
+    expect(result.demoted).toBe(1);
+    expect(applied).toEqual(['WL-0MNEXT000000002']);
+    expect(result.failed).toBe(1);
+  });
+
+  it('a per-item dep-list timeout skips that candidate and keeps the cycle going', async () => {
+    const hung = 'WL-0MHUNG000000001';
+    const items = [staleItem({ id: hung }), staleItem({ id: 'WL-0MTAIL000000002' })];
+    const applied: string[] = [];
+    const deps: HydratorDeps = {
+      listInProgressItems: async () => items,
+      listActivePanes: async () => [],
+      listOutboundDeps: async (id) => {
+        if (id === hung) {
+          await delay(200);
+          return [];
+        }
+        return [];
+      },
+      applyDemotion: async (id) => {
+        applied.push(id);
+        return true;
+      },
+      stepTimeoutMs: 20,
+      log: () => {},
+    };
+
+    const result = await runHydrationOnce(deps);
+
+    // No release on the incomplete dependency read for the hung item …
+    expect(applied).toEqual(['WL-0MTAIL000000002']);
+    // … and the cycle still completed for the candidate behind it.
+    expect(result.ok).toBe(true);
+    expect(result.demoted).toBe(1);
+    expect(result.timedOut).toBe(1);
+  });
+});
+
+describe('stale-claim safety sweep (SA-0MXQ4925A008HPOP AC3)', () => {
+  it('runs the cycle while the Work Items pane is hidden (the gated runner does not)', async () => {
+    const { deps, applied } = makeDeps({
+      listInProgressItems: async () => [staleItem()],
+      listActivePanes: async () => [],
+    });
+    // The visibility-gated runner is a no-op while hidden — the old behaviour
+    // that stopped every release at 11:50 when focus left the pane.
+    const gated = createHydratorRunner(deps, { isVisible: async () => false });
+    expect(await gated()).toBeNull();
+    expect(applied).toHaveLength(0);
+
+    // The safety sweep has no visibility gate: it still releases the claim.
+    const sweep = createStaleClaimSweep(deps);
+    const result = await sweep();
+    expect(result).toMatchObject({ ok: true, demoted: 1 });
+    expect(applied).toEqual([{ id: WL, status: 'open', stage: 'plan_complete' }]);
+  });
+
+  it('still respects the matching-pane guard', async () => {
+    const { deps, applied } = makeDeps({
+      listInProgressItems: async () => [staleItem()],
+      listActivePanes: async () => [
+        { pane_id: 'p1', label: `Downtime triggered implement Foo - ${WL}` },
+      ],
+    });
+
+    const result = await createStaleClaimSweep(deps)();
+
+    expect(result).toMatchObject({ ok: true, demoted: 0 });
+    expect(applied).toHaveLength(0);
+  });
+
+  it('still respects the live claim-holder guard', async () => {
+    const { deps, applied } = makeDeps({
+      listInProgressItems: async () => [staleItem()],
+      listActivePanes: async () => [],
+      hasLiveClaimHolder: async () =>
+        new Map<string, ClaimHolderVerdict>([[WL, { held: true, pid: 4242 }]]),
+    });
+
+    const result = await createStaleClaimSweep(deps)();
+
+    expect(result).toMatchObject({ ok: true, demoted: 0, skipped: 1 });
+    expect(applied).toHaveLength(0);
+  });
+
+  it('is single-flight: an overlapping tick is skipped, never queued behind', async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { deps } = makeDeps({
+      listInProgressItems: async () => {
+        await gate;
+        return [staleItem()];
+      },
+      listActivePanes: async () => [],
+    });
+
+    const sweep = createStaleClaimSweep(deps);
+    const first = sweep();
+    const second = await sweep();
+    release?.();
+    await first;
+
+    expect(second).toBeNull();
   });
 });

@@ -5,6 +5,11 @@ Folded-in scope: WL-0MTTSWE0G008M1VA (no-activity / claim-age timeout, 2026-09-1
 Active-detection rework: WL-0MV1BWETT005GSUJ (pane-title detection, 2026-10-16)
 Second busy signal (live claim holder) + release trail: WL-0MVWDAZL10025P8J,
 WL-0MVWDB3IG004NRIU, WL-0MVWDB7F2003SORI, WL-0MVWDBB4X007D2GS (2026-10-31)
+Bounded demotion write, per-candidate isolation, ungated safety sweep:
+SA-0MXQ4925A008HPOP (2026-12-31) — see
+[Bounded write and per-candidate isolation](#bounded-write-and-per-candidate-isolation-sa-0mxq4925a008hpop)
+and
+[Non-visibility-gated safety sweep](#non-visibility-gated-safety-sweep-sa-0mxq4925a008hpop).
 
 ## Problem
 
@@ -64,6 +69,10 @@ like the downtime worker:
    [Release trail](#release-trail-wl-0mvwdb7f2003sori).
 5. **Focus-resume** — the hidden→visible transition runs the check
    immediately (same runner, no interval wait).
+6. **Safety sweep (SA-0MXQ4925A008HPOP)** — while the pane is HIDDEN a second
+   timer (`stale-claim-sweep`, `HYDRATOR_SWEEP_INTERVAL_MS` = 60 s) runs the
+   same cycle with no visibility gate, so a claim whose pane died while the
+   operator looked elsewhere is still released.
 
 ### Why pane titles, not tabs
 
@@ -108,10 +117,71 @@ existing behaviour is narrowed.
   a recycled pid can therefore never be read as a live claim — the probe
   reports `held` (`pid-reuse-suspected`) and logs the reason.
 - A failed `wl update` is logged and left unchanged (counted as skipped).
-- Visibility-gated: a hidden worklog tab spawns zero `wl`/`herdr`
-  processes.
+- **Cycle-level** lookups (`in-progress-list`, `pane-list`, the batched
+  `dep-list`, the batched `claim-probe`) still abort the cycle on an
+  unavailable result or a step timeout — no demotion on ambiguous evidence.
+  A **per-candidate** step failure does not: see
+  [Bounded write and per-candidate isolation](#bounded-write-and-per-candidate-isolation-sa-0mxq4925a008hpop).
+- Visibility-gated: the `hydrate` task spawns zero `wl`/`herdr` processes
+  while the worklog tab is hidden — with the exception of the ungated
+  [safety sweep](#non-visibility-gated-safety-sweep-sa-0mxq4925a008hpop),
+  which runs only while hidden.
 - Single-flight + scheduler watchdog (`HYDRATOR_RUN_TIMEOUT_MS`): a hung
   run is abandoned and retried on the next tick, never wedging the task.
+
+## Bounded write and per-candidate isolation (SA-0MXQ4925A008HPOP)
+
+**Evidence (2026-12-31, loaded SorraAgents store).**
+`.worklog/logs/hydrator.log` recorded `demotion-apply timeout elapsed 5000ms`
+on 19 consecutive 30 s ticks (11:32 → 11:50) with no release after 11:32: the
+demotion write ran `wl update <id> --status … --stage … --assignee ""` with the
+**automatic re-sort** enabled, which rewrites the queue's `sortIndex` on every
+write. On a loaded store that exceeded `HYDRATOR_STEP_TIMEOUT_MS` (5 s), and the
+step timeout **aborted the whole cycle**, so every candidate behind the head
+item starved.
+
+Three changes:
+
+1. **Bounded write.** The release now passes `--no-re-sort`:
+   `wl update <id> --status … --stage … --assignee "" --no-re-sort
+   [--if-assignee <prev>] --json`. A demotion moves ONE row and has no business
+   re-sorting the queue; the rest of the release contract (hold clear, CAS
+   guard, audit comment) is unchanged.
+
+   *Measured* on a copy of the loaded SorraAgents store (2,825 items, 5
+   in-progress candidates, median of 5 runs per variant):
+
+   | Write | Median | Range |
+   |---|---|---|
+   | with automatic re-sort (before) | 1,440 ms | 1,329–1,496 ms |
+   | `--no-re-sort` (after) | 438 ms | 413–451 ms |
+
+   ≈3.3× faster, ~1.0 s saved per release, and the write sits far inside the
+   5 s step budget (the 5 s+ blow-out was measured on the larger, more loaded
+   store of 2026-12-31 before `SA-0MXQ490W8005PKUJ` reduced re-sort cost).
+2. **Per-candidate isolation.** A `dep-list` or `demotion-apply` step timeout
+   now leaves THAT candidate untouched and continues the loop; the cycle
+   returns `ok: true` and reports `timedOut` / `failed` separately from
+   `skipped` (each such candidate is still counted in `skipped`, since it was
+   left untouched). A late-landing write cannot clobber a new holder: the
+   release keeps its `--if-assignee` CAS guard.
+3. **Ungated safety sweep** — see below.
+
+## Non-visibility-gated safety sweep (SA-0MXQ4925A008HPOP)
+
+The visibility gate is right for the *refresh* work of a hidden tab, but wrong
+for claim SAFETY: on 2026-12-31 the runner stopped at 11:50 the moment focus
+left the Work Items pane, so every claim whose pane died while the operator
+looked elsewhere stayed `in-progress` until focus returned.
+
+`createStaleClaimSweep()` is the same `runHydrationOnce` cycle with **no**
+visibility probe, driven by the `stale-claim-sweep` scheduler task
+(`HYDRATOR_SWEEP_INTERVAL_MS` = 60 s, single-flight, same watchdog). The task
+invokes it only while the pane is hidden — when the pane is visible the
+ordinary 30 s `hydrate` tick already covers the queue, so the visible path
+pays zero extra spawns. Both busy signals are unchanged by construction
+(same cycle): a **matching pane title** and a **live claim holder** each still
+suppress the release, and the claim grace window still applies.
 
 ## Claim-holder probe: how heldness is measured (WL-0MVWDAZL10025P8J)
 
@@ -243,13 +313,16 @@ foreign dependency may still be active. See
   decision, pane-based selection-list marker (`markItemsActiveByPane` /
   `applyActivePaneMarkers`), compatibility repair, orchestration
   (`runHydrationOnce`), visibility-gated runner (`createHydratorRunner`),
-  production deps (`createProductionHydratorDeps`).
+  ungated safety sweep (`createStaleClaimSweep`,
+  `HYDRATOR_SWEEP_INTERVAL_MS`), production deps
+  (`createProductionHydratorDeps`).
 - `packages/herdr/src/hydrator.test.ts` — unit tests (AC6 map below),
   including the pure pane-marker helper.
 - `packages/herdr/src/hydrator.fixtures.ts` — recording exec seam +
   worst-case pane/item fixtures.
-- `packages/herdr/src/worklist.ts` — registers the `hydrate` and
-  `active-pane-marker` scheduler tasks, hooks the focus-resume path, and
+- `packages/herdr/src/worklist.ts` — registers the `hydrate`,
+  `stale-claim-sweep` and `active-pane-marker` scheduler tasks, hooks the
+  focus-resume path, and
   applies the injected `applyActivePaneMarkers` marker on the initial load,
   each refresh, the marker cadence, and focus-resume.
 - `packages/herdr/src/worklist-active-pane-marker.test.ts` — integration
@@ -288,6 +361,11 @@ foreign dependency may still be active. See
 | probe fail-open (timeout / throw / missing verdict) | `runHydrationOnce` “aborts the cycle (no demotion) when the claim-probe step exceeds its budget” and the throw/abnormal + missing-verdict cases |
 | kept / released log lines name the signal | `runHydrationOnce` kept/released log assertions |
 | release clears the hold (CAS) + audit comment | `runHydrationOnce` argv assertion (`--assignee "" --if-assignee <prev>`) + `buildReleaseComment` cases |
+| demotion write opts out of the re-sort (SA-0MXQ4925A008HPOP AC1) | `createProductionHydratorDeps` argv assertion (`--no-re-sort`, with and without a holder guard) |
+| one slow/failing candidate does not block later ones (AC2) | `per-candidate isolation` + the rewritten `per-step timeouts (AC2)` per-item case |
+| sweep runs while the pane is hidden (AC3) | `stale-claim safety sweep` “runs the cycle while the Work Items pane is hidden” |
+| sweep respects the pane / claim-holder guards (AC3) | `stale-claim safety sweep` guard cases |
+| sweep is single-flight (AC3) | `stale-claim safety sweep` “an overlapping tick is skipped” |
 
 ## Related
 
@@ -296,4 +374,8 @@ foreign dependency may still be active. See
   `WL-0MSJ4E8UA005KG9Y` (pane-title format, completed) ·
   `WL-0MV1BWETT005GSUJ` (pane-title active-detection rework, this item) ·
   `WL-0MSBQUJQX005RAT9` (agent-panes association — now record-keeping only;
-  the row green-circle icon is pane-title existence, WL-0MV1BWETT005GSUJ).
+  the row green-circle icon is pane-title existence, WL-0MV1BWETT005GSUJ) ·
+  `SA-0MXQ4925A008HPOP` (bounded write, per-candidate isolation, ungated
+  safety sweep) · `SA-0MXQ48JPL0005LV6` (parent: prevent stranded dispatcher
+  claims and `wl` write-amplification stalls) · `SA-0MXQ490W8005PKUJ`
+  (automatic re-sort opt-out that reduced the write amplification).

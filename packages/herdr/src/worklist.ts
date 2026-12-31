@@ -76,8 +76,10 @@ import {
 import {
   createHydratorRunner,
   createProductionHydratorDeps,
+  createStaleClaimSweep,
   HYDRATOR_INTERVAL_MS,
   HYDRATOR_RUN_TIMEOUT_MS,
+  HYDRATOR_SWEEP_INTERVAL_MS,
 } from './hydrator.js';
 import { showToast } from './notify.js';
 import { recordCommand, getLastCommand } from './command-log.js';
@@ -6232,6 +6234,20 @@ export async function runWorklistTui(
     claimGraceMs: loadSettings().hydratorClaimGraceMs,
   });
 
+  // Stale-claim safety sweep (SA-0MXQ4925A008HPOP AC3): the visibility-gated
+  // runner above is a no-op while the Work Items pane is hidden — on
+  // 2026-12-31 that stopped every release at 11:50 when focus left the pane,
+  // stranding claims for as long as the operator looked elsewhere. The sweep
+  // is the SAME cycle (`runHydrationOnce`, so the matching-pane and
+  // live-claim-holder guards are unchanged) driven by a timer that never
+  // consults visibility. The scheduler task below only invokes it while
+  // hidden — when the pane is visible the ordinary 30 s tick already covers
+  // the queue, so the sweep adds zero spawns to the visible path.
+  const runStaleClaimSweep = createStaleClaimSweep(createProductionHydratorDeps(), {
+    workspaceId: process.env.HERDR_WORKSPACE_ID ?? undefined,
+    claimGraceMs: loadSettings().hydratorClaimGraceMs,
+  });
+
   // DB-change tracker: detects whether the worklog DB has changed since the
   // last cycle. Used to gate auto-refresh/sync ticks so idle panes spawn
   // zero wl processes (WL-0MSJ1OLTL009N4IQ). Created only when we can
@@ -6461,6 +6477,23 @@ export async function runWorklistTui(
     runTimeoutMs: HYDRATOR_RUN_TIMEOUT_MS,
     run: async () => {
       await runHydrator();
+    },
+  });
+
+  // Stale-claim safety sweep task (SA-0MXQ4925A008HPOP AC3) — NOT
+  // visibility-gated: while the pane is hidden the gated `hydrate` task above
+  // is a no-op, so this timer is what still releases a stranded claim. It
+  // yields to the visible path (the gated task already covers it) so the
+  // hidden-only guarantee costs zero extra spawns while the operator is
+  // looking at the pane. Same scheduler watchdog and single-flight contract.
+  scheduler.addTask({
+    id: 'stale-claim-sweep',
+    intervalMs: HYDRATOR_SWEEP_INTERVAL_MS,
+    singleFlight: true,
+    runTimeoutMs: HYDRATOR_RUN_TIMEOUT_MS,
+    run: async () => {
+      if (await paneGate.visible()) return;
+      await runStaleClaimSweep();
     },
   });
 
