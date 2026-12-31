@@ -160,8 +160,8 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.coordination.ts` | The coordination OFFER computation (the single most-important offer + the per-bucket nominees of the same window) | `computeMostImportantItem`, `coordinationTierRank`, `toCoordinationCandidate` |
 | `downtime-worker.coordination-leader.ts` | Leader-side coordination dispatch (per-offer iteration), own-head fallback, check-in | `dispatchFromCoordination`, `runCoordinationCheckIn` |
 | `downtime-worker.offer-selection.ts` | The leader's drain-aware tie-break over one entry's ADMISSIBLE offers (pure ordering arithmetic — never a gate, never a cross-root ranking) | `entryOffers`, `drainAwareRank`, `orderAdmissibleOffers` |
-| `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open) and the fairness decision evidence | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness` |
-| `downtime-worker.fairness-selfcheck.ts` | Periodic fairness SELF-CHECK (WL-0MXPE9D5Y001G1F1, parent WL-0MXPCY08O002C0EQ R6/AC7): read-only evaluation of the decision log against the three documented thresholds (even share > 2×, `consecutiveRunLength > 2`, selection-override ratio), emitting one non-blocking `fairness-violation` record per breach — cadence-gated inside the leader's pane-maintenance path | `evaluateFairnessSelfCheck`, `runFairnessSelfCheckPass`, `maybeRunFairnessSelfCheckPass`, `FAIRNESS_VIOLATION_REASON` |
+| `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open) and the fairness decision evidence. The run-length ceiling is **the only enforced fairness bound** — ordering-only, with no hard even-share bound; held-peer fall-through emits `fairness-run-exceeded` (WL-0MXSUU7PP004ZOOM) | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness` |
+| `downtime-worker.fairness-selfcheck.ts` | Periodic fairness SELF-CHECK (WL-0MXPE9D5Y001G1F1, parent WL-0MXPCY08O002C0EQ R6/AC7): read-only evaluation of the decision log against the three documented thresholds (even share > 2×, `consecutiveRunLength > 2`, selection-override ratio), emitting one non-blocking `fairness-violation` record per breach — cadence-gated inside the leader's pane-maintenance path. Its even-share denominator is the window's **served projects** (distinct `dispatchingRoot`s), matching the *Counting rules* measurement denominator; it is non-blocking end to end (WL-0MXSUU7PP004ZOOM) | `evaluateFairnessSelfCheck`, `runFairnessSelfCheckPass`, `maybeRunFairnessSelfCheckPass`, `FAIRNESS_VIOLATION_REASON` |
 | `downtime-run-ledger.ts` | Machine-scoped consecutive-run ledger (`~/.herdr/downtime/downtime-run-by-root.json`, one `{ root, runLength, at }` record written INSIDE the round-robin charge critical section on every consumed outcome) — the leadership-independent run-length source that replaced the per-leader decision-log tail (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN) | `writeDispatchRunLocked`, `readCurrentDispatchRun`, `loadDispatchRun`, `RUN_LEDGER_FILE_NAME` |
 | `downtime-worker.terminal-reason.ts` | The neutral terminal-reason precedence chain for a tick that dispatched nothing, attaching the audit rung's clarity evidence | `resolveTerminalOutcome` |
 | `downtime-worker.audit-budget-clarity.ts` | The audit rung's decision-log clarity projection: the head read's advertised buckets plus the non-audit holds recorded OUTSIDE `offerRejections` (pure — never a gate, ranking or verdict) | `collectAuditBudgetClarity` |
@@ -7398,6 +7398,17 @@ the upgrade / ledger-loss boundary — the next consumed charge recreates the
 ledger (WL-0MWT54AR8005LMKN). The registered-root sweep uses the same ordered
 candidate list and the same deferral helper, so the two paths cannot drift.
 
+**The run-length ceiling is the only enforced fairness bound; the even share is
+measurement-only (WL-0MXSUU7PP004ZOOM, verdict 1 of WL-0MXSI72TJ002NNH5).** The
+fair-share allocator is **ordering-only**: `fairShareCredit` /
+`orderRootsFairShare` / `selectFairShareRoot` rank and order the admissible
+candidate set and never withhold an admissible offer. A root with an admissible
+offer therefore keeps dispatching while every peer is gate-refused — including
+above twice the served-project even share, because its own backlog can be
+self-amplifying (the 2026-12-18 SorraAgents intake/plan loop recorded below). No
+hard even-share bound is added; fairness never blocks, fails or delays a
+dispatch.
+
 **A selected-but-held root is never charged.** Selection
 (`selectFairShareRoot` / `orderRootsFairShare`) is a **pure read**: it takes no
 coordination lock and writes nothing, so a tick that selects
@@ -7495,7 +7506,7 @@ applies the three documented thresholds over a sliding
 
 | Threshold (`fairnessThreshold`) | Breach condition | Offending `fairnessRoots` |
 |---|---|---|
-| `even-share` | a root's dispatch count exceeds **2× the even share** (total dispatches ÷ active roots in the window) — the parent RCA's documented "twice the even share" (2026-12-15: 39 of 65 over 4 roots, limit 32.5) | the breaching root(s), most-offending first |
+| `even-share` | a root's dispatch count exceeds **2× the even share** (total dispatches ÷ active roots in the window, i.e. the **served projects** — distinct `dispatchingRoot`s with at least one dispatch row; the same measurement denominator as the *Counting rules* below, not the allocator's `candidateRootCount` which also counts retained held-demand roots) — the parent RCA's documented "twice the even share" (2026-12-15: 39 of 65 over 4 roots, limit 32.5) | the breaching root(s), most-offending first |
 | `run-length` | any dispatch row with **`consecutiveRunLength > 2`** (`RUN_LENGTH_CEILING`) | the root(s) over the ceiling |
 | `selection-override` | the **`selectedRoot != dispatchingRoot`** ratio exceeds 50% on at least 8 selection-carrying dispatch rows (the sample floor keeps a one-tick fall-through from alerting) | the roots that dispatched instead of the selected root |
 
@@ -7508,7 +7519,9 @@ decision record per breached threshold** through the existing decision
 writer, naming the threshold (`fairnessThreshold`), the offending roots
 (`fairnessRoots`), a one-line numeric summary (`fairnessDetail`), the
 window's dispatch count (`fairnessDispatches`) and window start
-(`fairnessWindowStart`). The record is an **observation, not a refusal**
+(`fairnessWindowStart`). The self-check is **non-blocking end to end** — it
+only reads existing rows and writes evidence, and it never gates, reorders or
+delays a dispatch. The record is an **observation, not a refusal**
 (`blocking: false` — the header blocking token and the starvation tracker
 are untouched) and its identical-reason rate limit is disabled because the
 **cadence is the per-window rate limit**: `maybeRunFairnessSelfCheckPass`
@@ -7530,6 +7543,20 @@ fairness-invariant test, and empirically by re-measuring the live dispatch logs
 over a comparable window. The live post-fix re-measurement under the fair-share
 allocator is tracked by **WL-0MXPECF61005TST7**. The counting rules below are
 the empirical contract — state them with any result so it can be reproduced.
+
+**Amended counting contract (WL-0MXSUU7PP004ZOOM, verdict 1 of
+WL-0MXSI72TJ002NNH5).** The 2026-12-18 measurement is reproduced by these four
+rules: (1) the even-share **measurement denominator** is the **projects with at
+least one dispatch** (served projects); (2) the allocator's **runtime
+denominator** (`candidateRootCount`) additionally includes **retained
+held-demand roots**, which stay in the rotation and accrue credit without being
+dispatched; (3) the **run-length ceiling** is an ordering fall-through — when
+**no peer offer is admissible** the ceiling root still dispatches and the
+decision row carries `fairness-run-exceeded`; (4) the **self-check is
+non-blocking** — its thresholds emit `fairness-violation` observations
+(`blocking: false`) and never gate, reorder or delay a dispatch. No hard
+even-share bound is added; the run-length ceiling is the only enforced fairness
+bound.
 
 *Counting rules.*
 
@@ -7555,9 +7582,13 @@ the empirical contract — state them with any result so it can be reproduced.
 - **Even share.** `total dispatches in the window ÷ number of projects with at
   least one dispatch` (projects with an admissible offer that got served).
   Threshold: **no project above twice its even share**. This is the measurement
-  denominator; the allocator's own runtime denominator (`candidateRootCount`)
-  additionally includes retained held-demand roots, which stay in the rotation
-  and accrue credit without being dispatched.
+  denominator (the same `activeRoots` set the self-check divides by); the
+  allocator's own runtime denominator (`candidateRootCount`) additionally
+  includes retained held-demand roots, which stay in the rotation and accrue
+  credit without being dispatched. A breach is a **measurement observation, not
+  an enforcement action**: the allocator is ordering-only, so a root with a
+  self-amplifying intake backlog keeps dispatching while every peer offer is
+  gate-refused.
 - **Consecutive run.** Merge every project's rows chronologically and take the
   longest maximal same-project sequence. Threshold: **no run longer than 2**
   (`RUN_LENGTH_CEILING`) — the bound the code enforces while **a peer root has
@@ -7568,6 +7599,9 @@ the empirical contract — state them with any result so it can be reproduced.
   was refused by a gate is the documented fall-through (`fairness-run-exceeded`
   on the decision row), so attribute the breach
   against the peer check-ins / `no-dispatch` rows before calling it a defect.
+  The ceiling is an ordering fall-through, not a hard cap: when no peer offer
+  is admissible the order is returned unchanged, the ceiling root dispatches
+  and the decision row carries `fairness-run-exceeded`.
   The code enforces the run length from the machine run ledger
   (`downtime-run-by-root.json`), which survives a leadership hand-off and log
   rotation and is advanced on every **consumed** outcome
@@ -7822,6 +7856,15 @@ one; the ledger carry-over is tracked by WL-0MXSUU9UE000EH5S.
 fails even-share and run-length thresholds*), with child verdicts for the
 even-share bound, run-ledger restart carry-over and no-dispatch attribution
 (WL-0MXSUU5P3002XZNZ and siblings).
+
+**Verdict 1 (WL-0MXSUU5P3002XZNZ, recorded on WL-0MXSI72TJ002NNH5): documented
+fall-through + measurement artefact — not an enforcement gap.** Under the
+amended counting contract above, the 2026-12-18 even-share breach (SorraAgents
+22 against limit 21.5, 2.05×) is reproduced by the **served-project**
+denominator while SorraAgents' self-amplifying intake/plan backlog fed its own
+queue; every peer tick inside the runs was gate-refused and the eleven
+`fairness-run-exceeded` rows are the documented fall-through. No hard even-share
+bound is added and no behaviour changes.
 
 *Attribution of the two length-3 runs (WL-0MWT3Z9M9002Z9BF AC5).* The two runs
 are attributed to the **leadership-hand-off defect now fixed**, not to a

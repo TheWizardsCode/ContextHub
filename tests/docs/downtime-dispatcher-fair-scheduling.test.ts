@@ -263,3 +263,37 @@ describe('docs and source record the leadership-independent run-length source', 
     expect(flatDoc).toContain('capture the aggregates while the evidence is live');
   });
 });
+
+describe('downtime-dispatcher documents the amended fair-share counting contract (WL-0MXSUU7PP004ZOOM)', () => {
+  it('states that the allocator is ordering-only and no hard even-share bound is enforced', () => {
+    expect(flatDoc).toContain('The run-length ceiling is the only enforced fairness bound');
+    expect(flatDoc).toContain('ordering-only');
+    expect(flatDoc).toContain('never withhold an admissible offer');
+    expect(flatDoc).toContain('No hard even-share bound is added');
+  });
+
+  it('states the self-check is non-blocking end to end', () => {
+    expect(flatDoc).toContain('non-blocking end to end');
+    expect(flatDoc).toContain('never gates, reorders or delays a dispatch');
+  });
+
+  it('pins the four amended counting rules in section Counting rules', () => {
+    expect(flatDoc).toContain('Amended counting contract');
+    expect(flatDoc).toContain('projects with at least one dispatch');
+    expect(flatDoc).toContain('retained held-demand roots');
+    expect(flatDoc).toContain('no peer offer is admissible');
+    expect(flatDoc).toContain('fairness-run-exceeded');
+    expect(flatDoc).toContain('served projects');
+  });
+
+  it('describes the counting contract in the module table', () => {
+    expect(flatDoc).toContain('**the only enforced fairness bound**');
+    expect(flatDoc).toContain("the window's **served projects**");
+  });
+
+  it('records the 2026-12-18 verdict as a documented fall-through, not an enforcement gap', () => {
+    expect(flatDoc).toContain('documented fall-through + measurement artefact');
+    expect(flatDoc).toContain('self-amplifying');
+    expect(flatDoc).toContain('even share 10.75, 2× limit 21.5');
+  });
+});
