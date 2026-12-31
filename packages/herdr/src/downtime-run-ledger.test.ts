@@ -18,18 +18,25 @@
  *     lock hold, keyed on the same `worklogRoot` identity as the cursor
  *     (`advanceRoot` is the production write path — no second acquisition; the
  *     dedicated single-acquisition spy lives in
- *     `downtime-run-ledger.lock.test.ts`).
+ *     `downtime-run-ledger.lock.test.ts`);
+ *  8. restart carry-over (WL-0MXSUU8SF005CDNT, verdict 2: KEPT): the ledger is
+ *     machine-scoped and deliberately persists across a dispatcher restart —
+ *     the first post-restart dispatch is still charged the pre-restart run
+ *     (no reset, no age-out); a leadership hand-off inside one live run does
+ *     not reset the run (WL-0MWT3Z9M9002Z9BF); and a missing/unreadable/corrupt
+ *     ledger degrades to "no previous dispatch" without blocking dispatch.
  *
  * Deterministic: real temporary coordination directory, injected clock, no
  * live `wl`.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { withCoordLock } from './coordination.js';
+import { appendCoordinationLogEntry } from './downtime-log-coordination.js';
 import {
   RUN_LEDGER_FILE_NAME,
   loadDispatchRun,
@@ -41,6 +48,7 @@ import {
   advanceRoot,
   loadRoundRobinCursor,
 } from './downtime-round-robin-by-root.js';
+import { readPreviousDispatchRun } from './downtime-worker.fairness.js';
 
 let coordinationDir: string;
 
@@ -177,6 +185,92 @@ describe('run ledger — fail-open contract', () => {
   it('records an empty root as a no-op run of 1 (defensive)', () => {
     expect(recordRun('', 1_000)).toBe(1);
     expect(loadDispatchRun(coordinationDir)).toBeNull();
+  });
+});
+
+describe('run ledger — restart carry-over (WL-0MXSUU8SF005CDNT, verdict 2: KEPT)', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it('keeps a pre-restart record: the first post-restart dispatch is charged the pre-restart run', async () => {
+    // Pre-restart dispatcher (process 1): two dispatches to /repo/a.
+    recordRun('/repo/a', 1_000);
+    recordRun('/repo/a', 2_000);
+
+    // Restart: a fresh leader root holds no in-memory history and no decision
+    // log of its own — the machine coordination directory is the only state.
+    // The restart happens long after the record; the KEPT behaviour has no
+    // reset and no age-out.
+    const restartedLeader = mkdtempSync(join(tmpdir(), 'herdr-restarted-leader-'));
+    try {
+      const firstPostRestartRead = await readPreviousDispatchRun(coordinationDir, restartedLeader);
+      expect(firstPostRestartRead).toEqual({ root: '/repo/a', length: 2 });
+
+      // The first post-restart dispatch extends the persisted run (3), it is
+      // not reset to 1.
+      expect(recordRun('/repo/a', 2_000 + 30 * DAY)).toBe(3);
+      expect(readCurrentDispatchRun(coordinationDir)).toEqual({ root: '/repo/a', length: 3 });
+    } finally {
+      rmSync(restartedLeader, { recursive: true, force: true });
+    }
+  });
+
+  it('a leadership hand-off within one live run does not reset the run', async () => {
+    // Leader 1 dispatches /repo/a twice.
+    recordRun('/repo/a', 1_000);
+    recordRun('/repo/a', 2_000);
+
+    // Hand-off to leader 2: its OWN decision log shows a different root (a
+    // per-leader-log source would reset the run), but the machine-scoped
+    // ledger is read first and carries the live run.
+    const leaderTwo = join(coordinationDir, 'leader-two');
+    await appendCoordinationLogEntry(leaderTwo, {
+      kind: 'decision',
+      operation: 'dispatch',
+      outcome: 'dispatched',
+      reason: 'dispatched',
+      dispatchingRoot: '/repo/b',
+      consecutiveRunLength: 1,
+      at: new Date(500).toISOString(),
+    });
+
+    expect(await readPreviousDispatchRun(coordinationDir, leaderTwo)).toEqual({
+      root: '/repo/a',
+      length: 2,
+    });
+    // The new leader's next dispatch to /repo/a extends the live run.
+    expect(recordRun('/repo/a', 3_000)).toBe(3);
+  });
+});
+
+describe('run ledger — fail-open: no previous dispatch, dispatch never blocked', () => {
+  it('a missing ledger degrades to "no previous dispatch" without blocking dispatch', async () => {
+    expect(await readPreviousDispatchRun(coordinationDir)).toBeNull();
+    expect(await readPreviousDispatchRun(coordinationDir, join(coordinationDir, 'leader'))).toBeNull();
+
+    expect(advanceRoot(coordinationDir, '/repo/a', 1_000)).toEqual({ ok: true, lockAcquired: true });
+    expect(readCurrentDispatchRun(coordinationDir)).toEqual({ root: '/repo/a', length: 1 });
+  });
+
+  it('an unreadable ledger degrades to "no previous dispatch" without blocking dispatch', async () => {
+    // A directory at the ledger path makes the read fail deterministically.
+    mkdirSync(ledgerPath());
+    expect(loadDispatchRun(coordinationDir)).toBeNull();
+    expect(await readPreviousDispatchRun(coordinationDir)).toBeNull();
+
+    expect(advanceRoot(coordinationDir, '/repo/a', 1_000)).toEqual({ ok: true, lockAcquired: true });
+    // The swallowed ledger-write failure leaves the cursor advance intact.
+    expect(loadRoundRobinCursor(coordinationDir)).toEqual({
+      '/repo/a': new Date(1_000).toISOString(),
+    });
+  });
+
+  it('a corrupt ledger degrades to "no previous dispatch" without blocking dispatch', async () => {
+    writeFileSync(ledgerPath(), 'not-json{{{\n', 'utf-8');
+    expect(await readPreviousDispatchRun(coordinationDir)).toBeNull();
+
+    expect(advanceRoot(coordinationDir, '/repo/a', 1_000)).toEqual({ ok: true, lockAcquired: true });
+    // The consumed charge recreates the ledger, starting from a fresh run of 1.
+    expect(readCurrentDispatchRun(coordinationDir)).toEqual({ root: '/repo/a', length: 1 });
   });
 });
 
