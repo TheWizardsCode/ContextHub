@@ -15,9 +15,9 @@
  * `createDispatcherAnchorDeps(cwd, bin).probeWorkspace!(id)`.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-/** Callback shape the production code passes to `execFile` (promisified). */
+/** Callback shape the fake exec seam passes to the test's `execFile` mock. */
 type ExecFileImpl = (
   cmd: string,
   args: string[],
@@ -25,19 +25,20 @@ type ExecFileImpl = (
   cb: (error: Error | null, stdout?: string) => void,
 ) => void;
 
-/** Hoisted so the `vi.mock` factory below can bind it (vitest hoists `vi.mock` above imports). */
-const mockExecFile = vi.hoisted(() => vi.fn<ExecFileImpl>());
-
-vi.mock('node:child_process', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:child_process')>();
-  return { ...actual, execFile: mockExecFile };
-});
+/**
+ * The production path now runs through the shared hard-kill exec seam
+ * (`fetcher.args.ts::getExecFileAsync`, SA-0MXQ495X0001N3Q9) rather than
+ * `promisify(execFile)` directly, so the test injects the same callback-style
+ * mock through `setExecFileAsync` instead of mocking `node:child_process`.
+ */
+const mockExecFile = vi.fn<ExecFileImpl>();
 
 import {
   createDispatcherAnchorDeps,
   DISPATCHER_ROOT_TAB_LABEL,
   type DispatcherAnchorDeps,
 } from './dispatcher-anchor.js';
+import { resetExecFileAsync, setExecFileAsync } from './fetcher.args.js';
 import { FakeDispatcherWorkspaceTopology } from './__fixtures__/fake-dispatcher-workspace.js';
 
 const HERDR_BIN = '/test/bin/herdr';
@@ -54,6 +55,17 @@ function listJson(...ids: string[]): string {
 
 beforeEach(() => {
   mockExecFile.mockReset();
+  setExecFileAsync(((cmd: string, args: string[], opts: unknown) =>
+    new Promise((resolve, reject) => {
+      mockExecFile(cmd, args, opts, (error, stdout) => {
+        if (error) reject(error);
+        else resolve({ stdout: stdout ?? '', stderr: '' });
+      });
+    })) as unknown as Parameters<typeof setExecFileAsync>[0]);
+});
+
+afterEach(() => {
+  resetExecFileAsync();
 });
 
 describe('probeWorkspace (via createDispatcherAnchorDeps)', () => {

@@ -144,7 +144,7 @@ describe('runSync', () => {
 
     expect(mockSpawn).toHaveBeenCalledWith('wl', ['sync'], {
       stdio: ['ignore', 'ignore', 'ignore'],
-      detached: false,
+      detached: process.platform !== 'win32',
     });
 
     // Resolve the promise by firing the close callback
@@ -173,7 +173,7 @@ describe('runSync', () => {
       ['--worklog-dir', '/tmp/proj/.worklog', 'sync'],
       {
         stdio: ['ignore', 'ignore', 'ignore'],
-        detached: false,
+        detached: process.platform !== 'win32',
         cwd: '/tmp/proj',
       }
     );
@@ -189,7 +189,7 @@ describe('runSync', () => {
     // Exact match on the options proves no cwd key is present.
     expect(mockSpawn).toHaveBeenCalledWith('wl', ['sync'], {
       stdio: ['ignore', 'ignore', 'ignore'],
-      detached: false,
+      detached: process.platform !== 'win32',
     });
 
     if (childEventCallback) childEventCallback();

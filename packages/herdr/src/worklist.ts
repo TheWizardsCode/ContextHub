@@ -3323,6 +3323,9 @@ export function createProductionShipGuardQuery(
     let shipTabId: string | null = null;
     try {
       const wlArgs = cwd ? buildWlArgsForRoot(cwd, worklogArgs) : buildWlArgs(worklogArgs);
+      // The default exec seam enforces the timeout as a hard kill of the
+      // child's process group (SIGTERM → SIGKILL), so a wedged `wl` cannot
+      // outlive the guard as a spinning orphan (SA-0MXQ495X0001N3Q9 AC2).
       const { stdout } = await exec('wl', wlArgs, {
         encoding: 'utf8',
         timeout: DEFAULT_WL_TIMEOUT_MS,

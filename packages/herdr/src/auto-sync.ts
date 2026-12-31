@@ -24,6 +24,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { hardKillChildTree } from './hard-kill-exec.js';
 
 // ── Constants ─────────────────────────────────────────────────────────
 
@@ -394,7 +395,9 @@ export function runSync(worklogDir?: string, options?: RunSyncOptions): Promise<
       const syncCwd = worklogDir ? path.dirname(path.resolve(worklogDir)) : undefined;
       const spawnOptions: any = {
         stdio: ['ignore', 'ignore', 'ignore'], // Discard output
-        detached: false,
+        // Own process group on POSIX so the timeout teardown can SIGKILL the
+        // whole tree (a wrapper/shim must not leave the real `wl` orphaned).
+        detached: process.platform !== 'win32',
       };
       if (syncCwd) spawnOptions.cwd = syncCwd;
       const child = syncSpawnFn('wl', syncArgs, spawnOptions);
@@ -460,7 +463,10 @@ export function runSync(worklogDir?: string, options?: RunSyncOptions): Promise<
       });
 
       timeout = setTimeout(() => {
-        child.kill?.();
+        // Hard teardown (SA-0MXQ495X0001N3Q9 AC2): SIGTERM then SIGKILL the
+        // whole process group; a single SIGTERM let a wedged `wl sync` spin
+        // on as a ~99 % CPU orphan after the caller had already settled.
+        hardKillChildTree(child as any);
         settle({ success: false, error: 'wl sync timed out' });
       }, 60_000);
       if (timeout.unref) timeout.unref(); // Don't keep node alive

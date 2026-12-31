@@ -12,6 +12,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
+import { hardKillExecFile } from './hard-kill-exec.js';
 import type { WlError } from './fetcher.types.js';
 
 // ── Types ─────────────────────────────────────────────────────────────
@@ -30,10 +31,22 @@ export function formatWlError(err: WlError): string {
 }
 
 /**
+ * The promisified-execFile shape every caller of {@link getExecFileAsync}
+ * expects (`{ stdout, stderr }`). The DEFAULT implementation is the hard-kill
+ * runner (`hard-kill-exec.ts::hardKillExecFile`), not raw `execFile`: Node's
+ * `execFile({ timeout })` sends only SIGTERM and never reaps a sized process
+ * group (SA-0MXQ495X0001N3Q9 AC2), so a hung `wl` child could survive the
+ * timeout as a ~99 % CPU orphan. Tests still replace the seam via
+ * {@link setExecFileAsync}.
+ */
+const promisifiedExecFile = promisify(execFile);
+type ExecFileAsync = typeof promisifiedExecFile;
+
+/**
  * Injectable exec function for testing. Tests can replace this with
  * a mock to avoid calling the real wl CLI. See setExecFileAsync().
  */
-let execFileAsync = promisify(execFile);
+let execFileAsync = hardKillExecFile as unknown as ExecFileAsync;
 
 /**
  * Module-level --worklog-dir override used when the parent process
@@ -147,8 +160,8 @@ export function getExecFileAsync(): typeof execFileAsync {
 }
 
 /**
- * Reset execFileAsync to the real implementation.
+ * Reset execFileAsync to the real hard-kill implementation.
  */
 export function resetExecFileAsync(): void {
-  execFileAsync = promisify(execFile);
+  execFileAsync = hardKillExecFile as unknown as ExecFileAsync;
 }

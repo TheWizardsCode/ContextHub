@@ -412,6 +412,32 @@ process.exit(0);
     expect(payload.workItem?.id).toBe(cliFixture.normalId);
     expect(payload.workItem?.id).not.toBe(cliFixture.selfParentId);
   });
+
+  it('wl show --children --json terminates on a self-parented fixture store (ancestor walk guard)', () => {
+    const cliFixture = seedSelfParentedCliFixture(tempDir);
+    const started = Date.now();
+    const res = runCliProcess(
+      [
+        '--json',
+        '--worklog-dir',
+        cliFixture.worklogDir,
+        'show',
+        cliFixture.selfParentId,
+        '--children',
+      ],
+      { cwd: tempDir, encoding: 'utf-8', timeout: CLI_TIMEOUT_MS },
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(res.status, `wl show failed: ${res.stderr}`).toBe(0);
+    expect(elapsedMs).toBeLessThan(CLI_TIMEOUT_MS);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    expect(payload.workItem?.id).toBe(cliFixture.selfParentId);
+    // The cyclic ancestor chain is bounded and never reports the item itself.
+    expect(Array.isArray(payload.ancestors)).toBe(true);
+    expect(payload.ancestors.map((a: any) => a.id)).not.toContain(cliFixture.selfParentId);
+  });
 });
 
 /**

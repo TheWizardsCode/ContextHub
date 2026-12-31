@@ -94,6 +94,13 @@ beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), 'herdr-blkcache-'));
   setWorklogDir(tmpDir);
 
+  // Hermetic visibility: an inherited HERDR_TAB_ID from a test runner in an
+  // unfocused herdr pane makes `isPaneVisible()` return false, which gates
+  // the db-watch refresh path and breaks the re-resolve assertions. Unset it
+  // so `isPaneVisible()` fails open to "visible" with no herdr spawn (same
+  // convention as worklist-watch.test.ts / fetcher-timeout.test.ts).
+  delete process.env.HERDR_TAB_ID;
+
   for (const prop of ['on', 'removeListener', 'pause', 'resume', 'setRawMode'] as const) {
     if (!(prop in process.stdin)) {
       Object.defineProperty(process.stdin, prop, {

@@ -111,8 +111,13 @@ export default function register(ctx: PluginContext): void {
         if (options.children) {
            const children = db.getDescendants(item.id);
            const ancestors: any[] = [];
+          // Cycle-safe (SA-0MXQ495X0001N3Q9): a corrupt parent chain (e.g. a
+          // self-parent row) must not spin `wl show --children` at 100 % CPU.
+          const seenAncestors = new Set<string>([item.id]);
           let currentParentId = item.parentId;
           while (currentParentId) {
+            if (seenAncestors.has(currentParentId)) break;
+            seenAncestors.add(currentParentId);
             const parent = db.get(currentParentId);
             if (!parent) break;
             ancestors.push(parent);
