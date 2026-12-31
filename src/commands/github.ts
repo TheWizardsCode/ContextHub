@@ -19,6 +19,7 @@ import throttler from '../github-throttler.js';
 import { upsertIssuesFromWorkItems, importIssuesToWorkItems, GithubProgress, GithubSyncResult, SyncedItem, SyncErrorItem, FieldChange } from '../github-sync.js';
 import { loadConfig } from '../config.js';
 import { displayConflictDetails } from './helpers.js';
+import { autoReSort } from './auto-resort.js';
 import { createLogFileWriter, getWorklogLogPath, logConflictDetails } from '../logging.js';
 import { delegateWorkItem, type DelegateResult } from '../delegate-helper.js';
 
@@ -504,12 +505,13 @@ export default function register(ctx: PluginContext): void {
             repo: githubConfig.repo,
           });
         } else {
-          // Trigger a single re-sort after github push unless disabled
+          // Trigger a single bounded/opt-out re-sort after github push unless
+          // disabled (SA-0MXQ490W8005PKUJ).
           try {
             if (!reSortNo) {
               if (typeof (db as any).reSort === 'function') {
-                if (reSortSync) (db as any).reSort();
-                else void Promise.resolve().then(() => (db as any).reSort());
+                if (reSortSync) autoReSort(db);
+                else void Promise.resolve().then(() => autoReSort(db));
               }
             }
           } catch (_e) {}

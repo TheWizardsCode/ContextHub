@@ -23,6 +23,7 @@ import {
 } from '../acceptance-criteria-guard.js';
 import { promises as fs } from 'fs';
 import { humanFormatWorkItem, resolveFormat, extractFilePaths } from './helpers.js';
+import { autoReSort } from './auto-resort.js';
 import { canValidateStatusStage, validateStatusStageCompatibility, validateStatusStageInput } from './status-stage-validation.js';
 import { normalizeActionArgs } from './cli-utils.js';
 import { buildAuditEntry, extractAuditFingerprint, formatInvalidAuditFirstLineMessage, inspectAuditFirstLine, redactAuditText } from '../audit.js';
@@ -1088,24 +1089,25 @@ export default function register(ctx: PluginContext): void {
         // in-process runner (which replaces process.exit with a throwing
         // trap) will surface a non-zero exit code to execAsync.
         process.exitCode = 1;
-        // Run re-sort if impactful changes were made and re-sort is not
-        // explicitly disabled (do this before exit so external scripts can
-        // rely on ordering after a blocking update).
+        // Run the bounded/opt-out automatic re-sort (SA-0MXQ490W8005PKUJ) if
+        // impactful changes were made and re-sort is not explicitly disabled
+        // (do this before exit so external scripts can rely on ordering after
+        // a blocking update).
         try {
           if (impactfulChange && !reSortNo && typeof (db as any).reSort === 'function') {
-            if (reSortSync) (db as any).reSort();
-            else void Promise.resolve().then(() => (db as any).reSort());
+            if (reSortSync) autoReSort(db);
+            else void Promise.resolve().then(() => autoReSort(db));
           }
         } catch (_e) {}
         process.exit(1);
       }
 
-      // If reached here and not exiting, trigger re-sort if impactful changes
-      // were made and re-sort is not disabled.
+      // If reached here and not exiting, trigger the bounded/opt-out automatic
+      // re-sort if impactful changes were made and re-sort is not disabled.
         try {
           if (impactfulChange && !reSortNo && typeof (db as any).reSort === 'function') {
-            if (reSortSync) (db as any).reSort();
-            else void Promise.resolve().then(() => (db as any).reSort());
+            if (reSortSync) autoReSort(db);
+            else void Promise.resolve().then(() => autoReSort(db));
           }
         } catch (_e) {}
     }));

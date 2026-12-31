@@ -323,7 +323,7 @@ export function update(
   // the existing values for these fields (prevents manual update from
   // overwriting GitHub metadata). Only hasWorkItemChanged() checks them.
   const contentFieldsToCompare: (keyof WorkItem)[] = [
-    'title', 'description', 'status', 'priority', 'sortIndex', 'parentId',
+    'title', 'description', 'status', 'priority', 'parentId',
     'tags', 'assignee', 'stage', 'issueType', 'risk', 'effort',
     'deletedBy', 'deleteReason',
     // A scheduling change is a content change: it must bump `updatedAt` so
@@ -334,6 +334,7 @@ export function update(
   ];
   const fieldsToCompare: (keyof WorkItem)[] = [
     ...contentFieldsToCompare,
+    'sortIndex', // persists without a content-change updatedAt bump (SA-0MXQ490W8005PKUJ)
     'needsProducerReview'
   ];
   // Shared comparator: whitespace-only diffs in title/description are not

@@ -25,6 +25,7 @@ import { applyClaimHold, resolveClaimHoldTtlHours, type ClaimHoldDecision } from
 import { readCurrentClaimRows } from '../claim-hold-read.js';
 import { detectSecondStore, isInsideWorktreeRoot } from '../worklog-paths.js';
 import { displayConflictDetails } from './helpers.js';
+import { autoReSort } from './auto-resort.js';
 import { createLogFileWriter, getWorklogLogPath, logConflictDetails } from '../logging.js';
 import { LockBusyError } from '../file-lock.js';
 import { withStoreMutationLock, withStorePublishLock } from '../mutation-lock.js';
@@ -1341,12 +1342,13 @@ export default function register(ctx: PluginContext): void {
         process.exit(1);
       }
 
-      // After sync completes, run a single re-sort unless disabled
+      // After sync completes, run a single bounded/opt-out re-sort unless
+      // disabled (SA-0MXQ490W8005PKUJ: never rewrite the whole backlog per sync).
       try {
         const db = utils.getDatabase(options.prefix);
         if (!reSortNo && typeof (db as any).reSort === 'function') {
-          if (reSortSync) (db as any).reSort();
-          else void Promise.resolve().then(() => (db as any).reSort());
+          if (reSortSync) autoReSort(db);
+          else void Promise.resolve().then(() => autoReSort(db));
         }
       } catch (_e) {}
     });

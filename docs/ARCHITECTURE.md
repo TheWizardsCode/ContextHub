@@ -141,6 +141,36 @@ carries only *changes*). The pull side replays the remote ref history
 and re-anchors the remote with a full push. An unrepairable chain fails
 closed — no merge, no push, no data loss.
 
+### Sort-index stability on merge (SA-0MXQ490W8005PKUJ)
+
+`sortIndex` is merge-mechanical ordering: re-sorts and hierarchy assignment
+rewrite it without bumping `updatedAt`, so two synced copies routinely share an
+`updatedAt` and differ only in `sortIndex`.
+
+- The field-level merge (`src/sync/field-merge.ts`) never reports `sortIndex`
+  as a conflict. Copies differing only in mechanical fields (`sortIndex` and
+  the clock fields) merge silently: the newer side wins when timestamps differ,
+  and at equal timestamps the local ordering is kept. Repeated syncs of the
+  same state therefore report `itemsUpdated: 0` instead of churning through
+  the lexicographic tie-breaker.
+- The full-field merge still resolves semantic fields deterministically at
+  equal timestamps; `sortIndex` simply stays with the local copy (or the newer
+  copy for different timestamps) and is omitted from conflict details.
+- A `sortIndex`-only persist (`import`/`upsertItems`/`update`) writes the new
+  value while preserving `updatedAt`/`activityAt` (see
+  `docs/ARCHITECTURE.md` § Write amplification controls below).
+
+### Write amplification controls
+
+- Automatic re-sort after `wl update`/`wl create`/`wl sync`/`wl github push`
+  is bounded (`WL_AUTO_RESORT_MAX_ROWS`, default 50 active items) and can be
+  disabled globally with `WL_NO_AUTO_RESORT=1` (`src/commands/auto-resort.ts`).
+  A backlog larger than the budget is skipped before the score order is
+  computed. Explicit `wl re-sort` and `wl next`'s re-sort are unbounded.
+- A `sortIndex`-only write (re-sort, merge-only persist, `db.update`) never
+  bumps `updatedAt`/`activityAt`, so claim-age and audit-freshness signals are
+  not reset by mechanical ordering churn.
+
 ### Divergence repair (which tips may be compared)
 
 The self-healing repair for a remote that lost local records compares counts of

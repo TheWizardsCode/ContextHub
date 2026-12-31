@@ -6,6 +6,7 @@ import type { PluginContext } from '../plugin-types.js';
 import type { CreateOptions } from '../cli-types.js';
 import type { WorkItemStatus, WorkItemPriority, WorkItemRiskLevel, WorkItemEffortLevel, DemotedParent, WorkItem } from '../types.js';
 import { humanFormatWorkItem, resolveFormat } from './helpers.js';
+import { autoReSort } from './auto-resort.js';
 import { canValidateStatusStage, validateStatusStageCompatibility, validateStatusStageInput } from './status-stage-validation.js';
 import { promises as fs } from 'fs';
 import { normalizeActionArgs } from './cli-utils.js';
@@ -512,8 +513,8 @@ export default function register(ctx: PluginContext): void {
         const impactfulKeys = ['status','priority','risk','effort','stage'];
         const shouldReSort = impactfulKeys.some(k => normalized.provided.has(k));
         if (shouldReSort && !reSortNo && typeof (db as any).reSort === 'function') {
-          if (reSortSync) (db as any).reSort();
-          else void Promise.resolve().then(() => (db as any).reSort());
+          if (reSortSync) autoReSort(db);
+          else void Promise.resolve().then(() => autoReSort(db));
         }
       } catch (_e) {}
       }),

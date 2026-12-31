@@ -5,6 +5,7 @@
 import type { PluginContext } from '../plugin-types.js';
 import type { ChildReadinessView, ForeignDependencyView } from '../types.js';
 import { humanFormatWorkItem, resolveFormat, formatTitleAndId } from './helpers.js';
+import { isAutoResortDisabled } from './auto-resort.js';
 import { theme } from '../theme.js';
 import { normalizeActionArgs } from './cli-utils.js';
 import { loadStatusStageRules } from '../status-stage-rules.js';
@@ -156,7 +157,9 @@ export default function register(ctx: PluginContext): void {
       // invocation contexts (spawned vs in-process). This makes the behavior
       // robust in tests and CI where option names can vary.
       const cliNoReSort = process.argv.includes('--no-re-sort') || process.argv.includes('--noReSort');
-      const shouldReSort = !(((options as any).noReSort === true) || (options.reSort === false) || cliNoReSort);
+      // SA-0MXQ490W8005PKUJ: internal callers can opt out with WL_NO_AUTO_RESORT.
+      const shouldReSort = !isAutoResortDisabled()
+        && !(((options as any).noReSort === true) || (options.reSort === false) || cliNoReSort);
       if (shouldReSort) {
         const recencyPolicy = (options.recencyPolicy || 'ignore').toLowerCase();
         if (!VALID_RECENCY_POLICIES.has(recencyPolicy)) {

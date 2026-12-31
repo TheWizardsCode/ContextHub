@@ -37,6 +37,26 @@ export function indexItemsById(items: WorkItem[]): Map<string, WorkItem> {
   return mergedMap;
 }
 
+/**
+ * Fields that are mechanical bookkeeping rather than semantic content:
+ * `sortIndex` is a derived ordering and the clock fields are merged by
+ * dedicated rules, never by the field conflict loop. Two copies that differ
+ * only in these fields are not a content conflict (SA-0MXQ490W8005PKUJ).
+ */
+const MECHANICAL_ONLY_FIELDS = ['sortIndex', 'updatedAt', 'activityAt'] as const;
+
+function stableItemKeyWithoutMechanicalFields(item: WorkItem): string {
+  const copy: Record<string, unknown> = { ...(item as unknown as Record<string, unknown>) };
+  for (const field of MECHANICAL_ONLY_FIELDS) {
+    delete copy[field];
+  }
+  return stableItemKey(copy as unknown as WorkItem);
+}
+
+function differsOnlyInMechanicalOrdering(localItem: WorkItem, remoteItem: WorkItem): boolean {
+  return stableItemKeyWithoutMechanicalFields(localItem) === stableItemKeyWithoutMechanicalFields(remoteItem);
+}
+
 export function mergeRemoteItem(
   mergedMap: Map<string, WorkItem>,
   remoteItem: WorkItem,
@@ -55,6 +75,23 @@ export function mergeRemoteItem(
   const remoteUpdated = new Date(remoteItem.updatedAt).getTime();
 
   if (stableItemKey(localItem) === stableItemKey(remoteItem)) {
+    return;
+  }
+
+  // MECHANICAL ORDERING STABILITY (SA-0MXQ490W8005PKUJ): `sortIndex` is a
+  // derived ordering, not a semantic edit — mechanical writes (reSort,
+  // hierarchy assignment) never bump `updatedAt`, so two clients routinely
+  // hold the same `updatedAt` with different `sortIndex` values. Letting the
+  // lexicographic tie-breaker resolve that difference rewrote hundreds of
+  // rows and reported them as conflicting on every sync round. When the two
+  // copies differ ONLY in `sortIndex` (and clock fields), resolve it
+  // silently: the newer side wins when timestamps differ, and at equal
+  // timestamps the local ordering is kept. No conflict is reported, so
+  // `itemsUpdated` is 0 and a repeated sync is a no-op.
+  if (differsOnlyInMechanicalOrdering(localItem, remoteItem)) {
+    if (remoteUpdated > localUpdated) {
+      mergedMap.set(remoteItem.id, { ...remoteItem, createdAt: localItem.createdAt });
+    }
     return;
   }
 
@@ -92,7 +129,10 @@ function mergeSameTimestampItems(
   // stale scheduling instant. `findingKey` joins the same way
   // (WL-0MYA7R8UE000XEXW): an explicit `null` clear and a set key resolve by
   // the same default/newest-write-wins rules, so sync never loses a key edit.
-  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'sortIndex', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn', 'findingKey'];
+  // `sortIndex` is deliberately absent (SA-0MXQ490W8005PKUJ): it is
+  // merge-mechanical ordering, so at equal timestamps the local ordering is
+  // kept and the tie-breaker never rewrites or reports it.
+  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn', 'findingKey'];
   const mergedFields: string[] = [];
   const fieldDetails: ConflictFieldDetail[] = [];
 
@@ -382,7 +422,7 @@ function mergeDifferentTimestampItems(
   // stale scheduling instant. `findingKey` joins the same way
   // (WL-0MYA7R8UE000XEXW): a newer key edit propagates and an older one never
   // overrides the newer value.
-  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'sortIndex', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn', 'findingKey'];
+  const fields: (keyof WorkItem)[] = ['title', 'description', 'status', 'priority', 'parentId', 'tags', 'assignee', 'stage', 'issueType', 'createdBy', 'deletedBy', 'deleteReason', 'startOn', 'findingKey'];
   const mergedFields: string[] = [];
   const conflictedFields: string[] = [];
   const fieldDetails: ConflictFieldDetail[] = [];
@@ -723,6 +763,11 @@ function mergeDifferentTimestampItems(
   }
 
   merged.updatedAt = isRemoteNewer ? remoteItem.updatedAt : localItem.updatedAt;
+  // `sortIndex` is merge-mechanical (SA-0MXQ490W8005PKUJ): it follows the
+  // newer side silently instead of being reported as a conflicting field.
+  // A sortIndex-only divergence is handled before the field loop, so here it
+  // only rides along with a genuine semantic edit.
+  merged.sortIndex = isRemoteNewer ? remoteItem.sortIndex : localItem.sortIndex;
   merged.createdAt = localItem.createdAt;
 
   const conflictMessages: string[] = [];

@@ -55,6 +55,26 @@ stale-by-TTL, over-bound) and `wl doctor cache --prune` reclaims it;
 `--max-files`/`--ttl-days` override the bound for one run. See
 [`CONFIG.md`](CONFIG.md#read-cache-state-boundedness-f9--wl-0mvfrrq9w003kefl).
 
+### Automatic re-sort (environment variables)
+
+The automatic re-sort that follows `wl create`, `wl update`, `wl sync` (and
+`wl github push`) is **bounded** so a single mutation never rewrites the whole
+active backlog:
+
+- `WL_NO_AUTO_RESORT=1` — opt out of every automatic re-sort (truthy
+  `1`/`true`/`yes`/`on`). Internal callers that spawn `wl` (dispatchers,
+  skills, hooks) can export this once instead of threading `--no-re-sort`
+  through every command line. Explicit `wl re-sort` is never suppressed.
+- `WL_AUTO_RESORT_MAX_ROWS=<n>` — maximum active backlog (non-completed,
+  non-deleted items) an automatic re-sort may rewrite (default `50`; `0`
+  disables every automatic rewrite). A re-sort writes at most one `sortIndex`
+  per active item, so a larger backlog is skipped before the score order is
+  even computed; ordering is then left to an explicit `wl re-sort` (or the
+  next unbounded `wl next` re-sort).
+
+`--no-re-sort` remains the per-invocation flag equivalent of
+`WL_NO_AUTO_RESORT=1`.
+
 ### Startup architecture (fast path vs heavy graph)
 
 Every `wl` invocation starts in a **thin fast path** (`src/cli.ts`) and only
@@ -354,6 +374,7 @@ Automatic re-sort:
 - By default, when `wl create` sets any of the qualifying fields (`status`, `priority`, `risk`, `effort`, or `stage`), Worklog will automatically invoke a background re-sort so `sort_index` ordering reflects the new item scoring. This keeps `wl next` recommendations up-to-date without requiring a manual `wl re-sort`.
 - Pass `--no-re-sort` to suppress the automatic re-sort for callers that do not want sorting to change as part of the create operation.
 - Pass `--re-sort-sync` to force a synchronous (blocking) re-sort when immediate ordering is required.
+- The automatic re-sort is bounded (and globally opt-out via `WL_NO_AUTO_RESORT=1`); see *Automatic re-sort (environment variables)* above.
 
 ### `update` [options] <id...>
 
@@ -385,6 +406,7 @@ Automatic re-sort:
 - `wl update` will automatically invoke a re-sort when one or more updated fields are among: `status`, `priority`, `risk`, `effort`, or `stage`. By default this re-sort runs asynchronously so the CLI is not blocked. This helps `wl next` and other selection-based commands reflect recent priority or status changes without requiring a manual `wl re-sort`.
 - Use `--no-re-sort` to suppress the automatic re-sort for updates.
 - Use `--re-sort-sync` to force the re-sort to run synchronously (blocking) when callers need immediate ordering guarantees.
+- The automatic re-sort is bounded by `WL_AUTO_RESORT_MAX_ROWS` (default 50 rows rewritten) and can be disabled globally with `WL_NO_AUTO_RESORT=1` for internal callers; see *Automatic re-sort (environment variables)* above. A `sortIndex`-only write never bumps `updatedAt`/`activityAt`.
 
 Priority downgrade cascade:
 
@@ -1306,7 +1328,7 @@ wl next --stage plan_complete --risk low --effort small -n 10
 
 By default, `wl next` re-sorts all active items by score before selecting candidates. This ensures that recently created or re-prioritized items are immediately reflected in the selection order without requiring a manual `wl re-sort`. The re-sort uses the same scoring logic as `wl re-sort` (priority weight, age, and optional recency policy).
 
-Pass `--no-re-sort` to skip the automatic re-sort and preserve the current `sort_index` order. This is useful when you have manually adjusted `sort_index` values and want to preserve that ordering.
+Pass `--no-re-sort` to skip the automatic re-sort and preserve the current `sort_index` order. This is useful when you have manually adjusted `sort_index` values and want to preserve that ordering. `WL_NO_AUTO_RESORT=1` has the same effect for the automatic re-sort step.
 
 The `--recency-policy` flag controls how recently updated items are weighted during the re-sort step. The default is `ignore` (no recency bias).
 
@@ -1612,6 +1634,7 @@ Important options:
 - `--dry-run` — Preview changes without modifying local state or git (optional).
 - `--if-idle` — Lock-aware guard for auto-sync spawners: skip (exit 0, JSON `skipped: true`) if another sync is already in progress. Prevents lock-storm process pile-up from multiple panes/TUI instances. Stale locks are still cleaned first. Manual syncs should omit this flag to keep the wait-for-lock behavior.
 - `--prefix <prefix>` — Operate on a specific prefix (optional).
+- `--no-re-sort` / `--re-sort-sync` — the post-sync automatic re-sort is bounded (`WL_AUTO_RESORT_MAX_ROWS`, default 50) and opt-out (`--no-re-sort` or `WL_NO_AUTO_RESORT=1`); `--re-sort-sync` runs a bounded re-sort synchronously instead of in the background.
 
 Examples:
 
