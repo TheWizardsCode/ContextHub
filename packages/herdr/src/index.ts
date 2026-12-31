@@ -49,6 +49,13 @@ import {
 } from './pane-title.js';
 import { applyActivePaneMarkers, createProductionHydratorDeps } from './hydrator.js';
 import { resolveHerdrBin } from './herdr-bin.js';
+import { probeClaimHolders } from './claim-lock.js';
+import { dispatcherClaimAssignees, isDispatcherAssignee } from './assignee-identities.js';
+import {
+  recordClaimAttemptEvidence,
+  type DowntimeClaimAttemptEvent,
+} from './dispatcher-claim-lifecycle.js';
+import type { DispatcherClaimItem } from './dispatcher-claim-sweep.js';
 import { HerdrEventSubscriber, resolveSocketPath } from './events.js';
 import { runWorklistTui, getTermSize, SHIP_IT_COMMAND } from './worklist.js';
 import { loadShortcutConfig } from './shortcut-config.js';
@@ -1390,6 +1397,54 @@ export function createDowntimeDeps(
         },
         spawnFn,
       );
+    },
+    // Claim-attempt evidence (SA-0MXQ493DA006RB9E AC2): persisted immediately
+    // after a successful CAS claim so a claim without a dispatch record is
+    // mechanically detectable by the sweep.
+    async recordClaimAttempt(event: DowntimeClaimAttemptEvent): Promise<boolean> {
+      return recordClaimAttemptEvidence(event);
+    },
+    // Stranded-claim sweep seams (SA-0MXQ493DA006RB9E AC4): list every item
+    // carrying a dispatcher-family claim across the family's assignee values
+    // (fail-closed null on any wl failure), and the local claim-lock probe.
+    async listDispatcherClaimItems(cwd: string): Promise<DispatcherClaimItem[] | null> {
+      try {
+        const byId = new Map<string, DispatcherClaimItem>();
+        const assignees = [DISPATCHER_ASSIGNEE, ...Object.values(dispatcherClaimAssignees)];
+        for (const assignee of assignees) {
+          const { stdout } = await withTransientRetry(() => getExecFileAsync()(
+            'wl',
+            buildWlArgsForRoot(cwd, ['list', '--assignee', assignee, '--json']),
+            { encoding: 'utf8', timeout: DOWNTIME_WL_TIMEOUT_MS },
+          ));
+          const payload = extractJson(stdout) as { workItems?: unknown } | unknown[] | null;
+          const raw = Array.isArray(payload) ? payload : payload?.workItems;
+          if (!Array.isArray(raw)) return null;
+          for (const entry of raw) {
+            if (typeof entry !== 'object' || entry === null) continue;
+            const wrapped = entry as { workItem?: unknown };
+            const o = (typeof wrapped.workItem === 'object' && wrapped.workItem !== null
+              ? wrapped.workItem
+              : entry) as Record<string, unknown>;
+            const id = typeof o.id === 'string' ? o.id : '';
+            const observed = typeof o.assignee === 'string' ? o.assignee : '';
+            if (id.length === 0 || !isDispatcherAssignee(observed) || byId.has(id)) continue;
+            byId.set(id, {
+              id,
+              ...(typeof o.title === 'string' ? { title: o.title } : {}),
+              ...(typeof o.status === 'string' ? { status: o.status } : {}),
+              ...(typeof o.stage === 'string' ? { stage: o.stage } : {}),
+              assignee: observed,
+            });
+          }
+        }
+        return [...byId.values()];
+      } catch {
+        return null;
+      }
+    },
+    async hasLiveClaimHolder(itemIds: string[], cwd: string) {
+      return probeClaimHolders(itemIds, { worklogDir: join(cwd, '.worklog') });
     },
     async recordDispatch(event: DowntimeDispatchEvent): Promise<boolean> {
       // 1. Durable trail: a comment on the item itself (survives wl sync).

@@ -48,6 +48,11 @@ import {
 } from './pane-label.js';
 import { resolveScheduledPromptPriority, type ScheduledPrompt } from './scheduled-prompts.js';
 import { withHostIdentity } from './host-identity.js';
+import {
+  clearClaimAttemptInFlight,
+  markClaimAttemptInFlight,
+  releaseClaimWithPendingFallback,
+} from './dispatcher-claim-lifecycle.js';
 import { sinkFromDeps } from './downtime-worker.diagnostic-sink.js';
 import type { DispatcherAnchor } from './dispatcher-anchor.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
@@ -80,12 +85,15 @@ export async function rollbackClaimForFailure(
   itemId: string,
   original: DowntimeClaimExpected,
   cwd: string,
+  reason: string = 'dispatch-abort',
 ): Promise<boolean> {
-  try {
-    return await deps.rollbackClaim(itemId, original, cwd);
-  } catch {
-    return false;
-  }
+  const released = await releaseClaimWithPendingFallback(deps, {
+    itemId,
+    expected: original,
+    cwd,
+    reason,
+  });
+  return released.released;
 }
 
 /**
@@ -184,7 +192,7 @@ async function abortForAnchorUnavailable(
     leaseHeld,
     capped,
   );
-  const rollbackOk = await rollbackClaimForFailure(deps, itemId, claimExpected, cwd);
+  const rollbackOk = await rollbackClaimForFailure(deps, itemId, claimExpected, cwd, 'anchor-unavailable');
   return {
     dispatched: false,
     reason: 'anchor-unavailable',
@@ -309,6 +317,31 @@ export async function dispatchClaimedTier(
       : { dispatched: false, reason: 'wl-error', error: claim.error ?? 'claim failed', command: 'claimItem' };
   }
 
+  // Claim-attempt evidence (SA-0MXQ493DA006RB9E AC2): recorded immediately
+  // after the CAS claim so a claim with no dispatch record is detectable.
+  let attemptRecorded = true;
+  if (typeof deps.recordClaimAttempt === 'function') {
+    markClaimAttemptInFlight(candidate.id);
+    try {
+      attemptRecorded = await deps.recordClaimAttempt(withHostIdentity({
+        itemId: candidate.id,
+        kind,
+        claimAssignee: expected.assignee ?? '',
+        attemptedAt: new Date().toISOString(),
+        cwd: opts.cwd,
+        stage: expected.stage,
+      }));
+    } catch {
+      attemptRecorded = false;
+    } finally {
+      clearClaimAttemptInFlight(candidate.id);
+    }
+  }
+  if (!attemptRecorded) {
+    await rollbackClaimForFailure(deps, candidate.id, claimExpected, opts.cwd, 'claim-attempt-record-failed');
+    return { dispatched: false, reason: 'marker-write-failed', error: 'dispatch attempt evidence could not be recorded' };
+  }
+
   // ── Host-wide dispatch-budget admission (WL-0MVXY0YG7009JMHI F3,
   //    audit tier WL-0MVXY0XPF006YUHA F2) ────────────────────────────────
   //
@@ -365,7 +398,7 @@ export async function dispatchClaimedTier(
         false,
         budgetCapped,
       );
-      const rollbackOk = await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd);
+      const rollbackOk = await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd, 'admission-refused');
       return {
         dispatched: false,
         // Never a bare `undefined` reason: an admission seam that refuses
@@ -520,7 +553,7 @@ export async function dispatchClaimedTier(
     // it as released/expired (single-use, never leaked) on the outcome.
     const releasedReservation: DowntimeReservationEvidence | undefined =
       reservation === undefined ? undefined : { ...reservation, reservationReleased: true };
-    const rollbackOk = await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd);
+    const rollbackOk = await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd, 'marker-write-failed');
     // Placeholder root-pane cleanup (WL-0MW5JE0SZ0057K30, defence in depth):
     // the item tab WAS provisioned above, but no pane will ever use it. Close
     // the empty root pane (fail-safe — a reused tab's live anchor survives)
@@ -547,9 +580,11 @@ export async function dispatchClaimedTier(
     };
   }
 
-  const spawn = await deps.spawnAgentPane(
-    buildDowntimePrompt(kind, candidate),
-    {
+  let spawn: import('./downtime-worker.pane.js').DowntimeSpawnResult;
+  try {
+    spawn = await deps.spawnAgentPane(
+      buildDowntimePrompt(kind, candidate),
+      {
       model: opts.model,
       cwd: opts.cwd,
       // Descriptive pane title (WL-0MSJ4E8UA005KG9Y): thread the candidate's
@@ -574,9 +609,12 @@ export async function dispatchClaimedTier(
       // WL-0MVNUIW77000VYAX: the value resolved above (priority rule /
       // explicit setting) is what reaches the wire. Absent → today's
       // byte-identical launch (fail-open C4-AC3).
-      ...(localPreference !== undefined ? { localPreference } : {}),
-    },
-  );
+        ...(localPreference !== undefined ? { localPreference } : {}),
+      },
+    );
+  } catch (err) {
+    spawn = { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
   if (!spawn.ok) {
     // Host-budget release (F3 AC3): the pane never appeared, so the reserved
     // slot is given back before the (long) failure-trace path below.
@@ -613,7 +651,7 @@ export async function dispatchClaimedTier(
         const fresh = await deps.hasFreshAudit(candidate.id, opts.cwd);
         if (fresh) {
           sinkFromDeps(deps)(`Downtime spawn-failed skip: fresh audit recorded during interim (item ${candidate.id})`);
-          await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd); // WL-0MXRJ6TI3007W4YV
+          await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd, 'spawn-failed-fresh-audit'); // WL-0MXRJ6TI3007W4YV
           // Skip the failure trace — the pane was dispatched against a stale
           // candidate; do NOT log as a failure.
           return {
@@ -658,7 +696,7 @@ export async function dispatchClaimedTier(
     // failure trace stays in the rolling log and the outcome is not success.
     // Fail-closed: a rollback failure leaves the item claimed (no worse than
     // the pre-fix state).
-    await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd);
+    await rollbackClaimForFailure(deps, candidate.id, expected, opts.cwd, 'spawn-failed');
     return {
       dispatched: false,
       reason: 'spawn-failed',

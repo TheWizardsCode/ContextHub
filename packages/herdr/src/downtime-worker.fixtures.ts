@@ -782,10 +782,19 @@ export function makeDeps(overrides: Partial<DowntimeWorkerDeps> = {}): DowntimeW
     claimItem: vi.fn().mockResolvedValue({ ok: true }),
     spawnAgentPane: vi.fn().mockResolvedValue({ ok: true }),
     recordDispatch: vi.fn().mockResolvedValue(true),
+    // Claim-attempt evidence (SA-0MXQ493DA006RB9E AC2): default accepts the
+    // record so existing dispatch tests are unchanged.
+    recordClaimAttempt: vi.fn().mockResolvedValue(true),
     recordDispatchFailure: vi.fn().mockResolvedValue(undefined),
     // Claim rollback (WL-0MT32F908002YFFA): default success so the recovery
     // paths report 'claim-rolled-back' unless a test forces a failed rollback.
     rollbackClaim: vi.fn().mockResolvedValue(true),
+    // Stranded-claim sweep seams (SA-0MXQ493DA006RB9E AC4): inert defaults
+    // (no claimed items) so existing dispatch/tick tests are unchanged.
+    listDispatcherClaimItems: vi.fn().mockResolvedValue([]),
+    hasLiveClaimHolder: vi.fn().mockImplementation(async (itemIds: string[]) =>
+      new Map(itemIds.map((id) => [id, { held: false, reason: 'no-lock-file' as const }])),
+    ),
     recordError: vi.fn().mockResolvedValue(undefined),
     // Scheduled-prompts tier (WL-0MSS1Q5ER007QDKX): no due prompt by
     // default, so existing tier tests exercise the unchanged backlog tiers.

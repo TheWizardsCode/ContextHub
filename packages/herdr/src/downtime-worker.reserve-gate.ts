@@ -43,6 +43,7 @@ import {
   buildLocalReservationRequest,
 } from './downtime-worker.local-reservation.js';
 import { closePlaceholderRootPaneBestEffort } from './downtime-worker.dispatch-placement.js';
+import { releaseClaimWithPendingFallback } from './dispatcher-claim-lifecycle.js';
 import type {
   DowntimeDispatchDeps,
   DowntimeDispatchOutcome,
@@ -165,10 +166,9 @@ export interface LocalReservationGateResult {
 }
 
 /**
- * Roll the claim back after a reserve refusal, swallowing a throwing stub
- * (fail-closed: the item simply stays claimed — mirrors
- * `rollbackClaimForFailure` in the dispatch entry, which cannot be imported
- * here without an import cycle).
+ * Roll the claim back after a reserve refusal, retrying once and recording a
+ * pending-release entry when the rollback still fails (shared lifecycle
+ * helper — no import cycle with the dispatch entry).
  */
 async function rollbackClaimSafely(
   deps: DowntimeDispatchDeps,
@@ -176,11 +176,13 @@ async function rollbackClaimSafely(
   expected: DowntimeClaimExpected,
   cwd: string,
 ): Promise<boolean> {
-  try {
-    return await deps.rollbackClaim(itemId, expected, cwd);
-  } catch {
-    return false;
-  }
+  const result = await releaseClaimWithPendingFallback(deps, {
+    itemId,
+    expected,
+    cwd,
+    reason: 'reserve-refused',
+  });
+  return result.released;
 }
 
 /**

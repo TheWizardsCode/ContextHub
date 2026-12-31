@@ -47,6 +47,7 @@ import {
 } from './downtime-worker.gates.js';
 import { paneCloseReaperDue } from './pane-close-scheduler.js';
 import { maybeRunBudgetReconcilePass } from './downtime-worker.budget-reconcile.js';
+import { maybeRunDispatcherClaimSweepPass } from './dispatcher-claim-sweep-pass.js';
 import { maybeRunAuditLeaseRenewPass } from './downtime-worker.audit-lease-renew.js';
 import { maybeRunFairnessSelfCheckPass } from './downtime-worker.fairness-selfcheck.js';
 import { capacityWithBranchEvidence } from './downtime-worker.branch-evidence.js';
@@ -381,7 +382,6 @@ async function runOfferOnlyCheckIn(
   ctx.activeAuditBatch = null; // no carried batch window in a stopped tick
   return { polled: false, dispatched: false, idle: false };
 }
-
 /**
  * Pane-lifecycle monitor + pane-close reaper passes (WL-0MU308WSF0002JWN,
  * WL-0MUJL1NAH0042GOS). Both are fire-and-forget: the single-flight dispatch
@@ -424,7 +424,6 @@ export function runPaneMaintenance(
       paneLifecycleWarn(`monitor pass threw: ${paneLifecycleErrMsg(err)}`, ctx.opts.deps);
     });
   }
-
   // ── Pane-close reaper (WL-0MUJL1NAH0042GOS) ────────────────────────
   // Scheduled, out-of-process closure of settled/abandoned panes.
   // Cadence-bounded (default 60 s) and gated by `paneClose.enabled`.
@@ -436,6 +435,7 @@ export function runPaneMaintenance(
   // already-closed set), so the two mechanisms never double-close.
   // Host-budget ledger reconciliation pass (WL-0MWFJDEY5002FBRE). 
   maybeRunBudgetReconcilePass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
+  maybeRunDispatcherClaimSweepPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   // Audit-lease renewal sweep (WL-0MXMH5WB10025E19 AC1): fire-and-forget + cadence-bounded, like the reconcile pass.
   maybeRunAuditLeaseRenewPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps));
   maybeRunFairnessSelfCheckPass(ctx, cfg, tickNow, (m) => paneLifecycleWarn(m, ctx.opts.deps)); // WL-0MXPE9D5Y001G1F1: periodic fairness self-check (parent AC7)

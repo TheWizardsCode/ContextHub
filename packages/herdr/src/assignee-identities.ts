@@ -89,6 +89,22 @@ export function dispatcherClaimFor(kind: DowntimeSkillKind): string {
 }
 
 /**
+ * Reverse lookup: the skill kind for one skill-derived dispatcher claim
+ * (`Implement (D)` → `implement`). Returns `null` for a non-family assignee
+ * (including the legacy `dispatcher` literal, which names no single tier).
+ */
+export function dispatcherKindForClaim(
+  assignee: string | null | undefined,
+): DowntimeSkillKind | null {
+  if (typeof assignee !== 'string') return null;
+  const wanted = normaliseClaim(assignee);
+  for (const [kind, claim] of Object.entries(dispatcherClaimAssignees)) {
+    if (normaliseClaim(claim) === wanted) return kind as DowntimeSkillKind;
+  }
+  return null;
+}
+
+/**
  * Normalise an assignee for family comparison: trim the ends, collapse internal
  * whitespace runs to one space, and casefold.
  */

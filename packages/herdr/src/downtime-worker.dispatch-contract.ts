@@ -18,7 +18,6 @@
  * baseline, which the guard rejects. The pipeline therefore declares the
  * structural subset it touches; keep the two in sync when a seam changes.
  */
-
 import type { HostCpuReading, HostCpuSource } from './host-cpu.js';
 import type {
   LocalPreference,
@@ -26,6 +25,7 @@ import type {
   LocalPreferenceReason,
 } from './local-preference.js';
 import type { ScheduledPrompt } from './scheduled-prompts.js';
+import type { DowntimeClaimAttemptEvent } from './dispatcher-claim-lifecycle.js';
 import type { BudgetReliefEvidence } from './host-budget-relief.types.js';
 import type { PaneLifecycleKind } from './downtime-log.js';
 import type { DispatcherDiagnosticSink } from './downtime-worker.diagnostic-sink.js';
@@ -40,7 +40,6 @@ import type { DowntimeSpawnResult } from './downtime-worker.pane.js';
 import type { DowntimeAuditBatchStatus, AuditCandidateScopeResult } from './downtime-worker.gates.js';
 import type { AuditAvailabilityOutcome } from './downtime-worker.audit-availability.js';
 import { DEPENDENCY_LOOKUP_FAILED_REASON } from './downtime-worker.claim-dependency-guard.js';
-
 /**
  * Placement-failure detail vocabulary (WL-0MWHCUZ5C000I7S6): naming the
  * exact fail-closed boundary of an `anchor-unavailable` placement verdict,
@@ -62,7 +61,6 @@ type PlacementFailureDetail =
   | 'prefix-empty'
   | 'item-tab-unavailable'
   | 'project-workspace-mismatch';
-
 /**
  * Primary-path near-miss record (WL-0MWHCV3PR002WSQM): `resolveProjectWorkspace`
  * failed to match the item's worklog root, but a plugin pane reported a
@@ -229,6 +227,8 @@ export interface DowntimeDispatchDeps {
   ): Promise<DispatcherPrefixTabAnchor | null>;
   /** Dispatch trail: marker write + item comment (see `DowntimeWorkerDeps`). */
   recordDispatch(event: DowntimeDispatchEvent): Promise<boolean>;
+  /** Claim-attempt evidence right after a successful CAS claim (SA-0MXQ493DA006RB9E AC2). */
+  recordClaimAttempt?(event: DowntimeClaimAttemptEvent): Promise<boolean>;
   /** First DUE scheduled prompt (see `DowntimeWorkerDeps`). */
   getDueScheduledPrompt(cwd: string): Promise<ScheduledPrompt | null>;
   /** Persist a scheduled prompt's trigger time (see `DowntimeWorkerDeps`). */

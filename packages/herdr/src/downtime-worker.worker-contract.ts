@@ -22,6 +22,9 @@ import type { HostCpuReading } from './host-cpu.js';
 import type { LocalPreference, LocalPreferenceMode } from './local-preference.js';
 import type { RoundRobinRegistry } from './downtime-round-robin.js';
 import type { ScheduledPrompt } from './scheduled-prompts.js';
+import type { DowntimeClaimAttemptEvent } from './dispatcher-claim-lifecycle.js';
+import type { DispatcherClaimItem } from './dispatcher-claim-sweep.js';
+import type { ClaimHolderVerdict } from './claim-lock.js';
 import type { PaneItemState } from './pane-lifecycle.js';
 import type { DowntimeSpawnResult } from './downtime-worker.pane.js';
 import type {
@@ -437,30 +440,23 @@ export interface DowntimeWorkerDeps {
     itemId: string,
   ): Promise<ItemTabAnchor | null>;
   /**
-   * Resolve or create the per-prefix tab anchor inside the Dispatcher
-   * workspace (C1, parent WL-0MTRQT482001SNXC). Given a work-item id
-   * prefix (e.g. `WL`, `TCE`), returns the tab+pane for routing the dispatch
-   * into a per-project tab. This is a FALLBACK path (AC3, WL-0MUR5FUWD00024XN):
-   * it is only consulted when {@link resolveProjectWorkspace} does not
-   * resolve a project workspace for the item's root. A `null` result then
-   * degrades to 'anchor-unavailable' — the caller NEVER falls back to the
-   * legacy Dispatcher anchor or the leader's pane when this dep is wired.
-   * Optional for test callers that inject mocks; production wiring provides
-   * it. The optional trailing `report` callback (WL-0MWHCUZ5C000I7S6)
-   * carries the fail-closed boundary detail before a `null` return; additive.
+   * Resolve or create the per-prefix tab anchor inside the Dispatcher workspace
+   * (FALLBACK, AC3): consulted only when resolveProjectWorkspace returns null.
+   * null → 'anchor-unavailable'. Trailing `report` names the boundary.
    */
   getDispatcherTabAnchor?(cwd: string, prefix: string, report?: AnchorFailureReport): Promise<DispatcherPrefixTabAnchor | null>;
   /**
-   * Audit trail for a successful dispatch: comment on the item + rolling
-   * log entry under `.worklog`. Resolves TRUE only when the rolling-log
-   * MARKER was written (the dispatched-marker source); a comment failure is
-   * tolerated (the comment is a durable cross-machine trail, not the
-   * marker). A false result makes the dispatcher ABORT before spawning — an
-   * unmarked item is never dispatched (fail-closed, RCA design point 2).
-   * Scheduled-prompt dispatches pass `noItemComment: true` — there is no
-   * work item, so only the rolling-log marker is written (no wl comment).
+   * Audit trail for a successful dispatch: item comment + rolling log marker.
+   * Resolves TRUE only when the rolling-log MARKER was written; false aborts
+   * the dispatch before spawning (fail-closed). `noItemComment` skips the comment.
    */
   recordDispatch(event: DowntimeDispatchEvent): Promise<boolean>;
+  /** Claim-attempt evidence right after a successful CAS claim (SA-0MXQ493DA006RB9E AC2). */
+  recordClaimAttempt?(event: DowntimeClaimAttemptEvent): Promise<boolean>;
+  /** Claimed items for the stranded-claim sweep (SA-0MXQ493DA006RB9E AC4). */
+  listDispatcherClaimItems?(cwd: string): Promise<DispatcherClaimItem[] | null>;
+  /** Batched live claim-lock probe for the sweep (SA-0MXQ493DA006RB9E AC4). */
+  hasLiveClaimHolder?(itemIds: string[], cwd: string): Promise<Map<string, ClaimHolderVerdict> | null>;
   /**
    * Look up the first DUE scheduled prompt (WL-0MSS1Q5ER007QDKX): reads the
    * project-local config at `<cwd>/.worklog/scheduled-prompts.json` and

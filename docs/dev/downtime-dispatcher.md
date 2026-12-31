@@ -148,6 +148,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.dispatch-filter.ts` | The Herdr list-head FILTER pipeline (sequential safety filters; critical-first selector) | `selectCriticalFirstCandidates` |
 | `downtime-worker.dispatch-cpu-gate.ts` | Host-CPU dispatch gate (host-utilisation seam) | `CPU_SATURATED_REASON` |
 | `downtime-worker.dispatch-claims.ts` | The claim → admission → placement → reservation → marker → spawn pipeline for one selected candidate | *(internal to the dispatch entry)* |
+| `dispatcher-claim-lifecycle.ts` | Durable claim-attempt evidence, retried claim-release with durable pending-release fallback, and the dispatch-record predicate feeding the sweep (SA-0MXQ493DA006RB9E) | `recordClaimAttemptEvidence`, `releaseClaimWithPendingFallback`, `claimHasDispatchRecord` |
+| `dispatcher-claim-sweep.ts` | Automated sweep: executes pending-release entries and releases dispatcher-family claims with no dispatch record, no matching pane and no live lock holder; fail-closed on unavailable evidence | `runDispatcherClaimSweep` |
+| `dispatcher-claim-sweep-pass.ts` | Cadence-gated worker pass for the sweep: runs on the first tick (startup) and every 5 minutes | `maybeRunDispatcherClaimSweepPass`, `dispatcherClaimSweepDue` |
 | `downtime-worker.dispatch-placement.ts` | Dispatch pane placement resolution (project workspace + item-ID tab, per-prefix tab, legacy anchor), the fail-safe placeholder root-pane cleanup, and the `Dispatcher` workspace's initial-terminal retirement on the scheduled-dispatch success path (repoint-then-close) | *(internal to the dispatch entry)* |
 | `downtime-worker.dispatch-contract.ts` | The dispatch pipeline's dependency boundary + event/outcome types | `DowntimeDispatchEvent`, `DowntimeErrorEvent`, … |
 | `downtime-worker.dispatch.ts` | The dispatch entry point + the single `dispatchInFlightCount` (single-flight) | `dispatchDowntimeWork` |
@@ -191,6 +194,35 @@ Layering: extracted modules import concrete siblings — never the barrel — so
 the import graph stays acyclic (enforced by
 `packages/herdr/test/split-guard/scan.ts`, suite
 `downtime-worker.split-guard.test.ts`).
+
+### Dispatcher claim lifecycle: attempt evidence, pending release, sweep (SA-0MXQ493DA006RB9E)
+
+The claim → spawn pipeline must never leave an unreleased, unrecorded claim:
+
+- **Attempt evidence (AC2).** Immediately after the CAS claim succeeds the
+  dispatch writes a bounded `dispatcher-claim-attempts.log` entry under
+  `<cwd>/.worklog/` (`itemId`, `kind`, `claimAssignee`, `attemptedAt`,
+  `stage`). A failed evidence write aborts the dispatch and releases the claim
+  (fail-closed). This makes a claim with NO dispatch record mechanically
+  detectable; the rolling `downtime-dispatches.log` keeps its own marker
+  semantics and 100-entry bound.
+- **Verified release + pending-release fallback (AC1).** Every abort path
+  (admission refusal, placement failure, reserve refusal, marker-write
+  failure, spawn failure or a throwing `spawnAgentPane`) releases the claim
+  through `releaseClaimWithPendingFallback`: the CAS rollback is retried once
+  and, if it still fails, a durable entry is appended to
+  `<cwd>/.worklog/dispatcher-claim-pending-release.log`. No abort path leaves
+  the item silently claimed.
+- **Startup/scheduled sweep (AC4).** `maybeRunDispatcherClaimSweepPass` runs
+  on the worker's first tick (startup) and every 5 minutes from
+  `runPaneMaintenance`. It first executes pending-release entries (dropping an
+  entry superseded by a newer claim-attempt record), then releases any
+  dispatcher-family claim that has no dispatch record (attempt evidence or
+  success marker for the claim's tier/stage), no matching live pane and no
+  live claim-lock holder. Releases reuse the CAS rollback seam (status-neutral
+  for non-`in_progress` claims); a failed release becomes a pending-release
+  entry. An unavailable item list, pane list or lock probe releases nothing
+  (fail-closed).
 
 ### dispatcher-anchor module layout (WL-0MVGKHCP9005SJPZ)
 
@@ -8760,6 +8792,8 @@ likewise re-read live every tick and clamped on load
 | `<worklog-root>/.worklog/downtime-leader.lock` | Legacy per-worklog lock (orphaned after F6, ignored) |
 | `<worklog-root>/.worklog/downtime-coordination.log` | Check-ins, elections, pruning + every dispatch decision — successful dispatches and `no-dispatch` refusals alike, carrying the per-project fairness fields `selectedRoot` / `dispatchingRoot` / `consecutiveRunLength` / `outcome` (item-scoped terminal refusals also carry the item id as `itemId`, WL-0MXZCT8FC001QXYT). Per worklog; rotating, 1,000 entries/file × 5 files = 4,001–5,000 entries — ≥ 12 h at the current 10 s tick cadence, ≈ 24 h at the measured ≈ 207 rows/h — see [Retention & rotation](#rolling-log-trimming-retention--rotation) |
 | `<worklog-root>/.worklog/downtime-dispatches.log` | Dispatched items (per worklog, retained; includes `anchor-unavailable` neutral no-dispatch) |
+| `<worklog-root>/.worklog/dispatcher-claim-attempts.log` | Bounded (500-entry) dispatch-attempt evidence written immediately after a successful CAS claim (`entryType: 'claim-attempt'`, `itemId`, `kind`, `claimAssignee`, `attemptedAt`, `stage`) — makes a claim with no dispatch record detectable (SA-0MXQ493DA006RB9E AC2) |
+| `<worklog-root>/.worklog/dispatcher-claim-pending-release.log` | Bounded (200-entry) pending claim-release entries recorded when an aborted dispatch's CAS rollback fails; executed and cleared by the scheduled sweep (SA-0MXQ493DA006RB9E AC1) |
 | `<worklog-root>/.worklog/local-route.log` | Per-response local-preference route evidence written by the Worklog pi extension (bounded at 2000 lines; `at`/`sessionId`/`preference`/`route`/`fallbackReason`/`model`/`ticket`, WL-0MVLJTV03000KIQZ) |
 | `<worklog-root>/.worklog/pane-close-ledger.jsonl` | Pane-closure reaper per-run diagnostic ledger (one JSONL row per evaluated pane, per worklog, WL-0MUJL1NAH0042GOS) — retained alongside, and NOT a substitute for, the rolling-log `entryType:'pane-close'` record the reaper owns (WL-0MWJ7QYX0001KAQX AC1) |
 
