@@ -487,6 +487,32 @@ describe('CLI Init Tests', () => {
     }
   }, 45000);
 
+  it('should provision an empty ignored .worklog/scheduled-prompts.state.json and never clobber it on re-init', async () => {
+    const tempState = enterTempDir();
+    try {
+      const cmd = `tsx ${cliPath} init --project-name "Test Project" --prefix TEST --auto-export yes --auto-sync no --workflow-inline no --agents-template skip --stats-plugin-overwrite no`;
+      await execAsync(cmd);
+
+      // The run-data state file is provisioned empty (version 1, no entries)
+      // so a freshly initialised repo's first scheduled dispatch is not
+      // blocked by the missing-state fail-closed rule (WL-0MYA3QORU00430W0 AC3).
+      const statePath = path.join('.worklog', 'scheduled-prompts.state.json');
+      expect(fs.existsSync(statePath)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(statePath, 'utf-8'))).toEqual({ version: 1, entries: {} });
+
+      // Runtime run data written later must survive a re-init.
+      const runtimeState = {
+        version: 1,
+        entries: { '/skill:test': { lastTriggeredAt: '2026-12-30T07:00:00.000Z' } },
+      };
+      fs.writeFileSync(statePath, JSON.stringify(runtimeState, null, 2), 'utf-8');
+      await execAsync(cmd);
+      expect(JSON.parse(fs.readFileSync(statePath, 'utf-8'))).toEqual(runtimeState);
+    } finally {
+      leaveTempDir(tempState);
+    }
+  }, 45000);
+
   // -------------------------------------------------------------------
   // SorraAgents-delegation path (AC1 of WL-0MSIXMKOX0052514):
   // when SorraAgents is detected, workflow setup is delegated and

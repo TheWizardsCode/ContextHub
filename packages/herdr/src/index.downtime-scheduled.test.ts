@@ -25,6 +25,16 @@ import { setupHostCpuPin, makeTempDir, resetTempDirs } from './index.fixtures.js
 
 setupHostCpuPin();
 
+/** Provision the ignored run-data state file the way `wl init` does. */
+function seedEmptyState(cwd: string): void {
+  mkdirSync(join(cwd, '.worklog'), { recursive: true });
+  writeFileSync(
+    scheduledPromptsStatePath(cwd),
+    JSON.stringify({ version: 1, entries: {} }),
+    'utf8',
+  );
+}
+
 // ---------------------------------------------------------------------------
 // createDowntimeDeps scheduled-prompts wiring (WL-0MSS1Q5ER007QDKX)
 //
@@ -61,11 +71,25 @@ describe('createDowntimeDeps getDueScheduledPrompt', () => {
       JSON.stringify({ entries: [refactor] }),
       'utf8',
     );
+    seedEmptyState(cwd);
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
     const due = await deps.getDueScheduledPrompt(cwd);
 
     expect(due).toEqual(refactor);
+  });
+
+  it('returns null when the state file is absent (fail-closed; the dispatch aborts before spawning)', async () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, '.worklog'), { recursive: true });
+    writeFileSync(
+      scheduledPromptsPath(cwd),
+      JSON.stringify({ entries: [refactor] }),
+      'utf8',
+    );
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    expect(await deps.getDueScheduledPrompt(cwd)).toBeNull();
   });
 
   it('returns null when the only entries are not yet due', async () => {
@@ -83,6 +107,7 @@ describe('createDowntimeDeps getDueScheduledPrompt', () => {
       }),
       'utf8',
     );
+    seedEmptyState(cwd);
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
     expect(await deps.getDueScheduledPrompt(cwd)).toBeNull();
@@ -116,6 +141,7 @@ describe('createDowntimeDeps getDueScheduledPrompt', () => {
       }),
       'utf8',
     );
+    seedEmptyState(cwd);
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
     expect(await deps.getDueScheduledPrompt(cwd)).toEqual(refactor);
@@ -177,6 +203,7 @@ describe('createDowntimeDeps recordScheduledPromptTrigger', () => {
       JSON.stringify({ entries: [refactor, { ...refactor, id: 'weekly', intervalDays: 7 }] }),
       'utf8',
     );
+    seedEmptyState(cwd);
     const scheduleBefore = readFileSync(scheduledPromptsPath(cwd), 'utf8');
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
@@ -210,9 +237,19 @@ describe('createDowntimeDeps recordScheduledPromptTrigger', () => {
     const cwd = makeTempDir();
     mkdirSync(join(cwd, '.worklog'), { recursive: true });
     writeFileSync(scheduledPromptsPath(cwd), JSON.stringify({ entries: [refactor] }), 'utf8');
+    seedEmptyState(cwd);
 
     const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
     await expect(deps.recordScheduledPromptTrigger(cwd, 'nope', at)).resolves.toBe(false);
+  });
+
+  it('resolves false when the state file is absent (fail-closed; the dispatch aborts before spawning)', async () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, '.worklog'), { recursive: true });
+    writeFileSync(scheduledPromptsPath(cwd), JSON.stringify({ entries: [refactor] }), 'utf8');
+
+    const deps = createDowntimeDeps('/path/to/send-to-pi.sh', DISPATCHER_ASSIGNEE);
+    await expect(deps.recordScheduledPromptTrigger(cwd, '/skill:refactor', at)).resolves.toBe(false);
   });
 });
 

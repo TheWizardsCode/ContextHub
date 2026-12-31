@@ -93,7 +93,9 @@ worker: the worker dispatches each due prompt's text in a pi agent pane during
 local-LLM idle time on a best-effort cadence (WL-0MSS1Q5ER007QDKX). The file is
 **versioned** (the worklog `.gitignore` allow-lists it) and holds only the
 schedule; dispatcher run data lives in the ignored
-`.worklog/scheduled-prompts.state.json` (WL-0MYA3QORU00430W0).
+`.worklog/scheduled-prompts.state.json` (WL-0MYA3QORU00430W0), which `wl init`
+provisions create-if-absent as an empty `{ "version": 1, "entries": {} }`
+document (the dispatcher fails closed on an absent or malformed state file).
 
 The base set provisioned on a fresh init is the canonical **daily
 maintenance-routines** set (WL-0MVIDWJ090090J3Q), which the

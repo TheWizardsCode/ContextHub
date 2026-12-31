@@ -58,6 +58,16 @@ function makeTempDir(): string {
   return dir;
 }
 
+/** Provision the ignored run-data state file the way `wl init` does. */
+function writeEmptyState(cwd: string): void {
+  mkdirSync(join(cwd, '.worklog'), { recursive: true });
+  writeFileSync(
+    scheduledPromptsStatePath(cwd),
+    JSON.stringify({ version: SCHEDULED_PROMPTS_STATE_VERSION, entries: {} }),
+    'utf8',
+  );
+}
+
 const refactorPrompt: ScheduledPrompt = {
   id: '/skill:refactor',
   prompt: '/skill:refactor',
@@ -251,6 +261,7 @@ describe('loadScheduledPrompts', () => {
       }),
       'utf8',
     );
+    writeEmptyState(cwd);
     const result = loadScheduledPrompts(cwd, collectLog);
     expect(result.absent).toBe(false);
     expect(result.malformed).toBe(false);
@@ -261,6 +272,7 @@ describe('loadScheduledPrompts', () => {
   it('loads a config written by saveScheduledPrompts', async () => {
     mkdirSync(join(cwd, '.worklog'), { recursive: true });
     await saveScheduledPrompts(cwd, { entries: [refactorPrompt] });
+    writeEmptyState(cwd);
     const result = loadScheduledPrompts(cwd, collectLog);
     expect(result.entries).toEqual([refactorPrompt]);
   });
@@ -319,6 +331,11 @@ describe('updateScheduledPromptLastTriggered', () => {
   let cwd: string;
   const at = '2026-08-17T12:00:00.000Z';
 
+  /** Provision the ignored run-data state file the way `wl init` does. */
+  async function seedEmptyState(): Promise<void> {
+    await saveScheduledPromptState(cwd, { version: SCHEDULED_PROMPTS_STATE_VERSION, entries: {} });
+  }
+
   beforeEach(() => {
     cwd = makeTempDir();
   });
@@ -333,6 +350,7 @@ describe('updateScheduledPromptLastTriggered', () => {
   it('writes lastTriggeredAt to the state file, preserving other entries and the schedule bytes', async () => {
     const weekly = { ...refactorPrompt, id: 'weekly', intervalDays: 7 };
     await saveScheduledPrompts(cwd, { entries: [weekly, refactorPrompt] });
+    await seedEmptyState();
     const scheduleBefore = readFileSync(scheduledPromptsPath(cwd), 'utf8');
 
     const ok = await updateScheduledPromptLastTriggered(cwd, '/skill:refactor', at);
@@ -357,6 +375,7 @@ describe('updateScheduledPromptLastTriggered', () => {
 
   it('leaves no tmp file behind in the state write (atomic tmp+rename)', async () => {
     await saveScheduledPrompts(cwd, { entries: [refactorPrompt] });
+    await seedEmptyState();
     expect(await updateScheduledPromptLastTriggered(cwd, '/skill:refactor', at)).toBe(true);
     const names = readdirSync(join(cwd, '.worklog')).sort();
     expect(names).toEqual([SCHEDULED_PROMPTS_FILE, SCHEDULED_PROMPTS_STATE_FILE].sort());
@@ -369,6 +388,7 @@ describe('updateScheduledPromptLastTriggered', () => {
       JSON.stringify({ version: 2, entries: [refactorPrompt] }),
       'utf8',
     );
+    await seedEmptyState();
     const before = readFileSync(scheduledPromptsPath(cwd), 'utf8');
     await updateScheduledPromptLastTriggered(cwd, '/skill:refactor', at);
     expect(readFileSync(scheduledPromptsPath(cwd), 'utf8')).toBe(before);
@@ -395,6 +415,14 @@ describe('updateScheduledPromptLastTriggered', () => {
     expect(await updateScheduledPromptLastTriggered(cwd, '/skill:refactor', at)).toBe(false);
     // The malformed state file is left untouched for operator inspection.
     expect(readFileSync(scheduledPromptsStatePath(cwd), 'utf8')).toBe('{broken');
+  });
+
+  it('returns false when the state file is absent (fail-closed — a missing state file never dispatches)', async () => {
+    await saveScheduledPrompts(cwd, { entries: [refactorPrompt] });
+    expect(existsSync(scheduledPromptsStatePath(cwd))).toBe(false);
+    expect(await updateScheduledPromptLastTriggered(cwd, '/skill:refactor', at)).toBe(false);
+    // Fail-closed: no state file is created behind the missing-state failure.
+    expect(existsSync(scheduledPromptsStatePath(cwd))).toBe(false);
   });
 
   it('returns false when the target entry is not an object (fail-closed)', async () => {
@@ -465,6 +493,11 @@ describe('parseScheduledPrompt with time', () => {
     wf(
       spp(cwd),
       JSON.stringify({ entries: [{ ...refactorPrompt, time: 'bad' }, refactorPrompt] }),
+      'utf8',
+    );
+    wf(
+      scheduledPromptsStatePath(cwd),
+      JSON.stringify({ version: SCHEDULED_PROMPTS_STATE_VERSION, entries: {} }),
       'utf8',
     );
     const result = loadScheduledPrompts(cwd, (m) => logs.push(m));
@@ -595,6 +628,7 @@ describe('scheduled-prompt priority', () => {
       }),
       'utf8',
     );
+    writeEmptyState(cwd);
 
     const result = loadScheduledPrompts(cwd, (message) => logs.push(message));
 
@@ -621,6 +655,7 @@ describe('scheduled-prompt priority', () => {
     await saveScheduledPrompts(cwd, {
       entries: [refactorPrompt, { ...refactorPrompt, id: 'quiet', priority: 'low' }],
     });
+    writeEmptyState(cwd);
 
     const ok = await updateScheduledPromptLastTriggered(
       cwd,
@@ -647,7 +682,7 @@ describe('run-data state store', () => {
     cwd = makeTempDir();
   });
 
-  it('loads an absent state file as an empty state (fresh repo)', () => {
+  it('reports an absent state file as absent with an empty state (the loader then fails closed)', () => {
     const logs: string[] = [];
     const result = loadScheduledPromptsState(cwd, (m) => logs.push(m));
     expect(result.absent).toBe(true);
@@ -734,6 +769,11 @@ describe('loadScheduledPrompts with run data', () => {
       JSON.stringify({ entries: [{ ...refactorPrompt, lastTriggeredAt: legacy }] }),
       'utf8',
     );
+    writeFileSync(
+      scheduledPromptsStatePath(cwd),
+      JSON.stringify({ version: 1, entries: {} }),
+      'utf8',
+    );
     const result = loadScheduledPrompts(cwd, () => {});
     expect(result.entries[0].lastTriggeredAt).toBe(legacy);
   });
@@ -745,8 +785,28 @@ describe('loadScheduledPrompts with run data', () => {
       JSON.stringify({ entries: [refactorPrompt] }),
       'utf8',
     );
+    writeFileSync(
+      scheduledPromptsStatePath(cwd),
+      JSON.stringify({ version: 1, entries: {} }),
+      'utf8',
+    );
     const result = loadScheduledPrompts(cwd, () => {});
     expect(result.entries[0].lastTriggeredAt).toBeNull();
+  });
+
+  it('fails closed (no entries) when the state file is absent', () => {
+    mkdirSync(join(cwd, '.worklog'), { recursive: true });
+    writeFileSync(
+      scheduledPromptsPath(cwd),
+      JSON.stringify({ entries: [refactorPrompt] }),
+      'utf8',
+    );
+    const logs: string[] = [];
+    const result = loadScheduledPrompts(cwd, (m) => logs.push(m));
+    expect(result.entries).toEqual([]);
+    expect(result.stateAbsent).toBe(true);
+    expect(result.stateMalformed).toBeUndefined();
+    expect(logs.join('\n')).toContain('fail-closed');
   });
 
   it('fails closed (no entries) when the state file is malformed', () => {
@@ -863,6 +923,19 @@ describe('migrateScheduledPromptState (first-run migration)', () => {
   it('is a no-op when the schedule is absent', async () => {
     expect(await migrateScheduledPromptState(cwd, () => {})).toEqual({ seeded: 0, ok: true });
     expect(existsSync(scheduledPromptsStatePath(cwd))).toBe(false);
+  });
+
+  it('writes nothing when the state is absent and no legacy value needs seeding (missing state stays fail-closed)', async () => {
+    mkdirSync(join(cwd, '.worklog'), { recursive: true });
+    writeFileSync(
+      scheduledPromptsPath(cwd),
+      JSON.stringify({ entries: [refactorPrompt] }),
+      'utf8',
+    );
+    expect(await migrateScheduledPromptState(cwd, () => {})).toEqual({ seeded: 0, ok: true });
+    expect(existsSync(scheduledPromptsStatePath(cwd))).toBe(false);
+    // The loader therefore fails closed: no dispatch from unprovisioned run data.
+    expect(loadScheduledPrompts(cwd, () => {}).entries).toEqual([]);
   });
 });
 

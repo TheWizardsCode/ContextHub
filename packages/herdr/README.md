@@ -2036,7 +2036,10 @@ The schedule file is **versioned** and holds only the schedule — the
 gitignored `.worklog/scheduled-prompts.state.json`
 (`{ "version": 1, "entries": { "<id>": { "lastTriggeredAt": "<iso>" } } }`),
 and the dispatcher never writes the tracked schedule file
-(WL-0MYA3QORU00430W0). Each schedule entry has:
+(WL-0MYA3QORU00430W0). `wl init` provisions that state file create-if-absent
+with an empty `{ "version": 1, "entries": {} }` document alongside the
+schedule, so a freshly initialised repo dispatches on its first run while an
+**absent** state file still fails closed. Each schedule entry has:
 
 - `id` — stable entry id (pane name `Downtime <id>` and rolling-log marker
   `itemId`); set it to the command itself (e.g. `/skill:refactor`) so the
@@ -2098,14 +2101,19 @@ Multiple due entries dispatch one per idle slot in config order
 has no entry for an id and the schedule still carries a legacy
 `lastTriggeredAt`, the dispatcher seeds that value into the state file
 (writing ONLY the ignored state file; the tracked schedule is untouched) so
-existing repos keep their last-run without dirtying the checkout. A
-**malformed** state file fails closed — no scheduled dispatch occurs (logged
-error) and the dispatch aborts before spawning.
+existing repos keep their last-run without dirtying the checkout. Run data is
+fail-closed in both directions: an **absent** state file (with nothing to
+migrate) and a **malformed** state file both fail closed — no scheduled
+dispatch occurs (logged error) and the dispatch aborts before spawning.
+`wl init` provisions the empty state file for a fresh repo; an existing repo
+is seeded by the migration above, and a repo whose state file went missing is
+recovered by re-running `wl init` (create-if-absent).
 
 Fail-closed at every boundary: an **absent** config is an empty set (silent —
 absence is the expected state; `wl init` is the provisioning path, no defaults
 are synthesized), and a **malformed** config (unreadable, corrupt JSON, no
-`entries` list) or **malformed** state file is an empty set (logged error) —
+`entries` list), an **absent** state file or a **malformed** state file is an
+empty set (logged error) —
 in all cases no scheduled dispatch occurs and the
 existing tiers are unaffected. Invalid entries (missing/empty id or prompt,
 missing/non-finite/≤ 0 `intervalDays`, unparseable legacy `lastTriggeredAt`,

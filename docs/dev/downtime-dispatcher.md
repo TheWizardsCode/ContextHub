@@ -2709,8 +2709,12 @@ the tracked checkout:
   `migrateScheduledPromptState`: when the state file lacks an id and the
   schedule still carries a legacy `lastTriggeredAt`, the value is seeded into
   the state file (writing only the ignored state file — never the tracked
-  schedule). A malformed state file fails closed (no scheduled dispatch) and
-  the dispatch aborts before spawning.
+  schedule). Run data is fail-closed in both directions: an **absent** state
+  file (with nothing to migrate) and a **malformed** state file both resolve
+  no dispatch, and the dispatch aborts before spawning. `wl init` provisions
+  the empty state file (`{ "version": 1, "entries": {} }`, create-if-absent)
+  for a fresh repo — re-running it recovers a repo whose state file went
+  missing.
 
 ### Truthful local-slot capacity (schema v2, LP-0MVGDUVGE0024YAI)
 

@@ -1287,9 +1287,10 @@ export function createDowntimeDeps(
     // DUE entry in config order (WL-0MYA3QORU00430W0). First-run migration:
     // legacy `lastTriggeredAt` values in the tracked schedule are seeded into
     // the state file (writing only the state file) before selection. Fail-closed:
-    // an absent or malformed config or a malformed state resolves null (logged
-    // error) — no scheduled dispatch and the existing tiers are unaffected;
-    // `wl init` is the provisioning path (AC2).
+    // an absent or malformed config, or an ABSENT or malformed state, resolves
+    // null (logged error) — no scheduled dispatch and the existing tiers are
+    // unaffected; `wl init` provisions the schedule and the empty state file
+    // (AC2). Missing run data never dispatches.
     async getDueScheduledPrompt(cwd: string): Promise<ScheduledPrompt | null> {
       // The loader's logger is a dispatcher diagnostic
       // (WL-0MXLS9FW3006IFMN AC1): route it through the bound sink so an

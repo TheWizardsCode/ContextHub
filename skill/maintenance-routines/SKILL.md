@@ -29,7 +29,9 @@ That file is the **versioned schedule** (ids, prompts, intervals, times,
 priorities). Dispatcher run data (`lastTriggeredAt` per entry id) lives in the
 separate ignored `.worklog/scheduled-prompts.state.json`; a legacy
 `lastTriggeredAt` still on an entry is inert (herdr seeds it into the state
-file on first run) and is never newly written by this skill.
+file on first run) and is never newly written by this skill. The state file is
+provisioned empty by `wl init`; the dispatcher fails closed (no scheduled
+dispatch) on an absent or malformed state file.
 
 `priority: high` is threaded by herdr into `HERDR_REQUEST_PRIORITY`, which the
 Worklog pi extension turns into the `X-Priority` provider request header — the

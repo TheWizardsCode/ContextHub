@@ -660,7 +660,10 @@ dispatch periodic maintenance prompts (e.g. `/skill:refactor` every three
 days) during local-LLM idle time; the worker persists each entry's
 `lastTriggeredAt` in the separate, gitignored
 `.worklog/scheduled-prompts.state.json` instead of writing the tracked
-schedule (WL-0MYA3QORU00430W0).
+schedule (WL-0MYA3QORU00430W0). `wl init` provisions that state file
+create-if-absent with an empty `{ "version": 1, "entries": {} }` document;
+the worker fails closed (no scheduled dispatch) on an absent or malformed
+state file.
 Plugins should follow the same rules as the CLI when consuming such files:
 
 - Treat an absent file as an empty/default set (never synthesize state into

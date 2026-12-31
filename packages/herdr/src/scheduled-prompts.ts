@@ -36,8 +36,12 @@
  * Fail-closed philosophy (mirrors settings.ts + the downtime worker): an
  * absent config is an EMPTY set (silent — absence is the expected state;
  * `wl init` is the provisioning path); a malformed config is an EMPTY set
- * (logged error); an invalid entry is skipped (logged warning). None of these
- * ever throw or crash the worker.
+ * (logged error); an invalid entry is skipped (logged warning). Run data
+ * (the state file) is fail-closed BOTH ways: a malformed state file and an
+ * ABSENT state file each resolve an EMPTY set (logged error, no scheduled
+ * dispatch) — `wl init` provisions the empty state file, and the first-run
+ * migration seeds an existing repo's legacy `lastTriggeredAt` values into
+ * it. None of these ever throw or crash the worker.
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -139,6 +143,8 @@ export interface ScheduledPromptsLoadResult {
   malformed: boolean;
   /** true when the run-data state file existed but was malformed (fail-closed). */
   stateMalformed?: boolean;
+  /** true when the run-data state file was ABSENT (fail-closed: missing run data never dispatches). */
+  stateAbsent?: boolean;
 }
 
 /** Injectable logger (defaults to the plugin's stderr channel). */
@@ -402,6 +408,10 @@ function readScheduleRaw(cwd: string, log: ScheduledPromptLog): RawScheduleRead 
  *  - malformed run-data state file ⇒ `{ entries: [], malformed: true, stateMalformed: true }`
  *    with a logged error (fail-closed: an untrusted run-data file never
  *    re-dispatches an entry),
+ *  - absent run-data state file ⇒ `{ entries: [], stateAbsent: true }` with a
+ *    logged error (fail-closed: missing run data never dispatches — `wl init`
+ *    provisions the empty state file and the first-run migration seeds an
+ *    existing repo's legacy `lastTriggeredAt` values into it),
  *  - valid files ⇒ the VALID entries (invalid ones are skipped with a logged
  *    warning, AC7 — never a crash), with each entry's `lastTriggeredAt`
  *    resolved as state entry → legacy schedule `lastTriggeredAt` → null.
@@ -419,6 +429,13 @@ export function loadScheduledPrompts(
   const stateResult = loadScheduledPromptsState(cwd, log);
   if (stateResult.malformed) {
     return { entries: [], absent: false, malformed: true, stateMalformed: true };
+  }
+  if (stateResult.absent) {
+    log(
+      `scheduled-prompts: run-data state at ${scheduledPromptsStatePath(cwd)} is absent — ` +
+        `no scheduled dispatch (fail-closed); run \`wl init\` to provision it.`,
+    );
+    return { entries: [], absent: false, malformed: false, stateAbsent: true };
   }
 
   const file = scheduledPromptsPath(cwd);
@@ -464,9 +481,11 @@ function normalizeScheduledPromptsState(raw: unknown): ScheduledPromptsState | n
 }
 
 /**
- * Load `.worklog/scheduled-prompts.state.json` fail-closed. An absent state
- * file is the normal first-run state (empty entries); an unreadable/corrupt/
- * wrong-shape state file is `malformed: true` and an empty state (logged).
+ * Load `.worklog/scheduled-prompts.state.json`. An absent file reports
+ * `absent: true` (callers FAIL CLOSED on it — a missing run-data file never
+ * dispatches; `wl init` provisions the empty state file and the first-run
+ * migration seeds legacy values into it); an unreadable/corrupt/wrong-shape
+ * state file is `malformed: true` and an empty state (logged).
  * Never throws.
  */
 export function loadScheduledPromptsState(
@@ -624,9 +643,10 @@ export async function migrateScheduledPromptState(
  * the state file immediately before writing (last-writer-wins vs a concurrent
  * update is the accepted risk) and preserves other entries.
  *
- * Resolves FALSE on any failure (absent/malformed schedule or state, unknown
- * id, I/O error) — the caller ABORTS the spawn (an unrecorded dispatch never
- * runs) and the entry stays due for the next idle slot. Never throws.
+ * Resolves FALSE on any failure (absent/malformed schedule, ABSENT or
+ * malformed state, unknown id, I/O error) — the caller ABORTS the spawn (an
+ * unrecorded dispatch never runs) and the entry stays due for the next idle
+ * slot. Never throws.
  */
 export async function updateScheduledPromptLastTriggered(
   cwd: string,
@@ -643,7 +663,7 @@ export async function updateScheduledPromptLastTriggered(
     if (idx < 0) return false; // unknown id — fail closed
 
     const stateResult = loadScheduledPromptsState(cwd, () => {});
-    if (stateResult.malformed) return false;
+    if (stateResult.malformed || stateResult.absent) return false;
 
     await saveScheduledPromptState(cwd, {
       version: SCHEDULED_PROMPTS_STATE_VERSION,

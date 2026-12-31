@@ -34,4 +34,15 @@ export const CANONICAL_GLOBAL_REFERENCE_LINE = 'Read the global agent instructio
 export const SCHEDULED_PROMPTS_TEMPLATE_RELATIVE_PATH = 'templates/scheduled-prompts.json';
 export const SCHEDULED_PROMPTS_DESTINATION_FILENAME = 'scheduled-prompts.json';
 
+/**
+ * Scheduled-prompts RUN DATA (WL-0MYA3QORU00430W0): `wl init` also provisions
+ * the ignored run-data state file `scheduled-prompts.state.json` next to the
+ * schedule (create-if-absent) with an empty `{ "version": 1, "entries": {} }`
+ * document, so a freshly initialised repo's first scheduled dispatch is not
+ * blocked by the missing-state fail-closed rule (a missing state file never
+ * dispatches).
+ */
+export const SCHEDULED_PROMPTS_STATE_DESTINATION_FILENAME = 'scheduled-prompts.state.json';
+export const SCHEDULED_PROMPTS_STATE_INITIAL_CONTENT = `{\n  "version": 1,\n  "entries": {}\n}\n`;
+
 export const DEFAULT_COMMITTED_HOOKS_DIR = '.githooks';
