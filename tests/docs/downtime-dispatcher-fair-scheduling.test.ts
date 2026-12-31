@@ -297,3 +297,28 @@ describe('downtime-dispatcher documents the amended fair-share counting contract
     expect(flatDoc).toContain('even share 10.75, 2× limit 21.5');
   });
 });
+
+describe('downtime-dispatcher documents the landed fairness follow-ups (WL-0MXSUUD7Y001ME8Q)', () => {
+  it('documents the no-dispatch attribution field and its helper exports in the module table', () => {
+    expect(flatDoc).toContain('rootOfferSummary');
+    expect(flatDoc).toContain('rootOfferSummaryFields');
+    expect(flatDoc).toContain('No-dispatch attribution telemetry');
+  });
+
+  it('documents the machine run-ledger restart semantics (verdict 2: no reset, no age-out)', () => {
+    expect(flatDoc).toContain('Persists across a dispatcher restart by design');
+    expect(flatDoc).toContain('no reset, no age-out');
+    expect(flatDoc).toContain('WL-0MXSUU8SF005CDNT');
+    expect(flatDoc).toContain('WL-0MXSUU9UE000EH5S closed as not-required');
+    expect(flatDoc).toContain('deliberately persists across a dispatcher restart');
+  });
+
+  it('records the post-fix window outcome and its verdict', () => {
+    expect(flatDoc).toContain(
+      'Recorded measurement — 2026-12-17T23:36:21Z → 2026-12-18T16:20:00Z, post-fix verdict applied',
+    );
+    expect(flatDoc).toContain('documented fall-through + measurement artefact — explained under the amended counting contract, not a defect');
+    expect(flatDoc).toContain('verdict 2');
+    expect(flatDoc).toContain('verdict 3');
+  });
+});

@@ -160,9 +160,9 @@ below; each one carries a doc comment stating its single responsibility.
 | `downtime-worker.coordination.ts` | The coordination OFFER computation (the single most-important offer + the per-bucket nominees of the same window) | `computeMostImportantItem`, `coordinationTierRank`, `toCoordinationCandidate` |
 | `downtime-worker.coordination-leader.ts` | Leader-side coordination dispatch (per-offer iteration), own-head fallback, check-in | `dispatchFromCoordination`, `runCoordinationCheckIn` |
 | `downtime-worker.offer-selection.ts` | The leader's drain-aware tie-break over one entry's ADMISSIBLE offers (pure ordering arithmetic — never a gate, never a cross-root ranking) | `entryOffers`, `drainAwareRank`, `orderAdmissibleOffers` |
-| `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open) and the fairness decision evidence. The run-length ceiling is **the only enforced fairness bound** — ordering-only, with no hard even-share bound; held-peer fall-through emits `fairness-run-exceeded` (WL-0MXSUU7PP004ZOOM) | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness` |
+| `downtime-worker.fairness.ts` | Per-project fairness accounting: whole-set candidate ordering, the twice-in-succession run-length bound (machine-run-ledger-sourced with a decision-log fallback, fail-open), the fairness decision evidence and the no-dispatch per-root offer summary (additive `rootOfferSummary`, snapshot-derived, absent when no root is known — WL-0MXSUUC15006LB1J, WL-0MXSUUAVW0075ENX). The run-length ceiling is **the only enforced fairness bound** — ordering-only, with no hard even-share bound; held-peer fall-through emits `fairness-run-exceeded` (WL-0MXSUU7PP004ZOOM) | `orderCoordinationEntriesForDispatch`, `deferRunLengthCeilingRoot`, `RUN_LENGTH_CEILING`, `selectedRootForTick`, `readPreviousDispatchRun`, `dispatchDecisionFairness`, `rootOfferSummary`, `rootOfferSummaryFields` |
 | `downtime-worker.fairness-selfcheck.ts` | Periodic fairness SELF-CHECK (WL-0MXPE9D5Y001G1F1, parent WL-0MXPCY08O002C0EQ R6/AC7): read-only evaluation of the decision log against the three documented thresholds (even share > 2×, `consecutiveRunLength > 2`, selection-override ratio), emitting one non-blocking `fairness-violation` record per breach — cadence-gated inside the leader's pane-maintenance path. Its even-share denominator is the window's **served projects** (distinct `dispatchingRoot`s), matching the *Counting rules* measurement denominator; it is non-blocking end to end (WL-0MXSUU7PP004ZOOM) | `evaluateFairnessSelfCheck`, `runFairnessSelfCheckPass`, `maybeRunFairnessSelfCheckPass`, `FAIRNESS_VIOLATION_REASON` |
-| `downtime-run-ledger.ts` | Machine-scoped consecutive-run ledger (`~/.herdr/downtime/downtime-run-by-root.json`, one `{ root, runLength, at }` record written INSIDE the round-robin charge critical section on every consumed outcome) — the leadership-independent run-length source that replaced the per-leader decision-log tail (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN) | `writeDispatchRunLocked`, `readCurrentDispatchRun`, `loadDispatchRun`, `RUN_LEDGER_FILE_NAME` |
+| `downtime-run-ledger.ts` | Machine-scoped consecutive-run ledger (`~/.herdr/downtime/downtime-run-by-root.json`, one `{ root, runLength, at }` record written INSIDE the round-robin charge critical section on every consumed outcome) — the leadership-independent run-length source that replaced the per-leader decision-log tail (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN). Persists across a dispatcher restart by design — no reset, no age-out (WL-0MXSUU8SF005CDNT, verdict 2 of WL-0MXSI72TJ002NNH5) | `writeDispatchRunLocked`, `readCurrentDispatchRun`, `loadDispatchRun`, `RUN_LEDGER_FILE_NAME` |
 | `downtime-worker.terminal-reason.ts` | The neutral terminal-reason precedence chain for a tick that dispatched nothing, attaching the audit rung's clarity evidence | `resolveTerminalOutcome` |
 | `downtime-worker.audit-budget-clarity.ts` | The audit rung's decision-log clarity projection: the head read's advertised buckets plus the non-audit holds recorded OUTSIDE `offerRejections` (pure — never a gate, ranking or verdict) | `collectAuditBudgetClarity` |
 | `downtime-worker.audit-budget-clarity.types.ts` | The clarity evidence shapes as a dependency-free leaf, so `constants.ts` and `dispatch-contract.ts` need no mutual import | `AuditBudgetClarityEvidence`, `AuditBudgetAdvertisedOffer`, `AuditBudgetSilentHold` |
@@ -7453,8 +7453,9 @@ one `{ root, offerCount, heldReason? }` entry per known root, in snapshot
 order, with the number of offers that root advertised (`0` for a retained
 held-demand root, which also carries its `heldReason`) and entries for the
 same root aggregated. It is **purely additive and optional** — the key is
-absent when the snapshot is empty or names no root (never fabricated), so an
-empty or rootless snapshot leaves the decision row byte-compatible with the
+absent when the snapshot is empty, names no root, or advertises no offer and
+holds no retained held-demand entry (never fabricated), so an empty, rootless
+or silent snapshot leaves the decision row byte-compatible with the
 pre-feature shape. The summary is derived from the tick's **existing**
 coordination-entry snapshot read inside `performDispatch` — no extra probe,
 no extra lock and no dispatch delay; it never gates, reorders or admits a
@@ -7623,7 +7624,10 @@ bound.
   (`downtime-run-by-root.json`), which survives a leadership hand-off and log
   rotation and is advanced on every **consumed** outcome
   (`dispatched` / `spawn-failed` / `marker-write-failed`); the decision-log
-  `consecutiveRunLength` is the **cross-check**, not the source.
+  `consecutiveRunLength` is the **cross-check**, not the source. The ledger
+  deliberately persists across a dispatcher restart — no reset, no age-out
+  (WL-0MXSUU8SF005CDNT, verdict 2 of WL-0MXSI72TJ002NNH5) — so the first
+  post-restart dispatch continues the pre-restart run.
 - **Kind mix.** Dispatches per project per `kind` (`intake` / `plan` /
   `risk-effort` / `implement` / `audit`).
 - **Accounting identity.** Count `dispatchingRoot` over the window's
@@ -7866,7 +7870,9 @@ dispatch-log aggregates one-for-one. The maximum recorded
 `consecutiveRunLength` is **8** (first post-restart dispatch, 01:02:44Z): the
 machine run ledger carries a pre-restart SorraAgents run across the restart
 (no reset on start), so the recorded maximum over-counts the in-window run by
-one; the ledger carry-over is tracked by WL-0MXSUU9UE000EH5S.
+one; the ledger carry-over is the deliberate restart semantics recorded under
+[Run-length source](#run-length-source-the-machine-run-ledger) (verdict 2,
+WL-0MXSUU8SF005CDNT; WL-0MXSUU9UE000EH5S closed as not-required).
 
 **Verdict: FAIL (thresholds missed) — not a pass.** Follow-up filed as
 **WL-0MXSI72TJ002NNH5** (*Fairness enforcement gap: post-fix window 2026-12-18
@@ -7882,6 +7888,30 @@ denominator while SorraAgents' self-amplifying intake/plan backlog fed its own
 queue; every peer tick inside the runs was gate-refused and the eleven
 `fairness-run-exceeded` rows are the documented fall-through. No hard even-share
 bound is added and no behaviour changes.
+
+*Recorded measurement — 2026-12-17T23:36:21Z → 2026-12-18T16:20:00Z, post-fix
+verdict applied (documented fall-through, not a defect).* The post-fix window
+outcome is recorded above: **both thresholds were missed as measured**
+(SorraAgents 22 = **2.05×** even share against the 21.5 limit; longest
+consecutive run **7**), with the regime check PASS (`sourceCommit`
+`1c4f93fb2`) and the accounting identity exact — 39 non-blocking
+`fairness-violation` observations and 11 `fairness-run-exceeded` fall-through
+rows. The verdicts on WL-0MXSI72TJ002NNH5 (WL-0MXSUU5P3002XZNZ, comment
+WL-C0MYBQT4BW006OPMT) reclassify the measurement under the amended counting
+contract: **verdict 1** documented fall-through + measurement artefact, not an
+enforcement gap (the run-length ceiling is the only enforced bound; the
+even-share breach is the served-project denominator responding to SorraAgents'
+self-amplifying intake/plan backlog), so no hard even-share bound is added;
+**verdict 2** no change required (the machine run ledger persists across a
+restart — the crl 8 carry-over is the pre-restart run of 7 plus the first
+post-restart dispatch); **verdict 3** attribution telemetry adopted (the
+additive `rootOfferSummary` field on `no-dispatch` rows). **Verdict:
+documented fall-through + measurement artefact — explained under the amended
+counting contract, not a defect.** No dispatcher behaviour changed (the
+follow-up items landed tests and additive telemetry only:
+WL-0MXSUU6PB0062R4A, WL-0MXSUU8SF005CDNT, WL-0MXSUUAVW0075ENX), so no new
+behaviour window is required; this post-fix window and its verdict are the
+reference record.
 
 *Attribution of the two length-3 runs (WL-0MWT3Z9M9002Z9BF AC5).* The two runs
 are attributed to the **leadership-hand-off defect now fixed**, not to a
@@ -7947,6 +7977,16 @@ record) in the coordination directory every leader already trusts
 - **One record, not a per-root map:** a map cannot express dispatch ORDER, so it
   could not answer "what was the last dispatch?", which the current run's
   identity depends on.
+- **Restart semantics — deliberately NOT reset or aged out across a dispatcher
+  restart (WL-0MXSUU8SF005CDNT, verdict 2 of WL-0MXSI72TJ002NNH5;
+  WL-0MXSUU9UE000EH5S closed as not-required).** The ledger is machine-scoped,
+  so the first post-restart dispatch is charged the pre-restart run: the
+  2026-12-18 `consecutiveRunLength` 8 at 01:02:44Z is the pre-restart
+  SorraAgents run of 7 extended by the first post-restart dispatch, a correct
+  reflection of the run rather than a defect. Resetting or ageing out would
+  reintroduce the leadership-hand-off reset defect the ledger exists to fix
+  and open a restart loophole in the run-length bound. A missing, unreadable
+  or corrupt ledger still fails open as below.
 - **Fail-open end-to-end:** a missing/unreadable/corrupt ledger falls back to
   the tail of the leader's own ROTATED decision log, then to `1`; lock
   contention or a failed write leave the record unchanged. Never a block,
@@ -8711,7 +8751,7 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/downtime-coordination.json` | Shared coordination list (machine dir, one entry per instance) plus the `leader` block naming the elected leader and its latest decision token (WL-0MW1VINII003IL7R) |
 | `~/.herdr/downtime/downtime-coordination.lock` | Coordination lock (machine dir, guards anchor provisioning + coordination writes) |
 | `~/.herdr/downtime/downtime-round-robin-by-root.json` | Global per-`worklogRoot` round-robin cursor `{ "<root>": "<ISO-8601>" }` — records each root's LAST DISPATCH; the least-recently-dispatched root starts the offer ordering and the registered-root sweep. Selection is a pure read; only a consumed offer charges the cursor (WL-0MTJDX4M4007YH5U, WL-0MWFIZ8H5005FVNN; fail-open) |
-| `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open) |
+| `~/.herdr/downtime/downtime-run-by-root.json` | Machine-scoped consecutive-run ledger — a single `{ "root": "<worklogRoot>", "runLength": N, "at": "<ISO-8601>" }` record of the last **consumed** dispatch run, extended/reset on each consumed dispatch (`dispatched` / `spawn-failed` / `marker-write-failed`) INSIDE the existing round-robin charge critical section (one lock acquisition for both files). The leadership-independent run-length source the twice-in-succession bound reads, with the leader's own rotated decision log as its fail-open fallback (WL-0MWT3Z9M9002Z9BF, WL-0MWT54AR8005LMKN; fail-open). Persists across a dispatcher restart by design — no reset, no age-out (WL-0MXSUU8SF005CDNT) |
 | `~/.herdr/downtime/host-id` | Stable machine identity (WL-0MX3LR5JE002Z4PS): one token (a UUID), read/validated at dispatcher start and created once with an exclusive `O_EXCL` write. Written as `hostId` on every decision entry and dispatch marker/enrichment so per-host local slot-seconds are computable from the dispatcher's own logs. Absent/unwritable → the process falls back to `host:<hostname>`, then to no id. Fail-open; never a gate |
 | `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
 | `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (1,000 lines/file × 5 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.4` |
