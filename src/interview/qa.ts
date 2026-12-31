@@ -22,18 +22,43 @@ import type { ClarifyingSection } from './section.js';
  *   `Option A: foo` is not mistaken for an answer.
  *
  * The colon is always required, so a bare `Answer` word in question prose is
- * never a marker. Capture groups stay `[1]` = optional attribution and
- * `[2]` = answer tail for both call sites.
+ * never a marker. `Assumption` (with optional attribution) is accepted as an
+ * answer marker token alongside `Answer`/`A`, and the closing bold markers
+ * may sit either before or after the colon (`**Answer (user)**:` as well as
+ * `**Answer (user):**`, WL-0MXOU10OH0033AUV). Capture groups stay `[1]` =
+ * optional attribution and `[2]` = answer tail for both call sites.
  */
 const INLINE_ANSWER_RE =
-  /(?:\s*[—–-]\s*|\s{2,}|(?<=[.?!;:])[ \t]|[ \t](?=\*{0,2}Answer(?!\w)))\*{0,2}(?:Answer|A)(?!\w)\*{0,2}(?:\s*\(([^)]*)\))?\s*:\*{0,2}\s*([\s\S]*)$/i;
+  /(?:\s*[—–-]\s*|\s{2,}|(?<=[.?!;:])[ \t]|[ \t](?=\*{0,2}(?:Answer|Assumption)(?!\w)))\*{0,2}(?:Answer|Assumption|A)(?!\w)\*{0,2}(?:\s*\(([^)]*)\))?\*{0,2}\s*:\*{0,2}\s*([\s\S]*)$/i;
 
 /**
  * An answer on its own line, optionally introduced by a dash:
  * `  **Answer (user):** ...` or `  — **Answer:** ...`.
  */
 const ANSWER_LINE_RE =
-  /^(\s*)[—–-]?\s*\*{0,2}(?:Answer|A)(?!\w)\*{0,2}(?:\s*\(([^)]*)\))?\s*:\*{0,2}\s*([\s\S]*)$/i;
+  /^(\s*)[—–-]?\s*\*{0,2}(?:Answer|Assumption|A)(?!\w)\*{0,2}(?:\s*\(([^)]*)\))?\*{0,2}\s*:\*{0,2}\s*([\s\S]*)$/i;
+
+/**
+ * An answer marker whose attribution is split across a line wrap, e.g.
+ * `— **Answer (agent,\n  routine):** value` (WL-0MXOU10OH0033AUV): the
+ * marker token and its colon land on different lines. `[^)]*` deliberately
+ * spans the newline inside the attribution. Anchored at the line start
+ * (optional indent and dash) and consulted only after the single-line
+ * answer regexes have failed.
+ */
+const WRAPPED_MARKER_RE =
+  /^[ \t]*[—–-]?[ \t]*\*{0,2}(?:Answer|Assumption|A)(?!\w)\*{0,2}(?:\s*\([^)]*\))?[ \t]*:\*{0,2}/i;
+
+/**
+ * A dash-introduced answer marker that wraps: the dash and marker token
+ * sit on one line while the attribution's closing paren or the colon lands
+ * on a following line, e.g. `? — **Answer (agent,\n  routine):**` or
+ * `— Answer (agent assumption A3,\n  pending confirmation):**`. Used when
+ * the single-line answer regexes have failed; a match is only accepted
+ * when it spans at least one line break.
+ */
+const WRAPPED_INLINE_MARKER_RE =
+  /[—–-][ \t]*\*{0,2}(?:Answer|Assumption|A)(?!\w)\*{0,2}(?:\s*\([^)]*\))?[ \t]*:\*{0,2}/i;
 
 /** An explicit "awaiting producer" placeholder. */
 const PLACEHOLDER_RE = /^\*{0,2}\(?\s*awaiting producer\s*\)?\*{0,2}/i;
@@ -148,8 +173,12 @@ function parseQuestionStart(
   }
 
   // The marker must be followed by a delimiter so prose words beginning
-  // with "Q" (e.g. "Quality:", "Question:") are not mistaken for markers.
-  if (!/^[\s:*()\-—–]|$/.test(rest)) return null;
+  // with "Q" (e.g. "Quality:", "Question:", "Q1=…") are not mistaken for
+  // markers. A bare `Q` with an empty remainder is still a valid marker.
+  // The previous `^[…]|$` form was dead code: `$` is a zero-width assertion
+  // that matches at the end of every candidate string, so the guard never
+  // rejected anything (WL-0MXOU10OH0033AUV).
+  if (rest !== '' && !/^[\s:*()\-—–]/.test(rest)) return null;
 
   const paren = rest.match(/^\s*\([^)]*\)/);
   if (paren) {
@@ -270,6 +299,76 @@ export function parseQAPairs(content: string): ClarifyingQAPair[] {
   }
   const contentLen = content.length;
 
+  /**
+   * Extend an empty answer region across the following non-blank lines: a
+   * marker that ends its line carries its value on the following line(s)
+   * (WL-0MXOU10OH0033AUV). Stops at the first blank line or `limit`.
+   */
+  const extendEmptyValueEnd = (
+    fromLine: number,
+    end: number,
+    limit: number,
+  ): { end: number; lastLine: number } => {
+    let valueEnd = end;
+    let lastLine = fromLine - 1;
+    for (let k = fromLine; k < lines.length && lineStart[k] < limit; k++) {
+      if (lines[k].trim() === '') break;
+      valueEnd = lineStart[k] + lines[k].length;
+      lastLine = k;
+    }
+    return { end: valueEnd, lastLine };
+  };
+
+  /** Line index containing absolute offset `off`. */
+  const lineOfOffset = (off: number): number => {
+    let lo = 0;
+    let hi = lines.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStart[mid] <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
+
+  /**
+   * Locate a dash-introduced answer marker whose attribution or colon wraps
+   * onto the following line(s) (WL-0MXOU10OH0033AUV), searching a bounded
+   * candidate from `startOffset`. Returns absolute offsets or null.
+   */
+  const findWrappedMarker = (
+    startOffset: number,
+    limit: number,
+    cap: number,
+  ): { start: number; markerEnd: number } | null => {
+    const candidate = content.slice(
+      startOffset,
+      Math.min(limit, startOffset + cap),
+    );
+    const m = candidate.match(WRAPPED_INLINE_MARKER_RE);
+    if (!m || (m[0].match(/\n/g)?.length ?? 0) < 1) return null;
+    const start = startOffset + (m.index ?? 0);
+    return { start, markerEnd: start + m[0].length };
+  };
+
+  /**
+   * Answer region for a wrapped marker ending at `markerEnd` (just after
+   * its colon): the value runs over the colon line and any following
+   * non-blank lines within `limit`.
+   */
+  const wrappedRegion = (
+    markerEnd: number,
+    limit: number,
+  ): { start: number; end: number; line: number } => {
+    const colonLine = lineOfOffset(markerEnd - 1);
+    const ext = extendEmptyValueEnd(
+      colonLine,
+      lineStart[colonLine] + lines[colonLine].length,
+      limit,
+    );
+    return { start: markerEnd, end: ext.end, line: ext.lastLine };
+  };
+
   interface Start {
     line: number;
     number: number;
@@ -318,7 +417,14 @@ export function parseQAPairs(content: string): ClarifyingQAPair[] {
         markerIdx +
         markerLen -
         (isOpen ? placeholder.length : tail.length);
-      const rawEnd = cur.remainderStart + markerIdx + markerLen;
+      let rawEnd = cur.remainderStart + markerIdx + markerLen;
+      if (!isOpen && tail.trim() === '') {
+        // The marker ends its line: the value (if any) sits on the
+        // following line(s) (WL-0MXOU10OH0033AUV).
+        const ext = extendEmptyValueEnd(cur.line + 1, rawEnd, sliceEnd);
+        rawEnd = ext.end;
+        answerLine = ext.lastLine;
+      }
       region = computeAnswerRegion(content, rawStart, rawEnd);
     } else {
       let found: {
@@ -327,20 +433,49 @@ export function parseQAPairs(content: string): ClarifyingQAPair[] {
         end: number;
         before: string;
       } | null = null;
+      let foundAnswerLine: number | null = null;
+      let foundQuestion: string | null = null;
+
+      // A marker that starts on the question line but whose attribution or
+      // colon wraps onto the following line(s) (WL-0MXOU10OH0033AUV).
+      const qWrapped = findWrappedMarker(cur.remainderStart, sliceEnd, 300);
+      if (
+        qWrapped &&
+        qWrapped.start - cur.remainderStart < cur.remainder.length
+      ) {
+        const reg = wrappedRegion(qWrapped.markerEnd, sliceEnd);
+        foundQuestion = cleanQuestion(
+          cur.remainder.slice(0, qWrapped.start - cur.remainderStart),
+        );
+        found = { line: cur.line, start: reg.start, end: reg.end, before: '' };
+        foundAnswerLine = reg.line;
+      }
+
       for (
         let j = cur.line + 1;
-        j < lines.length && lineStart[j] < sliceEnd;
+        !found && j < lines.length && lineStart[j] < sliceEnd;
         j++
       ) {
         const am = lines[j].match(ANSWER_LINE_RE);
         if (am) {
           const tail = am[3] ?? '';
+          const markerEnd = lineStart[j] + am[0].length;
+          let valueEnd = markerEnd;
+          let valueLine = j;
+          if (tail.trim() === '') {
+            // The marker ends its line: the value (if any) sits on the
+            // following line(s) (WL-0MXOU10OH0033AUV).
+            const ext = extendEmptyValueEnd(j + 1, markerEnd, sliceEnd);
+            valueEnd = ext.end;
+            valueLine = ext.lastLine;
+          }
           found = {
             line: j,
-            start: lineStart[j] + am[0].length - tail.length,
-            end: lineStart[j] + am[0].length,
+            start: markerEnd - tail.length,
+            end: valueEnd,
             before: '',
           };
+          foundAnswerLine = valueLine;
           break;
         }
         // An answer may also trail a continuation of the question on the
@@ -349,12 +484,23 @@ export function parseQAPairs(content: string): ClarifyingQAPair[] {
         if (im) {
           const tail = im[2] ?? '';
           const idx = im.index ?? 0;
+          const markerEnd = lineStart[j] + idx + im[0].length;
+          let valueEnd = markerEnd;
+          let valueLine = j;
+          if (tail.trim() === '') {
+            // The marker ends its line: the value (if any) sits on the
+            // following line(s) (WL-0MXOU10OH0033AUV).
+            const ext = extendEmptyValueEnd(j + 1, markerEnd, sliceEnd);
+            valueEnd = ext.end;
+            valueLine = ext.lastLine;
+          }
           found = {
             line: j,
-            start: lineStart[j] + idx + im[0].length - tail.length,
-            end: lineStart[j] + idx + im[0].length,
+            start: markerEnd - tail.length,
+            end: valueEnd,
             before: lines[j].slice(0, idx),
           };
+          foundAnswerLine = valueLine;
           break;
         }
         // An unresolved question uses an inline `— **OPEN QUESTION**`
@@ -371,14 +517,54 @@ export function parseQAPairs(content: string): ClarifyingQAPair[] {
           };
           break;
         }
+        // A marker whose attribution is split across a line wrap: the
+        // marker token and its colon land on different lines
+        // (WL-0MXOU10OH0033AUV). Matched from the line start across at
+        // most one wrap, with the candidate capped to keep the lookahead
+        // short.
+        const headEnd = Math.min(sliceEnd, lineStart[j] + 160);
+        const wm = content
+          .slice(lineStart[j], headEnd)
+          .match(WRAPPED_MARKER_RE);
+        if (wm && (wm[0].match(/\n/g)?.length ?? 0) <= 2) {
+          const reg = wrappedRegion(lineStart[j] + wm[0].length, sliceEnd);
+          found = {
+            line: j,
+            start: reg.start,
+            end: reg.end,
+            before: '',
+          };
+          foundAnswerLine = reg.line;
+          break;
+        }
+        // A dash-introduced marker starting on this continuation line but
+        // whose attribution or colon wraps onto the following line(s)
+        // (WL-0MXOU10OH0033AUV). Only accepted when the match starts on
+        // this line; later lines are reached by their own iteration.
+        const cw = findWrappedMarker(lineStart[j], sliceEnd, 160);
+        if (cw && cw.start - lineStart[j] < lines[j].length) {
+          const reg = wrappedRegion(cw.markerEnd, sliceEnd);
+          found = {
+            line: j,
+            start: reg.start,
+            end: reg.end,
+            before: lines[j].slice(0, cw.start - lineStart[j]),
+          };
+          foundAnswerLine = reg.line;
+          break;
+        }
       }
 
       if (found) {
-        const preceding = lines.slice(cur.line + 1, found.line);
-        const continuation = [...preceding, found.before].join(' ');
-        question = cleanQuestion(`${cur.remainder} ${continuation}`);
+        if (foundQuestion !== null) {
+          question = foundQuestion;
+        } else {
+          const preceding = lines.slice(cur.line + 1, found.line);
+          const continuation = [...preceding, found.before].join(' ');
+          question = cleanQuestion(`${cur.remainder} ${continuation}`);
+        }
         region = computeAnswerRegion(content, found.start, found.end);
-        answerLine = found.line;
+        answerLine = foundAnswerLine ?? found.line;
       } else {
         // No answer marker: treat every line up to the next question as part
         // of the question so multi-line questions are not truncated.

@@ -423,6 +423,166 @@ describe('parseQAPairs (no-dash inline answers)', () => {
   });
 });
 
+// ── Answer-format tolerance (WL-0MXOU10OH0033AUV) ───────────────────────
+
+describe('parseQAPairs (answer-format tolerance)', () => {
+  it('recognises a bold label closed before the colon (inline)', () => {
+    const content = '- **Q**: "Question?" — **Answer (user)**: "Yes indeed."';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Question?');
+    expect(pairs[0].answer).toBe('Yes indeed.');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises a bold label closed before the colon (own line)', () => {
+    const content = '1. **Q:** Proceed?\n  **Answer (operator)**: yes';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].answer).toBe('yes');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('recognises an answer marker split across a line wrap', () => {
+    const content =
+      '- **Q:** Which repo?\n  — **Answer (agent,\n  routine):** SorraAgents';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Which repo?');
+    expect(pairs[0].answer).toBe('SorraAgents');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(pairs[0].needsScaffold).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises an Assumption marker as an answer', () => {
+    const content =
+      '- **Q:** Proceed?\n  — **Assumption (agent, research):** yes, proceed';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].answer).toBe('yes, proceed');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises an answer value on the line(s) after an end-of-line marker', () => {
+    const content =
+      '- **Q:** Which label?\n  — **Answer (agent):**\n  the label is foo';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Which label?');
+    expect(pairs[0].answer).toBe('the label is foo');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(pairs[0].needsScaffold).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+
+    pairs[0].answer = 'the label is bar';
+    pairs[0].unanswered = false;
+    const rebuilt = rebuildQAPairs(pairs);
+    expect(rebuilt).toContain('— **Answer (agent):**');
+    expect(rebuilt).toContain('the label is bar');
+    expect(rebuilt).not.toContain('the label is foo');
+  });
+
+  it('captures a multi-line answer value after an end-of-line marker', () => {
+    const content =
+      '- **Q:** Which label?\n  — **Answer (agent):**\n  the label is\n  foo bar';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].unanswered).toBe(false);
+    expect(pairs[0].answer).toContain('the label is');
+    expect(pairs[0].answer).toContain('foo bar');
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('keeps an empty marker followed by a blank line unanswered', () => {
+    const content = `1. **Q:** Unanswered?
+  **A:**
+
+2. **Q:** Answered?
+  **A: Yes.`;
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(2);
+    expect(pairs[0].unanswered).toBe(true);
+    expect(pairs[1].unanswered).toBe(false);
+    expect(pairs[1].answer).toBe('Yes.');
+  });
+
+  it('does not treat "**Q1=…**"-style prose as a question start', () => {
+    const content =
+      '- **Q1=B** (split by repo) or merge?\n- Q: "Real?" — **Answer (user):** "merge".';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Real?');
+    expect(pairs[0].answer).toBe('merge');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('does not treat prose words beginning with Q as question starts', () => {
+    const pairs = parseQAPairs('- Quality: is fine, no questions here.');
+    expect(pairs).toHaveLength(0);
+  });
+
+  it('recognises a marker wrapped from the question line', () => {
+    const content =
+      '- **Q:** Could we use the flag? — **Answer (agent,\n  routine):** possible.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Could we use the flag?');
+    expect(pairs[0].answer).toBe('possible.');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises a wrap where the marker token ends the question line', () => {
+    const content =
+      '- **Q:** Should it be re-parented? — **Answer\n  (agent assumption A3):** no.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Should it be re-parented?');
+    expect(pairs[0].answer).toBe('no.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('recognises a continuation-line wrap starting mid-line', () => {
+    const content =
+      '- Q: "Is a test group worth adding so these tests run on\n  changed-scope gates?" — **Answer (agent assumption A4, optional within this\n  item):** yes if it is a one-line config addition.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe(
+      'Is a test group worth adding so these tests run on changed-scope gates?',
+    );
+    expect(pairs[0].answer).toBe('yes if it is a one-line config addition.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('recognises a continuation-line marker ending its line with the value below', () => {
+    const content =
+      '- Q: Which worklog owns the fix, given the item is filed\n  in ContextHub but the code lives elsewhere? — **Answer (agent, routine):**\n  SorraAgents, per the umbrella decision.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe(
+      'Which worklog owns the fix, given the item is filed in ContextHub but the code lives elsewhere?',
+    );
+    expect(pairs[0].answer).toBe('SorraAgents, per the umbrella decision.');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('round-trips a mixed tolerance-format appendix losslessly', () => {
+    const content = `- **Q:** Which repo? — **Answer (agent)**: SorraAgents. Source: reply.
+- **Q:** Which label?
+  — **Assumption (agent,
+  research):** the label is foo
+- **Q:** Proceed? — **Answer (user):** "Yes"`;
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(3);
+    expect(pairs.every(p => !p.unanswered)).toBe(true);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+});
+
 // ── Q/A pair rebuilding ──────────────────────────────────────────────────
 
 describe('rebuildQAPairs', () => {
