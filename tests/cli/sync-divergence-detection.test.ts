@@ -130,7 +130,10 @@ describe('Sync divergence detection (WL-0MTGGGP2000642JS)', () => {
     // Simulate watermark being advanced past local timestamps
     // by writing last-export-timestamps to a future time
     const dbPath = path.join(tempState.tempDir, '.worklog', 'worklog.db');
-    const wmFuture = '2026-12-31T23:59:59.999Z';
+    // Time-bomb-free: the watermark must be in the future relative to the
+    // items' updatedAt (created moments ago), so derive it from the current
+    // clock instead of hardcoding a literal date that eventually passes.
+    const wmFuture = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     setWatermark(dbPath, wmFuture);
 
     // Run sync --no-push and verify it detects divergence
