@@ -281,6 +281,39 @@ before stamping. Regression coverage:
 `tests/unit/merge-only-timestamp-stability.test.ts` (both sync paths, the
 genuine-edit matrix and the repeated-divergent-sync stability loop).
 
+### `claimedAt` — Store-Derived Claim Instant, Never Sync-Churned
+
+`claimedAt` is the dedicated claim timestamp (WL-0MYBS242M0032F04, parent
+WL-0MYBQOZ5C008XCM4). It is store-derived — never edited directly — and
+carries one invariant:
+
+- setting `assignee` to a non-empty value **sets** `claimedAt`;
+- changing `assignee` to a **different** non-empty value **re-stamps** it;
+- clearing `assignee` **clears** it to `NULL`;
+- re-writing the same `assignee` — and every write that does not change the
+  assignee (status/stage edits, comments, re-sort, sync merges) — leaves it
+  untouched.
+
+**Why a dedicated field.** Stale-claim reapers used to measure a claim's idle
+time from `updatedAt`/`activityAt`, but `wl sync` and the automatic re-sort
+rewrite those two fields on every row (sortIndex churn) — a constantly-syncing
+checkout would reset a dead claim's clock forever and the abandoned item would
+never return to `wl next`. `claimedAt` is decoupled from that churn, so the
+claim age survives any number of sync rounds.
+
+**How sync preserves it.** `claimedAt` is classified as a mechanical-only field
+(`MECHANICAL_ONLY_FIELDS` in `src/sync/field-merge.ts` — two copies differing
+only in `claimedAt` are not a content conflict), and `resolveClaimedAt` keeps
+it consistent with the assignee winner: an empty winning assignee clears it, a
+non-empty one retains that side's stamp, and when both sides agree on the
+assignee the winner's stamp is kept. Regression coverage:
+`tests/unit/claimed-at-sync-merge.test.ts`.
+
+See [the migration guide](docs/migrations/claimed_at.md) for the column, the
+one-time back-fill (`claimedAt = max(activityAt, updatedAt)` for
+already-assigned rows) and the exposure contract (`wl show --json` /
+`wl list --json` return it, `null` when unclaimed).
+
 ### Restoring a Soft-Deleted Item
 
 A delete is tombstoned rather than removed, so it propagates to every peer.

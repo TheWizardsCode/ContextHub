@@ -211,11 +211,14 @@ export const HYDRATOR_EXEC_TIMEOUT_MS = 10_000;
  * can land in the gap between the dispatch claim and the pane title becoming
  * readable. An item claimed within this window is NEVER released even with
  * NO pane visible yet; past the window, today's rule applies. The claim age
- * rides the EXISTING recency signals (`wl list --json` returns `updatedAt`/
- * `activityAt`; the claim write `wl update --assignee` moves `updatedAt`);
- * claim age = `now − max(updatedAt, activityAt)` (max = fail-open toward
- * "recently active"). Absent/unparseable recency degrades toward keeping the
- * claim (documented fail-open, pinned by test). The grace branch behaves
+ * rides the dedicated `claimedAt` signal (`wl list --json` returns
+ * `claimedAt`; the claim write `wl update --assignee` stamps it and clearing
+ * the assignee clears it, WL-0MYBS26HW004NYYT): claim age =
+ * `now − claimedAt`, never `max(updatedAt, activityAt)` — sync/re-sort
+ * rewrite `updatedAt`/`activityAt` on every row (sortIndex churn), so
+ * deriving claim age from them would reset it each sync. Absent/unparseable
+ * `claimedAt` degrades toward keeping the claim (documented fail-open,
+ * pinned by test). The grace branch behaves
  * like `held` (WL-0MVWDB3IG004NRIU): evaluated AFTER `in_review → completed`
  * and `blocked`, suppressing ONLY the release to `open`.
  *
@@ -321,11 +324,21 @@ export interface HydratorItem {
    */
   assignee?: string;
   /**
-   * Recency signals propagated from `wl list --json` (ISO 8601 strings) — no
-   * new timestamp field (parent WL-0MWH56SWX004HSKQ AC5). The claim age is
-   * `now − max(updatedAt, activityAt)`; a missing/invalid value degrades to
+   * The dedicated claim instant propagated from `wl list --json` (ISO 8601
+   * string, WL-0MYBS26HW004NYYT). Set when `assignee` becomes non-empty (or
+   * changes to a different holder), cleared when `assignee` is cleared, and
+   * never rewritten by status/stage edits, comments, sync or re-sort. Claim
+   * age derives from `claimedAt` ONLY; a missing/invalid value degrades to
    * the documented fail-open direction (treated as a fresh claim still
    * inside the grace window, kept).
+   */
+  claimedAt?: string;
+  /**
+   * Recency signals propagated from `wl list --json` (ISO 8601 strings),
+   * retained for display/back-compat only. Claim age must NEVER derive from
+   * these: `wl sync` and the automatic re-sort rewrite them on every row
+   * (sortIndex churn), which would reset every claim age
+   * (WL-0MYBS26HW004NYYT).
    */
   updatedAt?: string;
   activityAt?: string;
@@ -860,20 +873,19 @@ function parseTimestampMs(iso: string | undefined): number | null {
 }
 
 /**
- * Claim age (ms) as `now − max(updatedAt, activityAt)` (parent AC5). The
- * max fails open toward "recently active": a single readable timestamp
- * dominates; when BOTH `updatedAt` and `activityAt` are absent/unparseable
- * the age is unknowable and `null` is returned — the caller then treats the
- * claim as fresh (inside the grace window), the documented fail-open
- * direction ("keep the claim on ambiguity": a stuck claim is recoverable, a
- * released claim under a live agent is not).
+ * Claim age (ms) as `now − claimedAt` (WL-0MYBS26HW004NYYT). The dedicated
+ * claim instant is the ONLY source: `updatedAt`/`activityAt` are rewritten
+ * by `wl sync` and the automatic re-sort (sortIndex churn), so deriving from
+ * them would reset every claim age on each sync. When `claimedAt` is
+ * absent/unparseable the age is unknowable and `null` is returned — the
+ * caller then treats the claim as fresh (inside the grace window), the
+ * documented fail-open direction ("keep the claim on ambiguity": a stuck
+ * claim is recoverable, a released claim under a live agent is not).
  */
 function claimAgeMs(item: HydratorItem, nowMs: number): number | null {
-  const updated = parseTimestampMs(item.updatedAt);
-  const activity = parseTimestampMs(item.activityAt);
-  const known = [updated, activity].filter((t): t is number => t !== null);
-  if (known.length === 0) return null;
-  return Math.max(0, nowMs - Math.max(...known));
+  const claimed = parseTimestampMs(item.claimedAt);
+  if (claimed === null) return null;
+  return Math.max(0, nowMs - claimed);
 }
 
 /**
@@ -1349,9 +1361,9 @@ export async function runHydrationOnce(
       held = verdict === undefined || verdict.held;
     }
 
-    // Parent AC5: claim age = now − max(updatedAt, activityAt); an item
-    // claimed inside the configured window is kept even with no pane visible
-    // yet. `claimAgeMs` returns null for absent/unparseable recency — treated
+    // Claim age = now − claimedAt (WL-0MYBS26HW004NYYT); an item claimed
+    // inside the configured window is kept even with no pane visible yet.
+    // `claimAgeMs` returns null for absent/unparseable `claimedAt` — treated
     // as a fresh claim inside the window (documented fail-open, pinned by
     // test).
     const claimAge = claimAgeMs(item, now());
@@ -1463,10 +1475,12 @@ function normaliseItem(raw: unknown): HydratorItem | null {
     status: typeof o.status === 'string' ? o.status : undefined,
     stage: typeof o.stage === 'string' ? o.stage : undefined,
     assignee: typeof o.assignee === 'string' ? o.assignee : undefined,
-    // Parent AC5: recency rides the EXISTING `wl list --json` fields (ISO
-    // 8601 strings) — no new timestamp field. A missing/non-string value
-    // stays undefined and degrades to the documented fail-open direction
-    // (kept as a fresh claim inside the grace window).
+    // Claim age derives from the dedicated `claimedAt` (WL-0MYBS26HW004NYYT);
+    // a missing/non-string value stays undefined and degrades to the
+    // documented fail-open direction (kept as a fresh claim inside the grace
+    // window). `updatedAt`/`activityAt` are propagated for display/back-compat
+    // only — never for claim age.
+    claimedAt: typeof o.claimedAt === 'string' ? o.claimedAt : undefined,
     updatedAt: typeof o.updatedAt === 'string' ? o.updatedAt : undefined,
     activityAt: typeof o.activityAt === 'string' ? o.activityAt : undefined,
   };

@@ -183,6 +183,34 @@ pays zero extra spawns. Both busy signals are unchanged by construction
 (same cycle): a **matching pane title** and a **live claim holder** each still
 suppress the release, and the claim grace window still applies.
 
+## Claim grace window: claim age from `claimedAt` (WL-0MYBS26HW004NYYT)
+
+A dispatched item's pane title is set at spawn time, but a hydrator tick can
+land in the gap between the dispatch claim and the pane title becoming
+readable. The claim grace window (default `HYDRATOR_CLAIM_GRACE_MS` = 120 s,
+overridable via the `hydratorClaimGraceMs` settings key) bounds that gap: an
+item claimed within the window is never released even with no visible pane;
+past the window, the release rule applies. The grace branch behaves like
+`held` — evaluated after `in_review → completed` and `blocked`, so it
+suppresses only the release to `open`.
+
+**Claim age is `now − claimedAt` — never `updatedAt`/`activityAt`.**
+`claimedAt` is the dedicated claim instant (see
+[the migration guide](../migrations/claimed_at.md) and
+[DATA_SYNCING.md](../../DATA_SYNCING.md)): it is set when `assignee` becomes
+non-empty, re-stamped when it changes to a different holder, cleared when it is
+cleared, and never rewritten by status/stage edits, comments, re-sort or sync
+merges. `updatedAt`/`activityAt` are the wrong source because `wl sync` and the
+automatic re-sort rewrite them on every row (sortIndex churn) — deriving claim
+age from them would reset every claim's age on each sync and pin a dead claim
+forever on a constantly-syncing checkout.
+
+**Fallback (fail-open toward keeping).** When `claimedAt` is missing or
+unparseable the claim age is unknowable and the hydrator treats the claim as a
+fresh claim inside the grace window — it is **kept**, never released. The
+asymmetry is deliberate: a stuck claim is recoverable, a released claim under a
+live agent is not.
+
 ## Claim-holder probe: how heldness is measured (WL-0MVWDAZL10025P8J)
 
 The second busy signal (a live per-child claim holder) is measured by the

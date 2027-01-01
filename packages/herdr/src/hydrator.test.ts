@@ -109,11 +109,10 @@ const WL = 'WL-0MSOJLZD9004P8PI';
 // Claim grace window (parent WL-0MWH56SWX004HSKQ AC5): an item claimed
 // within `HYDRATOR_CLAIM_GRACE_MS` is never released even with no pane
 // visible yet; past the window today's rule applies. A LEGACY payload with
-// no `updatedAt`/`activityAt` fails open toward KEEPING the claim (treated
-// as a fresh claim inside the window). Fixtures that exercise the
-// past-window release path therefore carry an explicit OLD timestamp (far
-// outside any clock used in this file) so "today's rule" applies
-// deterministically.
+// no `claimedAt` fails open toward KEEPING the claim (treated as a fresh
+// claim inside the window). Fixtures that exercise the past-window release
+// path therefore carry an explicit OLD `claimedAt` (far outside any clock
+// used in this file) so "today's rule" applies deterministically.
 const PAST_WINDOW_ISO = '2020-01-01T00:00:00.000Z';
 
 /** Build an in-progress item already past the claim grace window. */
@@ -123,6 +122,7 @@ const staleItem = (
   id: WL,
   status: 'in-progress',
   stage: 'plan_complete',
+  claimedAt: PAST_WINDOW_ISO,
   updatedAt: PAST_WINDOW_ISO,
   activityAt: PAST_WINDOW_ISO,
   ...overrides,
@@ -718,7 +718,7 @@ describe('runHydrationOnce', () => {
     const { deps, applied } = makeDeps({
       listInProgressItems: async () => [
         { id: WL, status: 'in-progress', stage: 'in_review' },
-        { id: other, status: 'in-progress', stage: 'plan_complete', updatedAt: PAST_WINDOW_ISO, activityAt: PAST_WINDOW_ISO },
+        { id: other, status: 'in-progress', stage: 'plan_complete', claimedAt: PAST_WINDOW_ISO, updatedAt: PAST_WINDOW_ISO, activityAt: PAST_WINDOW_ISO },
       ],
       listActivePanes: async () => [],
     });
@@ -1020,15 +1020,16 @@ describe('live claim holder probe (orchestration)', () => {
 // passes, today's rule applies.
 //
 // Contract choices pinned here (the impl child WL-0MWHBSX81003M0EM
-// implements to these):
-//   • recency rides the EXISTING `wl list --json` fields `updatedAt` /
-//     `activityAt` (ISO 8601 strings) — no new timestamp field. The hydrator
-//     propagates them and derives claim age as
-//     `now() − max(timestamp(updatedAt), timestamp(activityAt))`;
+// implements to these; WL-0MYBS26HW004NYYT re-sources the claim age):
+//   • claim age derives from the dedicated `claimedAt` field (`wl list
+//     --json`, ISO 8601 string) — never `updatedAt`/`activityAt`, which
+//     `wl sync` and the automatic re-sort rewrite on every row (sortIndex
+//     churn):
+//     `now() − timestamp(claimedAt)`;
 //   • precedence matches `held` (WL-0MVWDB3IG004NRIU): the grace branch is
 //     evaluated AFTER `in_review → completed` and `blocked`, so it suppresses
 //     ONLY the final release to `open`;
-//   • absent OR unparseable recency fails open toward KEEPING the claim —
+//   • absent OR unparseable `claimedAt` fails open toward KEEPING the claim —
 //     treated as a fresh claim still inside the window (the parent's "keep
 //     the claim on ambiguity" decision: a stuck claim is recoverable, a
 //     released claim under a live agent is not);
@@ -1058,7 +1059,8 @@ describe('claim grace window (AC5)', () => {
    * witnesses compile and run before the fields exist in the production type.
    */
   interface GraceWindowItem extends HydratorItem {
-    /** `wl list --json` recency fields (ISO 8601) the claim age derives from. */
+    /** `wl list --json` claim/recency fields (ISO 8601) — `claimedAt` is the claim-age source. */
+    claimedAt?: string;
     updatedAt?: string;
     activityAt?: string;
   }
@@ -1100,6 +1102,7 @@ describe('claim grace window (AC5)', () => {
     id: WL,
     status: 'in-progress',
     stage: 'plan_complete',
+    claimedAt: isoBefore(5_000),
     updatedAt: isoBefore(5_000),
     activityAt: isoBefore(5_000),
   });
@@ -1132,6 +1135,7 @@ describe('claim grace window (AC5)', () => {
       listInProgressItems: async () => [
         {
           ...freshItem(),
+          claimedAt: isoBefore(graceMs + 1),
           updatedAt: isoBefore(graceMs + 1),
           activityAt: isoBefore(graceMs + 1),
         },
@@ -1189,20 +1193,29 @@ describe('claim grace window (AC5)', () => {
   });
 
   it(
-    'keeps the claim when recency is absent OR unparseable (legacy payload, fail-open: treated as a fresh claim inside the window)',
+    'keeps the claim when claimedAt is absent OR unparseable (legacy payload, fail-open: treated as a fresh claim inside the window)',
     async () => {
       const other = 'AH-0MTVYBL2L0085G6G';
       const { deps, applied } = makeGraceDeps({
         now: () => NOW_MS,
         listInProgressItems: async () => [
-          // Absent: a legacy payload with no recency fields at all.
-          { id: WL, status: 'in-progress', stage: 'plan_complete' },
-          // Unparseable: a malformed timestamp is just as ambiguous.
+          // Absent: a legacy payload with no claimedAt at all (even when
+          // updatedAt/activityAt are present and old — they must never be
+          // consulted).
+          {
+            id: WL,
+            status: 'in-progress',
+            stage: 'plan_complete',
+            updatedAt: isoBefore(3600_000),
+            activityAt: isoBefore(3600_000),
+          },
+          // Unparseable: a malformed claimedAt is just as ambiguous.
           {
             id: other,
             status: 'in-progress',
             stage: 'plan_complete',
-            updatedAt: 'not-a-date',
+            claimedAt: 'not-a-date',
+            updatedAt: 'also-not-a-date',
             activityAt: 'also-not-a-date',
           },
         ],
@@ -1216,6 +1229,62 @@ describe('claim grace window (AC5)', () => {
       // kept and counted skipped.
       expect(result).toMatchObject({ ok: true, considered: 2, demoted: 0, skipped: 2 });
       expect(applied).toEqual([]);
+    },
+  );
+
+  it(
+    'keeps the claim when claimedAt is recent but updatedAt/activityAt are stale (sync/re-sort churn must not reset the claim age)',
+    async () => {
+      // A sync/re-sort refreshed `updatedAt`/`activityAt` to an OLD moment
+      // while the claim itself is recent (5 s). Claim age derives from
+      // `claimedAt` ONLY, so the short age keeps the item inside the window
+      // even though the recency fields look ancient.
+      const { deps, applied } = makeGraceDeps({
+        now: () => NOW_MS,
+        listInProgressItems: async () => [
+          {
+            ...freshItem(),
+            claimedAt: isoBefore(5_000),
+            updatedAt: isoBefore(3600_000),
+            activityAt: isoBefore(3600_000),
+          },
+        ],
+        listActivePanes: async () => [],
+      });
+
+      const result = await runHydrationOnce(deps);
+
+      expect(result).toMatchObject({ ok: true, considered: 1, demoted: 0, skipped: 1 });
+      expect(applied).toEqual([]);
+    },
+  );
+
+  it(
+    'reaps the claim when claimedAt is old but updatedAt/activityAt were freshly refreshed (claim age is now − claimedAt only)',
+    async () => {
+      // The exact mirror: sync/re-sort refreshed `updatedAt`/`activityAt` to
+      // JUST NOW while the claim is far past the grace window. Deriving from
+      // `updatedAt`/`activityAt` would wrongly keep the claim; deriving from
+      // `claimedAt` reaps it past the TTL.
+      const { deps, applied } = makeGraceDeps({
+        now: () => NOW_MS,
+        listInProgressItems: async () => [
+          {
+            ...freshItem(),
+            claimedAt: isoBefore(GRACE_DEFAULT_MS + 1),
+            updatedAt: isoBefore(1),
+            activityAt: isoBefore(1),
+          },
+        ],
+        listActivePanes: async () => [],
+      });
+
+      const result = await runHydrationOnce(deps);
+
+      expect(result).toMatchObject({ ok: true, considered: 1, demoted: 1 });
+      expect(applied).toHaveLength(1);
+      expect(applied[0]).toMatchObject({ id: WL, status: 'open', stage: 'plan_complete' });
+      expect(applied[0].opts?.reason).toBe('released because no matching pane');
     },
   );
 
@@ -1478,6 +1547,7 @@ describe('release clears the scheduling hold', () => {
                 status: 'in-progress',
                 stage: 'plan_complete',
                 assignee: 'implement',
+                claimedAt: PAST_WINDOW_ISO,
                 updatedAt: PAST_WINDOW_ISO,
                 activityAt: PAST_WINDOW_ISO,
               },
@@ -2017,9 +2087,10 @@ describe('cross-workspace demotion evidence (parent AC1/AC3/AC4)', () => {
           status: 'in-progress',
           stage: 'plan_complete',
           assignee: 'dispatcher',
-          // Parent AC5: recency past the claim grace window so the AC3
+          // Parent AC5: `claimedAt` past the claim grace window so the AC3
           // pane-less release path exercises "today's rule" (a
-          // timestamp-less legacy item would be kept as a fresh claim).
+          // `claimedAt`-less legacy item would be kept as a fresh claim).
+          claimedAt: PAST_WINDOW_ISO,
           updatedAt: PAST_WINDOW_ISO,
           activityAt: PAST_WINDOW_ISO,
         },
@@ -2573,6 +2644,7 @@ describe('per-step timeouts (AC2)', () => {
         id: 'WL-AAA0000000001',
         status: 'in-progress',
         stage: 'plan_complete',
+        claimedAt: PAST_WINDOW_ISO,
         updatedAt: PAST_WINDOW_ISO,
         activityAt: PAST_WINDOW_ISO,
       },
@@ -2580,6 +2652,7 @@ describe('per-step timeouts (AC2)', () => {
         id: 'WL-BBB0000000002',
         status: 'in-progress',
         stage: 'plan_complete',
+        claimedAt: PAST_WINDOW_ISO,
         updatedAt: PAST_WINDOW_ISO,
         activityAt: PAST_WINDOW_ISO,
       },
@@ -2644,6 +2717,7 @@ describe('per-step timing logs (AC3)', () => {
           id: WL,
           status: 'in-progress',
           stage: 'plan_complete',
+          claimedAt: new Date(clock - 200_000).toISOString(),
           updatedAt: new Date(clock - 200_000).toISOString(),
           activityAt: new Date(clock - 200_000).toISOString(),
         }];
