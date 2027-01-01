@@ -39,11 +39,12 @@ export function indexItemsById(items: WorkItem[]): Map<string, WorkItem> {
 
 /**
  * Fields that are mechanical bookkeeping rather than semantic content:
- * `sortIndex` is a derived ordering and the clock fields are merged by
- * dedicated rules, never by the field conflict loop. Two copies that differ
- * only in these fields are not a content conflict (SA-0MXQ490W8005PKUJ).
+ * `sortIndex` is a derived ordering, the clock fields are merged by dedicated
+ * rules, and `claimedAt` is store-derived from the assignee (never an
+ * independent edit). Two copies that differ only in these fields are not a
+ * content conflict (SA-0MXQ490W8005PKUJ, WL-0MYBS257L0047RQ6).
  */
-const MECHANICAL_ONLY_FIELDS = ['sortIndex', 'updatedAt', 'activityAt'] as const;
+const MECHANICAL_ONLY_FIELDS = ['sortIndex', 'updatedAt', 'activityAt', 'claimedAt'] as const;
 
 function stableItemKeyWithoutMechanicalFields(item: WorkItem): string {
   const copy: Record<string, unknown> = { ...(item as unknown as Record<string, unknown>) };
@@ -55,6 +56,41 @@ function stableItemKeyWithoutMechanicalFields(item: WorkItem): string {
 
 function differsOnlyInMechanicalOrdering(localItem: WorkItem, remoteItem: WorkItem): boolean {
   return stableItemKeyWithoutMechanicalFields(localItem) === stableItemKeyWithoutMechanicalFields(remoteItem);
+}
+
+/**
+ * Resolve the store-derived `claimedAt` consistently with the assignee winner
+ * (WL-0MYBS257L0047RQ6). `claimedAt` mirrors the side that supplied the
+ * winning assignee: an empty winning assignee clears it; a non-empty one
+ * retains that side's claim stamp. When both sides agree on the assignee, the
+ * claim stamp of the overall winner is kept (falling back to the loser's when
+ * the winner's is absent).
+ */
+function resolveClaimedAt(
+  localItem: WorkItem,
+  remoteItem: WorkItem,
+  merged: WorkItem,
+  winnerIsRemote: boolean,
+): string | null {
+  const mergedAssignee = merged.assignee ?? '';
+  if (!mergedAssignee) {
+    return null;
+  }
+  const localAssignee = localItem.assignee ?? '';
+  const remoteAssignee = remoteItem.assignee ?? '';
+  const remoteSupplied = mergedAssignee === remoteAssignee && mergedAssignee !== localAssignee;
+  const localSupplied = mergedAssignee === localAssignee && mergedAssignee !== remoteAssignee;
+  if (remoteSupplied) {
+    return remoteItem.claimedAt ?? null;
+  }
+  if (localSupplied) {
+    return localItem.claimedAt ?? null;
+  }
+  // Both sides carry the same (non-empty) assignee: keep the winner's stamp,
+  // falling back to the loser's when the winner's stamp is absent.
+  const winner = winnerIsRemote ? remoteItem : localItem;
+  const loser = winnerIsRemote ? localItem : remoteItem;
+  return winner.claimedAt ?? loser.claimedAt ?? null;
 }
 
 export function mergeRemoteItem(
@@ -388,6 +424,9 @@ function mergeSameTimestampItems(
   // by definition, so the merged item inherits it unchanged. No wall-clock stamp;
   // repeated syncs of the same divergence never advance updatedAt.
   merged.createdAt = localItem.createdAt;
+  // `claimedAt` follows the assignee winner (WL-0MYBS257L0047RQ6); at equal
+  // timestamps a tie keeps the local claim stamp.
+  merged.claimedAt = resolveClaimedAt(localItem, remoteItem, merged, false);
 
   const conflictMessages: string[] = [
     `${remoteItem.id}: Same updatedAt but different content - ${sameTimestampLabel}`
@@ -769,6 +808,9 @@ function mergeDifferentTimestampItems(
   // only rides along with a genuine semantic edit.
   merged.sortIndex = isRemoteNewer ? remoteItem.sortIndex : localItem.sortIndex;
   merged.createdAt = localItem.createdAt;
+  // `claimedAt` follows the assignee winner (WL-0MYBS257L0047RQ6), falling
+  // back to the newer side's claim stamp when both sides agree on the assignee.
+  merged.claimedAt = resolveClaimedAt(localItem, remoteItem, merged, isRemoteNewer);
 
   const conflictMessages: string[] = [];
   if (conflictedFields.length > 0) {
