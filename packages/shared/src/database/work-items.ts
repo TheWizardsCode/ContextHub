@@ -400,11 +400,11 @@ export function update(
     if (hooks.listDependencyEdgesTo(id).length > 0) {
       hooks.reconcileDependentsForTarget(id);
     }
-    // Report the persisted post-reconcile record — never the pre-reconcile
-    // snapshot, which could disagree with the store (WL-0MVTVYXZD002NDMP AC4).
-    return ctx.store.getWorkItem(id) ?? updated;
   }
-  return updated;
+  // Post-save re-read: reflects the store-derived `claimedAt`
+  // (WL-0MYBS242M0032F04) and any status/stage reconciliation, never the
+  // pre-save snapshot.
+  return ctx.store.getWorkItem(id) ?? updated;
 }
 
 /**

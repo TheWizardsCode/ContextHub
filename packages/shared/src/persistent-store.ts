@@ -123,6 +123,11 @@ export interface LastExportTimestamps {
 // repaired on open by REQUIRED_COLUMNS and applied by the
 // `20261230-add-finding-key` doctor migration. Must stay in step with
 // `CURRENT_SCHEMA_VERSION` in `src/migrations/index.ts`.
+//
+// `workitems.claimedAt` (WL-0MYBS242M0032F04) is likewise an in-version
+// additive column within schema version 12: it is repaired on open by
+// REQUIRED_COLUMNS and applied (with its one-time back-fill) by the
+// `20270101-add-claimed-at` doctor migration. No version bump.
 const SCHEMA_VERSION = 12;
 
 /**
@@ -252,6 +257,19 @@ const REQUIRED_COLUMNS: RequiredColumn[] = [
     column: 'findingKey',
     ddl: 'ALTER TABLE workitems ADD COLUMN findingKey TEXT',
     sentinel: 'findingKey_added',
+  },
+  // claimedAt (WL-0MYBS242M0032F04): the store-derived claim instant. Additive
+  // and nullable so an older database keeps working the moment it is opened;
+  // the `claimedAt = max(activityAt, updatedAt)` back-fill for already-assigned
+  // rows is the doctor migration (`20270101-add-claimed-at`), which stays
+  // PENDING until it runs. The sentinel therefore records only the column add
+  // — never the back-fill — so opening the CLI can never silently retire the
+  // migration.
+  {
+    table: 'workitems',
+    column: 'claimedAt',
+    ddl: 'ALTER TABLE workitems ADD COLUMN claimedAt TEXT',
+    sentinel: 'claimedAt_added',
   },
 ];
 
@@ -617,6 +635,7 @@ export class SqlitePersistentStore {
         activityAt TEXT,
         startOn TEXT,
         findingKey TEXT,
+        claimedAt TEXT,
         tags TEXT NOT NULL,
         assignee TEXT NOT NULL,
         stage TEXT NOT NULL,
@@ -966,8 +985,8 @@ export class SqlitePersistentStore {
     // Use INSERT ... ON CONFLICT DO UPDATE to avoid triggering DELETE (which would cascade and remove comments)
     const stmt = this.db.prepare(`
       INSERT INTO workitems
-      (id, title, description, status, priority, sortIndex, parentId, createdAt, updatedAt, activityAt, startOn, findingKey, tags, assignee, stage, issueType, createdBy, deletedBy, deleteReason, risk, effort, githubIssueNumber, githubIssueId, githubIssueUpdatedAt, needsProducerReview, auditWaiver)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, title, description, status, priority, sortIndex, parentId, createdAt, updatedAt, activityAt, startOn, findingKey, claimedAt, tags, assignee, stage, issueType, createdBy, deletedBy, deleteReason, risk, effort, githubIssueNumber, githubIssueId, githubIssueUpdatedAt, needsProducerReview, auditWaiver)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         description = excluded.description,
@@ -980,6 +999,7 @@ export class SqlitePersistentStore {
         activityAt = excluded.activityAt,
         startOn = excluded.startOn,
         findingKey = excluded.findingKey,
+        claimedAt = excluded.claimedAt,
         tags = excluded.tags,
         assignee = excluded.assignee,
         stage = excluded.stage,
@@ -1029,6 +1049,27 @@ export class SqlitePersistentStore {
     // `findingKey` is nullable: an absent or empty value stores NULL so
     // `--finding-key ""` clears it (WL-0MYA7R7E0002LAEW).
     const findingKeyVal = item.findingKey ? item.findingKey : null;
+    // `claimedAt` is store-derived from the assignee transition
+    // (WL-0MYBS242M0032F04): an empty assignee always clears it; a
+    // transition to a different non-empty assignee re-stamps it with the
+    // write's effective activity instant; an unchanged assignee keeps the
+    // stored instant (so status/stage edits, comments, re-sort and sync
+    // merges never move a claim). A brand-new row may carry an explicit
+    // `claimedAt` (import); otherwise it is stamped like a transition.
+    const existingForClaim = this.db
+      .prepare('SELECT assignee, claimedAt FROM workitems WHERE id = ?')
+      .get(item.id) as { assignee?: string; claimedAt?: string | null } | undefined;
+    const nextAssignee = item.assignee ?? '';
+    let claimedAtVal: string | null;
+    if (!nextAssignee) {
+      claimedAtVal = null;
+    } else if (!existingForClaim) {
+      claimedAtVal = item.claimedAt || activityAtVal;
+    } else if ((existingForClaim.assignee ?? '') !== nextAssignee) {
+      claimedAtVal = activityAtVal;
+    } else {
+      claimedAtVal = existingForClaim.claimedAt || null;
+    }
     const values: any[] = [
       item.id,
       titleVal,
@@ -1042,6 +1083,7 @@ export class SqlitePersistentStore {
       activityAtVal,
       startOnVal,
       findingKeyVal,
+      claimedAtVal,
       tagsVal,
       item.assignee ?? '',
       item.stage ?? '',
@@ -2786,6 +2828,7 @@ export class SqlitePersistentStore {
         // (WL-0MWMGEPY2004EDZ8).
         startOn: normalizeStartOn(row.startOn, row.createdAt) ?? undefined,
         findingKey: row.findingKey ?? undefined,
+        claimedAt: row.claimedAt || null,
         tags: JSON.parse(row.tags),
         assignee: row.assignee,
         stage: row.stage,
@@ -2818,6 +2861,7 @@ export class SqlitePersistentStore {
         activityAt: row.activityAt || row.updatedAt,
         startOn: normalizeStartOn(row.startOn, row.createdAt) ?? undefined,
         findingKey: row.findingKey ?? undefined,
+        claimedAt: row.claimedAt || null,
         tags: [],
         assignee: row.assignee,
         stage: row.stage,

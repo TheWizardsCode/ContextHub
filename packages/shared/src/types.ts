@@ -156,6 +156,17 @@ export interface WorkItem {
    */
   findingKey?: string | null;
   /**
+   * The instant the item was last claimed (WL-0MYBS242M0032F04, parent
+   * WL-0MYBQOZ5C008XCM4). Nullable and store-derived: the store sets it when
+   * `assignee` becomes non-empty or changes to a different non-empty value,
+   * clears it when `assignee` is cleared, and never modifies it on
+   * status/stage edits, comments, re-sort or sync merges that leave the
+   * assignee untouched. `null` means the item is (or has been) unclaimed.
+   * Exposed by every JSON surface (`wl show --json`, `wl list --json`,
+   * export).
+   */
+  claimedAt?: string | null;
+  /**
    * Last-activity timestamp — moves for any write that touches the item,
    * including comment create/update/delete.
    *

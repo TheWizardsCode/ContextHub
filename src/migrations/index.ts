@@ -546,6 +546,48 @@ export const MIGRATION_CATALOG: MigrationEntry[] = [
       const mark = db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)');
       mark.run('findingKey_added', '1');
     },
+  },
+  {
+    id: '20270101-add-claimed-at',
+    description:
+      'Add the nullable workitems.claimedAt claim-timestamp column and back-fill claimedAt = max(activityAt, updatedAt) on already-assigned rows (WL-0MYBS242M0032F04)',
+    safe: true,
+    // The pending check keys on the BACK-FILL sentinel, never on the column's
+    // presence: the persistent store adds a missing `claimedAt` column
+    // additively on open (recording `claimedAt_added`), and keying on the
+    // column would let that repair silently retire the back-fill.
+    requiredColumn: '__meta:claimedAt_backfilled',
+    apply: (db: Database.Database) => {
+      if (tablePresent(db, 'workitems')) {
+        const cols = db.prepare(`PRAGMA table_info('workitems')`).all() as any[];
+        const columns = new Set(cols.map(c => String(c.name)));
+        if (!columns.has('claimedAt')) {
+          db.exec(`ALTER TABLE workitems ADD COLUMN claimedAt TEXT`);
+        }
+        // Idempotent one-time back-fill: only rows with no stored claim
+        // instant are touched, so re-running can never overwrite a live
+        // claim. Assigned rows take the later of the two activity stamps
+        // (`claimedAt = max(activityAt, updatedAt)`); unassigned rows stay
+        // NULL. A partial/legacy `workitems` table without `updatedAt` has
+        // nothing to back-fill from (the column is still added above so
+        // writes work).
+        if (columns.has('updatedAt')) {
+          const source = columns.has('activityAt')
+            ? `MAX(COALESCE(activityAt, ''), COALESCE(updatedAt, ''))`
+            : `COALESCE(updatedAt, '')`;
+          db.exec(
+            `UPDATE workitems SET claimedAt = ${source} ` +
+              `WHERE trim(assignee) != '' AND (claimedAt IS NULL OR trim(claimedAt) = '')`,
+          );
+        }
+        // No index: no query filters on `claimedAt` (it is a read/expose
+        // field only), unlike `startOn`/`findingKey` which have indexed
+        // lookups.
+      }
+      const mark = db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)');
+      mark.run('claimedAt_added', '1');
+      mark.run('claimedAt_backfilled', '1');
+    },
   }
 ];
 
