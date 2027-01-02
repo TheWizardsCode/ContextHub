@@ -91,23 +91,87 @@ interface CliSelfParentFixture {
 }
 
 /**
- * Seed a real CLI-readable store containing one ordinary open item and one
- * self-parented (`parentId === id`) item, the state leaked by the production
- * incident. `writeConfig`/`writeInitSemaphore` make the directory a fully
- * initialised worklog the CLI accepts.
+ * Open a fresh CLI-readable worklog store in `tempDir`.
+ * `writeConfig`/`writeInitSemaphore` make the directory a fully initialised
+ * worklog the CLI accepts.
  */
-function seedSelfParentedCliFixture(tempDir: string): CliSelfParentFixture {
-  writeConfig(tempDir, 'Self-Parent Fixture', 'TEST');
+function openCliFixtureDb(
+  tempDir: string,
+  name: string,
+): { worklogDir: string; dbPath: string; db: WorklogDatabase } {
+  writeConfig(tempDir, name, 'TEST');
   writeInitSemaphore(tempDir);
   const worklogDir = path.join(tempDir, '.worklog');
   const dbPath = path.join(worklogDir, 'worklog.db');
   const jsonlPath = path.join(worklogDir, 'worklog-data.jsonl');
   const db = new WorklogDatabase('TEST', dbPath, jsonlPath, true, true);
+  return { worklogDir, dbPath, db };
+}
+
+/**
+ * Seed a real CLI-readable store containing one ordinary open item and one
+ * self-parented (`parentId === id`) item, the state leaked by the production
+ * incident.
+ */
+function seedSelfParentedCliFixture(tempDir: string): CliSelfParentFixture {
+  const { worklogDir, dbPath, db } = openCliFixtureDb(tempDir, 'Self-Parent Fixture');
   const normal = db.create({ title: 'Normal open item', priority: 'medium', status: 'open' });
   const selfParent = db.create({ title: 'Self-parented corrupt item', priority: 'low', status: 'open' });
   forceParentId(dbPath, selfParent.id, selfParent.id);
   db.close();
   return { worklogDir, normalId: normal.id, selfParentId: selfParent.id };
+}
+
+interface CliMutualCycleFixture {
+  worklogDir: string;
+  cycleAId: string;
+  cycleBId: string;
+  /** Item whose parent is cycle member A, so its ancestor walk enters the cycle. */
+  tailId: string;
+}
+
+/**
+ * Seed a CLI-readable store containing a mutual 2-cycle (A.parentId = B,
+ * B.parentId = A) plus a tail item hanging off A.
+ */
+function seedMutualCycleCliFixture(tempDir: string): CliMutualCycleFixture {
+  const { worklogDir, dbPath, db } = openCliFixtureDb(tempDir, 'Mutual-Cycle Fixture');
+  const cycleA = db.create({ title: 'Cycle A', priority: 'low', status: 'open' });
+  const cycleB = db.create({ title: 'Cycle B', priority: 'low', status: 'open' });
+  const tail = db.create({ title: 'Cycle tail', priority: 'low', status: 'open' });
+  forceParentId(dbPath, cycleA.id, cycleB.id);
+  forceParentId(dbPath, cycleB.id, cycleA.id);
+  forceParentId(dbPath, tail.id, cycleA.id);
+  db.close();
+  return { worklogDir, cycleAId: cycleA.id, cycleBId: cycleB.id, tailId: tail.id };
+}
+
+interface CliAcyclicChainFixture {
+  worklogDir: string;
+  rootId: string;
+  midId: string;
+  leafId: string;
+  leafChildId: string;
+}
+
+/** Seed a CLI-readable acyclic chain root <- mid <- leaf <- leafChild. */
+function seedAcyclicChainCliFixture(tempDir: string): CliAcyclicChainFixture {
+  const { worklogDir, dbPath, db } = openCliFixtureDb(tempDir, 'Acyclic-Chain Fixture');
+  const root = db.create({ title: 'Root', priority: 'low', status: 'open' });
+  const mid = db.create({ title: 'Mid', priority: 'low', status: 'open' });
+  const leaf = db.create({ title: 'Leaf', priority: 'low', status: 'open' });
+  const leafChild = db.create({ title: 'Leaf child', priority: 'low', status: 'open' });
+  forceParentId(dbPath, mid.id, root.id);
+  forceParentId(dbPath, leaf.id, mid.id);
+  forceParentId(dbPath, leafChild.id, leaf.id);
+  db.close();
+  return {
+    worklogDir,
+    rootId: root.id,
+    midId: mid.id,
+    leafId: leaf.id,
+    leafChildId: leafChild.id,
+  };
 }
 
 interface CycleFixture {
@@ -436,7 +500,60 @@ process.exit(0);
     expect(payload.workItem?.id).toBe(cliFixture.selfParentId);
     // The cyclic ancestor chain is bounded and never reports the item itself.
     expect(Array.isArray(payload.ancestors)).toBe(true);
-    expect(payload.ancestors.map((a: any) => a.id)).not.toContain(cliFixture.selfParentId);
+    const ancestorIds: string[] = payload.ancestors.map((a: any) => a.id);
+    expect(ancestorIds).not.toContain(cliFixture.selfParentId);
+    expect(new Set(ancestorIds).size).toBe(ancestorIds.length);
+  });
+
+  it('wl show --children --json terminates on a mutual 2-cycle fixture store with a deduplicated ancestor list', () => {
+    const cliFixture = seedMutualCycleCliFixture(tempDir);
+    const started = Date.now();
+    const res = runCliProcess(
+      [
+        '--json',
+        '--worklog-dir',
+        cliFixture.worklogDir,
+        'show',
+        cliFixture.tailId,
+        '--children',
+      ],
+      { cwd: tempDir, encoding: 'utf-8', timeout: CLI_TIMEOUT_MS },
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(res.status, `wl show failed: ${res.stderr}`).toBe(0);
+    expect(elapsedMs).toBeLessThan(CLI_TIMEOUT_MS);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    const ancestorIds: string[] = payload.ancestors.map((a: any) => a.id);
+    // The A <-> B cycle is walked once each, then the guard stops the walk.
+    expect(ancestorIds).toEqual([cliFixture.cycleAId, cliFixture.cycleBId]);
+    expect(new Set(ancestorIds).size).toBe(ancestorIds.length);
+    expect(ancestorIds).not.toContain(cliFixture.tailId);
+  });
+
+  it('wl show --children --json keeps direct-parent-first ancestors on an acyclic store', () => {
+    const cliFixture = seedAcyclicChainCliFixture(tempDir);
+    const res = runCliProcess(
+      [
+        '--json',
+        '--worklog-dir',
+        cliFixture.worklogDir,
+        'show',
+        cliFixture.leafId,
+        '--children',
+      ],
+      { cwd: tempDir, encoding: 'utf-8', timeout: CLI_TIMEOUT_MS },
+    );
+
+    expect(res.status, `wl show failed: ${res.stderr}`).toBe(0);
+    const payload = JSON.parse(res.stdout);
+    expect(payload.success).toBe(true);
+    expect(payload.ancestors.map((a: any) => a.id)).toEqual([
+      cliFixture.midId,
+      cliFixture.rootId,
+    ]);
+    expect(payload.children.map((c: any) => c.id)).toEqual([cliFixture.leafChildId]);
   });
 });
 

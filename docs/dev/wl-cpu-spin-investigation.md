@@ -30,7 +30,7 @@ ancestor-chain walks spin forever:
 | `wl worklist` / `wl next` browse feed | `orderItemsByHierarchySortIndexSkipCompleted` / `getAllWorkItemsOrderedByHierarchySortIndexSkipCompleted` ancestor loop (`packages/shared/src/persistent-store.ts`) plus the selection helpers `isInProgressSubtree`, `getDescendants` | cycle-safe `seen` sets — WL-0MXRJ6VVT004BVS9 (`436a27c57`), WL-0MXROQ22J004B3A9 (`3a8a5fb92`) |
 | `wl create` / `wl update` critical-priority promotion and delete depth sort | `cascadePriorityPromote` / `getDepth` (`packages/shared/src/database/hierarchy.ts`) | `visited` set — WL-0MXROQ22J004B3A9 |
 | write path (new leaks) | no cycle validation on `wl create --parent` / `wl update --parent` | refusal with `error: "parent-cycle"` — WL-0MXROR52A008O04A |
-| `wl show --children` | ancestors loop in `src/commands/show.ts` | `seenAncestors` set seeded with the item id (this work item) |
+| `wl show --children` | ancestors loop in `src/commands/show.ts` | `seenAncestors` set seeded with the item id — SA-0MXQ495X0001N3Q9 (`366e8aaa6`), regression-tested for self-parent and mutual 2-cycle fixtures by WL-0MXT0XZN2008XOCL |
 
 The `wl create` incident also had a write-amplification aggravator: automatic
 re-sort rewrote hundreds of rows per mutation. That is now bounded/opt-out
