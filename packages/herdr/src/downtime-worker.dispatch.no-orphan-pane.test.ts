@@ -473,14 +473,20 @@ describe('no empty Dispatcher terminal tab after a scheduled dispatch (WL-0MXHFE
     const topology = new FakeDispatcherWorkspaceTopology();
     const deps = makeDeps({
       getDispatcherAnchor: (cwd: string) => getDispatcherAnchor(cwd, topology.anchorDeps()),
+      listWorkspacePanes: vi.fn(async (_cwd: string, workspaceId: string) =>
+        topology.listPanes(workspaceId),
+      ),
       getRunningDowntimePanes: vi.fn(async () => topology.runningPanesResult()),
       closePane: vi.fn(async (paneId: string) => topology.closePane(paneId)),
       spawnAgentPane: vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
-        const paneId = topology.spawnSiblingPane(
-          spawnOpts.anchorId ?? '',
-          `Downtime ${PROMPT.id}`,
-        );
-        return { ok: true as const, paneId };
+        // Production timing (WL-0MXBWWW9K007ROBM): the pane exists and is
+        // renamed, but herdr has not yet attached the Pi agent to it, so the
+        // running-downtime liveness read cannot see it — the spawn resolves
+        // `{ ok: true }` with no pane id (fire-and-forget `send-to-pi.sh`).
+        topology.spawnSiblingPane(spawnOpts.anchorId ?? '', `Downtime ${PROMPT.id}`, {
+          agentDetected: false,
+        });
+        return { ok: true as const };
       }),
     });
 

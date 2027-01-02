@@ -289,6 +289,8 @@ function makeHarness(
     spawnFails?: boolean;
     /** Make the close throw or report failure (the close-failure path). */
     closeFailure?: 'throws' | 'reports-false';
+    /** Workspace-scoped pane-list read (`listWorkspacePanes`). */
+    workspacePanes?: 'readable' | 'unreadable';
   } = {},
 ): { topology: FakeDispatcherWorkspaceTopology; deps: ReturnType<typeof makeDeps> } {
   const topology = new FakeDispatcherWorkspaceTopology();
@@ -309,6 +311,9 @@ function makeHarness(
       opts.runningPanes !== undefined
         ? opts.runningPanes(topology)
         : topology.runningPanesResult(),
+    ),
+    listWorkspacePanes: vi.fn(async (_cwd: string, workspaceId: string) =>
+      opts.workspacePanes === 'unreadable' ? null : topology.listPanes(workspaceId),
     ),
     closePane,
     spawnAgentPane: vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
@@ -466,6 +471,9 @@ describe('scheduled dispatch — removal is idempotent and confined (WL-0MXHFE77
     const closePane = vi.fn(async (paneId: string) => topology.closePane(paneId));
     const deps = makeDeps({
       getDispatcherAnchor: (cwd: string) => getDispatcherAnchor(cwd, topology.anchorDeps()),
+      listWorkspacePanes: vi.fn(async (_cwd: string, workspaceId: string) =>
+        topology.listPanes(workspaceId),
+      ),
       // The captured root pane is reported as a live downtime pane.
       getRunningDowntimePanes: vi.fn(async () => ({
         ok: true as const,
@@ -552,6 +560,9 @@ describe('scheduled dispatch — removal is idempotent and confined (WL-0MXHFE77
     const closePane = vi.fn(async (paneId: string) => topology.closePane(paneId));
     const deps = makeDeps({
       getDispatcherAnchor: (cwd: string) => getDispatcherAnchor(cwd, topology.anchorDeps()),
+      listWorkspacePanes: vi.fn(async (_cwd: string, workspaceId: string) =>
+        topology.listPanes(workspaceId),
+      ),
       getRunningDowntimePanes: vi.fn(async () => topology.runningPanesResult()),
       closePane,
       spawnAgentPane: vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
@@ -594,12 +605,19 @@ describe('scheduled dispatch — removal is idempotent and confined (WL-0MXHFE77
 // `send-to-pi.sh` is fire-and-forget and is passed no `--pane-id-file` (a
 // pinned arg contract, `pane-argv.ts`), so the real `spawnAgentPane` resolves
 // `{ ok: true }` with no pane id. The success path then names the pane it
-// created by diffing the live dispatch panes taken BEFORE the spawn against the
-// set read afterwards — the same reading comparison the removal's liveness gate
-// uses, so ambiguity leaves the anchor untouched rather than guessing.
+// created by diffing the WORKSPACE-scoped pane list (`herdr pane list
+// --workspace <id>`) taken BEFORE the spawn against the set read afterwards —
+// ambiguity leaves the anchor untouched rather than guessing.
+//
+// Why not the running-downtime liveness read? Because herdr attaches the Pi
+// agent to the new pane only ~500 ms after `send-to-pi.sh` renames it and exits
+// (observed live 2027-01-01: split 05.325, rename 05.370, agent detected
+// 05.883), and `countRunningDowntimePanes` only counts panes with a live agent
+// — so that read showed NO new pane and the initial terminal was never removed
+// (WL-0MXBWWW9K007ROBM). The workspace pane list sees the pane immediately.
 
 describe('scheduled dispatch — initial-terminal removal without a spawn-supplied pane id (WL-0MXHFEBNT007UPFW)', () => {
-  it('AC1/AC2: the pane created by the spawn is resolved from the running-pane diff', async () => {
+  it('AC1/AC2: the pane created by the spawn is resolved from the workspace pane-list diff', async () => {
     const { topology, deps } = makeHarness();
     // Production shape: the spawn reports success and nothing else.
     deps.spawnAgentPane = vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
@@ -625,9 +643,74 @@ describe('scheduled dispatch — initial-terminal removal without a spawn-suppli
 
   it('AC3: an unresolvable spawned pane leaves the anchor and the terminal untouched', async () => {
     const { topology, deps } = makeHarness();
-    // No pane id AND no new downtime pane appears (the liveness read cannot
-    // name a candidate) — nothing may be repointed or closed.
+    // No pane id AND no new pane appears in the workspace (the pane-list read
+    // cannot name a candidate) — nothing may be repointed or closed.
     deps.spawnAgentPane = vi.fn(async () => ({ ok: true as const }));
+
+    const outcome = await scheduledDispatch(deps);
+
+    const created = topology.calls.createWorkspace[0];
+    expect(readPersistedAnchor()).toEqual({
+      paneId: created.paneId,
+      workspaceId: created.workspaceId,
+      initialTerminalPaneId: created.paneId,
+    });
+    expect(deps.closePane).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
+  });
+});
+
+// ── Regression: herdr's agent-detection lag (WL-0MXBWWW9K007ROBM) ─────────
+//
+// Production evidence (2027-01-01T06:05:05, tce-main-street `/skill:standup`):
+// the scheduled dispatch provisioned a fresh `Dispatcher` workspace, split the
+// standup pane off the root pane, renamed it and exited — all before herdr
+// detected the Pi agent on the new pane (~510 ms later). The old resolution
+// diffed `getRunningDowntimePanes`, which counts only panes with a live agent,
+// so it saw zero new panes and aborted: the initial terminal stayed in the
+// workspace beside the live session. These tests pin the production timing.
+
+describe('scheduled dispatch — agent-detection lag (WL-0MXBWWW9K007ROBM)', () => {
+  it('AC1/AC2: removes the initial terminal and repoints even when the new pane has no detected agent yet', async () => {
+    const { topology, deps } = makeHarness();
+    deps.spawnAgentPane = vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
+      // Production shape: the pane exists and is renamed, but herdr has not yet
+      // attached the Pi agent, so the running-downtime liveness read cannot see
+      // it; the spawn reports success with no pane id.
+      topology.spawnSiblingPane(spawnOpts.anchorId ?? '', SCHEDULED_PANE_NAME, {
+        agentDetected: false,
+      });
+      return { ok: true as const };
+    });
+
+    const outcome = await scheduledDispatch(deps);
+
+    const created = topology.calls.createWorkspace[0];
+    const spawnedPaneId = topology.downtimePanes()[0]?.paneId;
+    expect(spawnedPaneId).toBeDefined();
+    // Precondition: the lagging pane really is invisible to the liveness read
+    // (otherwise this test would not reproduce the production failure).
+    expect(topology.runningPanesResult().paneIds).not.toContain(spawnedPaneId);
+
+    // The removal still happens: the captured root pane is closed exactly once
+    // and the anchor is repointed at the spawned pane (capture cleared).
+    expect(deps.closePane).toHaveBeenCalledTimes(1);
+    expect(deps.closePane).toHaveBeenCalledWith(created.paneId, '/repo');
+    expect(readPersistedAnchor()).toEqual({
+      paneId: spawnedPaneId,
+      workspaceId: created.workspaceId,
+    });
+    expect(outcome).toEqual({ dispatched: true, kind: 'scheduled' });
+  });
+
+  it('AC3: an unreadable workspace pane list leaves the anchor and terminal untouched', async () => {
+    const { topology, deps } = makeHarness({ workspacePanes: 'unreadable' });
+    deps.spawnAgentPane = vi.fn(async (_prompt: string, spawnOpts: { anchorId?: string }) => {
+      topology.spawnSiblingPane(spawnOpts.anchorId ?? '', SCHEDULED_PANE_NAME, {
+        agentDetected: false,
+      });
+      return { ok: true as const };
+    });
 
     const outcome = await scheduledDispatch(deps);
 

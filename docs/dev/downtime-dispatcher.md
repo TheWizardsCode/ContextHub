@@ -5000,10 +5000,17 @@ root pane. A pre-change anchor file has no capture and is left alone.
 session pane exists, the worker:
 
 1. **Resolves the spawned pane** — the spawn result's `paneId` when the seam
-   supplies one, else the single live downtime pane absent from the snapshot
-   taken immediately before the spawn (`runningDowntimePaneIdsBestEffort`). A
-   failed liveness read, or an ambiguous diff (0 or >1 new panes), resolves
-   nothing and the lifecycle stops there.
+   supplies one, else the single pane that appeared in the `Dispatcher`
+   workspace's pane list (`herdr pane list --workspace <id>`, via
+   `workspacePaneIdsBestEffort` / `listWorkspacePanes`) between the snapshot
+   taken immediately before the spawn and the post-spawn read. The read is
+   deliberately workspace-scoped and agent-independent: herdr attaches the Pi
+   agent to the new pane only ~500 ms after `send-to-pi.sh` renames it and
+   exits, so the live-agent read (`getRunningDowntimePanes`, which counts only
+   panes with a live agent) cannot see the new pane at that moment and the
+   initial terminal was left behind (WL-0MXBWWW9K007ROBM). A failed workspace
+   pane read, or an ambiguous diff (0 or >1 new panes), resolves nothing and
+   the lifecycle stops there.
 2. **Repoints the anchor first** — atomically rewrites the anchor to
    `{ paneId: <spawned>, workspaceId }`, dropping `initialTerminalPaneId`.
    Repointing first is the ordering invariant: a removed root pane can never

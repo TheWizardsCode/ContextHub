@@ -247,6 +247,7 @@ import {
   updateScheduledPromptLastTriggered,
 } from './scheduled-prompts.js';
 import type { ItemTabAnchor } from './dispatcher-anchor.js';
+import { listPanesInWorkspace } from './dispatcher-anchor.herdr-cli.js';
 import { listLiveWorklistPanes } from './project-workspaces.live-panes.js';
 import {
   buildRunInPaneArgs,
@@ -689,6 +690,11 @@ export function createDowntimeDeps(
     // leader/instance restarts). Injected (default = real herdr CLI) so tests
     // can stub it without a live herdr session.
     getRunningDowntimePanes: runningPanesResolver,
+    // Workspace-scoped pane list (`herdr pane list --workspace <id>`): names
+    // the pane a scheduled dispatch's fire-and-forget spawn created without
+    // depending on herdr's lagging agent detection (WL-0MXBWWW9K007ROBM).
+    listWorkspacePanes: (cwd: string, workspaceId: string) =>
+      listPanesInWorkspace(cwd, workspaceId, resolveHerdrBin()),
     // Live `Work Items` pane discovery for leader-tick registration reconciliation.
     listWorklistPanes: (cwd: string) => listLiveWorklistPanes(cwd),
     // Herdr list head (WL-0MTK1ILM2009QYB2): canonical ranking via fetcher → smart-selection → grouping.

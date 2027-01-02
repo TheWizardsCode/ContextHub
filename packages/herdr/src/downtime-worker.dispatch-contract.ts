@@ -126,10 +126,7 @@ import type {
  * call. See the module doc for why this is a structural copy.
  */
 export interface DowntimeDispatchDeps {
-  /**
-   * Injectable dispatcher diagnostic sink (parent WL-0MX7YMCBH002L1LQ): see
-   * `DowntimeWorkerDeps.diagnostics`. ABSENT ⇒ default stderr output.
-   */
+  /** Injectable diagnostic sink (see `DowntimeWorkerDeps.diagnostics`); ABSENT ⇒ stderr. */
   diagnostics?: DispatcherDiagnosticSink;
   /** Herdr list head — the sole ranking source (see `DowntimeWorkerDeps`). */
   getHerdrListHead(cwd: string, limit?: number): Promise<DowntimeHerdrListResult>;
@@ -150,6 +147,8 @@ export interface DowntimeDispatchDeps {
   getActiveAudit(cwd: string): Promise<DowntimeActiveAuditResult>;
   /** Running-downtime-panes liveness query (see `DowntimeWorkerDeps`). */
   getRunningDowntimePanes?(cwd: string): Promise<RunningPanesResult>;
+  /** Workspace-scoped pane list (`herdr pane list --workspace <id>`), used to name a scheduled-dispatch spawn (WL-0MXBWWW9K007ROBM). */
+  listWorkspacePanes?(cwd: string, workspaceId: string): Promise<readonly { paneId: string }[] | null>;
   /** Implement-tier candidate lookup (see `DowntimeWorkerDeps`). */
   getNextImplementCandidate(cwd: string): Promise<DowntimeCandidate | null>;
   /** Critical-first candidate lookup (see `DowntimeWorkerDeps`). */

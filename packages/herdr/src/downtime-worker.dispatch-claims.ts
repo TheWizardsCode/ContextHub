@@ -61,7 +61,7 @@ import {
   placementAttribution,
   resolveDispatchPlacement,
   retireDispatcherInitialTerminalBestEffort,
-  runningDowntimePaneIdsBestEffort,
+  workspacePaneIdsBestEffort,
 } from './downtime-worker.dispatch-placement.js';
 import type {
   DowntimeDispatchDeps,
@@ -933,8 +933,13 @@ export async function dispatchScheduledPrompt(
   }
 
   // 3. Spawn the pane running the prompt text, named `Downtime <entryId>`.
-  // Snapshot the live dispatch panes so the success path can name the new pane.
-  const panesBeforeSpawn = await runningDowntimePaneIdsBestEffort(deps, opts.cwd);
+  // Snapshot the Dispatcher workspace's pane ids so the success path can name
+  // the new pane (workspace-scoped: the live-downtime read lags the spawn).
+  const panesBeforeSpawn = await workspacePaneIdsBestEffort(
+    deps,
+    opts.cwd,
+    anchor?.workspaceId,
+  );
   const spawn = await deps.spawnAgentPane(prompt.prompt, {
     model: opts.model,
     cwd: opts.cwd,

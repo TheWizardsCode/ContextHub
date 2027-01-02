@@ -519,6 +519,8 @@ export interface DowntimeWorkerDeps {
     cwd: string,
     expected?: { itemId: string; kind: PaneLifecycleKind },
   ): Promise<boolean>;
+  /** Workspace-scoped pane list (`herdr pane list --workspace <id>`), used to name a scheduled-dispatch spawn (WL-0MXBWWW9K007ROBM). */
+  listWorkspacePanes?(cwd: string, workspaceId: string): Promise<readonly { paneId: string }[] | null>;
   /**
    * Pane-close reaper runner (WL-0MUJL1NAH0042GOS). OPTIONAL — when absent
    * the periodic reaper does not run (legacy/test callers). Production wires

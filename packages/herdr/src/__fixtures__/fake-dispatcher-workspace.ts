@@ -86,6 +86,8 @@ export interface FakePane {
   tabId: string;
   /** Empty for herdr's auto-provisioned bash root pane. */
   label: string;
+  /** Detected agent name (herdr's `agent` field); absent before detection. */
+  agent?: string;
   agentStatus?: string;
 }
 
@@ -212,6 +214,7 @@ export class FakeDispatcherWorkspaceTopology {
       paneId: pane.paneId,
       tabId: pane.tabId,
       label: pane.label,
+      ...(pane.agent !== undefined ? { agent: pane.agent } : {}),
       ...(pane.agentStatus !== undefined ? { agentStatus: pane.agentStatus } : {}),
     }));
   }
@@ -237,20 +240,30 @@ export class FakeDispatcherWorkspaceTopology {
   }
 
   /**
-   * Spawn a live dispatch pane as a sibling of `anchorPaneId` in the anchor's
-   * tab — what `send-to-pi.sh --anchor <id>` produces. Returns the new pane id.
+   * Spawn a dispatch pane as a sibling of `anchorPaneId` in the anchor's tab —
+   * what `send-to-pi.sh --anchor <id>` produces. Returns the new pane id.
+   *
+   * `agentDetected: false` models herdr's agent-detection lag: the pane exists
+   * (and is renamed) immediately, but `herdr pane list` does not yet report the
+   * Pi agent for it, so `countRunningDowntimePanes` does not see it as a live
+   * downtime pane (observed ~500 ms in production, WL-0MXBWWW9K007ROBM).
    */
-  spawnSiblingPane(anchorPaneId: string, label: string): string | null {
+  spawnSiblingPane(
+    anchorPaneId: string,
+    label: string,
+    opts: { agentDetected?: boolean } = {},
+  ): string | null {
     const anchor = this.findPane(anchorPaneId);
     if (anchor === null) return null;
     this.paneSeq += 1;
     const workspaceId = anchor.paneId.split(':')[0];
     const paneId = `${workspaceId}:p${this.paneSeq}`;
+    const detected = opts.agentDetected !== false;
     this.findWorkspaceOfPane(anchorPaneId)?.panes.push({
       paneId,
       tabId: anchor.tabId,
       label,
-      agentStatus: 'working',
+      ...(detected ? { agent: 'pi', agentStatus: 'working' } : {}),
     });
     return paneId;
   }
@@ -283,14 +296,30 @@ export class FakeDispatcherWorkspaceTopology {
     );
   }
 
-  /** `getRunningDowntimePanes` payload over the model's downtime-labelled panes. */
+  /**
+   * `getRunningDowntimePanes` payload over the model's LIVE downtime-labelled
+   * panes — mirrors production `countRunningDowntimePanes`: a pane counts only
+   * when its label is a downtime label AND herdr reports a live agent for it
+   * (`agent` present, status not terminal). A pane whose agent has not been
+   * detected yet is NOT included (WL-0MXBWWW9K007ROBM).
+   */
   runningPanesResult(): RunningPanesResult {
-    const panes = this.downtimePanes();
+    const panes = this.downtimePanes().filter(
+      (pane) =>
+        pane.agent !== undefined &&
+        pane.agentStatus !== 'done' &&
+        pane.agentStatus !== 'exited',
+    );
     return {
       ok: true,
       count: panes.length,
       paneIds: panes.map((pane) => pane.paneId),
-      records: panes.map((pane) => ({ paneId: pane.paneId, label: pane.label })),
+      records: panes.map((pane) => ({
+        paneId: pane.paneId,
+        label: pane.label,
+        ...(pane.agent !== undefined ? { agent: pane.agent } : {}),
+        ...(pane.agentStatus !== undefined ? { agentStatus: pane.agentStatus } : {}),
+      })),
     };
   }
 

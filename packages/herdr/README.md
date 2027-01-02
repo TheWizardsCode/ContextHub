@@ -628,7 +628,10 @@ dispatches; the other herdr instances coordinate instead of polling:
   workspace create` auto-provisions a root pane with the workspace; provisioning
   adopts it into a `Downtime` tab and captures it on the persisted anchor as
   `initialTerminalPaneId`. Once a scheduled dispatch's Pi session pane exists
-  that empty initial terminal is removed — the worker **repoints the anchor at
+  that empty initial terminal is removed — the spawned pane is named from the
+  `Dispatcher` workspace's pane list (`herdr pane list --workspace <id>`), not
+  the live-agent downtime read, because herdr attaches the Pi agent only after
+  the spawn exits (WL-0MXBWWW9K007ROBM); the worker **repoints the anchor at
   the spawned pane FIRST** (so the next dispatch reuses the same workspace
   instead of provisioning a fresh one, and a later dispatch performs no second
   close), **then closes the captured pane once**, gated on

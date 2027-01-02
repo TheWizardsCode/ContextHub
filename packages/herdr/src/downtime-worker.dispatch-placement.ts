@@ -399,19 +399,48 @@ async function liveDowntimePaneIds(
 }
 
 /**
- * Snapshot the live downtime pane ids immediately BEFORE a dispatch spawns its
- * pane (WL-0MXHFEBNT007UPFW). Best-effort: any failure resolves `[]`, and the
- * success path then treats the spawned pane as unnameable rather than guessing.
+ * Pane ids of one workspace (`herdr pane list --workspace <id>`), or `null`
+ * when the read is unavailable (WL-0MXBWWW9K007ROBM).
+ *
+ * Deliberately workspace-scoped and agent-independent: herdr attaches the Pi
+ * agent to the newly spawned pane only ~500 ms AFTER `send-to-pi.sh` renames it
+ * and exits (observed live 2027-01-01: split 05.325, rename 05.370, agent
+ * detected 05.883). The live-downtime read (`liveDowntimePaneIds`, via
+ * `countRunningDowntimePanes`) counts only panes WITH a live agent, so it showed
+ * zero new panes at the moment the spawn resolved and the initial terminal was
+ * never removed. The workspace pane list sees the pane as soon as it exists.
+ */
+async function listWorkspacePaneIds(
+  deps: DowntimeDispatchDeps,
+  cwd: string,
+  workspaceId: string,
+): Promise<readonly string[] | null> {
+  if (typeof deps.listWorkspacePanes !== 'function') return null;
+  try {
+    const panes = await deps.listWorkspacePanes(cwd, workspaceId);
+    return panes === null ? null : panes.map((pane) => pane.paneId);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Snapshot the `Dispatcher` workspace's pane ids immediately BEFORE a scheduled
+ * dispatch spawns its pane (WL-0MXHFEBNT007UPFW, WL-0MXBWWW9K007ROBM).
+ * Best-effort: an unavailable read resolves `null`, and the success path then
+ * treats the spawned pane as unnameable rather than guessing.
  *
  * A snapshot + diff is the only available signal because the downtime spawn is
  * fire-and-forget (`send-to-pi.sh` is passed no `--pane-id-file`, a pinned arg
  * contract) — see {@link retireDispatcherInitialTerminalBestEffort}.
  */
-export async function runningDowntimePaneIdsBestEffort(
+export async function workspacePaneIdsBestEffort(
   deps: DowntimeDispatchDeps,
   cwd: string,
-): Promise<readonly string[]> {
-  return (await liveDowntimePaneIds(deps, cwd)) ?? [];
+  workspaceId: string | undefined,
+): Promise<readonly string[] | null> {
+  if (workspaceId === undefined || workspaceId === '') return null;
+  return listWorkspacePaneIds(deps, cwd, workspaceId);
 }
 
 /**
@@ -424,8 +453,11 @@ export async function runningDowntimePaneIdsBestEffort(
  * useless empty terminal beside the live work, so this:
  *
  *  1. **Resolves the spawned pane** — the spawn result's `paneId` when the seam
- *     supplies one, else the single live dispatch pane absent from
- *     `panesBeforeSpawn` (the pre-spawn snapshot).
+ *     supplies one, else the single pane that appeared in the WORKSPACE's pane
+ *     list between the pre-spawn snapshot and the post-spawn read. The
+ *     workspace-scoped list is deliberate: the live-downtime read needs herdr's
+ *     agent detection, which lags the spawn (~500 ms in production,
+ *     WL-0MXBWWW9K007ROBM).
  *  2. **Repoints FIRST** — atomically rewrites the anchor to
  *     `{ paneId: <spawned>, workspaceId }` (dropping `initialTerminalPaneId`), so
  *     a removed root pane can never make the next dispatch re-provision a fresh
@@ -445,7 +477,7 @@ export async function retireDispatcherInitialTerminalBestEffort(
   deps: DowntimeDispatchDeps,
   cwd: string,
   anchor: DispatcherAnchor | null,
-  panesBeforeSpawn: readonly string[],
+  workspacePaneIdsBeforeSpawn: readonly string[] | null,
   spawnedPaneId: string | undefined,
 ): Promise<void> {
   if (typeof deps.closePane !== 'function') return;
@@ -461,14 +493,23 @@ export async function retireDispatcherInitialTerminalBestEffort(
     // already repointed (and cleared) the anchor must not be overwritten.
     const persisted = readAnchor(dir);
     if (persisted?.initialTerminalPaneId !== capturedPaneId) return;
-    const liveIds = await liveDowntimePaneIds(deps, cwd);
-    const paneId = resolveSpawnedPaneId(spawnedPaneId, liveIds, panesBeforeSpawn);
+    const workspacePaneIdsAfterSpawn = await listWorkspacePaneIds(
+      deps,
+      cwd,
+      persisted.workspaceId,
+    );
+    const paneId = resolveSpawnedPaneId(
+      spawnedPaneId,
+      workspacePaneIdsAfterSpawn,
+      workspacePaneIdsBeforeSpawn,
+    );
     // Never repoint at the captured pane itself (nothing would be retired), and
     // never remove the pane the anchor is left pointing at.
     if (paneId === undefined || paneId === capturedPaneId) return;
     if (!writeAnchor(dir, { paneId, workspaceId: persisted.workspaceId })) return;
     // Positive confirmation ONLY: an unreadable liveness read leaves the
     // initial terminal in place (a live agent pane is never closed).
+    const liveIds = await liveDowntimePaneIds(deps, cwd);
     if (liveIds === null || liveIds.includes(capturedPaneId)) return;
     await deps.closePane(capturedPaneId, cwd);
   } catch {
@@ -478,19 +519,21 @@ export async function retireDispatcherInitialTerminalBestEffort(
 
 /**
  * Name the pane a spawn created: the seam's explicit `paneId`, else the single
- * live dispatch pane that was not already running before the spawn. Ambiguous
- * (0 or >1 new pane) or unreadable liveness resolves `undefined` — the caller
+ * pane that was not in the workspace before the spawn. Ambiguous (0 or >1 new
+ * pane) or an unreadable workspace pane list resolves `undefined` — the caller
  * then leaves the anchor untouched rather than guessing.
  */
 function resolveSpawnedPaneId(
   spawnedPaneId: string | undefined,
-  liveIds: readonly string[] | null,
-  panesBeforeSpawn: readonly string[],
+  workspacePaneIdsAfterSpawn: readonly string[] | null,
+  workspacePaneIdsBeforeSpawn: readonly string[] | null,
 ): string | undefined {
   if (spawnedPaneId !== undefined && spawnedPaneId !== '') return spawnedPaneId;
-  if (liveIds === null) return undefined;
-  const before = new Set(panesBeforeSpawn);
-  const added = liveIds.filter((paneId) => !before.has(paneId));
+  if (workspacePaneIdsAfterSpawn === null || workspacePaneIdsBeforeSpawn === null) {
+    return undefined;
+  }
+  const before = new Set(workspacePaneIdsBeforeSpawn);
+  const added = workspacePaneIdsAfterSpawn.filter((paneId) => !before.has(paneId));
   return added.length === 1 ? added[0] : undefined;
 }
 
