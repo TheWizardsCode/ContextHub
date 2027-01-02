@@ -137,6 +137,10 @@ import {
 } from './host-dispatch-budget.js';
 import { readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
 import {
+  observeRemoteSessions,
+  type HostBudgetRemoteState,
+} from './host-dispatch-budget.remote.js';
+import {
   resolveEffectiveHostBudgetCap,
   resolveModelBlockedPanes,
   type BudgetReliefEvidence,
@@ -680,8 +684,21 @@ export function readAuditLocalEvidence(
     if (!read.ok) return null;
     const now = opts.now ?? Date.now();
     const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
+    const remote = observeRemoteSessions({
+      dir: opts.dir,
+      ...(opts.root !== undefined ? { root: opts.root } : {}),
+      entries: read.ledger.entries,
+      livePanes: opts.livePanes,
+      now,
+    });
     return {
-      live: countAuditLocalEvidence(read.ledger.entries, opts.livePanes, now, windowMs),
+      live: countAuditLocalEvidence(
+        read.ledger.entries,
+        opts.livePanes,
+        now,
+        windowMs,
+        remote,
+      ),
       maxAudit,
       source: 'pane-aware',
     };
@@ -766,6 +783,7 @@ export function readAuditBudgetState(
     now: opts.now,
     staleWindowMs: opts.staleWindowMs,
     env: opts.env,
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
   };
   const { config } = readBudgetConfig(ledgerOptions);
   const max = config.audit ?? DEFAULT_HOST_BUDGET_CONFIG.audit;
@@ -774,7 +792,23 @@ export function readAuditBudgetState(
     return { atCap: true, live: 0, max: 0, reason: HOST_BUDGET_AUDIT_REFUSAL };
   }
 
-  const count = freshCount('audit', ledgerOptions);
+  // A trusted pane list lets the legacy read observe (and persist) remote
+  // sessions (WL-0MY7IEXX50099YJB); without one, persisted marks still apply.
+  let remote: HostBudgetRemoteState | undefined;
+  if (opts.livePanes !== undefined) {
+    const read = readBudget(opts);
+    if (read.ok) {
+      remote = observeRemoteSessions({
+        dir: opts.dir,
+        ...(opts.root !== undefined ? { root: opts.root } : {}),
+        entries: read.ledger.entries,
+        livePanes: opts.livePanes,
+        now: opts.now,
+      });
+    }
+  }
+
+  const count = freshCount('audit', ledgerOptions, remote);
   if (!count.ok) {
     if (!count.unknown && count.reason === 'no-coordination-dir') {
       // Parent AC11: no machine dir ⇒ no ledger, no new failure mode.
@@ -848,7 +882,7 @@ function admitAuditLegacy(
   input: HostBudgetAdmissionInput,
   opts: HostBudgetAdmissionOptions,
 ): HostBudgetAdmission {
-  const state = readAuditBudgetState(opts);
+  const state = readAuditBudgetState({ ...opts, root: input.root });
   // Budget relief is scoped to this one-release legacy path
   // (WL-0MWTAD9NV000IVK5 AC6, option 2): the proxy lease remains authoritative
   // on the default path, so herdr never invents a second audit lease. Here the
@@ -1072,6 +1106,9 @@ export function admitHostDispatch(
     now: opts.now,
     staleWindowMs: opts.staleWindowMs,
     env: opts.env,
+    // Fallback route-log location for live panes that carry no cwd
+    // (WL-0MY7IEXX50099YJB).
+    root: input.root,
   };
   const { config } = readBudgetConfig(ledgerOptions);
   // Parent AC2: a kind absent from the config is UNLIMITED. Admit it without

@@ -79,8 +79,15 @@ export function liveBudgetPanesFromRecords(
       ...(typeof record.label === 'string' ? { title: record.label } : {}),
       // Session id (WL-0MWTAD9NV000IVK5): a session-only model-cooldown entry
       // has no paneId, so the relief predicate needs this to match its pane.
+      // It is also the route-log key for the remote-session exclusion
+      // (WL-0MY7IEXX50099YJB).
       ...(typeof record.agentSession?.value === 'string'
         ? sessionIdOption(sessionIdFromSessionPath(record.agentSession.value))
+        : {}),
+      // Pane cwd locates the route log (`<root>/.worklog/local-route.log`) for
+      // the remote-session exclusion (WL-0MY7IEXX50099YJB).
+      ...(typeof record.cwd === 'string' && record.cwd !== ''
+        ? { root: record.cwd }
         : {}),
     });
   }

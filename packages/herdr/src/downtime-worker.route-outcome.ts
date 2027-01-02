@@ -28,6 +28,7 @@
  * close.
  */
 
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -95,6 +96,28 @@ export async function readLocalRouteLogEntries(cwd: string): Promise<RouteLogLin
   } catch {
     return []; // missing or unreadable → empty (fail-safe)
   }
+  return parseRouteLogLines(raw);
+}
+
+/**
+ * Synchronous counterpart of {@link readLocalRouteLogEntries}, for the
+ * synchronous dispatch-budget counting surfaces (admission, the interactive
+ * gate and the worklist header counter). Same fail-safe contract: a missing or
+ * unreadable log yields `[]` and malformed lines are skipped; never throws.
+ */
+export function readLocalRouteLogEntriesSync(cwd: string): RouteLogLine[] {
+  const file = join(cwd, '.worklog', LOCAL_ROUTE_LOG_FILE);
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch {
+    return []; // missing or unreadable → empty (fail-safe)
+  }
+  return parseRouteLogLines(raw);
+}
+
+/** Parse JSONL route-log bytes, skipping blank/malformed lines (fail-safe). */
+function parseRouteLogLines(raw: string): RouteLogLine[] {
   const entries: RouteLogLine[] = [];
   for (const line of raw.split('\n')) {
     if (line.trim() === '') continue;
@@ -108,6 +131,29 @@ export async function readLocalRouteLogEntries(cwd: string): Promise<RouteLogLin
     }
   }
   return entries;
+}
+
+/**
+ * The latest OBSERVED route for one pi session, ignoring `route: 'refused'`
+ * lines (a deferred attempt that says nothing about where a request ran). Used
+ * by the dispatch-budget counting rule to decide whether a live dispatch
+ * session has left the local backend (`isRemoteRoute`). Returns `undefined` when
+ * the session has no non-refused entry (fail-open: counts as active).
+ */
+export function latestNonRefusedRouteForSession(
+  entries: readonly RouteLogLine[],
+  sessionId: string,
+): string | undefined {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined;
+  let latest: unknown;
+  let seen = false;
+  for (const entry of entries) {
+    if (entry.sessionId !== sessionId) continue;
+    if (entry.route === 'refused') continue;
+    latest = entry.route;
+    seen = true;
+  }
+  return seen && typeof latest === 'string' ? latest : undefined;
 }
 
 /**

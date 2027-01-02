@@ -964,7 +964,9 @@ export function createDowntimeDeps(
           const localEvidence =
             paneRead === undefined
               ? null
-              : readAuditLocalEvidence(paneRead.ok ? { livePanes: paneRead.panes } : {});
+              : readAuditLocalEvidence(
+                  paneRead.ok ? { livePanes: paneRead.panes, root: cwd } : { root: cwd },
+                );
           const coordinationDir = getMachineCoordinationDir();
           const leak = observeAuditLeak(
             coordinationDir,
@@ -2552,8 +2554,8 @@ export async function main(): Promise<void> {
         // to the freshness rule instead of folding unknown into an empty set.
         return readHostBudgetStatus(
           livePanes.ok
-            ? { livePanes: livePanes.panes, modelCooldowns, budgetReliefEnabled }
-            : { modelCooldowns, budgetReliefEnabled },
+            ? { livePanes: livePanes.panes, root: targetCwd, modelCooldowns, budgetReliefEnabled }
+            : { root: targetCwd, modelCooldowns, budgetReliefEnabled },
         );
       },
       maxSyncStalenessMs: runSettings.maxSyncStalenessMs,

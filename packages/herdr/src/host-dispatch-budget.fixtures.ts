@@ -138,14 +138,27 @@ export function makeInstance(
 export interface FakeLivePane {
   paneId: string;
   title: string;
+  /** Optional pi session id (route-log key for remote exclusion). */
+  sessionId?: string;
+  /** Optional worklog root (route-log location for remote exclusion). */
+  root?: string;
 }
 
 /**
  * Concise pane spec:
  *  - a bare string is the work-item id the pane belongs to;
- *  - an object may set `paneId`, `title` and/or `itemId` independently.
+ *  - an object may set `paneId`, `title` and/or `itemId` independently, plus
+ *    the optional `sessionId`/`root` routing join keys.
  */
-export type FakePaneSpec = string | { paneId?: string; title?: string; itemId?: string };
+export type FakePaneSpec =
+  | string
+  | {
+      paneId?: string;
+      title?: string;
+      itemId?: string;
+      sessionId?: string;
+      root?: string;
+    };
 
 /**
  * Build a fake live pane list (see the fake-pane-list contract above).
@@ -170,6 +183,8 @@ export function makeLivePaneList(specs: readonly FakePaneSpec[] = []): FakeLiveP
     return {
       paneId: spec.paneId ?? fallbackPaneId,
       title: spec.title ?? itemSuffix,
+      ...(spec.sessionId !== undefined ? { sessionId: spec.sessionId } : {}),
+      ...(spec.root !== undefined ? { root: spec.root } : {}),
     };
   });
 }

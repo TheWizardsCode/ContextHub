@@ -57,6 +57,7 @@ import {
   type HostBudgetOptions,
 } from './host-dispatch-budget.js';
 import { countAuditDisplayWork, readHostBudgetLiveWork } from './host-dispatch-budget.counting.js';
+import { observeRemoteSessions } from './host-dispatch-budget.remote.js';
 import {
   resolveEffectiveHostBudgetCap,
   resolveModelBlockedPanes,
@@ -245,7 +246,23 @@ function readTierCount(
   }
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
-  const live = countAuditDisplayWork(read.ledger.entries, livePanes, now, windowMs);
+  // Remote-model sessions do not consume local capacity
+  // (WL-0MY7IEXX50099YJB): the interactive over-quota gate excludes them just
+  // like admission and the worklist header.
+  const remote = observeRemoteSessions({
+    dir: opts.dir,
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
+    entries: read.ledger.entries,
+    livePanes,
+    now,
+  });
+  const live = countAuditDisplayWork(
+    read.ledger.entries,
+    livePanes,
+    now,
+    windowMs,
+    remote,
+  );
   return { state: 'counted', live };
 }
 
@@ -270,7 +287,12 @@ export async function prepareInteractiveAgentDispatch(
     return { proceed: true, reserved: false };
   }
 
-  const budgetOptions: HostBudgetOptions = { ...deps.budget };
+  const budgetOptions: HostBudgetOptions = {
+    ...deps.budget,
+    // The dispatch's worklog root is the fallback route-log location for the
+    // remote-session exclusion (WL-0MY7IEXX50099YJB).
+    root: deps.budget?.root ?? deps.root,
+  };
   const { config } = readBudgetConfig(budgetOptions);
   // Resolve the kind's cap: absent from config and default means uncapped
   // — the gate short-circuits (no quota check, no prompt, no reservation,

@@ -74,6 +74,7 @@ import {
   type HostBudgetOptions,
 } from './host-dispatch-budget.js';
 import { countAuditDisplayWork, countLiveWork } from './host-dispatch-budget.counting.js';
+import { observeRemoteSessions } from './host-dispatch-budget.remote.js';
 import {
   resolveEffectiveHostBudgetCap,
   resolveModelBlockedPanes,
@@ -305,9 +306,11 @@ export function logHostAuditSaturation(
  * Read the host-budget status for the display surfaces — ONE read-only reader
  * (AC5), returning `null` when the budget/ledger is unavailable (AC4).
  *
- * Never writes, never reaps, never throws. The counting rules are the ledger
- * module's pure reductions, so the numbers agree with what admission compares
- * with the same caps.
+ * Never reaps or rewrites the ledger, never throws. The counting rules are the
+ * ledger module's pure reductions, so the numbers agree with what admission
+ * compares with the same caps. The only state it may persist is the
+ * remote-session mark file (`dispatch-budget-remote-sessions.json`,
+ * WL-0MY7IEXX50099YJB), which excludes a remote-model session from the count.
  */
 export function readHostBudgetStatus(
   opts: HostBudgetStatusOptions = {},
@@ -327,6 +330,7 @@ export function readHostBudgetStatus(
     now: opts.now,
     staleWindowMs: opts.staleWindowMs,
     env: opts.env,
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
   };
   const read = readBudget(ledgerOptions);
   // Corrupt/unreadable (or a lost lock) ⇒ unavailable, never a fabricated
@@ -335,6 +339,17 @@ export function readHostBudgetStatus(
 
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
+  // Remote-model sessions stop counting against their kind's cap on EVERY
+  // counting surface, including this header counter (WL-0MY7IEXX50099YJB). The
+  // observation persists a session-lifetime mark in its own marker file; the
+  // ledger itself is still never reaped or rewritten here.
+  const remote = observeRemoteSessions({
+    dir,
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
+    entries: read.ledger.entries,
+    livePanes: opts.livePanes,
+    now,
+  });
   // Per-kind counting, one rule each, over the CONFIGURED kinds only:
   //
   //  - every non-audit kind uses the ONE in-flight rule (WL-0MWFJDD8R005F5BV):
@@ -366,8 +381,8 @@ export function readHostBudgetStatus(
     if (max === 0) continue;
     counts[kind] =
       kind === 'audit'
-        ? countAuditDisplayWork(read.ledger.entries, opts.livePanes, now, windowMs)
-        : countLiveWork(read.ledger.entries, opts.livePanes, kind, now, windowMs).live;
+        ? countAuditDisplayWork(read.ledger.entries, opts.livePanes, now, windowMs, remote)
+        : countLiveWork(read.ledger.entries, opts.livePanes, kind, now, windowMs, remote).live;
   }
   const effective = effectiveConfig(config, opts, now);
   // Mark the kinds whose cap relief raised, so the header names the

@@ -210,6 +210,15 @@ import {
   type BudgetAuditOp,
 } from './host-dispatch-budget.audit.js';
 import {
+  excludeRemoteWork,
+  isEntryMarkedRemote,
+  observeRemoteSessions,
+  pruneRemoteSessionMarks,
+  readRemoteSessionMarks,
+  stateFromRemoteMarks,
+  type HostBudgetRemoteState,
+} from './host-dispatch-budget.remote.js';
+import {
   ensureMachineCoordinationDir,
   getMachineCoordinationDir,
 } from './machine-coordination.js';
@@ -357,9 +366,16 @@ export interface HostBudgetLivePane {
   /**
    * pi session id derived from the pane's agent-session path (WL-0MWTAD9NV000IVK5).
    * Optional: a `paneIds`-only read has none. It lets a session-only
-   * model-cooldown entry match its pane for budget relief.
+   * model-cooldown entry match its pane for budget relief, and is the route-log
+   * key the remote-session exclusion reads (WL-0MY7IEXX50099YJB).
    */
   sessionId?: string;
+  /**
+   * Absolute worklog root the pane operates on (from the pane's cwd), when
+   * known. Locates the pane's route log (`<root>/.worklog/local-route.log`)
+   * for the remote-session exclusion (WL-0MY7IEXX50099YJB).
+   */
+  root?: string;
 }
 
 /**
@@ -403,6 +419,12 @@ export interface HostBudgetOptions {
    * with nothing to add still gets a meaningful line.
    */
   reason?: string;
+  /**
+   * Absolute worklog root of the dispatch being counted/admitted. Fallback
+   * route-log location for a live pane whose record carries no cwd
+   * (WL-0MY7IEXX50099YJB).
+   */
+  root?: string;
 }
 
 /** Inputs to {@link reserve}. */
@@ -898,6 +920,7 @@ export function reduceFreshCounts(
   entries: readonly HostBudgetEntry[],
   now: number,
   staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+  remote?: HostBudgetRemoteState,
 ): HostBudgetReduction {
   const counts = emptyHostBudgetCounts();
   const retained: HostBudgetEntry[] = [];
@@ -908,6 +931,10 @@ export function reduceFreshCounts(
       continue;
     }
     retained.push(entry);
+    // A persisted-remote session does not consume local capacity
+    // (WL-0MY7IEXX50099YJB): excluded from the COUNT only — retention/reap is
+    // unchanged so a reap write can never drop a live entry because of a mark.
+    if (isEntryMarkedRemote(entry, remote)) continue;
     counts[entry.kind] += 1;
   }
   return { counts, retained, reaped };
@@ -1010,12 +1037,16 @@ export function countAuditLocalEvidence(
   livePanes: readonly HostBudgetLivePane[] | undefined,
   now: number,
   staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+  remote?: HostBudgetRemoteState,
 ): number {
-  if (livePanes === undefined) {
-    return reduceFreshCounts(entries, now, staleWindowMs).counts.audit;
+  const scoped = excludeRemoteWork(entries, livePanes, remote);
+  const scopedEntries = scoped.entries;
+  const scopedPanes = scoped.livePanes;
+  if (scopedPanes === undefined) {
+    return reduceFreshCounts(scopedEntries, now, staleWindowMs).counts.audit;
   }
-  const livePaneIds = livePaneIdSet(livePanes);
-  const reduction = reduceLedgerCounts(entries, livePaneIds, now, staleWindowMs);
+  const livePaneIds = livePaneIdSet(scopedPanes);
+  const reduction = reduceLedgerCounts(scopedEntries, livePaneIds, now, staleWindowMs);
   let live = 0;
   for (const entry of reduction.retained) {
     if (entry.kind !== 'audit') continue;
@@ -1608,7 +1639,8 @@ export function release(
   }
   const dir = resolveBudgetDir(opts);
   if (dir === null) return noDir();
-  return withLedgerLock(dir, (ledger) => {
+  let releasedPaneId: string | undefined;
+  const outcome = withLedgerLock(dir, (ledger) => {
     const candidates = ledger.entries.filter(
       (entry) =>
         entry.itemId === identity.itemId &&
@@ -1624,6 +1656,7 @@ export function release(
         ? { ok: true as const, removed: false, refused: false }
         : ({ ok: true, removed: false, refused: true, reason: 'identity-mismatch' } as const);
     }
+    releasedPaneId = removedEntry.paneId;
     const next = ledger.entries.filter((entry) => entry !== removedEntry);
     if (!writeBudgetAt(dir, { version: DISPATCH_BUDGET_VERSION, entries: next })) {
       return ioError();
@@ -1644,6 +1677,12 @@ export function release(
     ]);
     return { ok: true as const, removed: true, refused: false };
   });
+  // A release is a normal release path: the released entry's remote mark is
+  // freed with it (WL-0MY7IEXX50099YJB). Runs OUTSIDE the ledger lock.
+  if (outcome !== null && outcome.ok && outcome.removed && releasedPaneId !== undefined) {
+    pruneRemoteSessionMarks(dir, { paneIds: [releasedPaneId] });
+  }
+  return outcome;
 }
 
 /**
@@ -1723,13 +1762,17 @@ export function reap(
   const now = opts.now ?? Date.now();
   const windowMs = staleWindowOf(opts);
   const livePaneIds = livePanes === undefined ? undefined : livePaneIdSet(livePanes);
-  return withLedgerLock(dir, (ledger) => {
+  const reapedPaneIds: string[] = [];
+  const outcome = withLedgerLock(dir, (ledger) => {
     const reduction = reduceLedgerCounts(ledger.entries, livePaneIds, now, windowMs);
     if (
       reduction.reaped.length > 0 &&
       !writeBudgetAt(dir, { version: DISPATCH_BUDGET_VERSION, entries: reduction.retained })
     ) {
       return ioError();
+    }
+    for (const entry of reduction.reaped) {
+      if (entry.paneId !== undefined) reapedPaneIds.push(entry.paneId);
     }
     emitBudgetAudit(
       dir,
@@ -1746,6 +1789,10 @@ export function reap(
     );
     return { ok: true as const, reaped: reduction.reaped.length, counts: reduction.counts };
   });
+  if (outcome !== null && outcome.ok && reapedPaneIds.length > 0) {
+    pruneRemoteSessionMarks(dir, { paneIds: reapedPaneIds });
+  }
+  return outcome;
 }
 
 /**
@@ -1773,13 +1820,17 @@ export function sweepClosedPanes(
   const now = opts.now ?? Date.now();
   const windowMs = staleWindowOf(opts);
   const livePaneIds = livePaneIdSet(livePanes);
-  return withLedgerLock(dir, (ledger) => {
+  const sweptPaneIds: string[] = [];
+  const outcome = withLedgerLock(dir, (ledger) => {
     const reduction = reduceClosedPaneSweep(ledger.entries, livePaneIds, now, windowMs);
     if (
       reduction.reaped.length > 0 &&
       !writeBudgetAt(dir, { version: DISPATCH_BUDGET_VERSION, entries: reduction.retained })
     ) {
       return ioError();
+    }
+    for (const entry of reduction.reaped) {
+      if (entry.paneId !== undefined) sweptPaneIds.push(entry.paneId);
     }
     emitBudgetAudit(
       dir,
@@ -1796,6 +1847,10 @@ export function sweepClosedPanes(
     );
     return { ok: true as const, reaped: reduction.reaped.length, counts: reduction.counts };
   });
+  if (outcome !== null && outcome.ok && sweptPaneIds.length > 0) {
+    pruneRemoteSessionMarks(dir, { paneIds: sweptPaneIds });
+  }
+  return outcome;
 }
 
 /**
@@ -1824,17 +1879,23 @@ export function liveCount(
   const windowMs = staleWindowOf(opts);
   const read = readBudgetAt(dir);
   if (!read.ok) return read;
-  const livePaneIds = livePanes === undefined ? undefined : livePaneIdSet(livePanes);
-  const reduction = reduceLedgerCounts(
-    read.ledger.entries,
-    livePaneIds,
+  const remote = observeRemoteSessions({
+    dir,
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
+    entries: read.ledger.entries,
+    livePanes,
     now,
-    windowMs,
-  );
-  let counts = reduction.counts;
+  });
+  const scoped = excludeRemoteWork(read.ledger.entries, livePanes, remote);
+  const livePaneIds =
+    scoped.livePanes === undefined ? undefined : livePaneIdSet(scoped.livePanes);
+  const reduction = reduceLedgerCounts(scoped.entries, livePaneIds, now, windowMs);
+  const counts = reduction.counts;
   if (reduction.reaped.length > 0) {
-    const reaped = reap(livePanes, { ...opts, dir, now, staleWindowMs: windowMs });
-    if (reaped.ok) counts = reaped.counts;
+    // Best-effort cleanup of exactly the entries the rule already excluded; the
+    // returned figure is the remote-scoped reduction above, so lock contention
+    // or a full-ledger recount can never re-count a remote session.
+    reap(livePanes, { ...opts, dir, now, staleWindowMs: windowMs });
   }
   return { ok: true, kind, count: counts[kind], counts };
 }
@@ -1861,11 +1922,22 @@ export function auditDisplayCount(
   livePaneIds: ReadonlySet<string> | undefined,
   now: number,
   staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+  remote?: HostBudgetRemoteState,
 ): number {
+  // The display helper receives only a pane-id set (no session join), so the
+  // remote exclusion uses the persisted pane-id marks (WL-0MY7IEXX50099YJB).
+  const scopedEntries =
+    remote === undefined || remote.marks.length === 0
+      ? entries
+      : entries.filter((entry) => !isEntryMarkedRemote(entry, remote));
+  const scopedPaneIds =
+    livePaneIds === undefined || remote === undefined || remote.marks.length === 0
+      ? livePaneIds
+      : new Set([...livePaneIds].filter((id) => !remote.paneIds.has(id)));
   const reduction =
-    livePaneIds === undefined
-      ? reduceFreshCounts(entries, now, staleWindowMs)
-      : reduceAuditDisplayCounts(entries, livePaneIds, now, staleWindowMs);
+    scopedPaneIds === undefined
+      ? reduceFreshCounts(scopedEntries, now, staleWindowMs)
+      : reduceAuditDisplayCounts(scopedEntries, scopedPaneIds, now, staleWindowMs);
   return reduction.counts.audit;
 }
 
@@ -1884,6 +1956,7 @@ export function auditDisplayCount(
 export function freshCount(
   kind: HostBudgetKind,
   opts: HostBudgetOptions = {},
+  remote?: HostBudgetRemoteState,
 ): LiveCountResult {
   const dir = resolveBudgetDir(opts);
   if (dir === null) return noDir();
@@ -1891,11 +1964,14 @@ export function freshCount(
   const windowMs = staleWindowOf(opts);
   const read = readBudgetAt(dir);
   if (!read.ok) return read;
-  const reduction = reduceFreshCounts(read.ledger.entries, now, windowMs);
+  // Without a caller-supplied observation (a path with no live-pane list), the
+  // persisted remote marks still exclude already-marked entries.
+  const marks = remote ?? stateFromRemoteMarks(readRemoteSessionMarks(dir));
+  const reduction = reduceFreshCounts(read.ledger.entries, now, windowMs, marks);
   let counts = reduction.counts;
   if (reduction.reaped.length > 0) {
     const reaped = withLedgerLock(dir, (ledger) => {
-      const again = reduceFreshCounts(ledger.entries, now, windowMs);
+      const again = reduceFreshCounts(ledger.entries, now, windowMs, marks);
       if (
         again.reaped.length > 0 &&
         !writeBudgetAt(dir, { version: DISPATCH_BUDGET_VERSION, entries: again.retained })

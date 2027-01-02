@@ -57,6 +57,11 @@ import {
   type HostBudgetOptions,
 } from './host-dispatch-budget.js';
 import { decodeBudgetPaneLabel } from './host-dispatch-budget.repair.js';
+import {
+  excludeRemoteWork,
+  observeRemoteSessions,
+  type HostBudgetRemoteState,
+} from './host-dispatch-budget.remote.js';
 
 /** The union figure for one tier, with the evidence behind it. */
 export interface HostBudgetLiveWork {
@@ -92,13 +97,21 @@ export function countLiveWork(
   kind: HostBudgetKind,
   now: number,
   staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+  remote?: HostBudgetRemoteState,
 ): HostBudgetLiveWork {
-  const livePaneIds = livePanes === undefined ? undefined : livePaneIdSet(livePanes);
-  const reduction = reduceLedgerCounts(entries, livePaneIds, now, staleWindowMs);
+  // Remote-model sessions do not consume local capacity
+  // (WL-0MY7IEXX50099YJB): scope BOTH the ledger and pane halves so a remote
+  // dispatch is excluded exactly once (its pane can never re-appear as an
+  // unreserved pane).
+  const scoped = excludeRemoteWork(entries, livePanes, remote);
+  const scopedEntries = scoped.entries;
+  const scopedPanes = scoped.livePanes;
+  const livePaneIds = scopedPanes === undefined ? undefined : livePaneIdSet(scopedPanes);
+  const reduction = reduceLedgerCounts(scopedEntries, livePaneIds, now, staleWindowMs);
   const reserved = reduction.counts[kind];
 
   const unreservedPaneIds: string[] = [];
-  if (livePanes !== undefined) {
+  if (scopedPanes !== undefined) {
     // Retained entries are the post-sweep set: a reaped (dead, pane-less)
     // entry cannot "own" a live pane, and a stale-but-live implement entry is
     // retained precisely because its pane is alive.
@@ -109,7 +122,7 @@ export function countLiveWork(
       if (entry.paneId !== undefined) owned.add(`pane:${entry.paneId}`);
     }
     const seen = new Set<string>();
-    for (const pane of livePanes) {
+    for (const pane of scopedPanes) {
       if (typeof pane.paneId !== 'string' || pane.paneId === '') continue;
       const decoded = decodeBudgetPaneLabel(pane.title);
       if (decoded.kind !== kind) continue;
@@ -124,13 +137,25 @@ export function countLiveWork(
     }
   }
 
+  // Reap evidence is computed over the FULL ledger/liveness rule so a
+  // remote-marked stale dead entry is still cleaned up on read (reaping never
+  // deletes a marked live entry — it is live, so it is retained).
+  const reapEvidence =
+    remote !== undefined && remote.marks.length > 0
+      ? reduceLedgerCounts(
+          entries,
+          livePanes === undefined ? undefined : livePaneIdSet(livePanes),
+          now,
+          staleWindowMs,
+        ).reaped.length
+      : reduction.reaped.length;
   return {
     kind,
     reserved,
     unreservedPaneIds,
     live: reserved + unreservedPaneIds.length,
     counts: reduction.counts,
-    reaped: reduction.reaped.length,
+    reaped: reapEvidence,
   };
 }
 
@@ -161,12 +186,16 @@ export function countAuditDisplayWork(
   livePanes: readonly HostBudgetLivePane[] | undefined,
   now: number,
   staleWindowMs: number = HOST_BUDGET_STALE_WINDOW_MS,
+  remote?: HostBudgetRemoteState,
 ): number {
-  if (livePanes === undefined) {
-    return reduceFreshCounts(entries, now, staleWindowMs).counts.audit;
+  const scoped = excludeRemoteWork(entries, livePanes, remote);
+  const scopedEntries = scoped.entries;
+  const scopedPanes = scoped.livePanes;
+  if (scopedPanes === undefined) {
+    return reduceFreshCounts(scopedEntries, now, staleWindowMs).counts.audit;
   }
-  const livePaneIds = livePaneIdSet(livePanes);
-  const reduction = reduceAuditDisplayCounts(entries, livePaneIds, now, staleWindowMs);
+  const livePaneIds = livePaneIdSet(scopedPanes);
+  const reduction = reduceAuditDisplayCounts(scopedEntries, livePaneIds, now, staleWindowMs);
   let live = reduction.counts.audit;
 
   const owned = new Set<string>();
@@ -176,7 +205,7 @@ export function countAuditDisplayWork(
     if (entry.paneId !== undefined) owned.add(`pane:${entry.paneId}`);
   }
   const seen = new Set<string>();
-  for (const pane of livePanes) {
+  for (const pane of scopedPanes) {
     if (typeof pane.paneId !== 'string' || pane.paneId === '') continue;
     const decoded = decodeBudgetPaneLabel(pane.title);
     if (decoded.kind !== 'audit') continue;
@@ -208,7 +237,17 @@ export function readHostBudgetLiveWork(
   if (!read.ok) return read;
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
-  const work = countLiveWork(read.ledger.entries, livePanes, kind, now, windowMs);
+  // Observe (and persist) which live sessions have moved to a remote model
+  // (WL-0MY7IEXX50099YJB) before counting; fail-open: an unreadable route log
+  // or marker leaves the session counted.
+  const remote = observeRemoteSessions({
+    dir: opts.dir,
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
+    entries: read.ledger.entries,
+    livePanes,
+    now,
+  });
+  const work = countLiveWork(read.ledger.entries, livePanes, kind, now, windowMs, remote);
   if (work.reaped > 0) {
     // Best-effort cleanup of exactly the entries the rule already excluded; the
     // count is unaffected, so a failure (lock contention) only defers it.
