@@ -52,8 +52,17 @@ async function waitForGone(pid: number, ms = 3_000): Promise<boolean> {
   return !isAlive(pid);
 }
 
+/**
+ * Best-effort SIGKILL of a spawned test PID.
+ *
+ * Refuses pid <= 1 (and non-finite input): `process.kill(0, ...)` targets the
+ * caller's OWN process group — under load the stubborn child died before it
+ * flushed its PID, `Number('')` became 0 and this helper killed the vitest
+ * runner and the invoking shell. Negative PIDs target unrelated process
+ * groups, and pid 1 is init; neither is ever a child we spawned.
+ */
 function forceKill(pid: number | undefined): void {
-  if (pid === undefined || !Number.isFinite(pid)) return;
+  if (pid === undefined || !Number.isFinite(pid) || pid <= 1) return;
   try {
     process.kill(pid, 'SIGKILL');
   } catch {
@@ -132,7 +141,10 @@ describe('hardKillExecFile — hard timeout kills the child tree', () => {
     try {
       await hardKillExecFile(NODE, ['-e', STUBBORN_SCRIPT], {
         encoding: 'utf8',
-        timeout: 250,
+        // Long enough for node to boot, install the SIGTERM handler and flush
+        // its PID even on a loaded host (a 250 ms race killed the child before
+        // it printed, emptying stdout and exposing the forceKill(0) hazard).
+        timeout: 1_500,
         killGraceMs: 150,
       });
     } catch (e) {
@@ -147,7 +159,7 @@ describe('hardKillExecFile — hard timeout kills the child tree', () => {
       expect(err!.message).toMatch(/timed out/i);
       expect(isCliTimeoutError(err)).toBe(true);
       // Bounded: timeout + grace + short SIGKILL settle, never a hang.
-      expect(elapsed).toBeLessThan(3_000);
+      expect(elapsed).toBeLessThan(6_000);
       expect(Number.isInteger(pid) && pid > 1).toBe(true);
       expect(await waitForGone(pid)).toBe(true);
     } finally {
@@ -168,7 +180,7 @@ describe('hardKillExecFile — hard timeout kills the child tree', () => {
     try {
       await hardKillExecFile(NODE, ['-e', parent], {
         encoding: 'utf8',
-        timeout: 300,
+        timeout: 1_500,
         killGraceMs: 150,
       });
     } catch (e) {
@@ -193,7 +205,7 @@ describe('hardKillExecFile — hard timeout kills the child tree', () => {
     try {
       await hardKillExecFile(NODE, ['-e', STUBBORN_SCRIPT], {
         encoding: 'utf8',
-        timeout: 150,
+        timeout: 1_500,
         killGraceMs: 100,
       });
     } catch (e) {
@@ -210,6 +222,28 @@ describe('hardKillExecFile — hard timeout kills the child tree', () => {
   });
 });
 
+describe('forceKill hazard guard', () => {
+  it('never signals process group 0, pid 1, negative PIDs or non-finite input', () => {
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    try {
+      forceKill(0);
+      forceKill(1);
+      forceKill(-1);
+      forceKill(-process.pid);
+      forceKill(undefined);
+      forceKill(Number.NaN);
+      forceKill(Number.POSITIVE_INFINITY);
+      expect(killSpy).not.toHaveBeenCalled();
+
+      // A real spawned-child PID is still cleaned up.
+      forceKill(4321);
+      expect(killSpy).toHaveBeenCalledWith(4321, 'SIGKILL');
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+});
+
 describe('default herdr exec seam is hard-kill', () => {
   it('getExecFileAsync (after reset) kills a hung child and rejects as a timeout', async () => {
     resetExecFileAsync();
@@ -218,7 +252,7 @@ describe('default herdr exec seam is hard-kill', () => {
     try {
       await exec(NODE, ['-e', STUBBORN_SCRIPT], {
         encoding: 'utf8',
-        timeout: 200,
+        timeout: 1_500,
         killGraceMs: 100,
       } as any);
     } catch (e) {
