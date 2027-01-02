@@ -214,8 +214,6 @@ import {
   isEntryMarkedRemote,
   observeRemoteSessions,
   pruneRemoteSessionMarks,
-  readRemoteSessionMarks,
-  stateFromRemoteMarks,
   type HostBudgetRemoteState,
 } from './host-dispatch-budget.remote.js';
 import {
@@ -931,7 +929,7 @@ export function reduceFreshCounts(
       continue;
     }
     retained.push(entry);
-    // A persisted-remote session does not consume local capacity
+    // A route-classified remote session does not consume local capacity
     // (WL-0MY7IEXX50099YJB): excluded from the COUNT only — retention/reap is
     // unchanged so a reap write can never drop a live entry because of a mark.
     if (isEntryMarkedRemote(entry, remote)) continue;
@@ -1925,7 +1923,8 @@ export function auditDisplayCount(
   remote?: HostBudgetRemoteState,
 ): number {
   // The display helper receives only a pane-id set (no session join), so the
-  // remote exclusion uses the persisted pane-id marks (WL-0MY7IEXX50099YJB).
+  // remote exclusion uses the current route-classified pane-id marks
+  // (WL-0MY7IEXX50099YJB).
   const scopedEntries =
     remote === undefined || remote.marks.length === 0
       ? entries
@@ -1964,14 +1963,14 @@ export function freshCount(
   const windowMs = staleWindowOf(opts);
   const read = readBudgetAt(dir);
   if (!read.ok) return read;
-  // Without a caller-supplied observation (a path with no live-pane list), the
-  // persisted remote marks still exclude already-marked entries.
-  const marks = remote ?? stateFromRemoteMarks(readRemoteSessionMarks(dir));
-  const reduction = reduceFreshCounts(read.ledger.entries, now, windowMs, marks);
+  // Without a caller-supplied observation (a path with no live-pane list) no
+  // route-log classification ran: fail-open, so nothing is excluded
+  // (WL-0MY7IEXX50099YJB). Persisted markers are never authoritative.
+  const reduction = reduceFreshCounts(read.ledger.entries, now, windowMs, remote);
   let counts = reduction.counts;
   if (reduction.reaped.length > 0) {
     const reaped = withLedgerLock(dir, (ledger) => {
-      const again = reduceFreshCounts(ledger.entries, now, windowMs, marks);
+      const again = reduceFreshCounts(ledger.entries, now, windowMs, remote);
       if (
         again.reaped.length > 0 &&
         !writeBudgetAt(dir, { version: DISPATCH_BUDGET_VERSION, entries: again.retained })

@@ -1,40 +1,44 @@
 /**
- * packages/herdr/src/host-dispatch-budget.remote.ts — persisted remote-session
- * exclusion for the host dispatch budget
- * (WL-0MY7IEXX50099YJB).
+ * packages/herdr/src/host-dispatch-budget.remote.ts — remote-session exclusion
+ * for the host dispatch budget (WL-0MY7IEXX50099YJB).
  *
- * A dispatch session that has moved to a remote model no longer consumes local
- * model capacity, so it must stop counting against its kind's host budget cap.
- * The budget counts dispatches from the ledger plus live dispatch panes, so the
- * exclusion is applied to BOTH halves.
+ * A dispatch session that is currently on a remote model no longer consumes
+ * local model capacity, so it must stop counting against its kind's host
+ * budget cap. The budget counts dispatches from the ledger plus live dispatch
+ * panes, so the exclusion is applied to BOTH halves.
  *
- * ## Detection
+ * ## Detection (current route, re-read every time)
  *
  * The observed route comes from the bounded route log
  * (`<root>/.worklog/local-route.log`, see `downtime-worker.route-outcome.ts`):
- * a live dispatch session is remote once it has had a RESPONSE on a remote
- * route (`remote:<provider>`, {@link isRemoteRoute}), even when a later entry
- * reports `local` — a session is local only until it has had a remote
- * response. `refused` lines and deferred attempts (no `route`) are not
- * responses and never mark a session. No remote response yet, an unreadable
- * log or a malformed line is UNKNOWN and counts as active (fail-open).
+ * a live dispatch session is remote when the tail of its classifiable
+ * responses (`local` or `remote:<provider>`, `isRemoteRoute`) is at least
+ * `REMOTE_SESSION_CONFIRMATION_RESPONSES` consecutive remote responses
+ * ({@link classifySessionRoute}). A session whose latest classifiable response
+ * is `local` counts as active again — even when it has earlier remote responses
+ * — and a single transient fallback mid-turn never releases its slot.
+ * `refused` lines and deferred attempts (no `route`) are not responses and are
+ * ignored. No classifiable response, an unreadable log or a malformed line is
+ * UNKNOWN and counts as active (fail-open).
  *
- * ## Persistence (session lifetime)
+ * ## Persistence is a hint, never an authority
  *
- * Once a session is observed remote the mark is persisted in the machine
- * coordination dir (`dispatch-budget-remote-sessions.json`). Later reads do not
- * re-count it even if the route log is unreadable or a later entry reports
- * `local`: the mark is never recomputed back to local. It is released ONLY when
- * the pane closes (a KNOWN live-pane list no longer names the pane/session) or
- * the ledger entry is released through the normal release paths. An UNKNOWN
- * pane list never releases a mark.
+ * The marker file in the machine coordination dir
+ * (`dispatch-budget-remote-sessions.json`) records the currently-classified
+ * remote sessions for diagnostics and as a candidate index when pane liveness
+ * is UNKNOWN. Every read re-validates any persisted entry against the route
+ * log: a session that has returned to `local`, a closed pane or an unreadable
+ * route log clears the mark and re-counts. An unreadable/corrupt marker file
+ * therefore never excludes a session. Release paths (pane close, ledger
+ * release/reap/sweep) prune the marker too.
  *
  * ## Fail-open
  *
- * A corrupt/unreadable marker file yields no exclusions (everything counts as
- * active), and a failed marker write leaves the in-memory state effective for
- * this read only. Excluding a session can therefore never be caused by an
- * unknown read.
+ * A corrupt/unreadable marker file yields no hints and a missing/unreadable
+ * route log yields no remote classification, so every session counts as
+ * active. A failed marker write leaves the in-memory state effective for this
+ * read only. Excluding a session can therefore never be caused by an unknown
+ * read.
  */
 
 import * as fs from 'node:fs';
@@ -46,8 +50,7 @@ import {
   getMachineCoordinationDir,
 } from './machine-coordination.js';
 import {
-  isRemoteRoute,
-  observedRemoteResponseForSession,
+  classifySessionRoute,
   readLocalRouteLogEntriesSync,
 } from './downtime-worker.route-outcome.js';
 import type { HostBudgetEntry, HostBudgetLivePane } from './host-dispatch-budget.js';
@@ -195,17 +198,43 @@ export interface ObserveRemoteSessionsArgs {
   now?: number;
 }
 
+/** Structural equality of two marker lists (avoids needless writes). */
+function sameRemoteMarks(
+  a: readonly HostBudgetRemoteSession[],
+  b: readonly HostBudgetRemoteSession[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.sessionId !== y.sessionId ||
+      x.paneId !== y.paneId ||
+      x.root !== y.root ||
+      x.route !== y.route ||
+      x.markedAt !== y.markedAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Observe live dispatch sessions against the route log, persist new remote
- * marks and release marks whose pane has closed.
+ * Observe the CURRENT remote state of live dispatch sessions from the route
+ * log, refresh the marker file and return the exclusion state.
  *
- *  - `livePanes === undefined` (pane liveness UNKNOWN): nothing is observed and
- *    nothing is released — the persisted marks still apply, so an unknown pane
- *    read can neither free nor newly free a slot.
+ *  - Classification is re-derived on every call from each candidate session's
+ *    route log ({@link classifySessionRoute}): returning to `local`, a closed
+ *    pane or an unreadable log all re-count the session.
+ *  - `livePanes === undefined` (pane liveness UNKNOWN): persisted marks are
+ *    re-validated as hints only — nothing is classified remote without a
+ *    confirming route log (fail-open).
  *  - A pane is a candidate only when it carries a `sessionId` (the route-log
- *    key); a pane without one stays counted (fail-open).
- *  - A mark is released only when the KNOWN live pane list names neither its
- *    pane id nor its session id (the pane closed).
+ *    key) or a still-live persisted mark provides one; anything else stays
+ *    counted (fail-open).
+ *  - A persisted entry never excludes on its own: an unreadable/corrupt marker
+ *    file yields no hints, and the route log remains the authority.
  *
  * Never throws; a failed marker write still returns the effective state so the
  * current read honours the observation.
@@ -214,45 +243,62 @@ export function observeRemoteSessions(
   args: ObserveRemoteSessionsArgs,
 ): HostBudgetRemoteState {
   const dir = args.dir !== undefined ? args.dir : getMachineCoordinationDir();
-  if (dir === null) return emptyRemoteState();
-  const persisted = readRemoteSessionMarks(dir);
-  if (args.livePanes === undefined) {
-    // Pane liveness UNKNOWN: keep persisted exclusions, never observe/release.
-    return stateFromRemoteMarks(persisted);
-  }
-
-  const livePaneIds = new Set<string>();
-  const liveSessionIds = new Set<string>();
-  const entryRootByPane = new Map<string, string>();
-  for (const entry of args.entries) {
-    const paneId = nonEmpty(entry.paneId);
-    if (paneId !== undefined) entryRootByPane.set(paneId, entry.root);
-  }
+  const persisted = dir === null ? [] : readRemoteSessionMarks(dir);
   const defaultRoot = nonEmpty(args.root);
+
   const candidates = new Map<string, { paneId?: string; root?: string }>();
-  for (const pane of args.livePanes) {
-    const paneId = nonEmpty(pane.paneId);
-    if (paneId !== undefined) livePaneIds.add(paneId);
-    const sessionId = nonEmpty(pane.sessionId);
-    if (sessionId === undefined) continue;
-    liveSessionIds.add(sessionId);
-    if (candidates.has(sessionId)) continue;
-    const root =
-      nonEmpty(pane.root) ??
-      (paneId !== undefined ? nonEmpty(entryRootByPane.get(paneId)) : undefined) ??
-      defaultRoot;
-    candidates.set(sessionId, { paneId, root });
+  const addCandidate = (
+    sessionId: string | undefined,
+    paneId?: string,
+    root?: string,
+  ): void => {
+    const sid = nonEmpty(sessionId);
+    if (sid === undefined) return;
+    const existing = candidates.get(sid) ?? {};
+    const nextPaneId = existing.paneId ?? nonEmpty(paneId);
+    const nextRoot = existing.root ?? nonEmpty(root);
+    candidates.set(sid, {
+      ...(nextPaneId !== undefined ? { paneId: nextPaneId } : {}),
+      ...(nextRoot !== undefined ? { root: nextRoot } : {}),
+    });
+  };
+
+  if (args.livePanes !== undefined) {
+    const livePaneIds = new Set<string>();
+    const liveSessionIds = new Set<string>();
+    const entryRootByPane = new Map<string, string>();
+    for (const entry of args.entries) {
+      const paneId = nonEmpty(entry.paneId);
+      if (paneId !== undefined) entryRootByPane.set(paneId, entry.root);
+    }
+    for (const pane of args.livePanes) {
+      const paneId = nonEmpty(pane.paneId);
+      if (paneId !== undefined) livePaneIds.add(paneId);
+      const sessionId = nonEmpty(pane.sessionId);
+      if (sessionId !== undefined) liveSessionIds.add(sessionId);
+      const root =
+        nonEmpty(pane.root) ??
+        (paneId !== undefined ? nonEmpty(entryRootByPane.get(paneId)) : undefined) ??
+        defaultRoot;
+      addCandidate(sessionId, paneId, root);
+    }
+    // Persisted entries are hints only: merge them for live panes/sessions so
+    // a missing sessionId/root can be recovered, then re-validate below.
+    for (const mark of persisted) {
+      const paneLive = mark.paneId !== undefined && livePaneIds.has(mark.paneId);
+      const sessionLive = liveSessionIds.has(mark.sessionId);
+      if (!paneLive && !sessionLive) continue;
+      addCandidate(mark.sessionId, mark.paneId, mark.root ?? defaultRoot);
+    }
+  } else {
+    // Pane liveness UNKNOWN: re-validate persisted hints against the route log;
+    // without one nothing is classified remote (fail-open, counted).
+    for (const mark of persisted) {
+      addCandidate(mark.sessionId, mark.paneId, mark.root ?? defaultRoot);
+    }
   }
 
-  // Release marks whose pane/session is gone from a KNOWN live pane list.
-  let marks = persisted.filter((mark) => {
-    const paneLive = mark.paneId !== undefined && livePaneIds.has(mark.paneId);
-    const sessionLive = liveSessionIds.has(mark.sessionId);
-    return paneLive || sessionLive;
-  });
-  let changed = marks.length !== persisted.length;
-
-  // Read each candidate root's route log once (fail-open: unreadable → []).
+  // Read each candidate root's route log once (missing/unreadable → []).
   const logsByRoot = new Map<string, ReturnType<typeof readLocalRouteLogEntriesSync>>();
   for (const candidate of candidates.values()) {
     if (candidate.root === undefined) continue;
@@ -260,29 +306,29 @@ export function observeRemoteSessions(
     logsByRoot.set(candidate.root, readLocalRouteLogEntriesSync(candidate.root));
   }
 
-  const marked = new Set(marks.map((mark) => mark.sessionId));
-  const markedAt = new Date(args.now ?? Date.now()).toISOString();
-  const additions: HostBudgetRemoteSession[] = [];
+  const persistedBySession = new Map(persisted.map((mark) => [mark.sessionId, mark]));
+  const markedAtNow = new Date(args.now ?? Date.now()).toISOString();
+  const marks: HostBudgetRemoteSession[] = [];
   for (const [sessionId, candidate] of candidates) {
-    if (marked.has(sessionId)) continue;
     if (candidate.root === undefined) continue;
     const entries = logsByRoot.get(candidate.root) ?? [];
-    const observed = observedRemoteResponseForSession(entries, sessionId);
-    if (observed === undefined || !isRemoteRoute(observed)) continue;
-    additions.push({
+    const classification = classifySessionRoute(entries, sessionId);
+    if (!classification.remote) continue;
+    const existing = persistedBySession.get(sessionId);
+    marks.push({
       sessionId,
       ...(candidate.paneId !== undefined ? { paneId: candidate.paneId } : {}),
       root: candidate.root,
-      route: observed,
-      markedAt,
+      ...(classification.latestRoute !== undefined
+        ? { route: classification.latestRoute }
+        : {}),
+      markedAt: existing?.markedAt ?? markedAtNow,
     });
-    marked.add(sessionId);
   }
-  if (additions.length > 0) {
-    marks = [...marks, ...additions];
-    changed = true;
+
+  if (dir !== null && !sameRemoteMarks(persisted, marks)) {
+    persistRemoteSessionMarks(dir, marks);
   }
-  if (changed) persistRemoteSessionMarks(dir, marks);
   return stateFromRemoteMarks(marks);
 }
 

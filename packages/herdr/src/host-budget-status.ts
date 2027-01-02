@@ -340,9 +340,10 @@ export function readHostBudgetStatus(
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
   // Remote-model sessions stop counting against their kind's cap on EVERY
-  // counting surface, including this header counter (WL-0MY7IEXX50099YJB). The
-  // observation persists a session-lifetime mark in its own marker file; the
-  // ledger itself is still never reaped or rewritten here.
+  // counting surface, including this header counter (WL-0MY7IEXX50099YJB).
+  // Classification is re-derived from the current route log + the hysteresis
+  // threshold (the marker file is only a re-validated hint); the ledger itself
+  // is still never reaped or rewritten here.
   const remote = observeRemoteSessions({
     dir,
     ...(opts.root !== undefined ? { root: opts.root } : {}),

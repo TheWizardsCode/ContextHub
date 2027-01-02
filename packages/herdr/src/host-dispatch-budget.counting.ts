@@ -237,9 +237,9 @@ export function readHostBudgetLiveWork(
   if (!read.ok) return read;
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
-  // Observe (and persist) which live sessions have moved to a remote model
-  // (WL-0MY7IEXX50099YJB) before counting; fail-open: an unreadable route log
-  // or marker leaves the session counted.
+  // Observe which live sessions are CURRENTLY remote from the route log
+  // (WL-0MY7IEXX50099YJB) before counting; the route log is re-read every time
+  // and fail-open: an unreadable log or marker leaves the session counted.
   const remote = observeRemoteSessions({
     dir: opts.dir,
     ...(opts.root !== undefined ? { root: opts.root } : {}),

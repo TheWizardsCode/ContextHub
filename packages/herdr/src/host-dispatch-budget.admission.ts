@@ -792,8 +792,9 @@ export function readAuditBudgetState(
     return { atCap: true, live: 0, max: 0, reason: HOST_BUDGET_AUDIT_REFUSAL };
   }
 
-  // A trusted pane list lets the legacy read observe (and persist) remote
-  // sessions (WL-0MY7IEXX50099YJB); without one, persisted marks still apply.
+  // A trusted pane list lets the legacy read observe current remote sessions
+  // from the route log (WL-0MY7IEXX50099YJB); without one no route-log
+  // classification runs and the count fails open.
   let remote: HostBudgetRemoteState | undefined;
   if (opts.livePanes !== undefined) {
     const read = readBudget(opts);

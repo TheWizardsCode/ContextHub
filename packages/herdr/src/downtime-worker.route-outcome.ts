@@ -134,30 +134,69 @@ function parseRouteLogLines(raw: string): RouteLogLine[] {
 }
 
 /**
- * The OBSERVED REMOTE RESPONSE for one pi session: a route-log entry of that
- * session whose route is a remote route (`isRemoteRoute`, e.g.
- * `remote:<provider>`). Used by the dispatch-budget counting rule to decide
- * whether a live dispatch session has had a response from a remote model.
- *
- * Only a RESPONSE marks a session remote: `route: 'refused'` lines and deferred
- * attempts (no `route` field) are not responses and are ignored. A session
- * observed only on `local` — or with no route-log entry at all — has not yet
- * had a remote response and returns `undefined` (fail-open: counts as active).
- * A session that HAS had a remote response stays remote for its lifetime, even
- * when a later entry reports `local` (the caller persists that mark).
+ * Consecutive remote responses at the tail of a session's classifiable
+ * responses required before it is classified remote. A single transient
+ * fallback mid-turn therefore never releases the session's budget slot
+ * (WL-0MY7IEXX50099YJB, producer review 2027-01-02).
  */
-export function observedRemoteResponseForSession(
+export const REMOTE_SESSION_CONFIRMATION_RESPONSES = 2;
+
+/** Result of classifying one pi session's CURRENT route from the route log. */
+export interface SessionRouteClassification {
+  /** Latest classifiable (`local` / remote) response route, when any. */
+  latestRoute?: string;
+  /** Consecutive remote responses at the tail of the classifiable responses. */
+  consecutiveRemote: number;
+  /** True when the session is currently classified remote. */
+  remote: boolean;
+}
+
+/**
+ * Classify one pi session's CURRENT route from its route-log responses.
+ *
+ * Only a RESPONSE is classifiable: `route: 'local'` or a remote route
+ * (`isRemoteRoute`, e.g. `remote:<provider>`). `route: 'refused'` lines and
+ * deferred attempts (no `route` field) say nothing about where the request
+ * ran and are ignored — they neither count toward nor reset the trailing run.
+ *
+ * A session is remote only when the tail of its classifiable responses is at
+ * least `confirmationResponses` consecutive remote responses:
+ *  - a session that has returned to `local` counts as active immediately, even
+ *    with a long history of earlier remote fallbacks (the 2027-01-02 repro);
+ *  - a single transient remote fallback mid-turn does not release its slot;
+ *  - no classifiable response (missing/unreadable log, refused-only) is UNKNOWN
+ *    and counts as active (fail-open).
+ */
+export function classifySessionRoute(
   entries: readonly RouteLogLine[],
   sessionId: string,
-): string | undefined {
-  if (typeof sessionId !== 'string' || sessionId === '') return undefined;
-  let observed: string | undefined;
+  confirmationResponses: number = REMOTE_SESSION_CONFIRMATION_RESPONSES,
+): SessionRouteClassification {
+  if (typeof sessionId !== 'string' || sessionId === '') {
+    return { consecutiveRemote: 0, remote: false };
+  }
+  const threshold =
+    Number.isFinite(confirmationResponses) && confirmationResponses >= 1
+      ? Math.floor(confirmationResponses)
+      : REMOTE_SESSION_CONFIRMATION_RESPONSES;
+  let latestRoute: string | undefined;
+  let consecutiveRemote = 0;
   for (const entry of entries) {
     if (entry.sessionId !== sessionId) continue;
-    if (!isRemoteRoute(entry.route)) continue;
-    observed = entry.route as string;
+    if (isRemoteRoute(entry.route)) {
+      latestRoute = entry.route as string;
+      consecutiveRemote += 1;
+    } else if (isLocalRoute(entry.route)) {
+      latestRoute = entry.route;
+      consecutiveRemote = 0;
+    }
+    // refused / deferred (no route) / unclassifiable → ignored.
   }
-  return observed;
+  return {
+    ...(latestRoute !== undefined ? { latestRoute } : {}),
+    consecutiveRemote,
+    remote: consecutiveRemote >= threshold,
+  };
 }
 
 /**

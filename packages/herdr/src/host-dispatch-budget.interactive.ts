@@ -247,8 +247,8 @@ function readTierCount(
   const now = opts.now ?? Date.now();
   const windowMs = opts.staleWindowMs ?? HOST_BUDGET_STALE_WINDOW_MS;
   // Remote-model sessions do not consume local capacity
-  // (WL-0MY7IEXX50099YJB): the interactive over-quota gate excludes them just
-  // like admission and the worklist header.
+  // (WL-0MY7IEXX50099YJB): the interactive over-quota gate excludes currently
+  // remote sessions just like admission and the worklist header.
   const remote = observeRemoteSessions({
     dir: opts.dir,
     ...(opts.root !== undefined ? { root: opts.root } : {}),
