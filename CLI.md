@@ -2307,6 +2307,16 @@ Both appendix styles are recognised:
   `- Q: "…" — Answer (user): "…"` entries), and
 - the legacy numbered form (`1. **Q:** …` / `**A:** …`).
 
+A question the agent has already answered is never re-asked. Besides the
+canonical `Answer`, `Assumption` and single-letter `A` markers, the parser
+recognises the recorded-answer forms `Decision`, `Resolved`, `Resolution`,
+`Confirmed`, `Recommended`, `Answered`, `Chosen` and `Preferred option`
+(with an optional attribution and short label such as `Assumption A1`).
+Closing bold markers may sit either side of the colon (`**Answer (user)**:`
+as well as `**Answer (user):**`), a marker or its attribution may wrap
+across a line break, and a marker that ends its line takes the answer value
+from the following line(s).
+
 Answers are persisted after each response, so an interrupted session can be
 resumed by re-running the command: only the questions that remain outstanding
 are asked. `needsProducerReview` is cleared once every question has an answer.

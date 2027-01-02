@@ -583,6 +583,116 @@ describe('parseQAPairs (answer-format tolerance)', () => {
   });
 });
 
+// ── Agent-recorded answers (manual-review follow-up, WL-0MXOU10OH0033AUV) ─
+
+// A manual review of WL-0MXOU10OH0033AUV found that questions an agent had
+// answered in the Appendix were still reported as outstanding by `wl
+// interview`, so the producer was re-asked. The canonical marker tokens were
+// recognised, but the recorded-answer shapes below were not.
+
+describe('parseQAPairs (agent-recorded answers)', () => {
+  it('recognises an answer that follows a bold question closed before it', () => {
+    const content =
+      '- **Q1 — Scope of drag-to-scroll (list / detail / both):** Answer (operator): **both list and detail areas**. Source: reply.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe(
+      'Scope of drag-to-scroll (list / detail / both)',
+    );
+    expect(pairs[0].answer).toContain('both list and detail areas');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises an Assumption marker that carries a short label', () => {
+    const content =
+      '- Q: What exactly is a "slot" here?\n  — Assumption A1 (agent, from repo evidence): the shared proxy slots.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('What exactly is a "slot" here?');
+    expect(pairs[0].answer).toBe('the shared proxy slots.');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises `Assumption adopted:` as an answer marker', () => {
+    const content =
+      '- **Q:** Should the repair be a new subcommand?** — Assumption adopted: a `wl doctor` subcommand.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].answer).toBe('a `wl doctor` subcommand.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('recognises a wrapped marker that is not introduced by a dash', () => {
+    const content =
+      '- **Q3 — Does the plan need child features?** Answer (agent, documented\n  decision): **No.** One pure function plus tests.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Does the plan need child features?');
+    expect(pairs[0].answer).toContain('No.');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it.each([
+    ['Decision', '— **Decision (agent, from repo evidence):** `run_cached`.'],
+    ['Resolved', '— **Resolved (agent):** reuse the shared helper.'],
+    ['Resolution', '— Resolution (agent research): waivers live on the audited item.'],
+    ['Confirmed', '— Confirmed (user@acme, Option A): "Option A".'],
+    ['Answered', '— **Answered (producer, 2026-11-19): adopt.** The fallback follows.'],
+    ['Recommended', '— **Recommended (agent):** not now.'],
+    ['Chosen', '**Chosen: keep the barrel** re-exporting the existing surface.'],
+    ['Preferred option', 'Preferred option: explicit `check=False`.** Rationale below.'],
+  ])('recognises the %s marker token', (_label, tail) => {
+    const content = `- **Q:** Which option?** ${tail}`;
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Which option?');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(pairs[0].answer.length).toBeGreaterThan(0);
+    expect(rebuildQAPairs(pairs)).toBe(content);
+  });
+
+  it('recognises a bold answer marker terminated by a full stop', () => {
+    const content =
+      '- **Q:** How does this interact with project skills?** — **ANSWER (research).** They are whole-skill replacements.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe(
+      'How does this interact with project skills?',
+    );
+    expect(pairs[0].answer).toBe('They are whole-skill replacements.');
+    expect(pairs[0].unanswered).toBe(false);
+  });
+
+  it('recognises an attributed marker followed by a full stop', () => {
+    const content =
+      '- **Q:** Fix the test or fix production? Answer (agent, repo research; final: production flow). Test-side stubbing hides a regression.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Fix the test or fix production?');
+    expect(pairs[0].unanswered).toBe(false);
+    expect(pairs[0].answer).toContain('Test-side stubbing');
+  });
+
+  it('does not treat question prose containing a marker word as an answer', () => {
+    const pairs = parseQAPairs('Q1: Which decision: A or B?');
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].question).toBe('Which decision: A or B?');
+    expect(pairs[0].answer).toBe('');
+    expect(pairs[0].unanswered).toBe(true);
+  });
+
+  it('leaves an agent assumption pending producer confirmation outstanding', () => {
+    const content =
+      '- **Q:** May the fallback spend tokens? — Agent assumption pending confirmation: no.';
+    const pairs = parseQAPairs(content);
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0].unanswered).toBe(true);
+  });
+});
+
 // ── Q/A pair rebuilding ──────────────────────────────────────────────────
 
 describe('rebuildQAPairs', () => {

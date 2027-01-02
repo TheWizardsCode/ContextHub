@@ -20,6 +20,13 @@
  *   1. **Q: What is the escape hatch?**
  *      **A: Documented in the runbook.**
  *
+ * Recorded answers written by agents and producers are recognised too
+ * (`Answer`/`Assumption`/`A` plus `Decision`, `Resolved`, `Resolution`,
+ * `Confirmed`, `Recommended`, `Answered`, `Chosen`, `Preferred option`),
+ * including closing-bold-before-colon, wrapped markers and values on the
+ * following line, so a question already answered in the appendix is not
+ * passed to the producer again (`src/interview/qa.ts`).
+ *
  * Answers are written back in place so surrounding markup (Source lines,
  * attribution, quotes) is preserved losslessly.
  *

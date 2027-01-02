@@ -77,6 +77,28 @@ No clarifying questions were asked; the brief was sufficient.`;
     expect(store.current().description).toContain('Repo-wide');
   });
 
+  it('does not pass agent-recorded answers to the producer', async () => {
+    const desc = `# Task
+
+## Appendix: Clarifying questions
+
+- **Q:** Which repo? — **Answer (agent, routine):** SorraAgents.
+- **Q:** What is a "slot"? — Assumption A1 (agent): the shared proxy slots.
+- Q: "Genuine gap?" — Answer: *(awaiting producer)*.`;
+    const store = makeStore(makeItem(desc));
+    const prompts: string[] = [];
+    const outcome = await runInterview(store.current(), store, {
+      prompt: async (m: string) => {
+        prompts.push(m);
+        return 'Producer answer';
+      },
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Genuine gap?');
+    expect(outcome.recorded).toBe(1);
+    expect(outcome.allAnswered).toBe(true);
+  });
+
   it('records a bullet-format answer, preserving Source', async () => {
     const desc = `# Task
 
