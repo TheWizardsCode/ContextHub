@@ -134,26 +134,30 @@ function parseRouteLogLines(raw: string): RouteLogLine[] {
 }
 
 /**
- * The latest OBSERVED route for one pi session, ignoring `route: 'refused'`
- * lines (a deferred attempt that says nothing about where a request ran). Used
- * by the dispatch-budget counting rule to decide whether a live dispatch
- * session has left the local backend (`isRemoteRoute`). Returns `undefined` when
- * the session has no non-refused entry (fail-open: counts as active).
+ * The OBSERVED REMOTE RESPONSE for one pi session: a route-log entry of that
+ * session whose route is a remote route (`isRemoteRoute`, e.g.
+ * `remote:<provider>`). Used by the dispatch-budget counting rule to decide
+ * whether a live dispatch session has had a response from a remote model.
+ *
+ * Only a RESPONSE marks a session remote: `route: 'refused'` lines and deferred
+ * attempts (no `route` field) are not responses and are ignored. A session
+ * observed only on `local` — or with no route-log entry at all — has not yet
+ * had a remote response and returns `undefined` (fail-open: counts as active).
+ * A session that HAS had a remote response stays remote for its lifetime, even
+ * when a later entry reports `local` (the caller persists that mark).
  */
-export function latestNonRefusedRouteForSession(
+export function observedRemoteResponseForSession(
   entries: readonly RouteLogLine[],
   sessionId: string,
 ): string | undefined {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined;
-  let latest: unknown;
-  let seen = false;
+  let observed: string | undefined;
   for (const entry of entries) {
     if (entry.sessionId !== sessionId) continue;
-    if (entry.route === 'refused') continue;
-    latest = entry.route;
-    seen = true;
+    if (!isRemoteRoute(entry.route)) continue;
+    observed = entry.route as string;
   }
-  return seen && typeof latest === 'string' ? latest : undefined;
+  return observed;
 }
 
 /**

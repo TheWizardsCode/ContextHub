@@ -12,9 +12,12 @@
  *
  * The observed route comes from the bounded route log
  * (`<root>/.worklog/local-route.log`, see `downtime-worker.route-outcome.ts`):
- * a live dispatch session is remote when its LATEST non-`refused` entry is
- * `remote:<provider>` ({@link isRemoteRoute}). No entry, an unreadable log or a
- * malformed line is UNKNOWN and counts as active (fail-open).
+ * a live dispatch session is remote once it has had a RESPONSE on a remote
+ * route (`remote:<provider>`, {@link isRemoteRoute}), even when a later entry
+ * reports `local` — a session is local only until it has had a remote
+ * response. `refused` lines and deferred attempts (no `route`) are not
+ * responses and never mark a session. No remote response yet, an unreadable
+ * log or a malformed line is UNKNOWN and counts as active (fail-open).
  *
  * ## Persistence (session lifetime)
  *
@@ -44,7 +47,7 @@ import {
 } from './machine-coordination.js';
 import {
   isRemoteRoute,
-  latestNonRefusedRouteForSession,
+  observedRemoteResponseForSession,
   readLocalRouteLogEntriesSync,
 } from './downtime-worker.route-outcome.js';
 import type { HostBudgetEntry, HostBudgetLivePane } from './host-dispatch-budget.js';
@@ -264,13 +267,13 @@ export function observeRemoteSessions(
     if (marked.has(sessionId)) continue;
     if (candidate.root === undefined) continue;
     const entries = logsByRoot.get(candidate.root) ?? [];
-    const latest = latestNonRefusedRouteForSession(entries, sessionId);
-    if (!isRemoteRoute(latest)) continue;
+    const observed = observedRemoteResponseForSession(entries, sessionId);
+    if (observed === undefined || !isRemoteRoute(observed)) continue;
     additions.push({
       sessionId,
       ...(candidate.paneId !== undefined ? { paneId: candidate.paneId } : {}),
       root: candidate.root,
-      ...(latest !== undefined ? { route: latest } : {}),
+      route: observed,
       markedAt,
     });
     marked.add(sessionId);

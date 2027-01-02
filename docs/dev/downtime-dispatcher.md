@@ -5737,21 +5737,24 @@ generalisation:
   machine-wide live pane list (`liveCount`), so its slot frees as soon as the
   pane leaves the live list.
 - **Remote-model sessions do not consume local capacity
-  (WL-0MY7IEXX50099YJB).** A live dispatch session of **any** capped kind whose
-  route log (`<root>/.worklog/local-route.log`) latest non-`refused` entry is
-  `remote:<provider>` (`isRemoteRoute`) stops counting toward its kind's cap on
+  (WL-0MY7IEXX50099YJB).** A live dispatch session of **any** capped kind that
+  has had a response on a remote route (`<root>/.worklog/local-route.log`,
+  `remote:<provider>`, `isRemoteRoute`) stops counting toward its kind's cap on
   every counting surface: admission (`admitHostDispatch`), the interactive
   over-quota gate and the worklist/status header counter
-  (`readHostBudgetStatus`). The exclusion is persisted for the session lifetime
-  in `~/.herdr/downtime/dispatch-budget-remote-sessions.json` (a mark on the
-  ledger entry is not used, so the ledger stays byte-identical to a display
-  read): later reads do not re-count it even if the route log is unreadable or
-  a later entry reports `local`; the mark is released only when the pane closes
-  or the entry is released through the normal release paths. Fail-open at every
-  boundary: no route-log entry, an unreadable log or an unknown pane list keeps
-  the session counted, and uncapped kinds stay uncapped. Only the local
-  ledger/pane count excludes remote sessions — the audit admission proxy verdict
-  is unchanged.
+  (`readHostBudgetStatus`). A session is local until it has had a remote
+  response: a session observed only on `local`, with no route-log entry, or
+  with only `refused`/deferred (route-less) attempts stays counted, and a later
+  entry reporting `local` does not return a marked session to the count. The
+  exclusion is persisted for the session lifetime in
+  `~/.herdr/downtime/dispatch-budget-remote-sessions.json` (a mark on the ledger
+  entry is not used, so the ledger stays byte-identical to a display read):
+  later reads do not re-count it even if the route log is unreadable; the mark
+  is released only when the pane closes or the entry is released through the
+  normal release paths. Fail-open at every boundary: no remote response yet, an
+  unreadable log or an unknown pane list keeps the session counted, and
+  uncapped kinds stay uncapped. Only the local ledger/pane count excludes
+  remote sessions — the audit admission proxy verdict is unchanged.
 
 Refusal tokens are unified as `host-budget-<kind>` for every capped kind (the
 retired compat token is gone). The retired `active-audit`
@@ -5783,7 +5786,7 @@ entered and the next idle tick re-checks (as with `audit-budget-saturated`).
 | any capped kind except `audit` (`implement`, `plan`, `intake`, `risk-effort`) | entries whose pane is in the live pane list **<** the kind's cap (a confirmed dispatch with a live pane counts regardless of heartbeat age — pane-derived freshness, WL-0MW9VQ08W000SN63) | admit + reserve | — | — |
 | any capped kind except `audit` | pane list UNKNOWN (failed/unparseable `hostBudgetLivePanes` read, WL-0MW9VQX5T001GCUP) | count fresh entries by the **freshness rule** (no pane requirement) — never reaps, never deletes, still decides (fail-open: a broken herdr read does not refuse a tick on its own) | — | — |
 | any capped kind except `audit` | at/over the kind's cap (including a `0` kill switch) | skip that candidate and keep scanning — no claim, no pane | `host-budget-<kind>` | `budget-<kind>` |
-| any capped kind | a live dispatch session is on a remote model (route log's latest non-`refused` entry for its `sessionId` is `remote:<provider>`, marked for the session's lifetime) | the session is excluded from the kind's count on admission, the interactive gate and the header counter (its slot is free; the remote pane is untouched); fail-open on an unknown/missing route or unreadable log | — | counter drops by one |
+| any capped kind | a live dispatch session has had a response on a remote route (route log for its `sessionId` has a non-`refused` remote entry — `remote:<provider>` via `isRemoteRoute` — marked for the session's lifetime; a session observed only `local` or with no remote response yet is local) | the session is excluded from the kind's count on admission, the interactive gate and the header counter (its slot is free; the remote pane is untouched); fail-open on an unknown/missing route or unreadable log | — | counter drops by one |
 | implement / audit (relief, WL-0MWTAD9NV000IVK5) | at least one pane of that kind is **model-blocked** (an active `model-cooldowns.json` entry matched by `paneId`/`sessionId`) and `downtimeBudgetReliefEnabled` is on (default) | the kind's cap is **doubled** (`min(2 × cap, 2 × cap)`); admission compares the **total live** count (blocked panes included) with the effective cap — admits below it, refuses at/above it with the normal `host-budget-<kind>` token; an unreadable cooldown file grants no relief (fail closed) | `budget-relief` evidence (`budgetRelief`) rides the decision entry; a refusal above the effective cap keeps `host-budget-<kind>` | worklist counter shows `n/effectiveCap (budget-relief)` |
 | audit | proxy availability read `available: true` | admit + reserve (the local entry is observability only) | — | — |
 | audit | proxy availability read `available: false` | skip that audit candidate and keep scanning (neutral) | `audit-budget-saturated` | `budget-audit` |
@@ -6388,8 +6391,9 @@ pane-derived live-pane rule, `reduceFreshCounts` /
 kind, so the counter, the header token, the stderr line and the decision
 entry quote the same ledger and the same caps. Every one of those surfaces
 applies the same **remote-session exclusion** (WL-0MY7IEXX50099YJB): a live
-session marked remote (route log's latest non-`refused` entry for its
-`sessionId` is `remote:<provider>`, observed once and persisted for the session
+session marked remote (route log has a response on a remote route for its
+`sessionId` — `remote:<provider>` via `isRemoteRoute`; a session is local until
+it has had one — observed once and persisted for the session
 lifetime in `dispatch-budget-remote-sessions.json`) is excluded from both the
 ledger and pane halves of the count; the mark is released when the pane closes
 or the entry is released, and an unknown route, unreadable route log or unknown
@@ -8820,7 +8824,7 @@ likewise re-read live every tick and clamped on load
 | `~/.herdr/downtime/host-id` | Stable machine identity (WL-0MX3LR5JE002Z4PS): one token (a UUID), read/validated at dispatcher start and created once with an exclusive `O_EXCL` write. Written as `hostId` on every decision entry and dispatch marker/enrichment so per-host local slot-seconds are computable from the dispatcher's own logs. Absent/unwritable → the process falls back to `host:<hostname>`, then to no id. Fail-open; never a gate |
 | `~/.herdr/downtime/dispatch-budget.json` | Machine-scoped dispatch-budget ledger `{ version: 1, entries: [{ kind, itemId, attemptId?, instanceId, paneId?, root, startedAt, heartbeatAt, override? }] }` — one entry per in-flight capped dispatch of any kind (WL-0MVXY0WQF0069YDJ; uncapped kinds are never recorded, WL-0MW50EHZ6007QBPB; key `(itemId, kind)` since WL-0MWFJD5T4003OM91, so an implement and an audit dispatch of one item coexist). `attemptId` is the release identity `reserve` mints and `release` must present, together with the confirmed `paneId`; audit entries stale-release after 2 h. **Audit entries are observability-only for admission** (WL-0MW95GBEG005ERHS): the header/dialog/sweep read them, but they can never refuse an audit — the proxy owns that decision |
 | `~/.herdr/downtime/dispatch-budget.log` | **Append-only audit trail** of every ledger mutation (WL-0MWFJDGXQ001OXP8): one JSONL line per reserve/confirm/release/reap/sweep/repair carrying `at`, `op`, `kind`, `itemId`, `paneId`, `instanceId`, `reason`, `actor`, `liveBefore`, `liveAfter`. Bounded by the coordination-log retention policy (1,000 lines/file × 5 files). Fail-open — a broken trail never blocks a dispatch. Rotated siblings are `dispatch-budget.log.1`…`.4` |
-| `~/.herdr/downtime/dispatch-budget-remote-sessions.json` | Persisted remote-model session marks `{ version: 1, sessions: [{ sessionId, paneId?, root?, route?, markedAt }] }` (WL-0MY7IEXX50099YJB): a live dispatch session whose route log latest non-`refused` entry is `remote:<provider>` stops counting toward its kind's cap for the session's lifetime; released when the pane closes or the entry is released. Fail-open (an unreadable/corrupt file excludes nothing) |
+| `~/.herdr/downtime/dispatch-budget-remote-sessions.json` | Persisted remote-model session marks `{ version: 1, sessions: [{ sessionId, paneId?, root?, route?, markedAt }] }` (WL-0MY7IEXX50099YJB): a live dispatch session that has had a response on a remote route (`remote:<provider>`, `isRemoteRoute`) stops counting toward its kind's cap for the session's lifetime (a session observed only local or with no remote response yet stays local); released when the pane closes or the entry is released. Fail-open (an unreadable/corrupt file excludes nothing) |
 | `~/.herdr/downtime/budget.json` | Optional per-kind caps as a map over kinds, e.g. `{ "implement": 2, "audit": 1, "plan": 3 }` (absent → the `implement: 2` / `audit: 1` defaults, every other kind uncapped; `0` disables a kind; `HERDR_HOST_MAX_<KIND>` overrides — the single env vocabulary). **Implement-tier only for admission**: `maxAudit` is **not** the audit-admission authority — it is the one-release legacy cap (`HERDR_AUDIT_LOCAL_BUDGET=1`) and the local figure the divergence log compares against |
 | `~/.herdr/downtime/active-audit` | ~~Host-wide audit serialisation marker~~ **Retired and deleted** (WL-0MVXY0XPF006YUHA F2, WL-0MWF34IEP00221NU): no reader, writer or remover remains; a leftover file is ignored entirely |
 | `<worklog-root>/.worklog/downtime-leader.lock` | Legacy per-worklog lock (orphaned after F6, ignored) |

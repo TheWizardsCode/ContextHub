@@ -4,8 +4,10 @@
  * (WL-0MY7IEXX50099YJB).
  *
  * Covers the acceptance criteria:
- *  - a live dispatch session whose route log's latest non-refused entry is
- *    `remote:<provider>` is marked remote from the route log;
+ *  - a live dispatch session that has had a response on a remote route
+ *    (`remote:<provider>`, via `isRemoteRoute`) is marked remote from the route
+ *    log, even when a later entry reports `local` (a session is local only
+ *    until it has had a remote response);
  *  - the exclusion applies on every counting surface (admission, the
  *    interactive over-quota gate and the header counter) for every capped kind;
  *  - it is persisted for the session lifetime (still excluded after a later
@@ -46,7 +48,7 @@ import {
 } from './host-dispatch-budget.fixtures.js';
 import {
   isRemoteRoute,
-  latestNonRefusedRouteForSession,
+  observedRemoteResponseForSession,
   readLocalRouteLogEntriesSync,
 } from './downtime-worker.route-outcome.js';
 
@@ -92,19 +94,31 @@ function pane(
   return { paneId, title: paneTitle(kind, itemId), sessionId, root };
 }
 
-describe('route-log latest-route helpers', () => {
-  it('takes the latest non-refused route for the session (ignoring other sessions)', () => {
+describe('route-log remote-response helper', () => {
+  it('returns the observed remote response for the session (ignoring other sessions, refused and deferred entries)', () => {
     const entries = [
       { sessionId: 's1', route: 'local' },
-      { sessionId: 's1', route: 'remote:opencode-go' },
-      { sessionId: 's2', route: 'local' },
+      { sessionId: 's2', route: 'remote:other' },
+      { sessionId: 's1', route: 'remote' },
+      { sessionId: 's1', route: 'local' },
       { sessionId: 's1', route: 'refused' },
+      { sessionId: 's1' },
+      { sessionId: 's1', route: 'remote:opencode-go' },
     ];
-    const latest = latestNonRefusedRouteForSession(entries, 's1');
-    expect(latest).toBe('remote:opencode-go');
-    expect(isRemoteRoute(latest)).toBe(true);
-    expect(latestNonRefusedRouteForSession(entries, 's2')).toBe('local');
-    expect(latestNonRefusedRouteForSession(entries, 'missing')).toBeUndefined();
+    const observed = observedRemoteResponseForSession(entries, 's1');
+    expect(observed).toBe('remote:opencode-go');
+    expect(isRemoteRoute(observed)).toBe(true);
+    expect(observedRemoteResponseForSession(entries, 's2')).toBe('remote:other');
+    expect(observedRemoteResponseForSession(entries, 'missing')).toBeUndefined();
+  });
+
+  it('returns undefined when the session has not yet had a remote response', () => {
+    const entries = [
+      { sessionId: 's1', route: 'local' },
+      { sessionId: 's1', route: 'refused' },
+      { sessionId: 's1' },
+    ];
+    expect(observedRemoteResponseForSession(entries, 's1')).toBeUndefined();
   });
 
   it('sync reader is fail-safe on a missing or unreadable route log', () => {
@@ -144,13 +158,39 @@ describe('remote marking from the route log (WL-0MY7IEXX50099YJB)', () => {
       }
     }));
 
-  it('does not mark a session whose latest route is local', () =>
+  it('marks a session that has had a remote response even when a later entry reports local', () =>
     withMachineDir((dir) => {
       const root = makeRoot();
       try {
         writeRouteLog(root, [
-          { sessionId: 'sess-1', route: 'remote:opencode-go' },
+          { sessionId: 'sess-1', route: 'remote' },
           { sessionId: 'sess-1', route: 'local' },
+          { sessionId: 'sess-1', route: 'refused' },
+          { sessionId: 'sess-1' },
+        ]);
+        writeBudgetLedger(dir, [
+          makeBudgetEntry({ itemId: 'WL-1', paneId: 'p:1', root }),
+        ]);
+        const work = readHostBudgetLiveWork(
+          'implement',
+          [pane('implement', 'WL-1', 'sess-1', root)],
+          { dir, root, now: NOW },
+        );
+        expect(work.ok && work.live).toBe(0);
+        expect(readRemoteSessionMarks(dir).map((m) => m.sessionId)).toEqual(['sess-1']);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('does not mark a session observed only on local (or with no remote response yet)', () =>
+    withMachineDir((dir) => {
+      const root = makeRoot();
+      try {
+        writeRouteLog(root, [
+          { sessionId: 'sess-1', route: 'local' },
+          { sessionId: 'sess-1', route: 'refused' },
+          { sessionId: 'sess-1' },
         ]);
         writeBudgetLedger(dir, [
           makeBudgetEntry({ itemId: 'WL-1', paneId: 'p:1', root }),
