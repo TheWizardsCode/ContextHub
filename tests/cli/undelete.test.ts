@@ -486,6 +486,40 @@ it('AC6: syncs once for the whole batch; --no-sync suppresses it', async () => {
   expect(performSyncMock).not.toHaveBeenCalled();
 });
 
+it('AC5 (duplicate-closed): restores a duplicate-closed item and returns it to default list', async () => {
+  // The duplicate-closed tombstone shape: a soft delete whose reason names the
+  // canonical item ("Duplicate of <canonical-id>"). `wl undelete` is the
+  // sanctioned recovery path for it, exactly as for any other soft delete.
+  const canonical = await createItem('Canonical target');
+  const duplicate = await createItem('Duplicate candidate');
+  await deleteItems(
+    [duplicate.workItem.id],
+    `--reason "Duplicate of ${canonical.workItem.id}" --deleted-by closer@example.com --no-sync`
+  );
+
+  const closed = await getItem(duplicate.workItem.id);
+  expect(closed.status).toBe('deleted');
+  expect(closed.deleteReason).toContain(`Duplicate of ${canonical.workItem.id}`);
+
+  // Hidden from default list, returned with --deleted.
+  const hidden = await run(' --json list', 15000);
+  expect(JSON.parse(hidden.stdout).workItems.map((w: any) => w.id)).not.toContain(duplicate.workItem.id);
+  const withDeleted = await run(' --json list --deleted', 15000);
+  expect(JSON.parse(withDeleted.stdout).workItems.map((w: any) => w.id)).toContain(duplicate.workItem.id);
+
+  const restored = await run(` --json undelete ${duplicate.workItem.id} --no-sync`, 20000);
+  expect(restored.exitCode).toBe(0);
+
+  const after = await getItem(duplicate.workItem.id);
+  expect(after.status).not.toBe('deleted');
+  expect(after.deletedBy ?? '').toBe('');
+  expect(after.deleteReason ?? '').toBe('');
+
+  // Visible again in the default list.
+  const listed = await run(' --json list', 15000);
+  expect(JSON.parse(listed.stdout).workItems.map((w: any) => w.id)).toContain(duplicate.workItem.id);
+});
+
 it('Constraint: `wl update` keeps refusing field mutations until the item is restored', async () => {
   const created = await createItem('Guard check');
   const id = created.workItem.id;

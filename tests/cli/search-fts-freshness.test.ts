@@ -117,3 +117,69 @@ describe('wl search — FTS freshness & query-error surfacing', () => {
     expect(ids).toContain(itemId);
   });
 });
+
+/**
+ * Soft-deleted row exclusion alignment (WL-0MY8U4KW40049QXH, parent AC4).
+ *
+ * `isSoftDeleted()` is the shared definition of "soft-deleted": `status ===
+ * 'deleted'` OR a non-empty `deletedBy`. `wl search` must exclude every row
+ * matching it by default and return them with `--deleted`.
+ *
+ * Both specs below are RED-pinned with `it.fails(...)` (repo convention):
+ * `deleteSingle` removes the FTS row, so `--deleted` currently cannot return a
+ * `status = 'deleted'` item, and `searchFts` filters only `status != 'deleted'`,
+ * so a row with a live status and a non-empty `deletedBy` still surfaces in
+ * default search. The list/search alignment child (`WL-0MY8U4RUH008OND6`) flips
+ * `it.fails(` -> `it(` once search honours the shared `isSoftDeleted`
+ * definition in both directions.
+ */
+describe('wl search — soft-deleted row exclusion (AC4)', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = setup();
+  });
+
+  afterEach(() => {
+    cleanupTempDir(tempDir);
+  });
+
+  function createItem(title: string): string {
+    const res = runCli(['--json', 'create', '-t', title], tempDir);
+    expect(res.status).toBe(0);
+    return JSON.parse(res.stdout).workItem.id;
+  }
+
+  function searchIds(token: string, extra: string[] = []): string[] {
+    const res = runCli(['--json', 'search', token, ...extra], tempDir);
+    expect(res.status).toBe(0);
+    return (JSON.parse(res.stdout).workItems ?? []).map((w: { id: string }) => w.id);
+  }
+
+  it.fails('excludes a status=deleted row by default and returns it with --deleted', () => {
+    const id = createItem('Tombstoned searchable qzzdeletedtoken');
+    const del = runCli(
+      ['--json', 'delete', id, '--no-sync', '--deleted-by', 'ghost@example.com'],
+      tempDir,
+    );
+    expect(del.status).toBe(0);
+
+    expect(searchIds('qzzdeletedtoken')).not.toContain(id);
+    expect(searchIds('qzzdeletedtoken', ['--deleted'])).toContain(id);
+  });
+
+  it.fails('excludes a deletedBy-only row (non-deleted status) by default and returns it with --deleted', () => {
+    const id = createItem('Quarantined searchable qzztombstonetoken');
+    // Administrative attribution write: the row keeps a live status but is
+    // soft-deleted per the shared `isSoftDeleted` predicate.
+    const upd = runCli(['--json', 'update', id, '--deleted-by', 'ghost@example.com'], tempDir);
+    expect(upd.status).toBe(0);
+
+    const shown = JSON.parse(runCli(['--json', 'show', id], tempDir).stdout).workItem;
+    expect(shown.status).not.toBe('deleted');
+    expect(shown.deletedBy).toBe('ghost@example.com');
+
+    expect(searchIds('qzztombstonetoken')).not.toContain(id);
+    expect(searchIds('qzztombstonetoken', ['--deleted'])).toContain(id);
+  });
+});

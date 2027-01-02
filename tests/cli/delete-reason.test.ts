@@ -21,6 +21,7 @@
 
 import { it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { runInProcess } from './cli-inproc.js';
+import { runCliProcess } from './cli-bundle.js';
 import { createTempDir, cleanupTempDir } from '../test-utils.js';
 import { getPackageVersion } from './cli-helpers.js';
 import { isAttributedDelete } from '../../src/sync/merge-predicates.js';
@@ -446,4 +447,44 @@ it('AC4 (deleted-by): a blank --deleted-by with no configured identity stores em
   expect(shown.deletedBy.trim()).toBe('');
   // With no reason either, the delete is unattributed — correctly so.
   expect(isAttributedDelete(shown)).toBe(false);
+});
+
+/**
+ * Canonical duplicate closure attribution (WL-0MY8U4KW40049QXH, parent AC2).
+ *
+ * The closure path (`wl duplicate <dup> --of <canonical>`) is a soft delete, so
+ * it must carry real attribution: `deletedBy` from the configured git identity
+ * and a `deleteReason` naming the canonical id. Attributed deletes are what the
+ * merge layer propagates, and `Duplicate of <canonical>` is the inspectable
+ * canonical link.
+ *
+ * RED-pinned with `it.fails(...)` (repo convention) until the duplicate-closure
+ * CLI child (`WL-0MY8U4OAY008YFN1`) lands and flips `it.fails(` -> `it(`. The
+ * command is absent from the current tree, so the subprocess exits non-zero.
+ * Driven through the bundled subprocess entry so the lazy command registry (not
+ * just a statically imported command list) is exercised.
+ */
+it.fails('AC2 (duplicate): wl duplicate attributes the soft delete and attributes it to the canonical id', async () => {
+  seedGitIdentity('closer@example.com');
+  const canonical = await createItem('Canonical attribution target');
+  const duplicate = await createItem('Duplicate attribution source');
+
+  const closed = runCliProcess(
+    ['--json', 'duplicate', duplicate.workItem.id, '--of', canonical.workItem.id],
+    { cwd: tempDir, timeout: 60_000 }
+  );
+  expect(closed.status).toBe(0);
+
+  const shownRes = runCliProcess(['--json', 'show', duplicate.workItem.id], {
+    cwd: tempDir,
+    timeout: 60_000,
+  });
+  expect(shownRes.status).toBe(0);
+  const shown = JSON.parse(shownRes.stdout).workItem;
+
+  expect(shown.status).toBe('deleted');
+  expect(shown.deletedBy).toBe('closer@example.com');
+  expect(String(shown.deleteReason)).toContain(`Duplicate of ${canonical.workItem.id}`);
+  // Attributed: the merge layer propagates it as a deliberate delete.
+  expect(isAttributedDelete(shown)).toBe(true);
 });
