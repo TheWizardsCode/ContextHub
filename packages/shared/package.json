@@ -49,6 +49,10 @@
     "./producer-review-provenance": {
       "types": "./dist/producer-review-provenance.d.ts",
       "import": "./dist/producer-review-provenance.js"
+    },
+    "./producer-gate": {
+      "types": "./dist/producer-gate.d.ts",
+      "import": "./dist/producer-gate.js"
     }
   },
   "files": [

@@ -19,6 +19,7 @@ import { registerModelDisplay } from './model-display.js';
 import { registerSessionHealth } from './session-health.js';
 import { INSTALL_GUARDRAILS } from './lib/guardrails.js';
 import { registerSkillPathTool } from './lib/skill-path.js';
+import { registerProducerGateTool } from './lib/producer-gate.js';
 import { registerRecoveryModule } from './lib/recovery/register-recovery.js';
 import { registerLeakedToolCallRecovery } from './lib/recovery/register-leaked-tool-call.js';
 import { registerLeaseRelease } from './lease-release.js';
@@ -38,6 +39,10 @@ export function createWorklogPiExtension() {
     if (typeof pi.registerTool === 'function') {
       pi.registerTool(registerSkillPathTool());
     }
+
+    // ── Producer-input gate tool (WL-0MXKUHUBV004SX4L) ─────────────────
+    // Declares `herdr:blocked` while waiting on the producer; fail-open.
+    registerProducerGateTool(pi);
 
     // ── Recovery module (automatic error recovery, `/retry`) ──────────
     registerRecoveryModule(pi);
