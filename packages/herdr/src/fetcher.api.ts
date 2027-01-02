@@ -522,7 +522,11 @@ export async function fetchBlockersForItem(id: string): Promise<BlockerRef[]> {
 }
 
 /**
- * Fetch the total count of actionable work items.
+ * Fetch the total count of actionable work items, root-only
+ * (WL-0MYBSIJVY0059II4): the selection-list header's `(top x of y)`
+ * denominator must match the top-level rows it renders, so child items
+ * (`parentId !== null`) are excluded from both the in-process read
+ * (`WorkItemQuery.rootOnly`) and the CLI fallback (`wl list --root-only`).
  *
  * Pass a refresh scope (WL-0MV6C6SLB005HX7B) to read the count via the
  * refresh's ONE shared in-process connection; omit it to open a fresh
@@ -533,17 +537,20 @@ export async function fetchActionableCount(
 ): Promise<number | undefined> {
   // Fast path: count in-process against the SQLite store. This removes a
   // whole `wl` process spawn from every refresh and is exact: the CLI's
-  // actionable count is the number of non-deleted items in those statuses.
+  // actionable count is the number of non-deleted root items in those
+  // statuses (children excluded, matching the root-only top level).
   const inProcess = scope
-    ? await scope.read((db) => db.list({ status: ['open', 'in-progress', 'blocked'] }).length)
-    : await withInProcessDb((db) =>
-        db.list({ status: ['open', 'in-progress', 'blocked'] }).length,
+    ? await scope.read(
+        (db) => db.list({ status: ['open', 'in-progress', 'blocked'], rootOnly: true }).length,
+      )
+    : await withInProcessDb(
+        (db) => db.list({ status: ['open', 'in-progress', 'blocked'], rootOnly: true }).length,
       );
   if (inProcess !== undefined) {
     return inProcess;
   }
   try {
-    const output = await runWl(['list', '--status', 'open,in-progress,blocked']);
+    const output = await runWl(['list', '--status', 'open,in-progress,blocked', '--root-only']);
     const payload = JSON.parse(output);
     if (payload && typeof payload === 'object' && typeof (payload as any).count === 'number') {
       return (payload as any).count;

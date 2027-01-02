@@ -198,6 +198,21 @@ describe('fetchActionableCount', () => {
     expect(args).toContain('--status');
     expect(args).toContain('open,in-progress,blocked');
   });
+
+  it('counts root items only — passes --root-only to wl list (WL-0MYBSIJVY0059II4)', async () => {
+    // The selection-list header's total counts only top-level rows, so the
+    // CLI fallback must filter to roots — the same rule as the in-process
+    // `db.list({ rootOnly: true })` read (children excluded).
+    const mockFn = vi.fn().mockResolvedValue({ stdout: JSON.stringify({ count: 5 }), stderr: '' });
+    setExecFileAsync(mockFn as any);
+
+    const count = await fetchActionableCount();
+    expect(count).toBe(5);
+    const args = mockFn.mock.calls[0][1];
+    expect(args).toContain('--root-only');
+    expect(args).toContain('--status');
+    expect(args).toContain('open,in-progress,blocked');
+  });
 });
 
 describe('fetchItemDetails', () => {

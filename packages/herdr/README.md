@@ -2522,13 +2522,16 @@ minimum (`WL-0MV5CBQ6L005SPAG`):
 
 - **In-process SQLite reads** — when a worklog dir is resolved and the SQLite
   store is available (`better-sqlite3` via `@worklog/shared`), the actionable
-  count (`fetchActionableCount`) and every expanded parent's children
+  count (`fetchActionableCount`, top-level items only — `rootOnly`, matching
+  the header's `(top x of y)` denominator; WL-0MYBSIJVY0059II4) and every
+  expanded parent's children
   (`fetchChildrenForItems`) are read in-process from a **fresh**
   `WorklogDatabase`. The store is loaded lazily, so it stays out of the plugin
   import graph until a refresh actually needs it, and the in-memory query cache
   is never trusted across a refresh boundary. When no in-process read is
-  possible the `wl` CLI spawn is the fallback, so behaviour is unchanged on
-  hosts without the store.
+  possible the `wl` CLI spawn is the fallback (`wl list --status
+  open,in-progress,blocked --root-only`), so behaviour matches on hosts without
+  the store.
 - **Concurrent base + mandatory** — the base `wl next` selection and the
   mandatory subsets are requested concurrently (`Promise.all`). When a count
   window applies, the review-queue query and the mandatory `in_review` subset
@@ -2709,7 +2712,11 @@ above. It also hides not-yet-started items by default (see the future view
 above).
 
 The "top N of M" header reflects the **actual displayed count** (N), which
-may exceed `browseItemCount` when the mandatory set is large.
+may exceed `browseItemCount` when the mandatory set is large. The denominator
+M counts only **top-level** actionable items (WL-0MYBSIJVY0059II4): children
+are excluded from both the in-process `db.list({ rootOnly: true })` read and
+the `wl list --root-only` CLI fallback, so the total matches the root-only
+rows the selection list can show.
 
 #### Top level is root-only (critical items included)
 

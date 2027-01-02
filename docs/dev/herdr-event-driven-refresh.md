@@ -66,7 +66,9 @@ which:
 
 The default-view refresh now spawns far fewer `wl` processes:
 
-- **In-process SQLite reads** — `fetchActionableCount` and
+- **In-process SQLite reads** — `fetchActionableCount` (root-only, so the
+  header's `(top x of y)` denominator matches the top-level rows —
+  WL-0MYBSIJVY0059II4; CLI fallback `wl list --root-only`) and
   `fetchChildrenForItems` read in-process from SQLite when a worklog dir is
   resolved and `better-sqlite3` is available. The store is loaded lazily
   (kept out of the plugin import graph until needed); the in-memory query
@@ -444,7 +446,7 @@ What it measures, and through which seam:
 | `children-inprocess-cold` | `fetchChildrenForItems(expanded, …, scope)` on a fresh scope | The expanded-children read when it wins the refresh race (pays open + table read) |
 | `children-inprocess-warm` | the same call on the same scope | What the shared refresh connection saves |
 | `children-cli-per-parent` | `wl list --parent <id>` spawn | The per-parent CLI fallback the in-process batch read replaced |
-| `actionable-count` | `fetchActionableCount(scope)` | In-process count |
+| `actionable-count` | `fetchActionableCount(scope)` | In-process root-only count |
 | `hydrator-dep-list` | `wl dep list <id>` spawn (GNU `time` metric; the CLI does not record this non-cacheable read) | One hydrator spawn per pending-claim candidate per tick |
 | `render` | `WorkItemListState.getDisplayRows()` + `formatItemLine` | Row build + line formatting for the visible window |
 

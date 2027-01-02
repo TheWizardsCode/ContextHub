@@ -7,7 +7,7 @@
  * state and one child fetch per expanded parent (≈25 spawns at 20 parents).
  * These tests pin the consolidated behaviour:
  *
- *   - `fetchActionableCount` counts in-process (no spawn).
+ *   - `fetchActionableCount` counts root items in-process (no spawn).
  *   - `fetchChildrenForItems` reads all expanded parents' children in one
  *     in-process read (no `wl list --parent` spawn), preserving parentId,
  *     depth, childCount and deleted-item exclusion.
@@ -87,6 +87,8 @@ interface Seeded {
   grandchild: string;
   reviewRoot: string;
   actionable: number;
+  /** Actionable ROOT items only (children excluded — WL-0MYBSIJVY0059II4). */
+  rootActionable: number;
 }
 
 function seedWorklog(): Seeded {
@@ -103,8 +105,10 @@ function seedWorklog(): Seeded {
   );
 
   let actionable = 0;
+  let rootActionable = 0;
   const open = (title: string, extra: Record<string, unknown> = {}) => {
     actionable += 1;
+    if (extra.parentId === undefined) rootActionable += 1;
     return db.create({ title, description: `${title} description`, ...extra });
   };
 
@@ -142,6 +146,7 @@ function seedWorklog(): Seeded {
     grandchild: grandchild.id,
     reviewRoot: reviewRoot.id,
     actionable,
+    rootActionable,
   };
 }
 
@@ -219,8 +224,19 @@ describe('in-process default-view reads (WL-0MV5CBQ6L005SPAG)', () => {
   it('counts actionable items in-process without spawning wl', async () => {
     setWorklogDir(seeded.worklogDir);
     const count = await fetchActionableCount();
-    expect(count).toBe(seeded.actionable);
+    expect(count).toBe(seeded.rootActionable);
     expect(spawns).toEqual([]);
+  });
+
+  it('excludes child items from the actionable count (WL-0MYBSIJVY0059II4)', async () => {
+    // The header's total must match the top-level rows the selection list
+    // renders: children of an actionable parent are NOT counted.
+    setWorklogDir(seeded.worklogDir);
+    const count = await fetchActionableCount();
+    // The seed holds 4 actionable children (Child A.1, Child A.2,
+    // Grandchild A.1.a, Child B.1) — the root-only count is strictly lower.
+    expect(seeded.actionable - seeded.rootActionable).toBe(4);
+    expect(count).toBe(seeded.actionable - 4);
   });
 
   it('fetches all expanded parents\u2019 children in one in-process read', async () => {
@@ -262,7 +278,7 @@ describe('in-process default-view reads (WL-0MV5CBQ6L005SPAG)', () => {
     expect(items.map((i) => i.id)).toContain('WL-NEXT');
     expect(children.get(seeded.parentA)).toHaveLength(2);
     expect(review).toEqual({ count: 0, auditsOutstanding: false });
-    expect(actionable).toBe(seeded.actionable);
+    expect(actionable).toBe(seeded.rootActionable);
 
     // ONE `wl worklist` spawn replaces `wl next` + the four mandatory-subset
     // `wl list` queries (critical, in_review review queue, actively-worked
@@ -284,6 +300,8 @@ describe('in-process default-view reads (WL-0MV5CBQ6L005SPAG)', () => {
     expect(count).toBe(7);
     expect(spawns).toHaveLength(1);
     expect(spawns[0]).toContain('list');
+    // The CLI fallback filters to roots (WL-0MYBSIJVY0059II4).
+    expect(spawns[0]).toContain('--root-only');
   });
 
   it('falls back to wl for an audited child so currentFingerprint enrichment is preserved', async () => {
@@ -376,7 +394,7 @@ describe('single-parent expand read (F4 — WL-0MVJV2ORY002MNFF)', () => {
       const actionable = await fetchActionableCount(scope);
 
       expect(children).toHaveLength(2);
-      expect(actionable).toBe(seeded.actionable);
+      expect(actionable).toBe(seeded.rootActionable);
       expect(inProcessState.opens).toBe(1);
       expect(spawns).toEqual([]);
     } finally {
@@ -544,7 +562,7 @@ describe('refresh-scoped shared in-process connection (WL-0MV6C6SLB005HX7B)', ()
       );
       const actionable = await fetchActionableCount(scope);
 
-      expect(actionable).toBe(seeded.actionable);
+      expect(actionable).toBe(seeded.rootActionable);
       expect(children.get(seeded.parentA)).toHaveLength(2);
       expect(children.get(seeded.parentB)).toHaveLength(1);
       expect(inProcessState.opens).toBe(1);
@@ -561,7 +579,7 @@ describe('refresh-scoped shared in-process connection (WL-0MV6C6SLB005HX7B)', ()
     // A scope-less caller still opens a FRESH connection (unchanged behaviour
     // for non-refresh callers).
     const again = await fetchActionableCount();
-    expect(again).toBe(seeded.actionable);
+    expect(again).toBe(seeded.rootActionable);
     expect(inProcessState.opens).toBe(2);
   });
 
@@ -579,7 +597,7 @@ describe('refresh-scoped shared in-process connection (WL-0MV6C6SLB005HX7B)', ()
     const pending = fetchActionableCount(scope);
     scope.close();
 
-    expect(await pending).toBe(seeded.actionable);
+    expect(await pending).toBe(seeded.rootActionable);
     expect(inProcessState.opens).toBe(1);
     expect(inProcessState.closed).toBe(1);
   });
