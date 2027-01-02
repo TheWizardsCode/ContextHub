@@ -25,7 +25,8 @@ type CapacityEvidence = ReturnType<typeof capacityEvidence>;
  *
  * `requiredFreeSlots` is the RESOLVED requirement (the configured ceiling
  * capped at `total_slots - 1`, see `resolveRequiredFreeSlots`) — at the
- * shipped two-slot pool it is `1`, i.e. 1-of-2 spare capacity — and
+ * shipped four-slot pool it is `2`, i.e. 2-of-4 spare capacity (the configured
+ * ceiling 2 binding below N−1=3) — and
  * `thresholdMetCount` is how many slots have been continuously free for the
  * full idle threshold on this tick. Together with the entry's mandatory
  * `totalSlots` they make the resolved branch auditable without re-deriving

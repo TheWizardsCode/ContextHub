@@ -1954,16 +1954,19 @@ describe('downtime worker per-slot routing (createDowntimeWorker)', () => {
   });
 
   // ── Shipped-geometry regression (WL-0MX4TH1IZ002M5DU) ──────────────
-  // The shipped pool has been N=2 since 2026-10-17, so the documented
-  // spare-capacity dispatch must fire with ONE of two slots free. With the
+  // N=2 is now a PARAMETERISED fixture: the shipped pool was N=2 from
+  // 2026-10-17 to 2026-12-22 and has been N=4 since (llm-manager
+  // `LP-0MXXWGOKK004NA6U`), where the resolved default is 2-of-4 (the
+  // configured ceiling 2 binding below N−1=3). The spare-capacity dispatch
+  // must fire with ONE of two slots free at the N=2 fixture: with the
   // pre-fix literal default (2 required) `requiredFreeSlots < total_slots`
   // is `2 < 2` = false, so the tick falls back to all-slots-free and
   // spare-capacity dispatch is inert. This test therefore encodes the
-  // DECIDED behaviour (N-1 -> 1-of-2); committed red (as `it.fails`) by
-  // WL-0MX4ZFPYV000OSGR and flipped to a real pass here, where the default is
-  // resolved as `min(configured, total_slots - 1)`
+  // DECIDED behaviour (N-1 -> 1-of-2 at N=2); committed red (as `it.fails`)
+  // by WL-0MX4ZFPYV000OSGR and flipped to a real pass here, where the
+  // default is resolved as `min(configured, total_slots - 1)`
   // (WL-0MX4ZFUPI004W6OW).
-  it('regression (WL-0MX4TH1IZ002M5DU): the shipped 2-slot pool dispatches with 1 of 2 slots continuously free', async () => {
+  it('regression (WL-0MX4TH1IZ002M5DU): the N=2 parameterised fixture pool dispatches with 1 of 2 slots continuously free', async () => {
     const oneOfTwo = {
       llama_server_running: true,
       local_active_query: true,
@@ -1989,11 +1992,59 @@ describe('downtime worker per-slot routing (createDowntimeWorker)', () => {
     expect(deps.spawnAgentPane).toHaveBeenCalledTimes(1);
   });
 
-  it('records the RESOLVED branch on polled decision entries at the shipped N=2 pool (WL-0MX4TH1IZ002M5DU AC5)', async () => {
+  it('records the RESOLVED branch on polled decision entries at the shipped N=4 pool (WL-0MX4TH1IZ002M5DU AC5)', async () => {
     // Every polled decision entry names `requiredFreeSlots` (the resolved
-    // requirement, 1-of-2 at N=2), the live `totalSlots` and the per-slot
+    // requirement, 2-of-4 at the shipped N=4 — the configured ceiling 2
+    // binding below N−1=3), the live `totalSlots` and the per-slot
     // `thresholdMetCount`, so the branch the tick took is answerable from
     // `.worklog/downtime-*.log` alone.
+    const saturatedFourSlots = {
+      llama_server_running: true,
+      local_active_query: true,
+      model_switch_in_progress: false,
+      local_lease_active: true,
+      available_slots: 0,
+      total_slots: 4,
+      capacity_hint: 'saturated',
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: true },
+        { slot_id: 'slot-3', is_processing: true },
+        { slot_id: 'slot-4', is_processing: true },
+      ],
+    };
+    const recorded: Array<Record<string, unknown>> = [];
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(jsonResponseFixture(saturatedFourSlots));
+    const worker = createDowntimeWorker({
+      poller: createDowntimePoller('http://proxy:8000', fetcher),
+      deps: makeDeps({
+        recordDecision: vi.fn().mockImplementation(async (entry: Record<string, unknown>) => {
+          recorded.push(entry);
+        }),
+      }),
+      config: () => ({
+        enabled: true,
+        thresholdMs: DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS,
+        requiredFreeSlots: DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
+        model: 'plan',
+        cwd: '/repo',
+        noCandidateCooldownMs: 3_600_000,
+      }),
+    });
+    await worker.tick();
+    const entry = recorded.find((e) => e.reason === 'capacity-saturated');
+    expect(entry).toMatchObject({
+      requiredFreeSlots: 2, // resolved 2-of-4: ceiling 2 binds below N−1=3
+      totalSlots: 4,
+      thresholdMetCount: 0,
+    });
+  });
+
+  it('records the RESOLVED branch at the N=2 parameterised fixture pool (1-of-2) (WL-0MX4TH1IZ002M5DU AC5)', async () => {
+    // The same decision-entry evidence at the N=2 fixture geometry: the
+    // resolved requirement there is 1-of-2 (N−1 binding).
     const saturatedTwoSlots = {
       llama_server_running: true,
       local_active_query: true,

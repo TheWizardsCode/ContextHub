@@ -68,10 +68,11 @@ describe('defaultSettings', () => {
   });
 
   it('has downtimeRequiredFreeSlots 2 (spare-capacity ceiling) by default', () => {
-    // The default is a CEILING, resolved against the live pool as N-1 (parent
-    // WL-0MT32F90V008UAD2, WL-0MX4TH1IZ002M5DU): 1-of-2 at the shipped two-slot
-    // pool, 2-of-3 if the pool returns to three slots. One slot stays reserved
-    // for the operator either way.
+    // The default is a CEILING, resolved against the live pool as
+    // `min(configured, N-1)` (parent WL-0MT32F90V008UAD2, WL-0MX4TH1IZ002M5DU):
+    // 2-of-4 at the shipped four-slot pool (the ceiling binding below N−1=3),
+    // 1-of-2 at N=2, 2-of-3 at N=3. One slot stays reserved for the operator
+    // either way.
     expect(defaultSettings.downtimeRequiredFreeSlots).toBe(2);
   });
 
@@ -134,7 +135,7 @@ describe('loadSettings', () => {
     writeFileSync(settingsPath, JSON.stringify({
       downtimePollIntervalMs: 5000,          // below the 10s floor
       downtimeIdleThresholdMs: -1,           // negative → default
-      downtimeRequiredFreeSlots: -2,         // negative → default N=2 (spare-capacity)
+      downtimeRequiredFreeSlots: -2,         // negative → default ceiling 2 (spare-capacity)
       downtimeModel: '',                     // empty → default
     }), 'utf-8');
     const settings = loadSettings(settingsPath);
@@ -184,7 +185,7 @@ describe('loadSettings', () => {
     expect(settings.downtimeProxyUrl).toBe('http://10.0.0.5:8000');
     expect(settings.downtimeIdleThresholdMs).toBe(60000); // from defaults
     expect(settings.downtimePollIntervalMs).toBe(10000); // from defaults
-    expect(settings.downtimeRequiredFreeSlots).toBe(2); // default N=2 (spare-capacity)
+    expect(settings.downtimeRequiredFreeSlots).toBe(2); // default ceiling 2 (spare-capacity)
   });
 
   it('loads showIcons: false from the config file', () => {

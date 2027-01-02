@@ -294,7 +294,8 @@ export async function auditItemEligible(
 // ── Relaxed leaf-audit TICK admission (WL-0MVV1F0HK009JQAP C4) ────────
 //
 // The tick's idle-duration gate normally requires `downtimeRequiredFreeSlots`
-// (resolved against the live pool as N−1: 1-of-2 at the shipped N=2, 2-of-3 at
+// (resolved against the live pool as `min(configured, N−1)`: 2-of-4 at the
+// shipped N=4 — the ceiling 2 binding below N−1=3 — 1-of-2 at N=2, 2-of-3 at
 // N=3) slots to be continuously free before ANY dispatch is
 // considered. Relaxing only the per-item audit minimum (C3) therefore changed
 // nothing in production: the tick never reached the dispatch filters in the

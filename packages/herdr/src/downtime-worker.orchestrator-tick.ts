@@ -799,7 +799,7 @@ interface LeafAuditBandEvidence {
  * Relaxed leaf-audit admission for the single-free-slot band
  * (WL-0MVV1F0HK009JQAP C4).
  *
- * Today's tick requires `downtimeRequiredFreeSlots` resolved as N−1 (1-of-2 at N=2, 2-of-3 at N=3)
+ * Today's tick requires `downtimeRequiredFreeSlots` resolved as `min(configured, N−1)` (2-of-4 at the shipped N=4, the ceiling 2 binding below N−1=3; 1-of-2 at N=2, 2-of-3 at N=3)
  * continuously-free slots before ANY dispatch is considered; that gate is what
  * kept the per-item leaf-aware audit minimum (C3) unreachable in production.
  * When the band is `DOWNTIME_LEAF_AUDIT_MIN_FREE_SLOTS <= thresholdMetCount <

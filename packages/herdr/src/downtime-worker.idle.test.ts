@@ -363,8 +363,9 @@ describe('evaluateIdle per-slot mode (0 < N < total with slots present)', () => 
 // ── Spare-capacity dispatch (parent WL-0MT32F90V008UAD2, F1) ──────────
 // Tests for the spare-capacity dispatch feature: relaxed global gate in
 // per-slot mode (local_active_query / local_lease_active do NOT block),
-// DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS as a ceiling resolved to N-1 against
-// the live pool (1-of-2 at the shipped N=2, 2-of-3 at N=3), per-tier
+// DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS as a ceiling resolved against the
+// live pool as `min(configured, N-1)` (2-of-4 at the shipped N=4, the ceiling
+// 2 binding below N−1=3; 1-of-2 at an N=2 pool, 2-of-3 at N=3), per-tier
 // free-slot minimums at dispatch selection, and unchanged pre-fix proxy
 // degradation.
 
@@ -449,7 +450,7 @@ describe('spare-capacity dispatch: relaxed global idle gate (per-slot mode)', ()
 });
 
 describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002M5DU AC1/AC2)', () => {
-  it('keeps the configured default as a ceiling of 2 (the N=3-equivalent intent)', () => {
+  it('keeps the configured default as a ceiling of 2 (the original parent intent; at the shipped N=4 it binds below N−1=3)', () => {
     expect(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS).toBe(2);
     expect(DOWNTIME_SPARE_CAPACITY_SLOTS).toBe(1);
   });
@@ -457,20 +458,23 @@ describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002
   it('SHIPPED_POOL_SIZE equals the dispatcher-assumed total (AC3 regression)', () => {
     // WL-0MX4TH1IZ002M5DU AC3: the dispatcher reads `total_slots` from the
     // proxy status endpoint, whose value is set by llm-manager's
-    // `proxy/config.yaml` `session_slot_pool_size` (2) and llama-server's
-    // `--parallel` (2). SHIPPED_POOL_SIZE is the in-repo ground truth for that
+    // `proxy/config.yaml` `session_slot_pool_size` (4) and llama-server's
+    // `--parallel` (4) — the pool went 2 → 4 on 2026-12-22 (llm-manager
+    // `LP-0MXXWGOKK004NA6U`, commit `0e09f2e57`, at the 655,360-token
+    // window). SHIPPED_POOL_SIZE is the in-repo ground truth for that
     // shipped total; if the pool geometry changes, this fails until both the
     // constant and the llm-manager config are updated together.
-    expect(SHIPPED_POOL_SIZE).toBe(2);
+    expect(SHIPPED_POOL_SIZE).toBe(4);
 
     // At the shipped total the dispatcher default must select the documented
-    // spare-capacity branch (1-of-2), NOT the pre-fix all-slots-free fallback.
+    // spare-capacity branch — 2 of 4 free (the configured ceiling 2 binding
+    // below N−1=3) — NOT the all-slots-free fallback.
     expect(
       resolveRequiredFreeSlots(
         DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS,
         SHIPPED_POOL_SIZE,
       ),
-    ).toBe(SHIPPED_POOL_SIZE - DOWNTIME_SPARE_CAPACITY_SLOTS);
+    ).toBe(2);
     // Spare capacity is active (strictly fewer than all slots required).
     expect(
       resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, SHIPPED_POOL_SIZE),
@@ -494,10 +498,18 @@ describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002
     expect(Number(match![1])).toBe(SHIPPED_POOL_SIZE);
   });
 
-  it('resolves the default to 1-of-2 at the shipped two-slot pool (spare capacity)', () => {
-    // The shipped pool has been N=2 since 2026-10-17; the pre-fix literal
-    // default made `requiredFreeSlots < total_slots` (`2 < 2`) false and
-    // silently fell back to all-slots-free.
+  it('resolves the default to 2-of-4 at the shipped four-slot pool (ceiling 2 binding below N−1=3)', () => {
+    // The shipped pool has been N=4 since 2026-12-22 (llm-manager
+    // `LP-0MXXWGOKK004NA6U`); the configured ceiling 2 binds below N−1=3,
+    // so downtime work may use at most 2 slots while 2 stay free.
+    expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 4)).toBe(2);
+  });
+
+  it('resolves the default to 1-of-2 at the N=2 parameterised pool (spare capacity)', () => {
+    // N=2 is now a parameterised fixture (the shipped pool was N=2 from
+    // 2026-10-17 to 2026-12-22); the pre-fix literal default made
+    // `requiredFreeSlots < total_slots` (`2 < 2`) false and silently fell
+    // back to all-slots-free.
     expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 2)).toBe(1);
   });
 
@@ -516,7 +528,44 @@ describe('spare-capacity default resolved against the live pool (WL-0MX4TH1IZ002
     expect(resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, Number.NaN)).toBe(0);
   });
 
-  it('evaluateIdle admits the shipped 1-of-2 state once the default is resolved', () => {
+  it('evaluateIdle admits the shipped 2-of-4 state once the default is resolved', () => {
+    const twoOfFour: LlamaStatus = {
+      llama_server_running: true,
+      model_switch_in_progress: false,
+      local_active_query: false,
+      local_lease_active: false,
+      available_slots: 2,
+      total_slots: 4,
+      slots: [
+        { slot_id: 'slot-1', is_processing: true },
+        { slot_id: 'slot-2', is_processing: true },
+        { slot_id: 'slot-3', is_processing: false },
+        { slot_id: 'slot-4', is_processing: false },
+      ],
+    };
+    const resolved = resolveRequiredFreeSlots(DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS, 4);
+    expect(resolved).toBe(2); // 2 of 4 free, the ceiling binding below N−1=3
+    // 2 free >= 2 required → idle at the shipped geometry.
+    expect(evaluateIdle(twoOfFour, resolved)).toBe(true);
+    // One fewer free slot is busy — spare-capacity dispatch must NOT fire.
+    expect(
+      evaluateIdle(
+        {
+          ...twoOfFour,
+          available_slots: 1,
+          slots: [
+            { slot_id: 'slot-1', is_processing: true },
+            { slot_id: 'slot-2', is_processing: true },
+            { slot_id: 'slot-3', is_processing: true },
+            { slot_id: 'slot-4', is_processing: false },
+          ],
+        },
+        resolved,
+      ),
+    ).toBe(false);
+  });
+
+  it('evaluateIdle admits the N=2 parameterised 1-of-2 state once the default is resolved', () => {
     const oneOfTwo: LlamaStatus = {
       llama_server_running: true,
       model_switch_in_progress: false,

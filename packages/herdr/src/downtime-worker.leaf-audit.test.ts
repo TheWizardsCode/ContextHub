@@ -497,8 +497,9 @@ describe('per-item audit minimum — the selection paths agree (AC3)', () => {
 
 // ── Relaxed leaf-audit TICK admission (C4, WL-0MVV1F0HK009JQAP) ────────
 //
-// The tick normally requires `downtimeRequiredFreeSlots` (resolved as N-1
-// against the live pool: 1-of-2 at the shipped N=2, 2-of-3 at N=3)
+// The tick normally requires `downtimeRequiredFreeSlots` (resolved against the
+// live pool as `min(configured, N-1)`: 2-of-4 at the shipped N=4 — the ceiling
+// 2 binding below N−1=3 — 1-of-2 at N=2, 2-of-3 at N=3)
 // continuously-free slots before ANY dispatch. C4 relaxes that requirement for
 // ONE positively classified LEAF audit candidate and pins the relaxed slot to
 // that item. The suite below pins: the admission itself (AC1), the single-tier

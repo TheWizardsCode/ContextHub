@@ -114,7 +114,8 @@ export interface PluginSettings {
    * Required free slots; 0 = all slots free, or a positive integer CEILING N
    * (default 2). The EFFECTIVE requirement is resolved against the live pool
    * as `min(N, total_slots - 1)` so one slot always stays reserved for the
-   * operator session: **1-of-2 at the shipped two-slot pool**, 2-of-3 if the
+   * operator session: **2-of-4 at the shipped four-slot pool** (the ceiling 2
+   * binding below N−1=3), 1-of-2 at an N=2 pool, 2-of-3 if the
    * pool returns to three slots (WL-0MX4TH1IZ002M5DU).
    */
   downtimeRequiredFreeSlots: number;

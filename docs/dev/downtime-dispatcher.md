@@ -8710,12 +8710,15 @@ threshold". **Accepted variance (2026-08-24): the code defaults are
 canonical — 10s dispatch poll, 60s continuous idle threshold, with the proxy
 status refresh unchanged at 30s.**
 
-**Shipped slot pool: `N = 2`, current since 2026-10-17** (llama-server
-`--parallel 2`, `proxy/config.yaml` `session_slot_pool_size: 2`, and the live
-`/llama/local/status` `total_slots=2` on 4,663/4,664 polls). The
-required-free-slots default therefore selects the **1-of-2 spare-capacity**
-branch — one slot stays free for interactive work and downtime dispatch uses
-the other (WL-0MX4TH1IZ002M5DU). Every polled decision entry carries the
+**Shipped slot pool: `N = 4`, current since 2026-12-22** (llama-server
+`--parallel 4`, `proxy/config.yaml` `session_slot_pool_size: 4`; llm-manager
+`LP-0MXXWGOKK004NA6U`, commit `0e09f2e57` "Change local slot count 2 -> 4 at
+the 655,360-token window"; the live `/llama/local/status` reports `total_slots:
+4`). The required-free-slots default (configured ceiling 2) binds below N−1=3
+and therefore selects the **2-of-4 spare-capacity** branch — two slots stay
+free for interactive work and downtime dispatch may use up to two (the pool
+was `N = 2` from 2026-10-17 to 2026-12-22, where the default resolved 1-of-2;
+WL-0MX4TH1IZ002M5DU). Every polled decision entry carries the
 RESOLVED `requiredFreeSlots` together with `thresholdMetCount` and
 `totalSlots`, so the branch a tick took is auditable from
 `.worklog/downtime-*.log` alone; `packages/herdr/scripts/live-dispatch-branch-evidence.ts`
@@ -8725,7 +8728,7 @@ runs one live tick through the production path and prints the entry it wrote.
 |---|---|---|
 | Dispatch poll interval | **10 s** (`downtimePollIntervalMs`) | `DEFAULT_DOWNTIME_POLL_INTERVAL_MS`, floor 10 s (`downtime-worker.constants.ts`) |
 | LLM continuous idle threshold | **60 s** (`downtimeIdleThresholdMs`) — top of the measured 45–60 s knee, re-confirmed 2026-12-15 under the current cache (`docs/dev/idle-gate-hazard-remeasurement-2026-12-14.md`, *Recommendation and follow-ups*); the per-threshold numbers are the hazard table in `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`'s comment (`downtime-worker.constants.ts`) | `DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS`, floor 1 s (`downtime-worker.constants.ts`) |
-| Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **1 of 2 free at the shipped `N=2`** (spare-capacity dispatch: one operator slot reserved, downtime work uses the other). At `N=3` it resolves to 2 of 3; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
+| Required free slots | configured ceiling **2** (`downtimeRequiredFreeSlots`), resolved against the live pool as `min(configured, total_slots − 1)` → **2 of 4 free at the shipped `N=4`** (spare-capacity dispatch: the ceiling 2 binds below `N−1=3`, so two slots stay reserved and downtime work may use up to two). At `N=3` it resolves to 2 of 3, at `N=2` to 1 of 2; at `N≤1` — or with an explicit `0` — all slots must be free. A stale "2 of 3" literal previously made `2 < 2` false and silently disabled spare-capacity mode at the shipped pool (WL-0MX4TH1IZ002M5DU) | `DEFAULT_DOWNTIME_REQUIRED_FREE_SLOTS`, `DOWNTIME_SPARE_CAPACITY_SLOTS` and `resolveRequiredFreeSlots` (`downtime-worker.constants.ts`), resolved once per poll in `downtime-worker.orchestrator-tick.ts` |
 | Proxy status refresh | 30 s (`refreshIntervalMs`) | `settings.ts` (unchanged, pre-refactor cadence) |
 | Registration reconciliation cadence | **10 min** (`downtimeRegistrationReconcileMinutes`; clamped to 0 – 1440, `0` disables; leader tick only, before the registered-root sweep, WL-0MXH1A2BP002OBCX — see [Project-workspace registration reconciliation](#project-workspace-registration-reconciliation-wl-0mxh1a2bp002obcocx-child-of-wl-0mxeyruik0005xo43)) | `DEFAULT_DOWNTIME_REGISTRATION_RECONCILE_MINUTES`, `clampDowntimeRegistrationReconcileMinutes` (`settings.ts`), cadence state `downtime-registration-reconcile-state.json` |
 | Leader lease TTL | 5 min (`DEFAULT_LEASE_TTL_SECONDS = 300`) | `leader-election.ts` |

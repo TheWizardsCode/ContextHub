@@ -8,8 +8,8 @@
  * `downtime-*.log` entry it wrote back and prints it. The entry must name
  * `thresholdMetCount`, `requiredFreeSlots` (the RESOLVED requirement) and
  * `totalSlots`, which is what makes the branch the dispatcher took auditable
- * from the log alone — at the shipped two-slot pool `requiredFreeSlots` is 1
- * (1-of-2 spare capacity).
+ * from the log alone — at the shipped four-slot pool `requiredFreeSlots` is 2
+ * (2-of-4 spare capacity, the configured ceiling 2 binding below N−1=3).
  *
  * Safety: the `wl`/pane seams are stubs (the same shape the scripted
  * decision-log scenario uses), so this NEVER claims an item, writes a

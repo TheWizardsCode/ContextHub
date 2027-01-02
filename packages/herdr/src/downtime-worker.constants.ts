@@ -147,7 +147,7 @@ export const DEFAULT_DOWNTIME_POLL_INTERVAL_MS = 10_000;
  * only marginally quieter at 75 s than 60 s, owner mid-task equally often.
  */
 export const DEFAULT_DOWNTIME_IDLE_THRESHOLD_MS = 60_000;
-export const SHIPPED_POOL_SIZE = 2; // shipped N=2 (llm-manager `session_slot_pool_size`); pinned by `downtime-worker.idle.test.ts` AC3
+export const SHIPPED_POOL_SIZE = 4; // shipped N=4 (llm-manager `session_slot_pool_size: 4`, LP-0MXXWGOKK004NA6U, 2026-12-22); pinned by `downtime-worker.idle.test.ts` AC3
 /**
  * Number of pool slots kept FREE for interactive/operator work
  * (spare-capacity dispatch, parent WL-0MT32F90V008UAD2). One slot is enough
@@ -163,8 +163,9 @@ export const DOWNTIME_SPARE_CAPACITY_SLOTS = 1;
  * `min(configured, total_slots - DOWNTIME_SPARE_CAPACITY_SLOTS)`, so one slot
  * always stays reserved for interactive work:
  *
- *  - shipped `N=2` (since 2026-10-17) → **1 of 2** free (spare capacity)
- *  - `N=3` → 2 of 3 (the original parent intent)
+ *  - shipped `N=4` (2026-12-22, llm-manager `LP-0MXXWGOKK004NA6U`) → **2 of 4**
+ *    free — the ceiling 2 binds BELOW N−1=3 (spare capacity)
+ *  - `N=3` → 2 of 3 (original parent intent); `N=2` → 1 of 2 (shipped 2026-10-17..2026-12-22)
  *  - `N<=1` → all slots free (no slot can be reserved)
  *
  * An explicit `0` keeps the legacy "ALL slots must be free" meaning. The
